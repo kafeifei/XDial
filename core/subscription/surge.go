@@ -1,0 +1,712 @@
+package subscription
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/kafeifei/xdial/core/model"
+)
+
+var surgeSectionPattern = regexp.MustCompile(`(?im)^\[(General|Proxy|Proxy Group|Rule|Host|URL Rewrite|MITM)\]\s*$`)
+
+func isSurgeConfig(text string) bool {
+	return surgeSectionPattern.MatchString(text)
+}
+
+func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult, error) {
+	sections := map[string][]string{}
+	curSection := ""
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			curSection = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			continue
+		}
+		if curSection != "" {
+			sections[curSection] = append(sections[curSection], line)
+		}
+	}
+
+	tracker := newStableIDTracker(src.ID)
+	creds := model.Credentials{}
+	addWarning := func(msg string) {
+		src.ImportWarnings = append(src.ImportWarnings, msg)
+	}
+
+	var lines []model.Line
+	lineIDByName := map[string]string{}
+	builtinProxy := map[string]string{}
+
+	for _, entry := range sections["proxy"] {
+		eqIdx := strings.IndexByte(entry, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(entry[:eqIdx])
+		rhs := strings.TrimSpace(entry[eqIdx+1:])
+		parts := splitCSVRespectQuotes(rhs)
+		if len(parts) == 0 {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(parts[0]))
+		switch typ {
+		case "direct":
+			builtinProxy[name] = model.LineDirect
+			continue
+		case "reject", "reject-tinygif", "reject-no-drop", "reject-drop":
+			builtinProxy[name] = model.LineBlock
+			continue
+		}
+
+		ln, ok, warn := convertSurgeProxy(name, typ, parts[1:], src.ID, tracker, creds)
+		if warn != "" {
+			addWarning(warn)
+		}
+		if !ok {
+			continue
+		}
+		lines = append(lines, ln)
+		if _, exists := lineIDByName[name]; !exists {
+			lineIDByName[name] = ln.ID
+		}
+	}
+
+	res := &ParseResult{
+		Source:      src,
+		Lines:       lines,
+		Credentials: creds,
+	}
+
+	if opts.LinesOnly {
+		res.Groups = buildDefaultGroups(src, lines, tracker)
+		res.Source = src
+		return res, nil
+	}
+
+	// Parse [Proxy Group]
+	type rawSurgeGroup struct {
+		name     string
+		typ      string
+		members  []string
+		kv       map[string]string
+		hasUse   bool
+	}
+	var rawGroups []rawSurgeGroup
+	groupIDByName := map[string]string{}
+	rejectOnlyGroups := map[string]bool{}
+
+	for _, entry := range sections["proxy group"] {
+		eqIdx := strings.IndexByte(entry, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(entry[:eqIdx])
+		rhs := strings.TrimSpace(entry[eqIdx+1:])
+		parts := splitCSVRespectQuotes(rhs)
+		if len(parts) == 0 {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(parts[0]))
+		var members []string
+		kv := map[string]string{}
+		hasUse := false
+		for _, tok := range parts[1:] {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if kIdx := strings.IndexByte(tok, '='); kIdx > 0 {
+				k := strings.ToLower(strings.TrimSpace(tok[:kIdx]))
+				v := unquoteSurge(strings.TrimSpace(tok[kIdx+1:]))
+				kv[k] = v
+				if k == "policy-path" || k == "include-other-group" {
+					hasUse = true
+				}
+			} else {
+				members = append(members, tok)
+			}
+		}
+
+		hasReject := false
+		hasNonReject := false
+		for _, m := range members {
+			if isSurgeReject(m) || builtinProxy[m] == model.LineBlock {
+				hasReject = true
+			} else {
+				hasNonReject = true
+			}
+		}
+		if hasReject && !hasNonReject && !hasUse {
+			rejectOnlyGroups[name] = true
+			continue
+		}
+
+		groupIDByName[name] = tracker.groupID(name)
+		rawGroups = append(rawGroups, rawSurgeGroup{
+			name:    name,
+			typ:     typ,
+			members: members,
+			kv:      kv,
+			hasUse:  hasUse,
+		})
+	}
+
+	resolveTarget := func(raw string) (string, bool) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return "", false
+		}
+		if strings.EqualFold(raw, "DIRECT") {
+			return model.LineDirect, true
+		}
+		if isSurgeReject(raw) {
+			return model.LineBlock, true
+		}
+		if b, ok := builtinProxy[raw]; ok {
+			return b, true
+		}
+		if rejectOnlyGroups[raw] {
+			return model.LineBlock, true
+		}
+		if id, ok := groupIDByName[raw]; ok {
+			return id, true
+		}
+		if id, ok := lineIDByName[raw]; ok {
+			return id, true
+		}
+		return "", false
+	}
+
+	var groups []model.LineGroup
+	activeGroupIDs := map[string]bool{}
+	for _, g := range rawGroups {
+		gID := groupIDByName[g.name]
+		mode := model.GroupModeSelector
+		switch g.typ {
+		case "select":
+			mode = model.GroupModeSelector
+		case "url-test", "fallback", "load-balance", "smart":
+			mode = model.GroupModeURLTest
+		default:
+			addWarning(fmt.Sprintf("Surge 策略组 %q 类型 %q 已按 selector 导入", g.name, g.typ))
+		}
+
+		var members []string
+		seenMem := map[string]bool{}
+		for _, m := range g.members {
+			if isSurgeReject(m) || builtinProxy[m] == model.LineBlock {
+				continue
+			}
+			target, ok := resolveTarget(m)
+			if !ok || target == model.LineBlock || target == gID || seenMem[target] {
+				continue
+			}
+			if mode == model.GroupModeURLTest && target == model.LineDirect {
+				addWarning(fmt.Sprintf("Surge 自动测速组 %q 已移除 DIRECT 成员", g.name))
+				continue
+			}
+			seenMem[target] = true
+			members = append(members, target)
+		}
+
+		if len(members) == 0 {
+			if g.hasUse {
+				addWarning(fmt.Sprintf("Surge 策略组 %q 仅引用了外部 policy-path，未包含静态成员，已跳过", g.name))
+			} else {
+				addWarning(fmt.Sprintf("Surge 策略组 %q 没有有效成员，已跳过", g.name))
+			}
+			delete(groupIDByName, g.name)
+			continue
+		}
+
+		lg := model.LineGroup{
+			ID:      gID,
+			Name:    g.name,
+			Mode:    mode,
+			Members: members,
+		}
+		if mode == model.GroupModeSelector {
+			lg.Selected = members[0]
+		} else {
+			lg.TestURL = g.kv["url"]
+			if iv, err := strconv.Atoi(g.kv["interval"]); err == nil && iv > 0 {
+				lg.Interval = fmt.Sprintf("%ds", iv)
+			}
+			if tol, err := strconv.Atoi(g.kv["tolerance"]); err == nil && tol > 0 && tol <= 65535 {
+				lg.ToleranceMS = uint16(tol)
+			}
+		}
+		activeGroupIDs[gID] = true
+		groups = append(groups, lg)
+	}
+
+	groups = sanitizeParsedGroups(groups, activeGroupIDs, lineIDByName, addWarning)
+	if len(groups) == 0 && len(lines) > 0 {
+		groups = buildDefaultGroups(src, lines, tracker)
+	}
+
+	survivingGroups := map[string]bool{}
+	for _, g := range groups {
+		survivingGroups[g.ID] = true
+	}
+	resolveRuleTarget := func(raw string) (string, bool) {
+		t, ok := resolveTarget(raw)
+		if !ok {
+			return "", false
+		}
+		if t == model.LineDirect || t == model.LineBlock || survivingGroups[t] {
+			return t, true
+		}
+		for _, ln := range lines {
+			if ln.ID == t {
+				return t, true
+			}
+		}
+		return "", false
+	}
+
+	// Parse [Rule]
+	agg := newRuleAggregator(src.ID, tracker)
+	finalLineID := model.LineDirect
+	if len(groups) > 0 {
+		finalLineID = groups[0].ID
+	} else if len(lines) > 0 {
+		finalLineID = lines[0].ID
+	}
+
+	for _, rawRule := range sections["rule"] {
+		parts := splitCSVRespectQuotes(rawRule)
+		if len(parts) < 2 {
+			continue
+		}
+		rType := strings.ToUpper(parts[0])
+		switch rType {
+		case "FINAL":
+			target, ok := resolveRuleTarget(parts[1])
+			if ok {
+				finalLineID = target
+			} else {
+				addWarning(fmt.Sprintf("Surge FINAL 规则引用了不存在的出口 %q", parts[1]))
+			}
+
+		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "IP-CIDR", "IP-CIDR6", "DST-PORT":
+			if len(parts) < 3 {
+				addWarning(fmt.Sprintf("已忽略格式不完整的 Surge 规则: %s", rawRule))
+				continue
+			}
+			targetRaw := extractClashRuleTarget(parts[2:])
+			target, ok := resolveRuleTarget(targetRaw)
+			if !ok {
+				addWarning(fmt.Sprintf("Surge 规则 %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
+				continue
+			}
+			agg.addInlineRule(rType, parts[1], target, addWarning)
+
+		case "GEOIP":
+			if len(parts) < 3 {
+				continue
+			}
+			cc := strings.TrimSpace(parts[1])
+			targetRaw := extractClashRuleTarget(parts[2:])
+			target, ok := resolveRuleTarget(targetRaw)
+			if !ok {
+				addWarning(fmt.Sprintf("Surge GEOIP 规则 %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
+				continue
+			}
+			if strings.EqualFold(cc, "LAN") || strings.EqualFold(cc, "PRIVATE") {
+				agg.addLANRule(target)
+			} else {
+				lowerCC := strings.ToLower(cc)
+				rsURL := fmt.Sprintf("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-%s.srs", lowerCC)
+				agg.addRemoteRuleSet("geoip-"+lowerCC, rsURL, "binary", target)
+			}
+
+		case "RULE-SET":
+			if len(parts) < 3 {
+				continue
+			}
+			rsRef := unquoteSurge(strings.TrimSpace(parts[1]))
+			targetRaw := extractClashRuleTarget(parts[2:])
+			target, ok := resolveRuleTarget(targetRaw)
+			if !ok {
+				addWarning(fmt.Sprintf("Surge RULE-SET %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
+				continue
+			}
+			if strings.EqualFold(rsRef, "LAN") {
+				agg.addLANRule(target)
+				continue
+			}
+			u, err := url.Parse(rsRef)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				addWarning(fmt.Sprintf("已忽略非远程 URL 的 Surge RULE-SET %q", rsRef))
+				continue
+			}
+			agg.addRemoteRuleSet("surge-ruleset-"+shortHash(rsRef, 6), rsRef, "", target)
+
+		default:
+			addWarning(fmt.Sprintf("已忽略不支持的 Surge 规则类型 %s（%s）", rType, rawRule))
+		}
+	}
+
+	ruleSets, scenRules := agg.finish()
+	res.Groups = groups
+	res.RuleSets = ruleSets
+	if len(scenRules) > 0 || finalLineID != "" {
+		res.Scenario = &model.Scenario{
+			ID:          tracker.scenarioID(),
+			Name:        src.Name,
+			Rules:       scenRules,
+			FinalLineID: finalLineID,
+		}
+	}
+	res.Source = src
+	return res, nil
+}
+
+func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, string) {
+	if len(args) < 2 {
+		return model.Line{}, false, fmt.Sprintf("Surge 节点 %q 参数不足，已跳过", name)
+	}
+	server := strings.TrimSpace(args[0])
+	portNum, err := strconv.Atoi(strings.TrimSpace(args[1]))
+	if server == "" || err != nil || portNum <= 0 || portNum > 65535 {
+		return model.Line{}, false, fmt.Sprintf("Surge 节点 %q 服务器或端口无效，已跳过", name)
+	}
+	port := uint16(portNum)
+
+	var positional []string
+	kv := map[string]string{}
+	for _, arg := range args[2:] {
+		arg = strings.TrimSpace(arg)
+		if arg == "" {
+			continue
+		}
+		if eq := strings.IndexByte(arg, '='); eq > 0 {
+			k := strings.ToLower(strings.TrimSpace(arg[:eq]))
+			v := unquoteSurge(strings.TrimSpace(arg[eq+1:]))
+			kv[k] = v
+		} else {
+			positional = append(positional, unquoteSurge(arg))
+		}
+	}
+
+	sni := kv["sni"]
+	insecure := parseSurgeBool(kv["skip-cert-verify"])
+	alpn := splitCSVRespectQuotes(kv["alpn"])
+
+	switch typ {
+	case "ss", "custom":
+		lineID := tracker.lineID(name, model.LineTypeShadowsocks)
+		method := firstNonEmptyStr(kv["encrypt-method"], kv["cipher"])
+		pw := kv["password"]
+		if typ == "custom" && method == "" && len(positional) >= 2 {
+			method = positional[0]
+			pw = positional[1]
+		}
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeShadowsocks,
+			Server:     server,
+			ServerPort: port,
+			Method:     method,
+			UDPOverTCP: parseSurgeBool(kv["udp-relay"]),
+		}
+		if pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		if obfs := kv["obfs"]; obfs != "" {
+			ln.Plugin = "obfs-local"
+			optsStr := "obfs=" + obfs
+			if host := kv["obfs-host"]; host != "" {
+				optsStr += ";obfs-host=" + host
+			}
+			ln.PluginOpts = optsStr
+		}
+		return ln, true, ""
+
+	case "trojan":
+		lineID := tracker.lineID(name, model.LineTypeTrojan)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeTrojan,
+			Server:     server,
+			ServerPort: port,
+			TLS: &model.TLSOptions{
+				Enabled:    true,
+				ServerName: sni,
+				Insecure:   insecure,
+				ALPN:       alpn,
+			},
+			Transport: extractSurgeWS(kv),
+		}
+		if pw := kv["password"]; pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		return ln, true, ""
+
+	case "vmess":
+		uuid := firstNonEmptyStr(kv["username"], kv["uuid"])
+		if uuid == "" {
+			return model.Line{}, false, fmt.Sprintf("Surge VMess 节点 %q 缺少 username/uuid，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeVMess)
+		ref := "cred:" + lineID
+		creds[ref] = uuid
+		alterID := 0
+		if !parseSurgeBool(kv["vmess-aead"]) {
+			if a, err := strconv.Atoi(kv["alterid"]); err == nil {
+				alterID = a
+			}
+		}
+		var tlsOpts *model.TLSOptions
+		if parseSurgeBool(kv["tls"]) || sni != "" || insecure {
+			tlsOpts = &model.TLSOptions{
+				Enabled:    parseSurgeBool(kv["tls"]),
+				ServerName: sni,
+				Insecure:   insecure,
+				ALPN:       alpn,
+			}
+		}
+		return model.Line{
+			ID:            lineID,
+			Name:          name,
+			SourceID:      sourceID,
+			Type:          model.LineTypeVMess,
+			Server:        server,
+			ServerPort:    port,
+			CredentialRef: ref,
+			AlterID:       alterID,
+			Security:      firstNonEmptyStr(kv["encrypt-method"], "auto"),
+			TLS:           tlsOpts,
+			Transport:     extractSurgeWS(kv),
+		}, true, ""
+
+	case "hysteria2":
+		lineID := tracker.lineID(name, model.LineTypeHysteria2)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeHysteria2,
+			Server:     server,
+			ServerPort: port,
+			UpMbps:     parseBandwidthMbps(kv["up"]),
+			DownMbps:   parseBandwidthMbps(kv["down"]),
+			ObfsType:   kv["obfs"],
+			TLS: &model.TLSOptions{
+				Enabled:    true,
+				ServerName: sni,
+				Insecure:   insecure,
+				ALPN:       alpn,
+			},
+		}
+		if pw := kv["password"]; pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		if obfsPw := kv["obfs-password"]; obfsPw != "" {
+			obfsRef := "cred:" + lineID + ":obfs"
+			creds[obfsRef] = obfsPw
+			ln.ObfsPasswordRef = obfsRef
+		}
+		return ln, true, ""
+
+	case "tuic":
+		uuid := kv["uuid"]
+		pw := firstNonEmptyStr(kv["password"], kv["token"])
+		if uuid == "" && pw == "" {
+			return model.Line{}, false, fmt.Sprintf("Surge TUIC 节点 %q 缺少 uuid/password，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeTUIC)
+		ln := model.Line{
+			ID:                lineID,
+			Name:              name,
+			SourceID:          sourceID,
+			Type:              model.LineTypeTUIC,
+			Server:            server,
+			ServerPort:        port,
+			UUID:              uuid,
+			CongestionControl: kv["congestion-control"],
+			UDPRelayMode:      kv["udp-relay-mode"],
+			TLS: &model.TLSOptions{
+				Enabled:    true,
+				ServerName: sni,
+				Insecure:   insecure,
+				ALPN:       alpn,
+			},
+		}
+		if pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		} else {
+			ref := "cred:" + lineID
+			creds[ref] = uuid
+			ln.CredentialRef = ref
+			ln.UUID = ""
+		}
+		return ln, true, ""
+
+	case "http", "https":
+		lineID := tracker.lineID(name, model.LineTypeHTTP)
+		user := kv["username"]
+		pw := kv["password"]
+		if user == "" && len(positional) >= 1 {
+			user = positional[0]
+		}
+		if pw == "" && len(positional) >= 2 {
+			pw = positional[1]
+		}
+		var tlsOpts *model.TLSOptions
+		if typ == "https" || parseSurgeBool(kv["tls"]) {
+			tlsOpts = &model.TLSOptions{
+				Enabled:    true,
+				ServerName: sni,
+				Insecure:   insecure,
+			}
+		}
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeHTTP,
+			Server:     server,
+			ServerPort: port,
+			Username:   user,
+			TLS:        tlsOpts,
+		}
+		if pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		return ln, true, ""
+
+	case "socks5", "socks5-tls":
+		lineID := tracker.lineID(name, model.LineTypeSOCKS)
+		user := kv["username"]
+		pw := kv["password"]
+		if user == "" && len(positional) >= 1 {
+			user = positional[0]
+		}
+		if pw == "" && len(positional) >= 2 {
+			pw = positional[1]
+		}
+		var tlsOpts *model.TLSOptions
+		if typ == "socks5-tls" || parseSurgeBool(kv["tls"]) {
+			tlsOpts = &model.TLSOptions{
+				Enabled:    true,
+				ServerName: sni,
+				Insecure:   insecure,
+			}
+		}
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeSOCKS,
+			Server:     server,
+			ServerPort: port,
+			Username:   user,
+			TLS:        tlsOpts,
+		}
+		if pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		return ln, true, ""
+
+	default:
+		return model.Line{}, false, fmt.Sprintf("已忽略不支持的 Surge 节点协议 %q（节点 %q）", typ, name)
+	}
+}
+
+func extractSurgeWS(kv map[string]string) *model.TransportOptions {
+	if !parseSurgeBool(kv["ws"]) {
+		return nil
+	}
+	tr := &model.TransportOptions{
+		Type: "ws",
+		Path: kv["ws-path"],
+	}
+	if hdrs := kv["ws-headers"]; hdrs != "" {
+		m := map[string]string{}
+		for _, pair := range strings.Split(hdrs, "|") {
+			if colon := strings.IndexByte(pair, ':'); colon > 0 {
+				hk := strings.TrimSpace(pair[:colon])
+				hv := strings.TrimSpace(pair[colon+1:])
+				if hk != "" {
+					m[hk] = hv
+				}
+			}
+		}
+		if len(m) > 0 {
+			tr.Headers = m
+		}
+	}
+	return tr
+}
+
+func isSurgeReject(s string) bool {
+	up := strings.ToUpper(strings.TrimSpace(s))
+	return up == "REJECT" || up == "REJECT-TINYGIF" || up == "REJECT-NO-DROP" || up == "REJECT-DROP"
+}
+
+func parseSurgeBool(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "1", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func unquoteSurge(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func splitCSVRespectQuotes(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := rune(0)
+	for _, r := range s {
+		switch {
+		case inQuote != 0:
+			if r == inQuote {
+				inQuote = 0
+			}
+			cur.WriteRune(r)
+		case r == '"' || r == '\'':
+			inQuote = r
+			cur.WriteRune(r)
+		case r == ',':
+			out = append(out, strings.TrimSpace(cur.String()))
+			cur.Reset()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 || len(out) > 0 {
+		out = append(out, strings.TrimSpace(cur.String()))
+	}
+	return out
+}

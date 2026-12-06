@@ -1,0 +1,99 @@
+name: XDialTV
+options:
+  bundleIdPrefix: com.kafeifei
+  deploymentTarget:
+    tvOS: "17.0"
+  xcodeVersion: "16.0"
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: UVZM439VGU
+    TVOS_DEPLOYMENT_TARGET: "17.0"
+    CODE_SIGN_STYLE: Automatic
+  configs:
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG XDIAL_DEVELOPMENT_IDENTITY"
+
+targets:
+  XDialTVTunnel:
+    type: app-extension
+    platform: tvOS
+    sources:
+      - path: ../Shared
+        excludes:
+          - Tests/**
+          - UI/**
+          - Store/**
+          - Storage/**
+          - Models/**
+          - Engine/CoreBridge.swift
+          - Engine/TunnelController.swift
+          - Engine/CommandStreamManager.swift
+      - path: ../TunnelExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kafeifei.xdialtv.tunnel
+        PRODUCT_NAME: XDialTVTunnel
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: XDial TV Tunnel
+        CODE_SIGN_ENTITLEMENTS: Entitlements/XDialTVTunnel.entitlements
+        MARKETING_VERSION: "3.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../../Frameworks"
+    info:
+      path: Support/XDialTVTunnel-Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
+    dependencies:
+      - framework: ../../build/frameworks/tvos/Libbox.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: UIKit.framework
+      - sdk: libresolv.tbd
+
+  XDialTV:
+    type: application
+    platform: tvOS
+    sources:
+      - path: Sources
+      - path: ../Shared
+        excludes:
+          - Tests/**
+      - path: Resources/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kafeifei.xdialtv
+        PRODUCT_NAME: XDial
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: XDial
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
+        CODE_SIGN_ENTITLEMENTS: Entitlements/XDialTV.entitlements
+        MARKETING_VERSION: "3.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    info:
+      path: Support/XDialTV-Info.plist
+    dependencies:
+      - target: XDialTVTunnel
+        embed: true
+      - framework: ../../build/frameworks/tvos/Libbox.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: UIKit.framework
+      - sdk: libresolv.tbd
+
+schemes:
+  XDialTV:
+    build:
+      targets:
+        XDialTV: all
+    run:
+      config: Debug
+    archive:
+      config: Release

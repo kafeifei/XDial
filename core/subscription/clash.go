@@ -1,0 +1,1197 @@
+package subscription
+
+import (
+	"fmt"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/kafeifei/xdial/core/model"
+	"gopkg.in/yaml.v3"
+)
+
+var clashTopKeyPattern = regexp.MustCompile(`(?m)^(proxies|proxy-groups|rules|rule-providers|Proxy|Proxy Group|Rule)\s*:`)
+
+func looksLikeClashYAML(text string) bool {
+	return clashTopKeyPattern.MatchString(text)
+}
+
+type clashDoc struct {
+	Proxies         []map[string]any         `yaml:"proxies"`
+	LegacyProxies   []map[string]any         `yaml:"Proxy"`
+	ProxyGroups     []clashGroup             `yaml:"proxy-groups"`
+	LegacyGroups    []clashGroup             `yaml:"Proxy Group"`
+	Rules           []string                 `yaml:"rules"`
+	LegacyRules     []string                 `yaml:"Rule"`
+	RuleProviders   map[string]clashProvider `yaml:"rule-providers"`
+}
+
+type clashGroup struct {
+	Name      string   `yaml:"name"`
+	Type      string   `yaml:"type"`
+	Proxies   []string `yaml:"proxies"`
+	Use       []string `yaml:"use"`
+	URL       string   `yaml:"url"`
+	Interval  any      `yaml:"interval"`
+	Tolerance any      `yaml:"tolerance"`
+}
+
+type clashProvider struct {
+	Type     string `yaml:"type"`
+	Behavior string `yaml:"behavior"`
+	Format   string `yaml:"format"`
+	URL      string `yaml:"url"`
+	Interval any    `yaml:"interval"`
+}
+
+func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*ParseResult, bool, error) {
+	var doc clashDoc
+	if err := yaml.Unmarshal(content, &doc); err != nil {
+		return nil, false, fmt.Errorf("Clash YAML 解析失败：%w", err)
+	}
+
+	rawProxies := doc.Proxies
+	if len(rawProxies) == 0 {
+		rawProxies = doc.LegacyProxies
+	}
+	rawGroups := doc.ProxyGroups
+	if len(rawGroups) == 0 {
+		rawGroups = doc.LegacyGroups
+	}
+	rawRules := doc.Rules
+	if len(rawRules) == 0 {
+		rawRules = doc.LegacyRules
+	}
+
+	if len(rawProxies) == 0 && len(rawGroups) == 0 && len(rawRules) == 0 {
+		return nil, false, nil
+	}
+
+	tracker := newStableIDTracker(src.ID)
+	creds := model.Credentials{}
+	addWarning := func(msg string) {
+		src.ImportWarnings = append(src.ImportWarnings, msg)
+	}
+
+	var lines []model.Line
+	lineIDByName := map[string]string{}
+
+	for _, pm := range rawProxies {
+		name := strings.TrimSpace(mapStr(pm, "name"))
+		typ := strings.ToLower(strings.TrimSpace(mapStr(pm, "type")))
+		if name == "" || typ == "" {
+			addWarning("已跳过缺少名称或类型的代理节点")
+			continue
+		}
+		ln, ok, warn := convertClashProxy(pm, src.ID, name, typ, tracker, creds)
+		if warn != "" {
+			addWarning(warn)
+		}
+		if !ok {
+			continue
+		}
+		lines = append(lines, ln)
+		if _, exists := lineIDByName[name]; !exists {
+			lineIDByName[name] = ln.ID
+		}
+	}
+
+	res := &ParseResult{
+		Source:      src,
+		Lines:       lines,
+		Credentials: creds,
+	}
+
+	if opts.LinesOnly {
+		res.Groups = buildDefaultGroups(src, lines, tracker)
+		res.Source = src
+		return res, true, nil
+	}
+
+	// Parse proxy-groups
+	groupIDByName := map[string]string{}
+	rejectOnlyGroups := map[string]bool{}
+
+	for _, g := range rawGroups {
+		gName := strings.TrimSpace(g.Name)
+		if gName == "" {
+			continue
+		}
+		// Pre-check if group contains only REJECT/REJECT-DROP
+		hasReject := false
+		hasNonReject := false
+		for _, m := range g.Proxies {
+			up := strings.ToUpper(strings.TrimSpace(m))
+			if up == "REJECT" || up == "REJECT-DROP" || up == "PASS" {
+				hasReject = true
+			} else if up != "" {
+				hasNonReject = true
+			}
+		}
+		if hasReject && !hasNonReject && len(g.Use) == 0 {
+			rejectOnlyGroups[gName] = true
+			continue
+		}
+		groupIDByName[gName] = tracker.groupID(gName)
+	}
+
+	resolveTarget := func(raw string) (string, bool) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return "", false
+		}
+		switch strings.ToUpper(raw) {
+		case "DIRECT":
+			return model.LineDirect, true
+		case "REJECT", "REJECT-DROP":
+			return model.LineBlock, true
+		}
+		if rejectOnlyGroups[raw] {
+			return model.LineBlock, true
+		}
+		if id, ok := groupIDByName[raw]; ok {
+			return id, true
+		}
+		if id, ok := lineIDByName[raw]; ok {
+			return id, true
+		}
+		return "", false
+	}
+
+	var groups []model.LineGroup
+	activeGroupIDs := map[string]bool{}
+	for _, g := range rawGroups {
+		gName := strings.TrimSpace(g.Name)
+		if gName == "" || rejectOnlyGroups[gName] {
+			continue
+		}
+		gID := groupIDByName[gName]
+		mode := model.GroupModeSelector
+		switch strings.ToLower(strings.TrimSpace(g.Type)) {
+		case "select", "selector":
+			mode = model.GroupModeSelector
+		case "url-test", "urltest", "fallback", "load-balance", "smart":
+			mode = model.GroupModeURLTest
+		default:
+			addWarning(fmt.Sprintf("线路组 %q 类型 %q 已按 selector 导入", gName, g.Type))
+		}
+
+		var members []string
+		seenMem := map[string]bool{}
+		for _, m := range g.Proxies {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			up := strings.ToUpper(m)
+			if up == "REJECT" || up == "REJECT-DROP" || up == "PASS" {
+				continue
+			}
+			target, ok := resolveTarget(m)
+			if !ok {
+				continue
+			}
+			if target == model.LineBlock || target == gID || seenMem[target] {
+				continue
+			}
+			if mode == model.GroupModeURLTest && target == model.LineDirect {
+				addWarning(fmt.Sprintf("测速组 %q 已移除 DIRECT 成员（urltest 不支持直连）", gName))
+				continue
+			}
+			seenMem[target] = true
+			members = append(members, target)
+		}
+
+		if len(members) == 0 {
+			if len(g.Use) > 0 {
+				addWarning(fmt.Sprintf("线路组 %q 仅引用了 proxy-providers (%s)，未生成静态成员，已跳过", gName, strings.Join(g.Use, ",")))
+			} else {
+				addWarning(fmt.Sprintf("线路组 %q 没有有效成员，已跳过", gName))
+			}
+			delete(groupIDByName, gName)
+			continue
+		}
+
+		lg := model.LineGroup{
+			ID:      gID,
+			Name:    gName,
+			Mode:    mode,
+			Members: members,
+		}
+		if mode == model.GroupModeSelector {
+			lg.Selected = members[0]
+		} else {
+			lg.TestURL = strings.TrimSpace(g.URL)
+			if iv := parseIntervalSeconds(g.Interval); iv > 0 {
+				lg.Interval = fmt.Sprintf("%ds", iv)
+			}
+			if tol := mapIntVal(g.Tolerance); tol > 0 && tol <= 65535 {
+				lg.ToleranceMS = uint16(tol)
+			}
+		}
+		activeGroupIDs[gID] = true
+		groups = append(groups, lg)
+	}
+
+	// Prune references to skipped groups and break cycles
+	groups = sanitizeParsedGroups(groups, activeGroupIDs, lineIDByName, addWarning)
+	if len(groups) == 0 && len(lines) > 0 {
+		groups = buildDefaultGroups(src, lines, tracker)
+	}
+
+	// Refresh resolveTarget against surviving groups
+	survivingGroups := map[string]bool{}
+	for _, g := range groups {
+		survivingGroups[g.ID] = true
+	}
+	resolveRuleTarget := func(raw string) (string, bool) {
+		t, ok := resolveTarget(raw)
+		if !ok {
+			return "", false
+		}
+		if t == model.LineDirect || t == model.LineBlock {
+			return t, true
+		}
+		if survivingGroups[t] {
+			return t, true
+		}
+		for _, ln := range lines {
+			if ln.ID == t {
+				return t, true
+			}
+		}
+		return "", false
+	}
+
+	// Parse rules
+	agg := newRuleAggregator(src.ID, tracker)
+	finalLineID := ""
+	if len(groups) > 0 {
+		finalLineID = groups[0].ID
+	} else if len(lines) > 0 {
+		finalLineID = lines[0].ID
+	} else {
+		finalLineID = model.LineDirect
+	}
+
+	for _, rawRule := range rawRules {
+		line := strings.TrimSpace(rawRule)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := splitRuleParts(line)
+		if len(parts) < 2 {
+			continue
+		}
+		rType := strings.ToUpper(parts[0])
+		switch rType {
+		case "MATCH", "FINAL":
+			targetRaw := parts[1]
+			if len(parts) >= 3 && strings.EqualFold(parts[1], "ALL") {
+				targetRaw = parts[2]
+			}
+			if t, ok := resolveRuleTarget(targetRaw); ok {
+				finalLineID = t
+			} else {
+				addWarning(fmt.Sprintf("MATCH/FINAL 规则引用了不存在的出口 %q", targetRaw))
+			}
+
+		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "IP-CIDR", "IP-CIDR6", "DST-PORT":
+			if len(parts) < 3 {
+				addWarning(fmt.Sprintf("已忽略格式不完整的规则: %s", line))
+				continue
+			}
+			targetRaw := extractClashRuleTarget(parts[2:])
+			target, ok := resolveRuleTarget(targetRaw)
+			if !ok {
+				addWarning(fmt.Sprintf("规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				continue
+			}
+			agg.addInlineRule(rType, parts[1], target, addWarning)
+
+		case "GEOIP":
+			if len(parts) < 3 {
+				continue
+			}
+			cc := strings.TrimSpace(parts[1])
+			targetRaw := extractClashRuleTarget(parts[2:])
+			target, ok := resolveRuleTarget(targetRaw)
+			if !ok {
+				addWarning(fmt.Sprintf("GEOIP 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				continue
+			}
+			if strings.EqualFold(cc, "LAN") || strings.EqualFold(cc, "PRIVATE") {
+				agg.addLANRule(target)
+			} else {
+				lowerCC := strings.ToLower(cc)
+				rsURL := fmt.Sprintf("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-%s.srs", lowerCC)
+				agg.addRemoteRuleSet("geoip-"+lowerCC, rsURL, "binary", target)
+			}
+
+		case "GEOSITE":
+			if len(parts) < 3 {
+				continue
+			}
+			site := strings.ToLower(strings.TrimSpace(parts[1]))
+			targetRaw := extractClashRuleTarget(parts[2:])
+			target, ok := resolveRuleTarget(targetRaw)
+			if !ok {
+				addWarning(fmt.Sprintf("GEOSITE 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				continue
+			}
+			rsURL := fmt.Sprintf("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-%s.srs", site)
+			agg.addRemoteRuleSet("geosite-"+site, rsURL, "binary", target)
+
+		case "RULE-SET":
+			if len(parts) < 3 {
+				continue
+			}
+			providerName := strings.TrimSpace(parts[1])
+			targetRaw := extractClashRuleTarget(parts[2:])
+			target, ok := resolveRuleTarget(targetRaw)
+			if !ok {
+				addWarning(fmt.Sprintf("RULE-SET 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				continue
+			}
+			prov, found := doc.RuleProviders[providerName]
+			if !found {
+				addWarning(fmt.Sprintf("RULE-SET 引用的 rule-provider %q 不存在，已忽略", providerName))
+				continue
+			}
+			pURL := strings.TrimSpace(prov.URL)
+			u, err := url.Parse(pURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				addWarning(fmt.Sprintf("rule-provider %q 缺少有效 http/https URL，已忽略", providerName))
+				continue
+			}
+			format := clashProviderFormat(pURL, prov.Format)
+			agg.addRemoteRuleSet(providerName, pURL, format, target)
+
+		default:
+			addWarning(fmt.Sprintf("已忽略不支持的规则类型 %s（%s）", rType, line))
+		}
+	}
+
+	ruleSets, scenRules := agg.finish()
+
+	res.Groups = groups
+	res.RuleSets = ruleSets
+	if len(scenRules) > 0 || finalLineID != "" {
+		res.Scenario = &model.Scenario{
+			ID:          tracker.scenarioID(),
+			Name:        src.Name,
+			Rules:       scenRules,
+			FinalLineID: finalLineID,
+		}
+	}
+	res.Source = src
+	return res, true, nil
+}
+
+func clashProviderFormat(rawURL, provFormat string) string {
+	switch strings.ToLower(strings.TrimSpace(provFormat)) {
+	case "mrs", "binary", "srs":
+		return "binary"
+	case "json", "source":
+		return "source"
+	}
+	if strings.HasSuffix(strings.ToLower(rawURL), ".json") {
+		return "source"
+	}
+	return "binary"
+}
+
+func splitRuleParts(line string) []string {
+	parts := strings.Split(line, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
+func extractClashRuleTarget(rest []string) string {
+	// Rule options like "no-resolve", "src" appear after the target.
+	for _, p := range rest {
+		if p == "" {
+			continue
+		}
+		switch strings.ToLower(p) {
+		case "no-resolve", "src", "extended-matching", "pre-matching":
+			continue
+		default:
+			return p
+		}
+	}
+	if len(rest) > 0 {
+		return rest[0]
+	}
+	return ""
+}
+
+func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, lineIDByName map[string]string, addWarning func(string)) []model.LineGroup {
+	validLineIDs := map[string]bool{}
+	for _, id := range lineIDByName {
+		validLineIDs[id] = true
+	}
+
+	// Remove references to dropped groups
+	for i := range groups {
+		var filtered []string
+		for _, m := range groups[i].Members {
+			if m == model.LineDirect || validLineIDs[m] || active[m] {
+				filtered = append(filtered, m)
+			}
+		}
+		groups[i].Members = filtered
+	}
+
+	// Break cycles using DFS
+	idxByID := map[string]int{}
+	for i, g := range groups {
+		idxByID[g.ID] = i
+	}
+	state := map[string]int{}
+	var dfs func(id string)
+	dfs = func(id string) {
+		state[id] = 1
+		idx, ok := idxByID[id]
+		if !ok {
+			state[id] = 2
+			return
+		}
+		var clean []string
+		for _, mem := range groups[idx].Members {
+			if _, isGrp := idxByID[mem]; isGrp {
+				if state[mem] == 1 {
+					addWarning(fmt.Sprintf("已自动打破线路组循环引用 %s -> %s", id, mem))
+					continue
+				}
+				if state[mem] == 0 {
+					dfs(mem)
+				}
+			}
+			clean = append(clean, mem)
+		}
+		groups[idx].Members = clean
+		state[id] = 2
+	}
+	for _, g := range groups {
+		if state[g.ID] == 0 {
+			dfs(g.ID)
+		}
+	}
+
+	var out []model.LineGroup
+	for _, g := range groups {
+		if len(g.Members) == 0 {
+			addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", g.Name))
+			continue
+		}
+		if g.Mode == model.GroupModeSelector {
+			found := false
+			for _, m := range g.Members {
+				if m == g.Selected {
+					found = true
+					break
+				}
+			}
+			if !found {
+				g.Selected = g.Members[0]
+			}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, string) {
+	server := strings.TrimSpace(mapStr(pm, "server"))
+	port := mapPort(pm, "port")
+
+	switch typ {
+	case "ss", "shadowsocks":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("Shadowsocks 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeShadowsocks)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeShadowsocks,
+			Server:     server,
+			ServerPort: port,
+			Method:     mapStr(pm, "cipher"),
+			UDPOverTCP: mapBool(pm, "udp-over-tcp"),
+			Multiplex:  extractClashMultiplex(pm),
+		}
+		if pw := mapStr(pm, "password"); pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		plugin, pluginOpts := extractClashSSPlugin(pm)
+		ln.Plugin = plugin
+		ln.PluginOpts = pluginOpts
+		return ln, true, ""
+
+	case "trojan":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("Trojan 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeTrojan)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeTrojan,
+			Server:     server,
+			ServerPort: port,
+			TLS:        extractClashTLS(pm, true),
+			Transport:  extractClashTransport(pm),
+			Multiplex:  extractClashMultiplex(pm),
+		}
+		if pw := mapStr(pm, "password"); pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		return ln, true, ""
+
+	case "vmess":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("VMess 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		uuid := strings.TrimSpace(mapStr(pm, "uuid"))
+		if uuid == "" {
+			return model.Line{}, false, fmt.Sprintf("VMess 节点 %q 缺少 UUID，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeVMess)
+		ref := "cred:" + lineID
+		creds[ref] = uuid
+		ln := model.Line{
+			ID:            lineID,
+			Name:          name,
+			SourceID:      sourceID,
+			Type:          model.LineTypeVMess,
+			Server:        server,
+			ServerPort:    port,
+			CredentialRef: ref,
+			AlterID:       mapInt(pm, "alterId", "alter_id"),
+			Security:      firstNonEmptyStr(mapStr(pm, "cipher"), "auto"),
+			UDPOverTCP:    mapBool(pm, "udp-over-tcp"),
+			TLS:           extractClashTLS(pm, false),
+			Transport:     extractClashTransport(pm),
+			Multiplex:     extractClashMultiplex(pm),
+		}
+		if pe := mapStr(pm, "packet-encoding"); pe != "" {
+			ln.Extra = map[string]any{"packet_encoding": pe}
+		}
+		return ln, true, ""
+
+	case "vless":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("VLESS 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		uuid := strings.TrimSpace(mapStr(pm, "uuid"))
+		if uuid == "" {
+			return model.Line{}, false, fmt.Sprintf("VLESS 节点 %q 缺少 UUID，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeVLESS)
+		ref := "cred:" + lineID
+		creds[ref] = uuid
+		ln := model.Line{
+			ID:            lineID,
+			Name:          name,
+			SourceID:      sourceID,
+			Type:          model.LineTypeVLESS,
+			Server:        server,
+			ServerPort:    port,
+			CredentialRef: ref,
+			Flow:          mapStr(pm, "flow"),
+			TLS:           extractClashTLS(pm, false),
+			Transport:     extractClashTransport(pm),
+			Multiplex:     extractClashMultiplex(pm),
+		}
+		if pe := mapStr(pm, "packet-encoding"); pe != "" {
+			ln.Extra = map[string]any{"packet_encoding": pe}
+		}
+		return ln, true, ""
+
+	case "hysteria2":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("Hysteria2 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeHysteria2)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeHysteria2,
+			Server:     server,
+			ServerPort: port,
+			UpMbps:     parseBandwidthMbps(pm["up"]),
+			DownMbps:   parseBandwidthMbps(pm["down"]),
+			ObfsType:   mapStr(pm, "obfs"),
+			TLS:        extractClashTLS(pm, true),
+		}
+		if pw := mapStr(pm, "password"); pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		if obfsPw := mapStr(pm, "obfs-password"); obfsPw != "" {
+			obfsRef := "cred:" + lineID + ":obfs"
+			creds[obfsRef] = obfsPw
+			ln.ObfsPasswordRef = obfsRef
+		}
+		if ports := mapStr(pm, "ports"); ports != "" {
+			ln.Extra = map[string]any{"server_ports": strings.Split(ports, ",")}
+		}
+		return ln, true, ""
+
+	case "tuic":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("TUIC 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		uuid := strings.TrimSpace(mapStr(pm, "uuid"))
+		pw := mapStr(pm, "password")
+		if uuid == "" && pw == "" {
+			return model.Line{}, false, fmt.Sprintf("TUIC 节点 %q 缺少 UUID，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeTUIC)
+		ln := model.Line{
+			ID:                lineID,
+			Name:              name,
+			SourceID:          sourceID,
+			Type:              model.LineTypeTUIC,
+			Server:            server,
+			ServerPort:        port,
+			UUID:              uuid,
+			CongestionControl: mapStr(pm, "congestion-controller"),
+			UDPRelayMode:      mapStr(pm, "udp-relay-mode"),
+			ZeroRTTHandshake:  mapBool(pm, "reduce-rtt"),
+			TLS:               extractClashTLS(pm, true),
+		}
+		if pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		} else if uuid != "" {
+			ref := "cred:" + lineID
+			creds[ref] = uuid
+			ln.CredentialRef = ref
+			ln.UUID = ""
+		}
+		return ln, true, ""
+
+	case "anytls":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("AnyTLS 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeAnyTLS)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeAnyTLS,
+			Server:     server,
+			ServerPort: port,
+			TLS:        extractClashTLS(pm, true),
+		}
+		if pw := mapStr(pm, "password"); pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		extra := map[string]any{}
+		if v := mapInt(pm, "idle-session-check-interval"); v > 0 {
+			extra["idle_session_check_interval"] = fmt.Sprintf("%ds", v)
+		}
+		if v := mapInt(pm, "idle-session-timeout"); v > 0 {
+			extra["idle_session_timeout"] = fmt.Sprintf("%ds", v)
+		}
+		if v := mapInt(pm, "min-idle-session"); v > 0 {
+			extra["min_idle_session"] = v
+		}
+		if len(extra) > 0 {
+			ln.Extra = extra
+		}
+		return ln, true, ""
+
+	case "socks5", "socks":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("SOCKS5 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeSOCKS)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeSOCKS,
+			Server:     server,
+			ServerPort: port,
+			Username:   mapStr(pm, "username"),
+			TLS:        extractClashTLS(pm, false),
+		}
+		if pw := mapStr(pm, "password"); pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		return ln, true, ""
+
+	case "http":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("HTTP 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		lineID := tracker.lineID(name, model.LineTypeHTTP)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeHTTP,
+			Server:     server,
+			ServerPort: port,
+			Username:   mapStr(pm, "username"),
+			TLS:        extractClashTLS(pm, false),
+		}
+		if pw := mapStr(pm, "password"); pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		return ln, true, ""
+
+	case "wireguard":
+		lineID := tracker.lineID(name, model.LineTypeWireGuard)
+		var localAddrs []string
+		if ip4 := strings.TrimSpace(mapStr(pm, "ip")); ip4 != "" {
+			localAddrs = append(localAddrs, ensureCIDRMask(ip4, false))
+		}
+		if ip6 := strings.TrimSpace(mapStr(pm, "ipv6")); ip6 != "" {
+			localAddrs = append(localAddrs, ensureCIDRMask(ip6, true))
+		}
+		privKey := strings.TrimSpace(mapStr(pm, "private-key"))
+		if len(localAddrs) == 0 || privKey == "" {
+			return model.Line{}, false, fmt.Sprintf("WireGuard 节点 %q 缺少 ip 或 private-key，已跳过", name)
+		}
+		privRef := "cred:" + lineID
+		creds[privRef] = privKey
+
+		var peers []model.WireGuardPeer
+		if rawPeers, ok := pm["peers"].([]any); ok && len(rawPeers) > 0 {
+			for idx, rp := range rawPeers {
+				pMap, ok := rp.(map[string]any)
+				if !ok {
+					continue
+				}
+				pServer := strings.TrimSpace(mapStr(pMap, "server"))
+				pPort := mapPort(pMap, "port")
+				pub := strings.TrimSpace(mapStr(pMap, "public-key"))
+				if pServer == "" || pPort == 0 || pub == "" {
+					continue
+				}
+				peer := model.WireGuardPeer{
+					Server:     pServer,
+					ServerPort: pPort,
+					PublicKey:  pub,
+					AllowedIPs: mapStrSlice(pMap, "allowed-ips"),
+					Reserved:   mapUint8Slice(pMap, "reserved"),
+				}
+				if psk := strings.TrimSpace(mapStr(pMap, "pre-shared-key")); psk != "" {
+					pskRef := fmt.Sprintf("cred:%s:psk:%d", lineID, idx)
+					creds[pskRef] = psk
+					peer.PreSharedKeyRef = pskRef
+				}
+				peers = append(peers, peer)
+			}
+		} else if server != "" && port > 0 {
+			if pub := strings.TrimSpace(mapStr(pm, "public-key")); pub != "" {
+				peer := model.WireGuardPeer{
+					Server:     server,
+					ServerPort: port,
+					PublicKey:  pub,
+					AllowedIPs: mapStrSlice(pm, "allowed-ips"),
+					Reserved:   mapUint8Slice(pm, "reserved"),
+				}
+				if len(peer.AllowedIPs) == 0 {
+					peer.AllowedIPs = []string{"0.0.0.0/0", "::/0"}
+				}
+				if psk := strings.TrimSpace(mapStr(pm, "pre-shared-key")); psk != "" {
+					pskRef := fmt.Sprintf("cred:%s:psk", lineID)
+					creds[pskRef] = psk
+					peer.PreSharedKeyRef = pskRef
+				}
+				peers = append(peers, peer)
+			}
+		}
+		if len(peers) == 0 {
+			return model.Line{}, false, fmt.Sprintf("WireGuard 节点 %q 缺少有效 peer 配置，已跳过", name)
+		}
+		wgOpts := &model.WireGuardOptions{
+			LocalAddress:  localAddrs,
+			PrivateKeyRef: privRef,
+			Peers:         peers,
+		}
+		if mtu := mapInt(pm, "mtu"); mtu > 0 {
+			wgOpts.MTU = uint32(mtu)
+		}
+		return model.Line{
+			ID:        lineID,
+			Name:      name,
+			SourceID:  sourceID,
+			Type:      model.LineTypeWireGuard,
+			WireGuard: wgOpts,
+		}, true, ""
+
+	default:
+		return model.Line{}, false, fmt.Sprintf("已忽略不支持的节点协议 %q（节点 %q）", typ, name)
+	}
+}
+
+func extractClashTLS(pm map[string]any, defaultTLS bool) *model.TLSOptions {
+	enabled := defaultTLS || mapBool(pm, "tls")
+	sni := firstNonEmptyStr(mapStr(pm, "servername"), mapStr(pm, "sni"))
+	insecure := mapBool(pm, "skip-cert-verify")
+	alpn := mapStrSlice(pm, "alpn")
+	fp := mapStr(pm, "client-fingerprint")
+
+	var reality *model.RealityOptions
+	if ro, ok := pm["reality-opts"].(map[string]any); ok {
+		pk := strings.TrimSpace(mapStr(ro, "public-key"))
+		sid := strings.TrimSpace(mapStr(ro, "short-id"))
+		if pk != "" || sid != "" {
+			enabled = true
+			reality = &model.RealityOptions{
+				Enabled:   true,
+				PublicKey: pk,
+				ShortID:   sid,
+			}
+		}
+	}
+
+	if !enabled && sni == "" && !insecure && len(alpn) == 0 && fp == "" && reality == nil {
+		return nil
+	}
+	return &model.TLSOptions{
+		Enabled:         enabled,
+		ServerName:      sni,
+		Insecure:        insecure,
+		ALPN:            alpn,
+		UTLSFingerprint: fp,
+		Reality:         reality,
+	}
+}
+
+func extractClashTransport(pm map[string]any) *model.TransportOptions {
+	netType := strings.ToLower(strings.TrimSpace(mapStr(pm, "network")))
+	switch netType {
+	case "ws":
+		tr := &model.TransportOptions{Type: "ws"}
+		if ws, ok := pm["ws-opts"].(map[string]any); ok {
+			tr.Path = mapStr(ws, "path")
+			tr.Headers = mapStringMap(ws, "headers")
+			if med := mapInt(ws, "max-early-data"); med > 0 {
+				tr.MaxEarlyData = uint32(med)
+			}
+			tr.EarlyDataHeaderName = mapStr(ws, "early-data-header-name")
+			if mapBool(ws, "v2ray-http-upgrade") {
+				tr.Type = "httpupgrade"
+			}
+		}
+		return tr
+
+	case "httpupgrade":
+		tr := &model.TransportOptions{Type: "httpupgrade"}
+		if hu, ok := pm["httpupgrade-opts"].(map[string]any); ok {
+			tr.Path = mapStr(hu, "path")
+			tr.Headers = mapStringMap(hu, "headers")
+			if host := mapStr(hu, "host"); host != "" {
+				tr.Host = []string{host}
+			}
+		} else if ws, ok := pm["ws-opts"].(map[string]any); ok {
+			tr.Path = mapStr(ws, "path")
+			tr.Headers = mapStringMap(ws, "headers")
+		}
+		return tr
+
+	case "grpc":
+		tr := &model.TransportOptions{Type: "grpc"}
+		if g, ok := pm["grpc-opts"].(map[string]any); ok {
+			tr.ServiceName = mapStr(g, "grpc-service-name")
+		}
+		return tr
+
+	case "h2":
+		tr := &model.TransportOptions{Type: "http"}
+		if h2, ok := pm["h2-opts"].(map[string]any); ok {
+			tr.Path = mapStr(h2, "path")
+			tr.Host = mapStrSlice(h2, "host")
+		}
+		return tr
+
+	case "http":
+		tr := &model.TransportOptions{Type: "http"}
+		if ho, ok := pm["http-opts"].(map[string]any); ok {
+			paths := mapStrSlice(ho, "path")
+			if len(paths) > 0 {
+				tr.Path = paths[0]
+			}
+			tr.Headers = mapStringMap(ho, "headers")
+		}
+		return tr
+	}
+	return nil
+}
+
+func extractClashMultiplex(pm map[string]any) *model.MultiplexOptions {
+	smux, ok := pm["smux"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	en := mapBool(smux, "enabled")
+	proto := mapStr(smux, "protocol")
+	mc := mapInt(smux, "max-connections")
+	pad := mapBool(smux, "padding")
+	if !en && proto == "" && mc == 0 && !pad {
+		return nil
+	}
+	return &model.MultiplexOptions{
+		Enabled:        en,
+		Protocol:       proto,
+		MaxConnections: mc,
+		Padding:        pad,
+	}
+}
+
+func extractClashSSPlugin(pm map[string]any) (string, string) {
+	plugin := strings.TrimSpace(mapStr(pm, "plugin"))
+	if plugin == "" {
+		return "", ""
+	}
+	if plugin == "obfs" {
+		plugin = "obfs-local"
+	}
+	rawOpts := pm["plugin-opts"]
+	if rawOpts == nil {
+		return plugin, ""
+	}
+	if s, ok := rawOpts.(string); ok {
+		return plugin, strings.TrimSpace(s)
+	}
+	om, ok := rawOpts.(map[string]any)
+	if !ok || len(om) == 0 {
+		return plugin, ""
+	}
+	keys := make([]string, 0, len(om))
+	for k := range om {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var parts []string
+	for _, k := range keys {
+		v := om[k]
+		if plugin == "obfs-local" {
+			if k == "mode" {
+				parts = append(parts, "obfs="+fmt.Sprint(v))
+				continue
+			}
+			if k == "host" {
+				parts = append(parts, "obfs-host="+fmt.Sprint(v))
+				continue
+			}
+		}
+		switch val := v.(type) {
+		case bool:
+			if val {
+				parts = append(parts, k)
+			}
+		default:
+			s := strings.TrimSpace(fmt.Sprint(val))
+			if s != "" {
+				parts = append(parts, k+"="+s)
+			}
+		}
+	}
+	return plugin, strings.Join(parts, ";")
+}
+
+func ensureCIDRMask(addr string, isV6 bool) string {
+	if strings.Contains(addr, "/") {
+		return addr
+	}
+	if p, err := netip.ParseAddr(addr); err == nil {
+		if p.Is6() {
+			return addr + "/128"
+		}
+		return addr + "/32"
+	}
+	if isV6 {
+		return addr + "/128"
+	}
+	return addr + "/32"
+}
+
+func mapStr(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case int, int64, float64, bool:
+		return fmt.Sprint(x)
+	}
+	return ""
+}
+
+func mapInt(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			if n := mapIntVal(v); n != 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func mapIntVal(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(x))
+		return n
+	}
+	return 0
+}
+
+func mapPort(m map[string]any, key string) uint16 {
+	n := mapInt(m, key)
+	if n <= 0 || n > 65535 {
+		return 0
+	}
+	return uint16(n)
+}
+
+func mapBool(m map[string]any, key string) bool {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		b, _ := strconv.ParseBool(strings.TrimSpace(x))
+		return b
+	case int:
+		return x != 0
+	}
+	return false
+}
+
+func mapStrSlice(m map[string]any, key string) []string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) != "" {
+			return []string{strings.TrimSpace(x)}
+		}
+	case []string:
+		return append([]string(nil), x...)
+	case []any:
+		var out []string
+		for _, item := range x {
+			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" && item != nil {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func mapUint8Slice(m map[string]any, key string) []uint8 {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	var out []uint8
+	for _, item := range arr {
+		n := mapIntVal(item)
+		if n >= 0 && n <= 255 {
+			out = append(out, uint8(n))
+		}
+	}
+	return out
+}
+
+func mapStringMap(m map[string]any, key string) map[string]string {
+	raw, ok := m[key].(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for k, v := range raw {
+		switch x := v.(type) {
+		case string:
+			out[k] = x
+		case []any:
+			if len(x) > 0 && x[0] != nil {
+				out[k] = fmt.Sprint(x[0])
+			}
+		default:
+			if v != nil {
+				out[k] = fmt.Sprint(v)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseIntervalSeconds(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		s := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(x)), "s")
+		n, _ := strconv.Atoi(s)
+		return n
+	}
+	return 0
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

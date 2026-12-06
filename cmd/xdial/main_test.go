@@ -1,0 +1,702 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/kafeifei/xdial/core/compiler"
+	"github.com/kafeifei/xdial/core/legacy"
+	"github.com/kafeifei/xdial/core/model"
+)
+
+type parsedEnvelope struct {
+	SchemaVersion int             `json:"schema_version"`
+	OK            bool            `json:"ok"`
+	Command       string          `json:"command"`
+	Data          json.RawMessage `json:"data"`
+	Error         *errorBody      `json:"error"`
+}
+
+func runCLI(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+func mustDecodeEnvelope(t *testing.T, out string) parsedEnvelope {
+	t.Helper()
+	var env parsedEnvelope
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("failed to decode JSON envelope: %v\nraw output:\n%s", err, out)
+	}
+	if env.SchemaVersion != 1 {
+		t.Fatalf("expected schema_version == 1, got %d\nraw:\n%s", env.SchemaVersion, out)
+	}
+	return env
+}
+
+func TestVersionAndSchema(t *testing.T) {
+	code, out, errOut := runCLI(t, "version", "--json")
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("version --json failed: code=%d stderr=%s", code, errOut)
+	}
+	env := mustDecodeEnvelope(t, out)
+	if !env.OK || env.Command != "version" {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+	var verData struct {
+		CLIVersion     string `json:"cli_version"`
+		SingBoxVersion string `json:"sing_box_version"`
+		GoVersion      string `json:"go_version"`
+	}
+	if err := json.Unmarshal(env.Data, &verData); err != nil {
+		t.Fatal(err)
+	}
+	if verData.CLIVersion == "" || verData.SingBoxVersion == "" || verData.GoVersion == "" {
+		t.Fatalf("incomplete version data: %+v", verData)
+	}
+
+	// Test --json placed BEFORE subcommand
+	code, out, errOut = runCLI(t, "--json", "schema")
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("--json schema failed: code=%d stderr=%s", code, errOut)
+	}
+	env = mustDecodeEnvelope(t, out)
+	if !env.OK || env.Command != "schema" {
+		t.Fatalf("unexpected schema envelope: %+v", env)
+	}
+	var sDoc schemaDoc
+	if err := json.Unmarshal(env.Data, &sDoc); err != nil {
+		t.Fatal(err)
+	}
+	if sDoc.SchemaVersion != 1 || len(sDoc.Commands) < 15 || len(sDoc.ExitCodes) != 5 {
+		t.Fatalf("unexpected schema doc: %+v", sDoc)
+	}
+}
+
+func TestGlobalFlagPositionsAndArgErrors(t *testing.T) {
+	// Missing subcommand
+	code, out, _ := runCLI(t, "--json")
+	if code != ExitInvalidArg {
+		t.Fatalf("expected exit %d, got %d", ExitInvalidArg, code)
+	}
+	env := mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil || env.Error.Code != "ERR_INVALID_ARGS" {
+		t.Fatalf("unexpected error envelope: %+v", env)
+	}
+
+	// Invalid identity
+	code, out, _ = runCLI(t, "--identity", "invalid-id", "version", "--json")
+	if code != ExitInvalidArg {
+		t.Fatalf("expected exit %d, got %d", ExitInvalidArg, code)
+	}
+	env = mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil {
+		t.Fatalf("expected JSON error envelope")
+	}
+
+	// Unknown command in human mode -> stderr
+	code, out, errOut := runCLI(t, "nonexistent-cmd")
+	if code != ExitInvalidArg || out != "" || errOut == "" {
+		t.Fatalf("expected exit 2 and stderr output, got code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+}
+
+func TestInitConfigCheckCompileAndExplain(t *testing.T) {
+	tmp := t.TempDir()
+	libPath := filepath.Join(tmp, "library.json")
+
+	// 1. xdial init --output
+	code, out, _ := runCLI(t, "init", "--output", libPath, "--json")
+	if code != ExitOK {
+		t.Fatalf("init failed: code=%d out=%s", code, out)
+	}
+	env := mustDecodeEnvelope(t, out)
+	if !env.OK || env.Command != "init" {
+		t.Fatalf("unexpected init envelope: %+v", env)
+	}
+
+	// 2. xdial config check on default library
+	code, out, _ = runCLI(t, "config", "check", libPath, "--json")
+	if code != ExitOK {
+		t.Fatalf("config check failed: code=%d out=%s", code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	if !env.OK || env.Command != "config check" {
+		t.Fatalf("unexpected check envelope: %+v", env)
+	}
+
+	// 3. Complex library with CredentialRef (SS2022, VLESS, WireGuard) without --credentials
+	complexLib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:            "ss2022-hk",
+				Name:          "SS2022 HK",
+				Type:          model.LineTypeShadowsocks,
+				Server:        "hk.example.com",
+				ServerPort:    8388,
+				Method:        "2022-blake3-aes-128-gcm",
+				CredentialRef: "cred:ss2022-hk",
+			},
+			{
+				ID:            "vless-us",
+				Name:          "VLESS US",
+				Type:          model.LineTypeVLESS,
+				Server:        "us.example.com",
+				ServerPort:    443,
+				CredentialRef: "cred:vless-us",
+				TLS:           &model.TLSOptions{Enabled: true, ServerName: "us.example.com"},
+			},
+			{
+				ID:   "wg-corp",
+				Name: "WG Corp",
+				Type: model.LineTypeWireGuard,
+				WireGuard: &model.WireGuardOptions{
+					LocalAddress:  []string{"10.66.0.2/32"},
+					PrivateKeyRef: "cred:wg-priv",
+					Peers: []model.WireGuardPeer{
+						{
+							Server:          "wg.example.com",
+							ServerPort:      51820,
+							PublicKey:       "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+							PreSharedKeyRef: "cred:wg-psk",
+							AllowedIPs:      []string{"10.66.0.0/16"},
+						},
+					},
+				},
+			},
+		},
+		Groups: []model.LineGroup{
+			{
+				ID:      "proxy-select",
+				Name:    "Proxy",
+				Mode:    model.GroupModeSelector,
+				Members: []string{"ss2022-hk", "vless-us"},
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{
+				ID:             "rs-google",
+				Name:           "Google",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"google.com"},
+			},
+			{
+				ID:      "rs-corp",
+				Name:    "Corp CIDR",
+				Kind:    model.RuleSetInline,
+				IPCIDRs: []string{"10.66.0.0/16"},
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:          "work",
+				Name:        "Work",
+				FinalLineID: model.LineDirect,
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-corp", LineID: "wg-corp"},
+					{RuleSetID: "rs-google", LineID: "proxy-select"},
+				},
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "work",
+			LocalMixedPort:   7890,
+		},
+	}
+
+	complexPath := filepath.Join(tmp, "complex.json")
+	rawComplex, _ := json.MarshalIndent(complexLib, "", "  ")
+	if err := os.WriteFile(complexPath, rawComplex, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test --json placed between subcommands and positional args
+	code, out, _ = runCLI(t, "config", "--json", "check", complexPath)
+	if code != ExitOK {
+		t.Fatalf("complex config check failed: code=%d out=%s", code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	var chkData struct {
+		Valid                      bool     `json:"valid"`
+		RequiredCredentials        []string `json:"required_credentials"`
+		UsedPlaceholderCredentials bool     `json:"used_placeholder_credentials"`
+	}
+	if err := json.Unmarshal(env.Data, &chkData); err != nil {
+		t.Fatal(err)
+	}
+	if !chkData.Valid || !chkData.UsedPlaceholderCredentials || len(chkData.RequiredCredentials) != 4 {
+		t.Fatalf("unexpected check data: %+v", chkData)
+	}
+
+	// 4. Write real credentials and run config compile
+	credsPath := filepath.Join(tmp, "creds.json")
+	credsJSON, _ := json.Marshal(model.Credentials{
+		"cred:ss2022-hk": "AAAAAAAAAAAAAAAAAAAAAA==",
+		"cred:vless-us":  "11111111-2222-4333-8444-555555555555",
+		"cred:wg-priv":   "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"cred:wg-psk":    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	})
+	if err := os.WriteFile(credsPath, credsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, _ = runCLI(t, "config", "compile", complexPath, "--scenario", "work", "--credentials", credsPath, "--local-port", "--working-dir", tmp, "--json")
+	if code != ExitOK {
+		t.Fatalf("config compile failed: code=%d out=%s", code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	var compData struct {
+		ScenarioID    string          `json:"scenario_id"`
+		ActiveLines   []string        `json:"active_lines"`
+		SingBoxConfig json.RawMessage `json:"sing_box_config"`
+	}
+	if err := json.Unmarshal(env.Data, &compData); err != nil {
+		t.Fatal(err)
+	}
+	if compData.ScenarioID != "work" || len(compData.ActiveLines) != 3 {
+		t.Fatalf("unexpected compile data: %+v", compData)
+	}
+	if err := compiler.CheckSingBoxConfig(compData.SingBoxConfig); err != nil {
+		t.Fatalf("CheckSingBoxConfig on compiled output failed: %v", err)
+	}
+
+	// 5. Invalid config -> ExitValidation (3)
+	badPath := filepath.Join(tmp, "bad.json")
+	_ = os.WriteFile(badPath, []byte(`{"schema_version": 1, "scenarios": []}`), 0o644)
+	code, out, _ = runCLI(t, "config", "check", badPath, "--json")
+	if code != ExitValidation {
+		t.Fatalf("expected ExitValidation (%d), got %d out=%s", ExitValidation, code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil || env.Error.Code != "ERR_VALIDATION" {
+		t.Fatalf("unexpected validation error envelope: %+v", env)
+	}
+
+	// 6. Explain
+	code, out, _ = runCLI(t, "explain", complexPath, "https://mail.google.com/mail", "--scenario", "work", "--json")
+	if code != ExitOK {
+		t.Fatalf("explain failed: code=%d out=%s", code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	var expRes compiler.ExplainResult
+	if err := json.Unmarshal(env.Data, &expRes); err != nil {
+		t.Fatal(err)
+	}
+	if expRes.SelectedLineID != "proxy-select" || expRes.MatchedRuleSetID != "rs-google" || expRes.DNSServerTag != "dns-via-proxy-select" {
+		t.Fatalf("unexpected explain result: %+v", expRes)
+	}
+}
+
+func TestSubPreviewAndImport(t *testing.T) {
+	tmp := t.TempDir()
+	secretPass := "super-secret-trojan-password-999"
+
+	clashYAML := `
+proxies:
+  - name: "HK-Trojan-01"
+    type: trojan
+    server: hk1.example.com
+    port: 443
+    password: "` + secretPass + `"
+    sni: hk1.example.com
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - HK-Trojan-01
+rules:
+  - DOMAIN-SUFFIX,google.com,Proxy
+  - MATCH,DIRECT
+`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(clashYAML))
+	}))
+	defer srv.Close()
+
+	// 1. Preview from HTTP URL
+	code, out, _ := runCLI(t, "sub", "preview", srv.URL, "--name", "Airport", "--json")
+	if code != ExitOK {
+		t.Fatalf("sub preview failed: code=%d out=%s", code, out)
+	}
+	if strings.Contains(out, secretPass) {
+		t.Fatalf("sub preview leaked plaintext credential in output!")
+	}
+	env := mustDecodeEnvelope(t, out)
+	var prevData struct {
+		LineCount      int      `json:"line_count"`
+		CredentialRefs []string `json:"credential_refs"`
+	}
+	if err := json.Unmarshal(env.Data, &prevData); err != nil {
+		t.Fatal(err)
+	}
+	if prevData.LineCount != 1 || len(prevData.CredentialRefs) != 1 {
+		t.Fatalf("unexpected preview data: %+v", prevData)
+	}
+
+	// 2. Init library and import subscription
+	libPath := filepath.Join(tmp, "lib.json")
+	credsPath := filepath.Join(tmp, "creds.json")
+	code, _, _ = runCLI(t, "init", "--output", libPath)
+	if code != ExitOK {
+		t.Fatalf("init failed")
+	}
+
+	subFile := filepath.Join(tmp, "sub.yaml")
+	_ = os.WriteFile(subFile, []byte(clashYAML), 0o644)
+
+	code, out, _ = runCLI(t, "sub", "import", libPath, subFile, "--id", "airport-1", "--name", "Airport", "--credentials-out", credsPath, "--json")
+	if code != ExitOK {
+		t.Fatalf("sub import failed: code=%d out=%s", code, out)
+	}
+	if strings.Contains(out, secretPass) {
+		t.Fatalf("sub import leaked plaintext credential to stdout!")
+	}
+	env = mustDecodeEnvelope(t, out)
+	var impData struct {
+		Refreshed      bool     `json:"refreshed"`
+		SourceID       string   `json:"source_id"`
+		TotalLines     int      `json:"total_lines"`
+		CredentialRefs []string `json:"credential_refs"`
+	}
+	if err := json.Unmarshal(env.Data, &impData); err != nil {
+		t.Fatal(err)
+	}
+	if impData.Refreshed || impData.SourceID != "airport-1" || impData.TotalLines != 1 || len(impData.CredentialRefs) != 1 {
+		t.Fatalf("unexpected import data: %+v", impData)
+	}
+
+	// Verify credentials file permissions (0600) and contents
+	info, err := os.Stat(credsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on creds file, got %o", info.Mode().Perm())
+	}
+	credsRaw, _ := os.ReadFile(credsPath)
+	if !strings.Contains(string(credsRaw), secretPass) {
+		t.Fatalf("expected secret password in creds file")
+	}
+
+	// 3. Re-import with same --id triggers Refresh
+	code, out, _ = runCLI(t, "sub", "import", libPath, subFile, "--id", "airport-1", "--credentials-out", credsPath, "--json")
+	if code != ExitOK {
+		t.Fatalf("sub refresh failed: code=%d out=%s", code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	if err := json.Unmarshal(env.Data, &impData); err != nil {
+		t.Fatal(err)
+	}
+	if !impData.Refreshed {
+		t.Fatalf("expected refreshed=true on second import with existing source id")
+	}
+}
+
+func TestImportLegacyDryRunAndWrite(t *testing.T) {
+	tmp := t.TempDir()
+	legacySecret := "legacy-trojan-secret-42"
+	legacyPlain := `{
+  "schemaVersion": 3,
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "Legacy Profile",
+      "profile": {
+        "lines": [
+          {
+            "id": "l1",
+            "name": "JP Trojan",
+            "type": "trojan",
+            "trojan_server": "jp.example.com",
+            "trojan_port": 443,
+            "trojan_password": "` + legacySecret + `",
+            "trojan_sni": "jp.example.com"
+          }
+        ],
+        "rule_sets": [
+          {
+            "id": "rs1",
+            "name": "Work Domains",
+            "type": "domain",
+            "domains": ["internal.example.com"]
+          }
+        ]
+      }
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "s1",
+      "name": "Office",
+      "bindings": [
+        {"rule_set_id": "rs1", "line_id": "l1"}
+      ],
+      "default_line_id": "direct"
+    }
+  ],
+  "activeScenarioID": "s1"
+}`
+
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(legacyPlain), []byte(legacy.LegacyVaultAAD))
+
+	vaultPath := filepath.Join(tmp, "profiles.enc")
+	if err := os.WriteFile(vaultPath, sealed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyHex := hex.EncodeToString(key)
+
+	// 1. --dry-run must NOT write files and must NOT leak plaintext secrets
+	outLib := filepath.Join(tmp, "migrated.json")
+	outCreds := filepath.Join(tmp, "migrated-creds.json")
+	code, out, _ := runCLI(t, "import-legacy", "--vault", vaultPath, "--key-hex", keyHex, "--output", outLib, "--credentials-out", outCreds, "--dry-run", "--json")
+	if code != ExitOK {
+		t.Fatalf("import-legacy --dry-run failed: code=%d out=%s", code, out)
+	}
+	if strings.Contains(out, legacySecret) {
+		t.Fatalf("import-legacy --dry-run leaked plaintext secret!")
+	}
+	if _, err := os.Stat(outLib); !os.IsNotExist(err) {
+		t.Fatalf("--dry-run should not write output library file")
+	}
+	if _, err := os.Stat(outCreds); !os.IsNotExist(err) {
+		t.Fatalf("--dry-run should not write credentials file")
+	}
+	env := mustDecodeEnvelope(t, out)
+	var dryData struct {
+		DryRun bool                   `json:"dry_run"`
+		Report legacy.MigrationReport `json:"report"`
+	}
+	if err := json.Unmarshal(env.Data, &dryData); err != nil {
+		t.Fatal(err)
+	}
+	if !dryData.DryRun || dryData.Report.Lines != 1 || dryData.Report.Secrets != 1 || dryData.Report.Scenarios != 1 {
+		t.Fatalf("unexpected dry-run report: %+v", dryData)
+	}
+
+	// 2. Real write without --dry-run
+	code, out, _ = runCLI(t, "import-legacy", "--vault", vaultPath, "--key-hex", keyHex, "--output", outLib, "--credentials-out", outCreds, "--json")
+	if code != ExitOK {
+		t.Fatalf("import-legacy failed: code=%d out=%s", code, out)
+	}
+	if strings.Contains(out, legacySecret) {
+		t.Fatalf("import-legacy leaked plaintext secret to stdout!")
+	}
+	if _, err := os.Stat(outLib); err != nil {
+		t.Fatalf("expected output library file: %v", err)
+	}
+	credsInfo, err := os.Stat(outCreds)
+	if err != nil {
+		t.Fatalf("expected output creds file: %v", err)
+	}
+	if credsInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on migrated creds, got %o", credsInfo.Mode().Perm())
+	}
+
+	// 3. Wrong key -> ExitRuntime (5)
+	wrongHex := strings.Repeat("00", 32)
+	code, out, _ = runCLI(t, "import-legacy", "--vault", vaultPath, "--key-hex", wrongHex, "--dry-run", "--json")
+	if code != ExitRuntime {
+		t.Fatalf("expected ExitRuntime (%d), got %d out=%s", ExitRuntime, code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil || env.Error.Code != "ERR_LEGACY_MIGRATION" {
+		t.Fatalf("unexpected wrong key envelope: %+v", env)
+	}
+}
+
+func TestOnlineControlCommandsAndOfflineDoctor(t *testing.T) {
+	// Use short temp dir so Unix socket sun_path stays well under 104 bytes on macOS.
+	sockDir, err := os.MkdirTemp("", "xd-sock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "control.sock")
+
+	// 1. Before starting server: normal online command returns ExitHostUnavail (4),
+	//    while `doctor` still succeeds offline with diagnostic entries.
+	t.Setenv("XDIAL_SOCKET", sockPath)
+
+	code, out, _ := runCLI(t, "status", "--json")
+	if code != ExitHostUnavail {
+		t.Fatalf("expected ExitHostUnavail (%d) when socket missing, got %d out=%s", ExitHostUnavail, code, out)
+	}
+	env := mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil || env.Error.Code != "ERR_HOST_UNAVAILABLE" {
+		t.Fatalf("unexpected missing socket error: %+v", env)
+	}
+
+	code, out, _ = runCLI(t, "doctor", "--json")
+	if code != ExitOK {
+		t.Fatalf("offline doctor should succeed with exit 0, got %d out=%s", code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	var offlineDoc doctorReport
+	if err := json.Unmarshal(env.Data, &offlineDoc); err != nil {
+		t.Fatal(err)
+	}
+	if offlineDoc.HostRunning || len(offlineDoc.Checks) == 0 || len(offlineDoc.Hints) == 0 {
+		t.Fatalf("unexpected offline doctor report: %+v", offlineDoc)
+	}
+
+	// 2. Start Unix socket mock server
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix failed: %v", err)
+	}
+	defer ln.Close()
+
+	var mu sync.Mutex
+	var recorded []controlRequest
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				line, err := r.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req controlRequest
+				if err := json.Unmarshal(line, &req); err != nil {
+					_, _ = c.Write([]byte(`{"ok":false,"error":{"code":"BAD_REQUEST","message":"invalid json"}}` + "\n"))
+					return
+				}
+				mu.Lock()
+				recorded = append(recorded, req)
+				mu.Unlock()
+
+				var resp map[string]any
+				switch req.Method {
+				case "status":
+					resp = map[string]any{"ok": true, "data": map[string]any{"connected": true, "scenario_id": "work"}}
+				case "connect":
+					resp = map[string]any{"ok": true, "data": map[string]any{"state": "connected", "scenario_id": req.Params["scenario_id"]}}
+				case "switch":
+					if req.Params["scenario_id"] == "missing" {
+						resp = map[string]any{"ok": false, "error": map[string]any{"code": "ERR_SCENARIO_NOT_FOUND", "message": "scenario not found", "hint": "check scenario id"}}
+					} else {
+						resp = map[string]any{"ok": true, "data": map[string]any{"scenario_id": req.Params["scenario_id"]}}
+					}
+				case "select":
+					resp = map[string]any{"ok": true, "data": map[string]any{"group_id": req.Params["group_id"], "outbound_id": req.Params["outbound_id"]}}
+				case "urltest":
+					resp = map[string]any{"ok": true, "data": map[string]any{"tested": true, "group_id": req.Params["group_id"]}}
+				case "logs":
+					resp = map[string]any{"ok": true, "data": map[string]any{"limit": req.Params["limit"], "entries": []string{"line1", "line2"}}}
+				case "doctor":
+					resp = map[string]any{"ok": true, "data": map[string]any{"extension_running": true}}
+				case "disconnect":
+					resp = map[string]any{"ok": true, "data": map[string]any{"state": "disconnected"}}
+				default:
+					resp = map[string]any{"ok": false, "error": map[string]any{"code": "UNKNOWN_METHOD", "message": "unknown method"}}
+				}
+				b, _ := json.Marshal(resp)
+				b = append(b, '\n')
+				_, _ = c.Write(b)
+			}(conn)
+		}
+	}()
+
+	// Exercise every online command
+	cases := []struct {
+		args     []string
+		wantCode int
+		wantCmd  string
+	}{
+		{[]string{"status", "--json"}, ExitOK, "status"},
+		{[]string{"connect", "work", "--json"}, ExitOK, "connect"},
+		{[]string{"--json", "connect"}, ExitOK, "connect"},
+		{[]string{"switch", "home", "--json"}, ExitOK, "switch"},
+		{[]string{"select", "proxy-select", "hk-1", "--json"}, ExitOK, "select"},
+		{[]string{"urltest", "auto-group", "--json"}, ExitOK, "urltest"},
+		{[]string{"urltest", "--json"}, ExitOK, "urltest"},
+		{[]string{"logs", "--limit", "25", "--json"}, ExitOK, "logs"},
+		{[]string{"doctor", "--json"}, ExitOK, "doctor"},
+		{[]string{"disconnect", "--json"}, ExitOK, "disconnect"},
+		// Remote error -> ExitRuntime (5)
+		{[]string{"switch", "missing", "--json"}, ExitRuntime, "switch"},
+		// Missing required args -> ExitInvalidArg (2)
+		{[]string{"switch", "--json"}, ExitInvalidArg, "switch"},
+		{[]string{"select", "only-group", "--json"}, ExitInvalidArg, "select"},
+		{[]string{"logs", "--limit", "0", "--json"}, ExitInvalidArg, "logs"},
+	}
+
+	for _, tc := range cases {
+		code, out, errOut := runCLI(t, tc.args...)
+		if code != tc.wantCode {
+			t.Fatalf("args=%v: want exit %d, got %d; stdout=%s stderr=%s", tc.args, tc.wantCode, code, out, errOut)
+		}
+		if errOut != "" {
+			t.Fatalf("args=%v: unexpected stderr in --json mode: %s", tc.args, errOut)
+		}
+		env := mustDecodeEnvelope(t, out)
+		if env.Command != tc.wantCmd {
+			t.Fatalf("args=%v: want command %q, got %q", tc.args, tc.wantCmd, env.Command)
+		}
+		if tc.wantCode == ExitOK && !env.OK {
+			t.Fatalf("args=%v: expected ok=true, got error=%+v", tc.args, env.Error)
+		}
+		if tc.wantCode != ExitOK && env.OK {
+			t.Fatalf("args=%v: expected ok=false, got ok=true", tc.args)
+		}
+	}
+
+	// Verify online doctor returned HostRunning == true
+	code, out, _ = runCLI(t, "doctor", "--json")
+	if code != ExitOK {
+		t.Fatalf("online doctor failed: %d", code)
+	}
+	env = mustDecodeEnvelope(t, out)
+	var onlineDoc doctorReport
+	if err := json.Unmarshal(env.Data, &onlineDoc); err != nil {
+		t.Fatal(err)
+	}
+	if !onlineDoc.HostRunning || len(onlineDoc.Host) == 0 {
+		t.Fatalf("expected HostRunning=true and host data, got %+v", onlineDoc)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(recorded) != 12 {
+		t.Fatalf("expected 12 RPC calls recorded by mock server, got %d", len(recorded))
+	}
+}

@@ -1,0 +1,673 @@
+import Darwin
+import Foundation
+
+public enum ControlSocketError: Error, LocalizedError, Sendable {
+    case socketPathTooLong(String)
+    case socketCreationFailed(Int32)
+    case bindFailed(Int32, String)
+    case listenFailed(Int32)
+    case chmodFailed(Int32, String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .socketPathTooLong(let path):
+            return "控制 Socket 路径过长（超过 Unix Socket 长度限制）：\(path)"
+        case .socketCreationFailed(let code):
+            return "创建控制 Socket 失败 (errno=\(code))"
+        case .bindFailed(let code, let path):
+            return "绑定控制 Socket 失败 \(path) (errno=\(code))"
+        case .listenFailed(let code):
+            return "监听控制 Socket 失败 (errno=\(code))"
+        case .chmodFailed(let code, let path):
+            return "设置控制 Socket 权限失败 \(path) (errno=\(code))"
+        }
+    }
+}
+
+public struct ControlSocketErrorPayload: Codable, Sendable, Equatable {
+    public var code: String
+    public var message: String
+    public var hint: String
+
+    public init(code: String, message: String, hint: String = "") {
+        self.code = code
+        self.message = message
+        self.hint = hint
+    }
+}
+
+public struct ControlSocketResponse: Encodable, Sendable {
+    public var ok: Bool
+    public var data: AnyCodableValue?
+    public var error: ControlSocketErrorPayload?
+
+    public init(ok: Bool, data: AnyCodableValue? = nil, error: ControlSocketErrorPayload? = nil) {
+        self.ok = ok
+        self.data = data
+        self.error = error
+    }
+
+    public static func success(_ data: AnyCodableValue) -> ControlSocketResponse {
+        ControlSocketResponse(ok: true, data: data, error: nil)
+    }
+
+    public static func failure(code: String, message: String, hint: String = "") -> ControlSocketResponse {
+        ControlSocketResponse(
+            ok: false,
+            data: nil,
+            error: ControlSocketErrorPayload(code: code, message: message, hint: hint)
+        )
+    }
+}
+
+private struct ControlSocketRequest: Decodable {
+    var method: String
+    var params: [String: AnyCodableValue]?
+}
+
+@MainActor
+public protocol SystemExtensionStatusProviding: AnyObject {
+    var statusSummaryForDoctor: String { get }
+}
+
+/// Local Unix-domain JSON-Lines control server for `cmd/xdial` and local automation.
+/// Enforces `0700` directory permissions, `0600` socket permissions, and `LOCAL_PEERCRED` UID matching.
+public final class ControlSocketServer: @unchecked Sendable {
+    public let socketURL: URL
+
+    private let store: AppStore
+    private let extensionStatusProvider: (any SystemExtensionStatusProviding)?
+    private let stateQueue = DispatchQueue(label: "com.kafeifei.xdial.control-socket.state")
+    private let acceptQueue = DispatchQueue(label: "com.kafeifei.xdial.control-socket.accept")
+    private let clientQueue = DispatchQueue(
+        label: "com.kafeifei.xdial.control-socket.client",
+        attributes: .concurrent
+    )
+
+    private var listenFD: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var isRunning = false
+
+    public init(
+        socketURL: URL = BuildIdentity.controlSocketURL,
+        store: AppStore,
+        extensionStatusProvider: (any SystemExtensionStatusProviding)? = nil
+    ) {
+        self.socketURL = socketURL
+        self.store = store
+        self.extensionStatusProvider = extensionStatusProvider
+    }
+
+    deinit {
+        stop()
+    }
+
+    public var running: Bool {
+        stateQueue.sync { isRunning }
+    }
+
+    public func start() throws {
+        try stateQueue.sync {
+            if isRunning {
+                return
+            }
+
+            let dirURL = socketURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: dirURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
+            )
+            if Darwin.chmod(dirURL.path, 0o700) != 0 {
+                throw ControlSocketError.chmodFailed(errno, dirURL.path)
+            }
+
+            let path = socketURL.path
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let pathBytes = Array(path.utf8CString)
+            guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+                throw ControlSocketError.socketPathTooLong(path)
+            }
+
+            Darwin.unlink(path)
+
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                throw ControlSocketError.socketCreationFailed(errno)
+            }
+
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
+                for (index, byte) in pathBytes.enumerated() {
+                    rawPtr.storeBytes(of: byte, toByteOffset: index, as: CChar.self)
+                }
+            }
+            addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+
+            let bindResult = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
+                    Darwin.bind(fd, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard bindResult == 0 else {
+                let err = errno
+                Darwin.close(fd)
+                throw ControlSocketError.bindFailed(err, path)
+            }
+
+            guard Darwin.chmod(path, 0o600) == 0 else {
+                let err = errno
+                Darwin.close(fd)
+                Darwin.unlink(path)
+                throw ControlSocketError.chmodFailed(err, path)
+            }
+
+            guard Darwin.listen(fd, 16) == 0 else {
+                let err = errno
+                Darwin.close(fd)
+                Darwin.unlink(path)
+                throw ControlSocketError.listenFailed(err)
+            }
+
+            let currentFlags = Darwin.fcntl(fd, F_GETFL, 0)
+            if currentFlags >= 0 {
+                _ = Darwin.fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK)
+            }
+
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+            source.setEventHandler { [weak self] in
+                self?.acceptPendingConnections(listenFD: fd)
+            }
+            source.setCancelHandler {
+                Darwin.close(fd)
+            }
+
+            self.listenFD = fd
+            self.readSource = source
+            self.isRunning = true
+            source.resume()
+        }
+    }
+
+    public func stop() {
+        stateQueue.sync {
+            guard isRunning else { return }
+            isRunning = false
+            readSource?.cancel()
+            readSource = nil
+            listenFD = -1
+            Darwin.unlink(socketURL.path)
+        }
+    }
+
+    // MARK: - Socket Accept & Peer Authentication
+
+    private func acceptPendingConnections(listenFD: Int32) {
+        while true {
+            var storage = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let clientFD = withUnsafeMutablePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
+                    Darwin.accept(listenFD, sockaddrPtr, &length)
+                }
+            }
+            if clientFD < 0 {
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                    break
+                }
+                break
+            }
+
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            guard verifyPeerUID(clientFD: clientFD) else {
+                Darwin.close(clientFD)
+                continue
+            }
+
+            clientQueue.async { [weak self] in
+                self?.serveClient(clientFD: clientFD)
+            }
+        }
+    }
+
+    private func verifyPeerUID(clientFD: Int32) -> Bool {
+        var cred = xucred()
+        var credLen = socklen_t(MemoryLayout<xucred>.size)
+        let rc = Darwin.getsockopt(clientFD, SOL_LOCAL, LOCAL_PEERCRED, &cred, &credLen)
+        guard rc == 0, cred.cr_version == XUCRED_VERSION else {
+            return false
+        }
+        return cred.cr_uid == Darwin.getuid()
+    }
+
+    private func serveClient(clientFD: Int32) {
+        defer { Darwin.close(clientFD) }
+
+        var timeout = timeval(tv_sec: 10, tv_usec: 0)
+        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let maxRequestBytes = 1024 * 1024
+
+        while true {
+            if let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<newlineIndex)
+                buffer.removeSubrange(0...newlineIndex)
+                if !lineData.isEmpty {
+                    let responseData = processLineBlocking(lineData)
+                    if !writeAll(responseData, to: clientFD) {
+                        return
+                    }
+                }
+                continue
+            }
+
+            if buffer.count >= maxRequestBytes {
+                let errData = encodeResponseLine(.failure(
+                    code: "request_too_large",
+                    message: "控制请求超过最大长度限制",
+                    hint: "请发送不超过 1 MiB 的单行 JSON 请求"
+                ))
+                _ = writeAll(errData, to: clientFD)
+                return
+            }
+
+            let bytesRead = Darwin.recv(clientFD, &chunk, chunk.count, 0)
+            if bytesRead > 0 {
+                buffer.append(contentsOf: chunk[0..<bytesRead])
+            } else if bytesRead == 0 {
+                if !buffer.isEmpty {
+                    let responseData = processLineBlocking(buffer)
+                    _ = writeAll(responseData, to: clientFD)
+                }
+                return
+            } else {
+                if errno == EINTR {
+                    continue
+                }
+                return
+            }
+        }
+    }
+
+    private func processLineBlocking(_ lineData: Data) -> Data {
+        let semaphore = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable {
+            var response: ControlSocketResponse = .failure(code: "internal_error", message: "未收到响应")
+        }
+        let box = Box()
+
+        Task { @MainActor [weak self] in
+            if let self {
+                box.response = await self.handleRequestData(lineData)
+            } else {
+                box.response = .failure(code: "server_stopped", message: "控制服务已停止")
+            }
+            semaphore.signal()
+        }
+
+        semaphore.wait()
+        return encodeResponseLine(box.response)
+    }
+
+    private func writeAll(_ data: Data, to fd: Int32) -> Bool {
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return true }
+            var totalWritten = 0
+            while totalWritten < data.count {
+                let written = Darwin.send(fd, base.advanced(by: totalWritten), data.count - totalWritten, 0)
+                if written > 0 {
+                    totalWritten += written
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private func encodeResponseLine(_ response: ControlSocketResponse) -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var encoded = (try? encoder.encode(response)) ?? Data("{\"ok\":false}".utf8)
+        encoded.append(0x0A)
+        return encoded
+    }
+
+    // MARK: - RPC Dispatch
+
+    @MainActor
+    private func handleRequestData(_ data: Data) async -> ControlSocketResponse {
+        let request: ControlSocketRequest
+        do {
+            request = try JSONDecoder().decode(ControlSocketRequest.self, from: data)
+        } catch {
+            return .failure(
+                code: "invalid_json",
+                message: "无法解析控制请求 JSON：\(error.localizedDescription)",
+                hint: "请发送 {\"method\":\"status\",\"params\":{}} 格式的单行 JSON"
+            )
+        }
+
+        let params = request.params ?? [:]
+        switch request.method {
+        case "status":
+            return .success(buildStatusPayload())
+
+        case "connect":
+            let scenarioID = stringParam("scenario_id", in: params)
+            if let scenarioID, !store.library.scenarios.contains(where: { $0.id == scenarioID }) {
+                return .failure(
+                    code: "scenario_not_found",
+                    message: "找不到场景 \(scenarioID)",
+                    hint: "请检查 scenarios 列表中的场景 ID"
+                )
+            }
+            do {
+                try await store.connect(scenarioID: scenarioID)
+                return .success(buildStatusPayload())
+            } catch {
+                return .failure(
+                    code: "connect_failed",
+                    message: error.localizedDescription,
+                    hint: "请检查系统扩展授权状态或配置校验错误"
+                )
+            }
+
+        case "disconnect":
+            await store.disconnect()
+            return .success(buildStatusPayload())
+
+        case "switch":
+            guard let scenarioID = stringParam("scenario_id", in: params), !scenarioID.isEmpty else {
+                return .failure(
+                    code: "missing_param",
+                    message: "switch 请求缺少 params.scenario_id",
+                    hint: "请传入目标场景 ID"
+                )
+            }
+            guard store.library.scenarios.contains(where: { $0.id == scenarioID }) else {
+                return .failure(
+                    code: "scenario_not_found",
+                    message: "找不到场景 \(scenarioID)",
+                    hint: "可通过 status 或配置库查看可用场景"
+                )
+            }
+            do {
+                try await store.switchScenario(scenarioID)
+                return .success(buildStatusPayload())
+            } catch {
+                return .failure(
+                    code: "switch_failed",
+                    message: error.localizedDescription,
+                    hint: "请检查目标场景配置是否有效"
+                )
+            }
+
+        case "select":
+            guard let groupID = stringParam("group_id", in: params), !groupID.isEmpty else {
+                return .failure(
+                    code: "missing_param",
+                    message: "select 请求缺少 params.group_id",
+                    hint: "请传入线路组 ID"
+                )
+            }
+            guard let outboundID = stringParam("outbound_id", in: params), !outboundID.isEmpty else {
+                return .failure(
+                    code: "missing_param",
+                    message: "select 请求缺少 params.outbound_id",
+                    hint: "请传入目标成员线路 ID"
+                )
+            }
+            guard store.library.groups.contains(where: { $0.id == groupID }) ||
+                  store.runtimeGroups.contains(where: { $0.tag == groupID }) else {
+                return .failure(
+                    code: "group_not_found",
+                    message: "找不到线路组 \(groupID)",
+                    hint: "请检查当前场景启用的线路组"
+                )
+            }
+            do {
+                try await store.selectOutbound(groupTag: groupID, outboundTag: outboundID)
+                return .success(.object([
+                    "group_id": .string(groupID),
+                    "outbound_id": .string(outboundID)
+                ]))
+            } catch {
+                return .failure(
+                    code: "select_failed",
+                    message: error.localizedDescription,
+                    hint: "请确认隧道已连接且目标成员存在于该线路组"
+                )
+            }
+
+        case "urltest":
+            let requestedGroup = stringParam("group_id", in: params)
+            let targetGroups: [String]
+            if let requestedGroup, !requestedGroup.isEmpty {
+                targetGroups = [requestedGroup]
+            } else {
+                let runtimeTargets = store.runtimeGroups
+                    .filter { $0.type.lowercased() == XDialConstants.groupModeURLTest || !$0.members.isEmpty }
+                    .map(\.tag)
+                if !runtimeTargets.isEmpty {
+                    targetGroups = runtimeTargets
+                } else {
+                    targetGroups = store.library.groups
+                        .filter { $0.mode == XDialConstants.groupModeURLTest }
+                        .map(\.id)
+                }
+            }
+            guard !targetGroups.isEmpty else {
+                return .failure(
+                    code: "no_urltest_group",
+                    message: "没有可测速的线路组",
+                    hint: "请先创建一个线路组或传入 params.group_id"
+                )
+            }
+            do {
+                for groupID in targetGroups {
+                    try await store.triggerURLTest(groupTag: groupID)
+                }
+                return .success(.object([
+                    "tested_groups": .array(targetGroups.map { .string($0) })
+                ]))
+            } catch {
+                return .failure(
+                    code: "urltest_failed",
+                    message: error.localizedDescription,
+                    hint: "请确认隧道已处于连接状态且运行 Libbox 服务"
+                )
+            }
+
+        case "logs":
+            let requestedLimit = intParam("limit", in: params) ?? 100
+            let limit = max(1, min(500, requestedLimit))
+            let slice = Array(store.logs.suffix(limit))
+            let formatter = ISO8601DateFormatter()
+            let entries: [AnyCodableValue] = slice.map { entry in
+                .object([
+                    "timestamp": .string(formatter.string(from: entry.timestamp)),
+                    "level": .int(Int64(entry.level)),
+                    "message": .string(entry.message)
+                ])
+            }
+            return .success(.object([
+                "count": .int(Int64(entries.count)),
+                "entries": .array(entries)
+            ]))
+
+        case "doctor":
+            return .success(buildDoctorPayload())
+
+        default:
+            return .failure(
+                code: "unknown_method",
+                message: "不支持的方法：\(request.method)",
+                hint: "支持的方法：status, connect, disconnect, switch, select, urltest, logs, doctor"
+            )
+        }
+    }
+
+    @MainActor
+    private func buildStatusPayload() -> AnyCodableValue {
+        let traffic = store.traffic
+        let phaseText = phaseCode(store.connectionPhase)
+        let activeScenario = store.activeScenario
+
+        let groupValues: [AnyCodableValue] = store.runtimeGroups.map { grp in
+            .object([
+                "tag": .string(grp.tag),
+                "type": .string(grp.type),
+                "selectable": .bool(grp.selectable),
+                "selected": .string(grp.selected),
+                "members": .array(grp.members.map { member in
+                    .object([
+                        "tag": .string(member.tag),
+                        "type": .string(member.type),
+                        "url_test_time": .int(member.urlTestTime),
+                        "url_test_delay_ms": .int(Int64(member.urlTestDelayMS))
+                    ])
+                })
+            ])
+        }
+
+        let tailscaleValues: [AnyCodableValue] = store.tailscaleEndpoints.map { ts in
+            .object([
+                "endpoint_tag": .string(ts.endpointTag),
+                "backend_state": .string(ts.backendState),
+                "state_text": .string(ts.stateText),
+                "auth_url": ts.authURL.map { .string($0) } ?? .null,
+                "network_name": ts.networkName.map { .string($0) } ?? .null,
+                "magic_dns_suffix": ts.magicDNSSuffix.map { .string($0) } ?? .null,
+                "self_ips": .array((ts.selfPeer?.tailscaleIPs ?? []).map { .string($0) }),
+                "exit_node_id": ts.exitNode.map { .string($0.stableID) } ?? .null,
+                "peers_count": .int(Int64(ts.peers.count))
+            ])
+        }
+
+        let openConnectValues: [AnyCodableValue] = store.openConnectEndpoints.map { oc in
+            .object([
+                "endpoint_tag": .string(oc.endpointTag),
+                "state": .string(oc.state),
+                "state_text": .string(oc.stateText),
+                "error": oc.error.map { .string($0) } ?? .null,
+                "ipv4": .array(oc.ipv4.map { .string($0) }),
+                "ipv6": .array(oc.ipv6.map { .string($0) }),
+                "dns": .array(oc.dns.map { .string($0) }),
+                "mtu": .int(Int64(oc.mtu)),
+                "has_auth_challenge": .bool(oc.authChallenge != nil)
+            ])
+        }
+
+        let lastErr = store.lastError ?? {
+            if case .failed(let msg) = store.connectionPhase {
+                return msg
+            }
+            return nil
+        }()
+
+        return .object([
+            "phase": .string(phaseText),
+            "active_scenario_id": .string(store.activeScenarioID),
+            "active_scenario_name": .string(activeScenario?.name ?? ""),
+            "uplink_bps": .int(traffic.uplinkBytesPerSecond),
+            "downlink_bps": .int(traffic.downlinkBytesPerSecond),
+            "uplink_total": .int(traffic.uplinkTotalBytes),
+            "downlink_total": .int(traffic.downlinkTotalBytes),
+            "connections": .int(Int64(traffic.connectionsIn + traffic.connectionsOut)),
+            "memory_bytes": .int(traffic.memoryBytes),
+            "groups": .array(groupValues),
+            "tailscale": .array(tailscaleValues),
+            "openconnect": .array(openConnectValues),
+            "last_error": lastErr.map { .string($0) } ?? .null
+        ])
+    }
+
+    @MainActor
+    private func buildDoctorPayload() -> AnyCodableValue {
+        let phaseText = phaseCode(store.connectionPhase)
+        let activeExists = store.library.scenarios.contains(where: { $0.id == store.activeScenarioID })
+        let extStateLabel = extensionStatusProvider?.statusSummaryForDoctor ?? "unchecked"
+
+        let checks: [AnyCodableValue] = [
+            .object([
+                "name": .string("library_bootstrapped"),
+                "ok": .bool(store.isBootstrapped),
+                "detail": .string(store.isBootstrapped ? "配置库已加载" : "配置库尚未完成初始化")
+            ]),
+            .object([
+                "name": .string("control_socket_listening"),
+                "ok": .bool(running),
+                "detail": .string(socketURL.path)
+            ]),
+            .object([
+                "name": .string("active_scenario_valid"),
+                "ok": .bool(activeExists),
+                "detail": .string("active_scenario_id=\(store.activeScenarioID)")
+            ]),
+            .object([
+                "name": .string("tunnel_extension_identity"),
+                "ok": .bool(!BuildIdentity.tunnelBundleID.isEmpty),
+                "detail": .string("\(BuildIdentity.tunnelBundleID) (\(extStateLabel))")
+            ]),
+            .object([
+                "name": .string("last_error_clear"),
+                "ok": .bool(store.lastError == nil),
+                "detail": .string(store.lastError ?? "无错误")
+            ])
+        ]
+
+        return .object([
+            "identity": .string(BuildIdentity.runtimeSubdirectoryName),
+            "app_bundle_id": .string(BuildIdentity.appBundleID),
+            "tunnel_bundle_id": .string(BuildIdentity.tunnelBundleID),
+            "phase": .string(phaseText),
+            "scenario_count": .int(Int64(store.library.scenarios.count)),
+            "line_count": .int(Int64(store.library.lines.count)),
+            "group_count": .int(Int64(store.library.groups.count)),
+            "rule_set_count": .int(Int64(store.library.ruleSets.count)),
+            "control_socket_path": .string(socketURL.path),
+            "checks": .array(checks)
+        ])
+    }
+
+    private func phaseCode(_ phase: TunnelConnectionPhase) -> String {
+        switch phase {
+        case .disconnected:
+            return "disconnected"
+        case .connecting:
+            return "connecting"
+        case .connected:
+            return "connected"
+        case .reasserting:
+            return "reasserting"
+        case .disconnecting:
+            return "disconnecting"
+        case .failed:
+            return "failed"
+        }
+    }
+
+    private func stringParam(_ key: String, in params: [String: AnyCodableValue]) -> String? {
+        guard let value = params[key], case .string(let string) = value else {
+            return nil
+        }
+        return string
+    }
+
+    private func intParam(_ key: String, in params: [String: AnyCodableValue]) -> Int? {
+        guard let value = params[key], case .int(let intValue) = value else {
+            return nil
+        }
+        return Int(intValue)
+    }
+}

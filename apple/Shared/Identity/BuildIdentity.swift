@@ -1,0 +1,139 @@
+import Foundation
+
+/// Canonical bundle, extension, keychain, and directory identities shared across macOS, iOS, and tvOS.
+public enum BuildIdentity: Sendable {
+    public enum PlatformKind: String, Sendable {
+        case macOS
+        case iOS
+        case tvOS
+    }
+
+    #if XDIAL_DEVELOPMENT_IDENTITY
+    public static let isDevelopmentIdentity = true
+    #else
+    public static let isDevelopmentIdentity = false
+    #endif
+
+    public static var platform: PlatformKind {
+        #if os(macOS)
+        return .macOS
+        #elseif os(tvOS)
+        return .tvOS
+        #else
+        return .iOS
+        #endif
+    }
+
+    public static var appBundleID: String {
+        #if os(macOS)
+        return isDevelopmentIdentity ? "com.kafeifei.xdial.debug" : "com.kafeifei.xdial.app"
+        #elseif os(tvOS)
+        return "com.kafeifei.xdialtv"
+        #else
+        return "com.kafeifei.xdial.ios"
+        #endif
+    }
+
+    public static var tunnelBundleID: String {
+        "\(appBundleID).tunnel"
+    }
+
+    public static var appGroupID: String? {
+        #if os(macOS)
+        return nil
+        #elseif os(tvOS)
+        return "group.com.kafeifei.xdialtv"
+        #else
+        return "group.com.kafeifei.xdial.ios"
+        #endif
+    }
+
+    public static var tunnelDisplayName: String {
+        #if os(macOS)
+        return isDevelopmentIdentity ? "XDial Debug" : "XDial"
+        #else
+        return "XDial"
+        #endif
+    }
+
+    public static var credentialKeychainService: String {
+        "com.kafeifei.xdial.v3.credentials"
+    }
+
+    public static var libraryKeychainService: String {
+        "com.kafeifei.xdial.v3.library"
+    }
+
+    public static var libraryKeychainAccount: String {
+        isDevelopmentIdentity ? "library-key-v3-debug" : "library-key-v3"
+    }
+
+    public static var legacyProfilesPath: URL? {
+        #if os(macOS)
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".xdial", isDirectory: true)
+            .appendingPathComponent("configuration", isDirectory: true)
+            .appendingPathComponent("profiles.enc", isDirectory: false)
+        #else
+        return nil
+        #endif
+    }
+
+    public static let legacyKeychainService = "com.kafeifei.xdial.configuration"
+    public static let legacyKeychainAccount = "profile-library-key-v1"
+
+    public static var sharedRootDirectory: URL {
+        #if os(macOS)
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".xdial", isDirectory: true)
+            .appendingPathComponent("v3", isDirectory: true)
+        #else
+        if let groupID = appGroupID,
+           let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
+            return container
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        #endif
+    }
+
+    public static var libraryFileURL: URL {
+        sharedRootDirectory.appendingPathComponent("library.enc", isDirectory: false)
+    }
+
+    public static var runtimeSubdirectoryName: String {
+        isDevelopmentIdentity ? "debug" : "release"
+    }
+
+    public static var controlSocketURL: URL {
+        #if os(macOS)
+        return sharedRootDirectory
+            .appendingPathComponent("run", isDirectory: true)
+            .appendingPathComponent(runtimeSubdirectoryName, isDirectory: true)
+            .appendingPathComponent("control.sock", isDirectory: false)
+        #else
+        return sharedRootDirectory.appendingPathComponent("control.sock", isDirectory: false)
+        #endif
+    }
+
+    public static var workingDirectoryURL: URL {
+        #if os(macOS)
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? sharedRootDirectory
+        return appSupport
+            .appendingPathComponent(appBundleID, isDirectory: true)
+            .appendingPathComponent("working", isDirectory: true)
+        #else
+        return sharedRootDirectory.appendingPathComponent("working", isDirectory: true)
+        #endif
+    }
+
+    public static var tempDirectoryURL: URL {
+        #if os(macOS)
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent(appBundleID, isDirectory: true)
+        #else
+        return sharedRootDirectory.appendingPathComponent("tmp", isDirectory: true)
+        #endif
+    }
+}

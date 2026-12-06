@@ -1,0 +1,361 @@
+package subscription
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/kafeifei/xdial/core/model"
+)
+
+// ApplyToLibrary merges a ParseResult into a deep copy of lib and creds,
+// replacing previous items belonging to the same SourceID, and validates the resulting Library.
+func ApplyToLibrary(lib *model.Library, creds model.Credentials, res *ParseResult) (*model.Library, model.Credentials, error) {
+	if res == nil {
+		return nil, nil, errors.New("订阅解析结果为空")
+	}
+
+	outLib, err := cloneLibrary(lib)
+	if err != nil {
+		return nil, nil, err
+	}
+	outCreds := cloneCredentials(creds)
+
+	src := res.Source
+	if src.UpdatedAt == 0 {
+		src.UpdatedAt = time.Now().Unix()
+	}
+
+	// Upsert source
+	srcUpdated := false
+	for i := range outLib.Sources {
+		if outLib.Sources[i].ID == src.ID {
+			if outLib.Sources[i].AutoUpdateIntervalMinutes > 0 && src.AutoUpdateIntervalMinutes == 0 {
+				src.AutoUpdateIntervalMinutes = outLib.Sources[i].AutoUpdateIntervalMinutes
+			}
+			outLib.Sources[i] = src
+			srcUpdated = true
+			break
+		}
+	}
+	if !srcUpdated {
+		outLib.Sources = append(outLib.Sources, src)
+	}
+
+	// Replace lines belonging to src.ID
+	oldRefs := map[string]bool{}
+	var keptLines []model.Line
+	for _, ln := range outLib.Lines {
+		if ln.SourceID == src.ID {
+			collectLineCredRefs(ln, oldRefs)
+			continue
+		}
+		keptLines = append(keptLines, ln)
+	}
+	outLib.Lines = append(keptLines, res.Lines...)
+
+	// Upsert groups from res
+	groupIdx := map[string]int{}
+	for i, g := range outLib.Groups {
+		groupIdx[g.ID] = i
+	}
+	for _, g := range res.Groups {
+		if idx, ok := groupIdx[g.ID]; ok {
+			outLib.Groups[idx] = g
+		} else {
+			groupIdx[g.ID] = len(outLib.Groups)
+			outLib.Groups = append(outLib.Groups, g)
+		}
+	}
+
+	// Replace rule sets belonging to src.ID
+	var keptRuleSets []model.RuleSet
+	for _, rs := range outLib.RuleSets {
+		if rs.SourceID == src.ID {
+			continue
+		}
+		keptRuleSets = append(keptRuleSets, rs)
+	}
+	outLib.RuleSets = append(keptRuleSets, res.RuleSets...)
+
+	// Upsert scenario if provided
+	if res.Scenario != nil {
+		sc := *res.Scenario
+		replaced := false
+		for i := range outLib.Scenarios {
+			if outLib.Scenarios[i].ID == sc.ID {
+				outLib.Scenarios[i] = sc
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			outLib.Scenarios = append(outLib.Scenarios, sc)
+		}
+		if outLib.Settings.ActiveScenarioID == "" {
+			outLib.Settings.ActiveScenarioID = sc.ID
+		}
+	}
+
+	pruneStaleReferences(outLib, src.ID)
+	pruneAndMergeCredentials(outLib, outCreds, oldRefs, res.Credentials)
+
+	if err := outLib.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("合并订阅后配置校验失败：%w", err)
+	}
+	return outLib, outCreds, nil
+}
+
+// Refresh re-parses newContent for an existing sourceID, preserves user scenarios and manual
+// selector groups, cleans up removed node references and stale credentials, and validates the library.
+func Refresh(lib *model.Library, creds model.Credentials, sourceID string, newContent []byte) (*model.Library, model.Credentials, error) {
+	if lib == nil {
+		return nil, nil, errors.New("配置库为空")
+	}
+
+	var existingSrc *model.Source
+	for i := range lib.Sources {
+		if lib.Sources[i].ID == sourceID {
+			existingSrc = &lib.Sources[i]
+			break
+		}
+	}
+	if existingSrc == nil {
+		return nil, nil, fmt.Errorf("找不到来源 %q", sourceID)
+	}
+
+	res, err := Parse(newContent, ParseOptions{
+		SourceID:   existingSrc.ID,
+		SourceName: existingSrc.Name,
+		SourceURL:  existingSrc.URL,
+		LinesOnly:  true,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	outLib, err := cloneLibrary(lib)
+	if err != nil {
+		return nil, nil, err
+	}
+	outCreds := cloneCredentials(creds)
+
+	// Update source metadata while preserving user's auto-update interval.
+	for i := range outLib.Sources {
+		if outLib.Sources[i].ID == sourceID {
+			outLib.Sources[i].UpdatedAt = time.Now().Unix()
+			outLib.Sources[i].ImportWarnings = res.Source.ImportWarnings
+			break
+		}
+	}
+
+	// Replace lines from sourceID while tracking removed line IDs and credential refs.
+	newLineIDs := map[string]bool{}
+	for _, ln := range res.Lines {
+		newLineIDs[ln.ID] = true
+	}
+
+	oldRefs := map[string]bool{}
+	var updatedLines []model.Line
+	inserted := false
+	for _, ln := range outLib.Lines {
+		if ln.SourceID == sourceID {
+			collectLineCredRefs(ln, oldRefs)
+			if !inserted {
+				updatedLines = append(updatedLines, res.Lines...)
+				inserted = true
+			}
+			continue
+		}
+		updatedLines = append(updatedLines, ln)
+	}
+	if !inserted {
+		updatedLines = append(updatedLines, res.Lines...)
+	}
+	outLib.Lines = updatedLines
+
+	// Prune stale member/selected references across all groups and scenarios.
+	pruneStaleReferences(outLib, sourceID)
+
+	// Prune stale credentials from removed nodes and merge new credentials.
+	pruneAndMergeCredentials(outLib, outCreds, oldRefs, res.Credentials)
+
+	if err := outLib.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("刷新订阅后配置校验失败：%w", err)
+	}
+	return outLib, outCreds, nil
+}
+
+func pruneStaleReferences(lib *model.Library, sourceID string) {
+	validTargets := map[string]bool{
+		model.LineDirect: true,
+		model.LineBlock:  true,
+	}
+	lineTypes := map[string]string{}
+	for _, ln := range lib.Lines {
+		validTargets[ln.ID] = true
+		lineTypes[ln.ID] = ln.Type
+	}
+	for _, g := range lib.Groups {
+		validTargets[g.ID] = true
+	}
+
+	// Clean groups
+	for i := range lib.Groups {
+		grp := &lib.Groups[i]
+		var cleanMembers []string
+		seen := map[string]bool{}
+		for _, m := range grp.Members {
+			if !validTargets[m] || m == grp.ID || seen[m] {
+				continue
+			}
+			if grp.Mode == model.GroupModeURLTest {
+				if m == model.LineDirect || lineTypes[m] == model.LineTypeOpenConnect || lineTypes[m] == model.LineTypeTailscale {
+					continue
+				}
+			}
+			seen[m] = true
+			cleanMembers = append(cleanMembers, m)
+		}
+		grp.Members = cleanMembers
+
+		effective := lib.EffectiveGroupMembers(*grp)
+		if grp.Selected != "" {
+			stillValid := false
+			for _, m := range effective {
+				if m == grp.Selected {
+					stillValid = true
+					break
+				}
+			}
+			if !stillValid {
+				if len(effective) > 0 {
+					grp.Selected = effective[0]
+				} else {
+					grp.Selected = ""
+				}
+			}
+		}
+	}
+
+	// Find a fallback target for sourceID if a scenario directly targeted a removed line.
+	sourceFallback := ""
+	for _, g := range lib.Groups {
+		if g.FollowSourceID == sourceID {
+			sourceFallback = g.ID
+			break
+		}
+	}
+	if sourceFallback == "" {
+		for _, ln := range lib.Lines {
+			if ln.SourceID == sourceID && ln.IsEnabled() {
+				sourceFallback = ln.ID
+				break
+			}
+		}
+	}
+
+	// Clean remote rule-set download detours
+	for i := range lib.RuleSets {
+		rs := &lib.RuleSets[i]
+		if rs.DownloadDetour != "" && (!validTargets[rs.DownloadDetour] || rs.DownloadDetour == model.LineBlock) {
+			rs.DownloadDetour = ""
+		}
+	}
+
+	// Clean scenario rules and final_line_id
+	validRuleSets := map[string]bool{}
+	for _, rs := range lib.RuleSets {
+		validRuleSets[rs.ID] = true
+	}
+	for i := range lib.Scenarios {
+		sc := &lib.Scenarios[i]
+		if sc.FinalLineID != "" && !validTargets[sc.FinalLineID] {
+			if sourceFallback != "" {
+				sc.FinalLineID = sourceFallback
+			} else {
+				sc.FinalLineID = model.LineDirect
+			}
+		}
+		var cleanRules []model.ScenarioRule
+		for _, r := range sc.Rules {
+			if !validRuleSets[r.RuleSetID] {
+				continue
+			}
+			if !validTargets[r.LineID] {
+				if sourceFallback != "" {
+					r.LineID = sourceFallback
+				} else {
+					continue
+				}
+			}
+			cleanRules = append(cleanRules, r)
+		}
+		sc.Rules = cleanRules
+	}
+}
+
+func collectLineCredRefs(ln model.Line, out map[string]bool) {
+	if ln.CredentialRef != "" {
+		out[ln.CredentialRef] = true
+	}
+	if ln.ObfsPasswordRef != "" {
+		out[ln.ObfsPasswordRef] = true
+	}
+	if ln.OpenConnect != nil {
+		if ln.OpenConnect.TOTPCredentialRef != "" {
+			out[ln.OpenConnect.TOTPCredentialRef] = true
+		}
+		if ln.OpenConnect.CookieRef != "" {
+			out[ln.OpenConnect.CookieRef] = true
+		}
+	}
+	if ln.Tailscale != nil && ln.Tailscale.AuthKeyRef != "" {
+		out[ln.Tailscale.AuthKeyRef] = true
+	}
+	if ln.WireGuard != nil {
+		if ln.WireGuard.PrivateKeyRef != "" {
+			out[ln.WireGuard.PrivateKeyRef] = true
+		}
+		for _, p := range ln.WireGuard.Peers {
+			if p.PreSharedKeyRef != "" {
+				out[p.PreSharedKeyRef] = true
+			}
+		}
+	}
+}
+
+func pruneAndMergeCredentials(lib *model.Library, creds model.Credentials, oldCandidateRefs map[string]bool, newCreds model.Credentials) {
+	stillUsed := map[string]bool{}
+	for _, ln := range lib.Lines {
+		collectLineCredRefs(ln, stillUsed)
+	}
+	for ref := range oldCandidateRefs {
+		if !stillUsed[ref] {
+			delete(creds, ref)
+		}
+	}
+	for k, v := range newCreds {
+		creds[k] = v
+	}
+}
+
+func cloneLibrary(lib *model.Library) (*model.Library, error) {
+	if lib == nil {
+		return model.DefaultLibrary(), nil
+	}
+	data, err := json.Marshal(lib)
+	if err != nil {
+		return nil, err
+	}
+	return model.ParseLibrary(data)
+}
+
+func cloneCredentials(creds model.Credentials) model.Credentials {
+	out := model.Credentials{}
+	for k, v := range creds {
+		out[k] = v
+	}
+	return out
+}

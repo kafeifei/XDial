@@ -1,0 +1,1204 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/kafeifei/xdial/core/compiler"
+	"github.com/kafeifei/xdial/core/legacy"
+	"github.com/kafeifei/xdial/core/model"
+	"github.com/kafeifei/xdial/core/subscription"
+	"github.com/sagernet/sing-box/constant"
+)
+
+const (
+	maxHTTPSubscriptionBytes = 16 << 20 // 16 MiB
+	httpFetchTimeout         = 15 * time.Second
+)
+
+func (c *execContext) handleVersion(args []string) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail("version", cliErr)
+	}
+	if len(pos) > 0 {
+		return c.fail("version", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  fmt.Sprintf("version 不接受多余参数: %v", pos),
+			Hint:     "用法: xdial version [--json]",
+		})
+	}
+
+	sbVer := detectSingBoxVersion()
+	info := struct {
+		CLIVersion     string `json:"cli_version"`
+		SingBoxVersion string `json:"sing_box_version"`
+		GoVersion      string `json:"go_version"`
+		OS             string `json:"os"`
+		Arch           string `json:"arch"`
+	}{
+		CLIVersion:     Version,
+		SingBoxVersion: sbVer,
+		GoVersion:      runtime.Version(),
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+	}
+
+	return c.success("version", info, func(w io.Writer) error {
+		fmt.Fprintf(w, "xdial %s\nsing-box %s\n%s (%s/%s)\n",
+			info.CLIVersion, info.SingBoxVersion, info.GoVersion, info.OS, info.Arch)
+		return nil
+	})
+}
+
+func detectSingBoxVersion() string {
+	if constant.Version != "" && constant.Version != "unknown" {
+		return constant.Version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range bi.Deps {
+			if dep.Path == "github.com/sagernet/sing-box" && dep.Version != "" {
+				return dep.Version
+			}
+		}
+	}
+	return "unknown"
+}
+
+func (c *execContext) handleInit(args []string) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	outputPath := fs.String("output", "", "output library JSON file")
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail("init", cliErr)
+	}
+	if len(pos) > 0 {
+		return c.fail("init", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  fmt.Sprintf("init 不接受多余位置参数: %v", pos),
+			Hint:     "用法: xdial init [--output <file>] [--json]",
+		})
+	}
+
+	lib := model.DefaultLibrary()
+	raw, err := json.MarshalIndent(lib, "", "  ")
+	if err != nil {
+		return c.fail("init", &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_JSON_ENCODE",
+			Message:  err.Error(),
+		})
+	}
+	raw = append(raw, '\n')
+
+	written := false
+	if *outputPath != "" {
+		if err := writeFileAtomic(*outputPath, raw, 0o644); err != nil {
+			return c.fail("init", &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_IO",
+				Message:  fmt.Sprintf("写入配置文件失败: %v", err),
+				Hint:     "检查目标目录权限与路径是否正确",
+			})
+		}
+		written = true
+	}
+
+	payload := struct {
+		Written bool           `json:"written"`
+		Path    string         `json:"path,omitempty"`
+		Library *model.Library `json:"library"`
+	}{
+		Written: written,
+		Path:    *outputPath,
+		Library: lib,
+	}
+
+	return c.success("init", payload, func(w io.Writer) error {
+		if written {
+			fmt.Fprintf(w, "已生成默认配置库: %s\n", *outputPath)
+			return nil
+		}
+		_, err := w.Write(raw)
+		return err
+	})
+}
+
+func (c *execContext) handleConfig(args []string) int {
+	if len(args) == 0 {
+		return c.fail("config", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  "缺少 config 子命令",
+			Hint:     "支持: xdial config check <file> 或 xdial config compile <file>",
+		})
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "check":
+		return c.handleConfigCheck(rest)
+	case "compile":
+		return c.handleConfigCompile(rest)
+	default:
+		return c.fail("config", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_UNKNOWN_COMMAND",
+			Message:  fmt.Sprintf("未知 config 子命令 %q", sub),
+			Hint:     "支持: xdial config check <file> 或 xdial config compile <file>",
+		})
+	}
+}
+
+type scenarioCheckSummary struct {
+	ScenarioID   string   `json:"scenario_id"`
+	ScenarioName string   `json:"scenario_name"`
+	ActiveLines  []string `json:"active_lines"`
+	ActiveGroups []string `json:"active_groups"`
+	RuleSets     []string `json:"rule_sets"`
+	Warnings     []string `json:"warnings,omitempty"`
+}
+
+func (c *execContext) handleConfigCheck(args []string) int {
+	const cmdName = "config check"
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	credsPath := fs.String("credentials", "", "credentials JSON file")
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if len(pos) != 1 {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  "config check 需要且仅需要 1 个配置文件路径参数",
+			Hint:     "用法: xdial config check <file> [--credentials <json-file>] [--json]",
+		})
+	}
+
+	lib, cliErr := loadLibraryFile(pos[0])
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+
+	if err := lib.Validate(); err != nil {
+		var ve *model.ValidationError
+		var details any
+		if errorsAsValidation(err, &ve) {
+			details = ve.Issues
+		}
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitValidation,
+			Code:     "ERR_VALIDATION",
+			Message:  err.Error(),
+			Hint:     "请根据校验问题修正配置库 JSON 字段或引用关系",
+			Details:  details,
+		})
+	}
+
+	requiredCreds := collectRequiredCredentials(lib)
+	var creds model.Credentials
+	usedPlaceholder := false
+	if *credsPath != "" {
+		loaded, cErr := loadCredentialsFile(*credsPath)
+		if cErr != nil {
+			return c.fail(cmdName, cErr)
+		}
+		creds = loaded
+	} else {
+		creds = buildPlaceholderCredentials(lib)
+		usedPlaceholder = len(requiredCreds) > 0
+	}
+
+	summaries := make([]scenarioCheckSummary, 0, len(lib.Scenarios))
+	for _, sc := range lib.Scenarios {
+		res, err := compiler.Compile(lib, compiler.CompileOptions{
+			ScenarioID:       sc.ID,
+			Credentials:      creds,
+			EnableTUN:        true,
+			TUNStack:         "mixed",
+			IncludeLocalPort: true,
+		})
+		if err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitValidation,
+				Code:     "ERR_COMPILE_FAILED",
+				Message:  fmt.Sprintf("场景 %q 编译失败: %v", sc.ID, err),
+				Hint:     "检查场景引用线路、规则集与凭据引用是否完整",
+			})
+		}
+		if err := compiler.CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitValidation,
+				Code:     "ERR_SINGBOX_CHECK_FAILED",
+				Message:  fmt.Sprintf("场景 %q sing-box 实例校验失败: %v", sc.ID, err),
+				Hint:     "检查协议参数、TLS/Transport/Endpoint 配置是否符合 sing-box v1.14 规范",
+			})
+		}
+		summaries = append(summaries, scenarioCheckSummary{
+			ScenarioID:   res.ScenarioID,
+			ScenarioName: res.ScenarioName,
+			ActiveLines:  nonNilSlice(res.ActiveLines),
+			ActiveGroups: nonNilSlice(res.ActiveGroups),
+			RuleSets:     nonNilSlice(res.RuleSets),
+			Warnings:     res.Warnings,
+		})
+	}
+
+	result := struct {
+		Valid                      bool                   `json:"valid"`
+		SchemaVersion              int                    `json:"schema_version"`
+		ScenariosChecked           []scenarioCheckSummary `json:"scenarios_checked"`
+		RequiredCredentials        []string               `json:"required_credentials"`
+		UsedPlaceholderCredentials bool                   `json:"used_placeholder_credentials"`
+	}{
+		Valid:                      true,
+		SchemaVersion:              lib.SchemaVersion,
+		ScenariosChecked:           summaries,
+		RequiredCredentials:        requiredCreds,
+		UsedPlaceholderCredentials: usedPlaceholder,
+	}
+
+	return c.success(cmdName, result, func(w io.Writer) error {
+		fmt.Fprintf(w, "配置校验通过（schema_version=%d，共检查 %d 个场景）\n", lib.SchemaVersion, len(summaries))
+		for _, s := range summaries {
+			fmt.Fprintf(w, "  - 场景 %-16s (%s): lines=%d groups=%d rule_sets=%d\n",
+				s.ScenarioID, s.ScenarioName, len(s.ActiveLines), len(s.ActiveGroups), len(s.RuleSets))
+		}
+		if len(requiredCreds) > 0 {
+			modeNote := "已加载凭据文件"
+			if usedPlaceholder {
+				modeNote = "未提供 --credentials，已使用结构占位凭据校验"
+			}
+			fmt.Fprintf(w, "需要凭据 (%s): %s\n", modeNote, strings.Join(requiredCreds, ", "))
+		}
+		return nil
+	})
+}
+
+func (c *execContext) handleConfigCompile(args []string) int {
+	const cmdName = "config compile"
+	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
+	scenarioID := fs.String("scenario", "", "target scenario ID")
+	credsPath := fs.String("credentials", "", "credentials JSON file")
+	localPort := fs.Bool("local-port", false, "include local mixed inbound")
+	workingDir := fs.String("working-dir", "", "working directory for state files")
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if len(pos) != 1 {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  "config compile 需要且仅需要 1 个配置文件路径参数",
+			Hint:     "用法: xdial config compile <file> [--scenario <id>] [--credentials <json-file>] [--local-port] [--working-dir <dir>] [--json]",
+		})
+	}
+
+	lib, cliErr := loadLibraryFile(pos[0])
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+
+	var creds model.Credentials
+	if *credsPath != "" {
+		loaded, cErr := loadCredentialsFile(*credsPath)
+		if cErr != nil {
+			return c.fail(cmdName, cErr)
+		}
+		creds = loaded
+	}
+
+	res, err := compiler.Compile(lib, compiler.CompileOptions{
+		ScenarioID:       *scenarioID,
+		Credentials:      creds,
+		WorkingDir:       *workingDir,
+		EnableTUN:        true,
+		TUNStack:         "mixed",
+		IncludeLocalPort: *localPort,
+	})
+	if err != nil {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitValidation,
+			Code:     "ERR_COMPILE_FAILED",
+			Message:  err.Error(),
+			Hint:     "检查场景 ID、配置模型或是否缺失 --credentials",
+		})
+	}
+
+	if err := compiler.CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitValidation,
+			Code:     "ERR_SINGBOX_CHECK_FAILED",
+			Message:  fmt.Sprintf("生成的 sing-box 配置实例校验未通过: %v", err),
+			Hint:     "若线路需要密码/UUID/私钥，请通过 --credentials 传入凭据文件后再编译校验",
+		})
+	}
+
+	payload := struct {
+		ScenarioID    string         `json:"scenario_id"`
+		ScenarioName  string         `json:"scenario_name"`
+		ActiveLines   []string       `json:"active_lines"`
+		ActiveGroups  []string       `json:"active_groups"`
+		RuleSets      []string       `json:"rule_sets"`
+		Warnings      []string       `json:"warnings,omitempty"`
+		SingBoxConfig map[string]any `json:"sing_box_config"`
+	}{
+		ScenarioID:    res.ScenarioID,
+		ScenarioName:  res.ScenarioName,
+		ActiveLines:   nonNilSlice(res.ActiveLines),
+		ActiveGroups:  nonNilSlice(res.ActiveGroups),
+		RuleSets:      nonNilSlice(res.RuleSets),
+		Warnings:      res.Warnings,
+		SingBoxConfig: res.Config,
+	}
+
+	return c.success(cmdName, payload, func(w io.Writer) error {
+		if _, err := w.Write(res.SingBoxJSON); err != nil {
+			return err
+		}
+		_, err := w.Write([]byte("\n"))
+		return err
+	})
+}
+
+func (c *execContext) handleExplain(args []string) int {
+	const cmdName = "explain"
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	scenarioID := fs.String("scenario", "", "target scenario ID")
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if len(pos) != 2 {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  "explain 需要 2 个位置参数: <file> <target>",
+			Hint:     "用法: xdial explain <file> <target> [--scenario <id>] [--json]",
+		})
+	}
+
+	lib, cliErr := loadLibraryFile(pos[0])
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+
+	res, err := compiler.Explain(lib, *scenarioID, pos[1])
+	if err != nil {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitValidation,
+			Code:     "ERR_EXPLAIN_FAILED",
+			Message:  err.Error(),
+			Hint:     "检查配置库是否合法、场景是否存在以及目标域名/IP/URL 格式是否正确",
+		})
+	}
+
+	return c.success(cmdName, res, func(w io.Writer) error {
+		fmt.Fprintf(w, "目标: %s\n", res.Target)
+		fmt.Fprintf(w, "场景: %s (%s)\n", res.ScenarioName, res.ScenarioID)
+		fmt.Fprintf(w, "出口线路: %s (%s)\n", res.SelectedLineID, res.SelectedLineType)
+		fmt.Fprintf(w, "命中原因: %s\n", res.MatchedReason)
+		if res.MatchedRuleSetID != "" {
+			fmt.Fprintf(w, "命中规则集: %s (rule #%d)\n", res.MatchedRuleSetID, res.MatchedRuleIndex)
+		}
+		fmt.Fprintf(w, "DNS 服务器: %s\n", res.DNSServerTag)
+		fmt.Fprintf(w, "DNS 视角: %s\n", res.DNSPerspective)
+		if len(res.CandidateRemoteRuleSets) > 0 {
+			fmt.Fprintf(w, "前置远程规则集 (需运行时匹配): %s\n", strings.Join(res.CandidateRemoteRuleSets, ", "))
+		}
+		return nil
+	})
+}
+
+func (c *execContext) handleSub(args []string) int {
+	if len(args) == 0 {
+		return c.fail("sub", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  "缺少 sub 子命令",
+			Hint:     "支持: xdial sub preview <file-or-url> 或 xdial sub import <library-file> <sub-file-or-url>",
+		})
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "preview":
+		return c.handleSubPreview(rest)
+	case "import":
+		return c.handleSubImport(rest)
+	default:
+		return c.fail("sub", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_UNKNOWN_COMMAND",
+			Message:  fmt.Sprintf("未知 sub 子命令 %q", sub),
+			Hint:     "支持: xdial sub preview <file-or-url> 或 xdial sub import <library-file> <sub-file-or-url>",
+		})
+	}
+}
+
+type subLineSummary struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Type          string `json:"type"`
+	Server        string `json:"server,omitempty"`
+	ServerPort    uint16 `json:"server_port,omitempty"`
+	CredentialRef string `json:"credential_ref,omitempty"`
+}
+
+func (c *execContext) handleSubPreview(args []string) int {
+	const cmdName = "sub preview"
+	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
+	name := fs.String("name", "", "subscription source name")
+	linesOnly := fs.Bool("lines-only", false, "import lines only and skip rules")
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if len(pos) != 1 {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  "sub preview 需要 1 个参数: <file-or-url>",
+			Hint:     "用法: xdial sub preview <file-or-url> [--name <name>] [--lines-only] [--json]",
+		})
+	}
+
+	content, sourceURL, fetchErr := loadSubscriptionSource(pos[0])
+	if fetchErr != nil {
+		return c.fail(cmdName, fetchErr)
+	}
+
+	res, err := subscription.Parse(content, subscription.ParseOptions{
+		SourceName: *name,
+		SourceURL:  sourceURL,
+		LinesOnly:  *linesOnly,
+	})
+	if err != nil {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitValidation,
+			Code:     "ERR_SUBSCRIPTION_INVALID",
+			Message:  fmt.Sprintf("订阅解析失败: %v", err),
+			Hint:     "确认订阅内容为有效的 Clash YAML、Surge 配置或 URI/Base64 节点列表",
+		})
+	}
+
+	credRefs := sortedCredentialKeys(res.Credentials)
+	lineSummaries := make([]subLineSummary, 0, len(res.Lines))
+	for _, ln := range res.Lines {
+		lineSummaries = append(lineSummaries, subLineSummary{
+			ID:            ln.ID,
+			Name:          ln.Name,
+			Type:          ln.Type,
+			Server:        ln.Server,
+			ServerPort:    ln.ServerPort,
+			CredentialRef: ln.CredentialRef,
+		})
+	}
+
+	payload := struct {
+		Source         model.Source      `json:"source"`
+		LineCount      int               `json:"line_count"`
+		GroupCount     int               `json:"group_count"`
+		RuleSetCount   int               `json:"rule_set_count"`
+		HasScenario    bool              `json:"has_scenario"`
+		CredentialRefs []string          `json:"credential_refs"`
+		Lines          []subLineSummary  `json:"lines"`
+		Groups         []model.LineGroup `json:"groups,omitempty"`
+		RuleSets       []model.RuleSet   `json:"rule_sets,omitempty"`
+		Scenario       *model.Scenario   `json:"scenario,omitempty"`
+		Warnings       []string          `json:"warnings,omitempty"`
+	}{
+		Source:         res.Source,
+		LineCount:      len(res.Lines),
+		GroupCount:     len(res.Groups),
+		RuleSetCount:   len(res.RuleSets),
+		HasScenario:    res.Scenario != nil,
+		CredentialRefs: credRefs,
+		Lines:          lineSummaries,
+		Groups:         res.Groups,
+		RuleSets:       res.RuleSets,
+		Scenario:       res.Scenario,
+		Warnings:       res.Source.ImportWarnings,
+	}
+
+	return c.success(cmdName, payload, func(w io.Writer) error {
+		fmt.Fprintf(w, "来源: %s (%s)\n", res.Source.Name, res.Source.ID)
+		fmt.Fprintf(w, "统计: %d 条线路, %d 个组, %d 个规则集, 默认场景=%v\n",
+			len(res.Lines), len(res.Groups), len(res.RuleSets), res.Scenario != nil)
+		fmt.Fprintf(w, "凭据引用键 (%d 个, 明文已隐藏): %s\n", len(credRefs), strings.Join(credRefs, ", "))
+		for _, ln := range lineSummaries {
+			fmt.Fprintf(w, "  - %-36s [%-12s] %s:%d\n", ln.Name, ln.Type, ln.Server, ln.ServerPort)
+		}
+		for _, warn := range res.Source.ImportWarnings {
+			fmt.Fprintf(w, "警告: %s\n", warn)
+		}
+		return nil
+	})
+}
+
+func (c *execContext) handleSubImport(args []string) int {
+	const cmdName = "sub import"
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	sourceID := fs.String("id", "", "source ID")
+	name := fs.String("name", "", "source name")
+	credsOut := fs.String("credentials-out", "", "merge credentials into JSON file")
+	linesOnly := fs.Bool("lines-only", false, "import lines only and skip rules")
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if len(pos) != 2 {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  "sub import 需要 2 个位置参数: <library-file> <sub-file-or-url>",
+			Hint:     "用法: xdial sub import <library-file> <sub-file-or-url> [--id <source-id>] [--name <name>] [--credentials-out <file>] [--lines-only] [--json]",
+		})
+	}
+
+	libPath := pos[0]
+	lib, cliErr := loadLibraryFile(libPath)
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+
+	existingCreds := model.Credentials{}
+	if *credsOut != "" {
+		if _, statErr := os.Stat(*credsOut); statErr == nil {
+			loaded, cErr := loadCredentialsFile(*credsOut)
+			if cErr != nil {
+				return c.fail(cmdName, cErr)
+			}
+			existingCreds = loaded
+		} else if !os.IsNotExist(statErr) {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_IO",
+				Message:  fmt.Sprintf("检查凭据文件 %s 失败: %v", *credsOut, statErr),
+			})
+		}
+	}
+
+	content, sourceURL, fetchErr := loadSubscriptionSource(pos[1])
+	if fetchErr != nil {
+		return c.fail(cmdName, fetchErr)
+	}
+
+	var updatedLib *model.Library
+	var updatedCreds model.Credentials
+	var targetSrc model.Source
+	refreshed := false
+
+	if *sourceID != "" && hasSourceID(lib, *sourceID) {
+		refreshed = true
+		var err error
+		updatedLib, updatedCreds, err = subscription.Refresh(lib, existingCreds, *sourceID, content)
+		if err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitValidation,
+				Code:     "ERR_SUBSCRIPTION_INVALID",
+				Message:  fmt.Sprintf("刷新订阅失败: %v", err),
+			})
+		}
+		if *name != "" || sourceURL != "" {
+			for i := range updatedLib.Sources {
+				if updatedLib.Sources[i].ID == *sourceID {
+					if *name != "" {
+						updatedLib.Sources[i].Name = *name
+					}
+					if sourceURL != "" {
+						updatedLib.Sources[i].URL = sourceURL
+						updatedLib.Sources[i].Kind = model.SourceSubscription
+					}
+					break
+				}
+			}
+		}
+	} else {
+		res, err := subscription.Parse(content, subscription.ParseOptions{
+			SourceID:   *sourceID,
+			SourceName: *name,
+			SourceURL:  sourceURL,
+			LinesOnly:  *linesOnly,
+		})
+		if err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitValidation,
+				Code:     "ERR_SUBSCRIPTION_INVALID",
+				Message:  fmt.Sprintf("订阅解析失败: %v", err),
+			})
+		}
+		updatedLib, updatedCreds, err = subscription.ApplyToLibrary(lib, existingCreds, res)
+		if err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitValidation,
+				Code:     "ERR_CONFIG_INVALID",
+				Message:  err.Error(),
+			})
+		}
+		targetSrc = res.Source
+	}
+
+	if refreshed {
+		for _, s := range updatedLib.Sources {
+			if s.ID == *sourceID {
+				targetSrc = s
+				break
+			}
+		}
+	}
+
+	libRaw, err := json.MarshalIndent(updatedLib, "", "  ")
+	if err != nil {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_JSON_ENCODE",
+			Message:  err.Error(),
+		})
+	}
+	libRaw = append(libRaw, '\n')
+	if err := writeFileAtomic(libPath, libRaw, 0o644); err != nil {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_IO",
+			Message:  fmt.Sprintf("写回配置库失败: %v", err),
+		})
+	}
+
+	if *credsOut != "" {
+		credRaw, err := json.MarshalIndent(updatedCreds, "", "  ")
+		if err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_JSON_ENCODE",
+				Message:  err.Error(),
+			})
+		}
+		credRaw = append(credRaw, '\n')
+		if err := writeFileAtomic(*credsOut, credRaw, 0o600); err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_IO",
+				Message:  fmt.Sprintf("写入凭据文件失败: %v", err),
+			})
+		}
+	}
+
+	credRefs := sortedCredentialKeys(updatedCreds)
+	payload := struct {
+		LibraryFile     string   `json:"library_file"`
+		CredentialsFile string   `json:"credentials_file,omitempty"`
+		Refreshed       bool     `json:"refreshed"`
+		SourceID        string   `json:"source_id"`
+		SourceName      string   `json:"source_name"`
+		TotalLines      int      `json:"total_lines"`
+		TotalGroups     int      `json:"total_groups"`
+		TotalRuleSets   int      `json:"total_rule_sets"`
+		TotalScenarios  int      `json:"total_scenarios"`
+		CredentialRefs  []string `json:"credential_refs"`
+		Warnings        []string `json:"warnings,omitempty"`
+	}{
+		LibraryFile:     libPath,
+		CredentialsFile: *credsOut,
+		Refreshed:       refreshed,
+		SourceID:        targetSrc.ID,
+		SourceName:      targetSrc.Name,
+		TotalLines:      len(updatedLib.Lines),
+		TotalGroups:     len(updatedLib.Groups),
+		TotalRuleSets:   len(updatedLib.RuleSets),
+		TotalScenarios:  len(updatedLib.Scenarios),
+		CredentialRefs:  credRefs,
+		Warnings:        targetSrc.ImportWarnings,
+	}
+
+	return c.success(cmdName, payload, func(w io.Writer) error {
+		action := "导入"
+		if refreshed {
+			action = "刷新"
+		}
+		fmt.Fprintf(w, "已%s订阅 %s (%s) -> %s\n", action, targetSrc.Name, targetSrc.ID, libPath)
+		fmt.Fprintf(w, "配置库当前规模: %d 条线路, %d 个组, %d 个规则集, %d 个场景\n",
+			payload.TotalLines, payload.TotalGroups, payload.TotalRuleSets, payload.TotalScenarios)
+		if *credsOut != "" {
+			fmt.Fprintf(w, "已合并写入 %d 项凭据到 %s (0600)\n", len(credRefs), *credsOut)
+		}
+		return nil
+	})
+}
+
+func (c *execContext) handleImportLegacy(args []string) int {
+	const cmdName = "import-legacy"
+	fs := flag.NewFlagSet("import-legacy", flag.ContinueOnError)
+	vaultPath := fs.String("vault", "", "legacy profiles.enc path")
+	keyHex := fs.String("key-hex", "", "64-char hex AES-256 key")
+	outputPath := fs.String("output", "", "output library JSON path")
+	credsOut := fs.String("credentials-out", "", "output credentials JSON path")
+	dryRun := fs.Bool("dry-run", false, "validate and report without writing files")
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if len(pos) > 0 {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  fmt.Sprintf("import-legacy 不接受多余位置参数: %v", pos),
+			Hint:     "用法: xdial import-legacy [--vault <profiles.enc>] [--key-hex <64-hex>] [--output <library.json>] [--credentials-out <creds.json>] [--dry-run] [--json]",
+		})
+	}
+
+	resolvedVault := strings.TrimSpace(*vaultPath)
+	if resolvedVault == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_IO",
+				Message:  fmt.Sprintf("无法确定用户主目录: %v", err),
+			})
+		}
+		resolvedVault = filepath.Join(home, ".xdial", "configuration", "profiles.enc")
+	}
+
+	var key []byte
+	if strings.TrimSpace(*keyHex) != "" {
+		parsed, err := legacy.ParseKeychainKey([]byte(*keyHex))
+		if err != nil {
+			return c.fail(cmdName, &cliError{
+				ExitCode: ExitInvalidArg,
+				Code:     "ERR_INVALID_KEY",
+				Message:  err.Error(),
+				Hint:     "提供 64 位十六进制字符串作为 --key-hex",
+			})
+		}
+		key = parsed
+	} else {
+		loaded, kErr := readLegacyKeychainKey()
+		if kErr != nil {
+			return c.fail(cmdName, kErr)
+		}
+		key = loaded
+	}
+
+	res, err := legacy.MigrateVaultFile(resolvedVault, key)
+	if err != nil {
+		code := ExitRuntime
+		errCode := "ERR_LEGACY_MIGRATION"
+		if os.IsNotExist(err) {
+			errCode = "ERR_IO"
+		}
+		return c.fail(cmdName, &cliError{
+			ExitCode: code,
+			Code:     errCode,
+			Message:  err.Error(),
+			Hint:     "确认旧库路径与 AES-256 密钥是否正确（旧文件不会被修改）",
+		})
+	}
+
+	var writtenLib, writtenCreds string
+	if !*dryRun {
+		if *outputPath != "" {
+			raw, err := json.MarshalIndent(res.Library, "", "  ")
+			if err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_JSON_ENCODE",
+					Message:  err.Error(),
+				})
+			}
+			raw = append(raw, '\n')
+			if err := writeFileAtomic(*outputPath, raw, 0o644); err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_IO",
+					Message:  fmt.Sprintf("写入迁移配置库失败: %v", err),
+				})
+			}
+			writtenLib = *outputPath
+		}
+		if *credsOut != "" {
+			raw, err := json.MarshalIndent(res.Credentials, "", "  ")
+			if err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_JSON_ENCODE",
+					Message:  err.Error(),
+				})
+			}
+			raw = append(raw, '\n')
+			if err := writeFileAtomic(*credsOut, raw, 0o600); err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_IO",
+					Message:  fmt.Sprintf("写入迁移凭据文件失败: %v", err),
+				})
+			}
+			writtenCreds = *credsOut
+		}
+	}
+
+	credRefs := sortedCredentialKeys(res.Credentials)
+	payload := struct {
+		VaultPath      string                 `json:"vault_path"`
+		DryRun         bool                   `json:"dry_run"`
+		Report         legacy.MigrationReport `json:"report"`
+		WrittenLibrary string                 `json:"written_library,omitempty"`
+		WrittenCreds   string                 `json:"written_creds,omitempty"`
+		CredentialRefs []string               `json:"credential_refs"`
+	}{
+		VaultPath:      resolvedVault,
+		DryRun:         *dryRun,
+		Report:         res.Report,
+		WrittenLibrary: writtenLib,
+		WrittenCreds:   writtenCreds,
+		CredentialRefs: credRefs,
+	}
+
+	return c.success(cmdName, payload, func(w io.Writer) error {
+		mode := "迁移完成"
+		if *dryRun {
+			mode = "演练报告 (--dry-run，未写入任何文件)"
+		}
+		fmt.Fprintf(w, "旧库 %s [%s]\n", mode, resolvedVault)
+		fmt.Fprintf(w, "统计: sources=%d, lines=%d, groups=%d, rule_sets=%d, scenarios=%d, secrets=%d\n",
+			res.Report.Sources, res.Report.Lines, res.Report.Groups, res.Report.RuleSets, res.Report.Scenarios, res.Report.Secrets)
+		if writtenLib != "" {
+			fmt.Fprintf(w, "已写入配置库: %s\n", writtenLib)
+		}
+		if writtenCreds != "" {
+			fmt.Fprintf(w, "已写入凭据字典: %s (0600, 明文已保护)\n", writtenCreds)
+		}
+		if len(res.Report.Skipped) > 0 {
+			fmt.Fprintf(w, "跳过项 (%d):\n", len(res.Report.Skipped))
+			for _, s := range res.Report.Skipped {
+				fmt.Fprintf(w, "  - %s: %s\n", s.Name, s.Reason)
+			}
+		}
+		return nil
+	})
+}
+
+func readLegacyKeychainKey() ([]byte, *cliError) {
+	if runtime.GOOS != "darwin" {
+		return nil, &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_LEGACY_KEYCHAIN",
+			Message:  "非 macOS 环境无法自动读取系统钥匙串",
+			Hint:     "请通过 --key-hex 传入 64 位十六进制密钥",
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/security",
+		"find-generic-password",
+		"-s", legacy.LegacyKeychainService,
+		"-a", legacy.LegacyKeychainAccount,
+		"-w",
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_LEGACY_KEYCHAIN",
+			Message:  fmt.Sprintf("从钥匙串读取旧库密钥失败: %v", err),
+			Hint:     "确认当前用户钥匙串存在该密钥，或显式传入 --key-hex",
+		}
+	}
+	key, parseErr := legacy.ParseKeychainKey(out)
+	if parseErr != nil && len(out) == 33 && out[32] == '\n' {
+		key, parseErr = legacy.ParseKeychainKey(out[:32])
+	}
+	if parseErr != nil {
+		return nil, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_LEGACY_KEYCHAIN",
+			Message:  fmt.Sprintf("钥匙串中的旧库密钥格式无效: %v", parseErr),
+			Hint:     "可显式通过 --key-hex 提供 64 位十六进制密钥",
+		}
+	}
+	return key, nil
+}
+
+func loadLibraryFile(path string) (*model.Library, *cliError) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_IO",
+			Message:  fmt.Sprintf("读取配置文件 %s 失败: %v", path, err),
+			Hint:     "确认文件路径存在且当前用户有读取权限",
+		}
+	}
+	lib, err := model.ParseLibrary(data)
+	if err != nil {
+		return nil, &cliError{
+			ExitCode: ExitValidation,
+			Code:     "ERR_CONFIG_INVALID",
+			Message:  fmt.Sprintf("解析配置库 JSON 失败: %v", err),
+			Hint:     "检查 JSON 语法与字段类型是否正确",
+		}
+	}
+	return lib, nil
+}
+
+func loadCredentialsFile(path string) (model.Credentials, *cliError) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_IO",
+			Message:  fmt.Sprintf("读取凭据文件 %s 失败: %v", path, err),
+		}
+	}
+	var creds model.Credentials
+	if err := json.Unmarshal(data, &creds); err != nil {
+		return nil, &cliError{
+			ExitCode: ExitValidation,
+			Code:     "ERR_CREDENTIALS_INVALID",
+			Message:  fmt.Sprintf("解析凭据 JSON 失败: %v", err),
+		}
+	}
+	if creds == nil {
+		creds = model.Credentials{}
+	}
+	return creds, nil
+}
+
+func loadSubscriptionSource(src string) (content []byte, sourceURL string, cliErr *cliError) {
+	u, err := url.Parse(src)
+	if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+		client := &http.Client{Timeout: httpFetchTimeout}
+		req, reqErr := http.NewRequest(http.MethodGet, src, nil)
+		if reqErr != nil {
+			return nil, "", &cliError{
+				ExitCode: ExitInvalidArg,
+				Code:     "ERR_INVALID_ARGS",
+				Message:  fmt.Sprintf("无效的订阅 URL: %v", reqErr),
+			}
+		}
+		req.Header.Set("User-Agent", "XDial/"+Version)
+		resp, respErr := client.Do(req)
+		if respErr != nil {
+			return nil, "", &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_FETCH_FAILED",
+				Message:  fmt.Sprintf("拉取订阅 URL 失败: %v", respErr),
+				Hint:     "检查网络连接、代理设置或 URL 是否可访问（超时 15s）",
+			}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, "", &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_FETCH_FAILED",
+				Message:  fmt.Sprintf("订阅服务器返回 HTTP %d", resp.StatusCode),
+			}
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPSubscriptionBytes+1))
+		if readErr != nil {
+			return nil, "", &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_FETCH_FAILED",
+				Message:  fmt.Sprintf("读取订阅响应失败: %v", readErr),
+			}
+		}
+		if len(data) > maxHTTPSubscriptionBytes {
+			return nil, "", &cliError{
+				ExitCode: ExitValidation,
+				Code:     "ERR_SUBSCRIPTION_INVALID",
+				Message:  fmt.Sprintf("订阅内容超过大小上限 (%d MiB)", maxHTTPSubscriptionBytes>>20),
+			}
+		}
+		return data, src, nil
+	}
+
+	data, readErr := os.ReadFile(src)
+	if readErr != nil {
+		return nil, "", &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_IO",
+			Message:  fmt.Sprintf("读取订阅文件 %s 失败: %v", src, readErr),
+		}
+	}
+	return data, "", nil
+}
+
+func collectRequiredCredentials(lib *model.Library) []string {
+	seen := map[string]bool{}
+	add := func(ref string) {
+		if ref != "" {
+			seen[ref] = true
+		}
+	}
+	for _, ln := range lib.Lines {
+		add(ln.CredentialRef)
+		add(ln.ObfsPasswordRef)
+		if ln.OpenConnect != nil {
+			add(ln.OpenConnect.TOTPCredentialRef)
+			add(ln.OpenConnect.CookieRef)
+		}
+		if ln.Tailscale != nil {
+			add(ln.Tailscale.AuthKeyRef)
+		}
+		if ln.WireGuard != nil {
+			add(ln.WireGuard.PrivateKeyRef)
+			for _, p := range ln.WireGuard.Peers {
+				add(p.PreSharedKeyRef)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func buildPlaceholderCredentials(lib *model.Library) model.Credentials {
+	creds := model.Credentials{}
+	wgPlaceholderKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	ss128Key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 16))
+	ss256Key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	uuidPlaceholder := "00000000-0000-4000-8000-000000000000"
+
+	for _, ln := range lib.Lines {
+		if ln.CredentialRef != "" {
+			switch ln.Type {
+			case model.LineTypeVMess, model.LineTypeVLESS, model.LineTypeTUIC:
+				if ln.UUID == "" {
+					creds[ln.CredentialRef] = uuidPlaceholder
+				} else {
+					creds[ln.CredentialRef] = "placeholder-secret"
+				}
+			case model.LineTypeShadowsocks:
+				if strings.HasPrefix(ln.Method, "2022-") {
+					if strings.Contains(ln.Method, "128") {
+						creds[ln.CredentialRef] = ss128Key
+					} else {
+						creds[ln.CredentialRef] = ss256Key
+					}
+				} else {
+					creds[ln.CredentialRef] = "placeholder-secret"
+				}
+			default:
+				creds[ln.CredentialRef] = "placeholder-secret"
+			}
+		}
+		if ln.ObfsPasswordRef != "" {
+			creds[ln.ObfsPasswordRef] = "placeholder-obfs"
+		}
+		if ln.OpenConnect != nil {
+			if ln.OpenConnect.TOTPCredentialRef != "" {
+				creds[ln.OpenConnect.TOTPCredentialRef] = "JBSWY3DPEHPK3PXP"
+			}
+			if ln.OpenConnect.CookieRef != "" {
+				creds[ln.OpenConnect.CookieRef] = "placeholder-cookie"
+			}
+		}
+		if ln.Tailscale != nil && ln.Tailscale.AuthKeyRef != "" {
+			creds[ln.Tailscale.AuthKeyRef] = "tskey-auth-placeholder"
+		}
+		if ln.WireGuard != nil {
+			if ln.WireGuard.PrivateKeyRef != "" {
+				creds[ln.WireGuard.PrivateKeyRef] = wgPlaceholderKey
+			}
+			for _, p := range ln.WireGuard.Peers {
+				if p.PreSharedKeyRef != "" {
+					creds[p.PreSharedKeyRef] = wgPlaceholderKey
+				}
+			}
+		}
+	}
+	return creds
+}
+
+func sortedCredentialKeys(creds model.Credentials) []string {
+	out := make([]string, 0, len(creds))
+	for k := range creds {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func hasSourceID(lib *model.Library, id string) bool {
+	for _, s := range lib.Sources {
+		if s.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".xdial-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func errorsAsValidation(err error, target **model.ValidationError) bool {
+	ve, ok := err.(*model.ValidationError)
+	if ok {
+		*target = ve
+		return true
+	}
+	return false
+}
+
+func nonNilSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}

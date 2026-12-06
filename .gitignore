@@ -1,0 +1,12 @@
+# Build artifacts
+/build/
+*.xcframework
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+.DS_Store
+
+# Local runtime & test outputs
+*.out
+coverage.txt
+*.prof

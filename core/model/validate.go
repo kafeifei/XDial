@@ -1,0 +1,455 @@
+package model
+
+import (
+	"fmt"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+type ValidationIssue struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+func (v ValidationIssue) Error() string {
+	return fmt.Sprintf("%s: %s", v.Path, v.Message)
+}
+
+type ValidationError struct {
+	Issues []ValidationIssue `json:"issues"`
+}
+
+func (e *ValidationError) Error() string {
+	if len(e.Issues) == 0 {
+		return "validation failed"
+	}
+	parts := make([]string, 0, len(e.Issues))
+	for _, it := range e.Issues {
+		parts = append(parts, it.Error())
+	}
+	return strings.Join(parts, "; ")
+}
+
+var validIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+func isReservedLineID(id string) bool {
+	return id == LineDirect || id == LineBlock
+}
+
+// Validate checks schema version, identifier uniqueness, group cycles, rule-set validity,
+// and per-scenario endpoint cardinality constraints.
+func (lib *Library) Validate() error {
+	var issues []ValidationIssue
+	add := func(path, msg string) {
+		issues = append(issues, ValidationIssue{Path: path, Message: msg})
+	}
+
+	if lib == nil {
+		return &ValidationError{Issues: []ValidationIssue{{Path: "$", Message: "配置为空"}}}
+	}
+	if lib.SchemaVersion != 0 && lib.SchemaVersion != CurrentSchemaVersion {
+		add("schema_version", fmt.Sprintf("不支持的配置版本 %d（当前支持 %d）", lib.SchemaVersion, CurrentSchemaVersion))
+	}
+
+	sourceIDs := map[string]bool{}
+	for i, src := range lib.Sources {
+		p := fmt.Sprintf("sources[%d]", i)
+		if !validIDPattern.MatchString(src.ID) {
+			add(p+".id", "无效的来源 ID")
+		} else if sourceIDs[src.ID] {
+			add(p+".id", fmt.Sprintf("重复的来源 ID %q", src.ID))
+		} else {
+			sourceIDs[src.ID] = true
+		}
+		if strings.TrimSpace(src.Name) == "" {
+			add(p+".name", "来源名称不能为空")
+		}
+		switch src.Kind {
+		case "", SourceManual, SourceSubscription, SourceImported, SourceSeed:
+		default:
+			add(p+".kind", fmt.Sprintf("未知来源类型 %q", src.Kind))
+		}
+	}
+
+	lineByID := map[string]Line{}
+	targetIDs := map[string]string{
+		LineDirect: "builtin",
+		LineBlock:  "builtin",
+	}
+
+	for i, ln := range lib.Lines {
+		p := fmt.Sprintf("lines[%d]", i)
+		if isReservedLineID(ln.ID) {
+			add(p+".id", fmt.Sprintf("%q 是系统保留 ID", ln.ID))
+			continue
+		}
+		if !validIDPattern.MatchString(ln.ID) {
+			add(p+".id", fmt.Sprintf("无效的线路 ID %q", ln.ID))
+			continue
+		}
+		if _, dup := targetIDs[ln.ID]; dup {
+			add(p+".id", fmt.Sprintf("重复的线路 ID %q", ln.ID))
+			continue
+		}
+		if strings.TrimSpace(ln.Name) == "" {
+			add(p+".name", "线路名称不能为空")
+		}
+		if ln.SourceID != "" && !sourceIDs[ln.SourceID] {
+			add(p+".source_id", fmt.Sprintf("引用了不存在的来源 %q", ln.SourceID))
+		}
+		validateLineFields(ln, p, add)
+		targetIDs[ln.ID] = "line"
+		lineByID[ln.ID] = ln
+	}
+
+	groupByID := map[string]LineGroup{}
+	for i, grp := range lib.Groups {
+		p := fmt.Sprintf("groups[%d]", i)
+		if isReservedLineID(grp.ID) {
+			add(p+".id", fmt.Sprintf("%q 是系统保留 ID", grp.ID))
+			continue
+		}
+		if !validIDPattern.MatchString(grp.ID) {
+			add(p+".id", fmt.Sprintf("无效的线路组 ID %q", grp.ID))
+			continue
+		}
+		if _, dup := targetIDs[grp.ID]; dup {
+			add(p+".id", fmt.Sprintf("线路组 ID %q 与已有线路或组重名", grp.ID))
+			continue
+		}
+		if strings.TrimSpace(grp.Name) == "" {
+			add(p+".name", "线路组名称不能为空")
+		}
+		switch grp.Mode {
+		case GroupModeSelector, GroupModeURLTest:
+		default:
+			add(p+".mode", fmt.Sprintf("不支持的线路组模式 %q（仅支持 selector / urltest）", grp.Mode))
+		}
+		if grp.FollowSourceID != "" && !sourceIDs[grp.FollowSourceID] {
+			add(p+".follow_source_id", fmt.Sprintf("引用了不存在的来源 %q", grp.FollowSourceID))
+		}
+		targetIDs[grp.ID] = "group"
+		groupByID[grp.ID] = grp
+	}
+
+	// Validate group members and check cycles
+	for i, grp := range lib.Groups {
+		p := fmt.Sprintf("groups[%d]", i)
+		resolved := lib.EffectiveGroupMembers(grp)
+		seenMember := map[string]bool{}
+		for j, m := range resolved {
+			mp := fmt.Sprintf("%s.members[%d]", p, j)
+			if seenMember[m] {
+				continue
+			}
+			seenMember[m] = true
+			kind, ok := targetIDs[m]
+			if !ok {
+				add(mp, fmt.Sprintf("引用了不存在的成员 %q", m))
+				continue
+			}
+			if m == LineBlock {
+				add(mp, "线路组不能包含 block")
+			}
+			if grp.Mode == GroupModeURLTest {
+				if m == LineDirect {
+					add(mp, "自动测速组（urltest）不能包含 direct")
+				}
+				if kind == "line" && (lineByID[m].Type == LineTypeOpenConnect || lineByID[m].Type == LineTypeTailscale) {
+					add(mp, fmt.Sprintf("自动测速组不能包含端点线路 %q (%s)", m, lineByID[m].Type))
+				}
+			}
+		}
+		if grp.Selected != "" && len(resolved) > 0 {
+			found := false
+			for _, m := range resolved {
+				if m == grp.Selected {
+					found = true
+					break
+				}
+			}
+			if !found {
+				add(p+".selected", fmt.Sprintf("默认选中项 %q 不在成员列表中", grp.Selected))
+			}
+		}
+	}
+
+	// Cycle detection on groups
+	visiting := map[string]int{} // 0=unvisited, 1=visiting, 2=done
+	var dfsGroup func(id string, stack []string) bool
+	dfsGroup = func(id string, stack []string) bool {
+		if visiting[id] == 1 {
+			add("groups", fmt.Sprintf("线路组存在循环引用：%s -> %s", strings.Join(stack, " -> "), id))
+			return true
+		}
+		if visiting[id] == 2 {
+			return false
+		}
+		visiting[id] = 1
+		grp := groupByID[id]
+		for _, m := range lib.EffectiveGroupMembers(grp) {
+			if _, isGrp := groupByID[m]; isGrp {
+				if dfsGroup(m, append(stack, id)) {
+					return true
+				}
+			}
+		}
+		visiting[id] = 2
+		return false
+	}
+	for _, grp := range lib.Groups {
+		if visiting[grp.ID] == 0 {
+			dfsGroup(grp.ID, nil)
+		}
+	}
+
+	ruleSetIDs := map[string]RuleSet{}
+	for i, rs := range lib.RuleSets {
+		p := fmt.Sprintf("rule_sets[%d]", i)
+		if !validIDPattern.MatchString(rs.ID) {
+			add(p+".id", fmt.Sprintf("无效的规则集 ID %q", rs.ID))
+			continue
+		}
+		if _, dup := ruleSetIDs[rs.ID]; dup {
+			add(p+".id", fmt.Sprintf("重复的规则集 ID %q", rs.ID))
+			continue
+		}
+		if strings.TrimSpace(rs.Name) == "" {
+			add(p+".name", "规则集名称不能为空")
+		}
+		if rs.SourceID != "" && !sourceIDs[rs.SourceID] {
+			add(p+".source_id", fmt.Sprintf("引用了不存在的来源 %q", rs.SourceID))
+		}
+		switch rs.Kind {
+		case RuleSetInline:
+			if !rs.HasDomainConditions() && !rs.HasIPConditions() && len(rs.Ports) == 0 && len(rs.PortRanges) == 0 {
+				add(p, "内联规则集至少需要一项匹配条件")
+			}
+			for j, cidr := range rs.IPCIDRs {
+				if _, err := netip.ParsePrefix(cidr); err != nil {
+					if _, addrErr := netip.ParseAddr(cidr); addrErr != nil {
+						add(fmt.Sprintf("%s.ip_cidrs[%d]", p, j), fmt.Sprintf("无效的 CIDR 或 IP %q", cidr))
+					}
+				}
+			}
+			for j, re := range rs.DomainRegexes {
+				if _, err := regexp.Compile(re); err != nil {
+					add(fmt.Sprintf("%s.domain_regexes[%d]", p, j), fmt.Sprintf("无效的正则表达式 %q: %v", re, err))
+				}
+			}
+		case RuleSetRemote:
+			u, err := url.Parse(rs.URL)
+			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+				add(p+".url", fmt.Sprintf("无效的远程规则集地址 %q", rs.URL))
+			}
+			switch rs.Format {
+			case "", "binary", "source":
+			default:
+				add(p+".format", fmt.Sprintf("不支持的远程规则集格式 %q", rs.Format))
+			}
+			if rs.DownloadDetour != "" && rs.DownloadDetour != LineDirect {
+				if _, ok := targetIDs[rs.DownloadDetour]; !ok || rs.DownloadDetour == LineBlock {
+					add(p+".download_detour", fmt.Sprintf("无效的下载出口 %q", rs.DownloadDetour))
+				}
+			}
+		default:
+			add(p+".kind", fmt.Sprintf("不支持的规则集类型 %q（仅支持 inline / remote）", rs.Kind))
+		}
+		ruleSetIDs[rs.ID] = rs
+	}
+
+	if len(lib.Scenarios) == 0 {
+		add("scenarios", "至少需要定义一个场景")
+	}
+	scenarioIDs := map[string]bool{}
+	for i, sc := range lib.Scenarios {
+		p := fmt.Sprintf("scenarios[%d]", i)
+		if !validIDPattern.MatchString(sc.ID) {
+			add(p+".id", fmt.Sprintf("无效的场景 ID %q", sc.ID))
+		} else if scenarioIDs[sc.ID] {
+			add(p+".id", fmt.Sprintf("重复的场景 ID %q", sc.ID))
+		} else {
+			scenarioIDs[sc.ID] = true
+		}
+		if strings.TrimSpace(sc.Name) == "" {
+			add(p+".name", "场景名称不能为空")
+		}
+		finalID := sc.FinalLineID
+		if finalID == "" {
+			finalID = LineDirect
+		}
+		if _, ok := targetIDs[finalID]; !ok {
+			add(p+".final_line_id", fmt.Sprintf("默认出口 %q 不存在", finalID))
+		}
+
+		for j, r := range sc.Rules {
+			rp := fmt.Sprintf("%s.rules[%d]", p, j)
+			if _, ok := ruleSetIDs[r.RuleSetID]; !ok {
+				add(rp+".rule_set_id", fmt.Sprintf("规则集 %q 不存在", r.RuleSetID))
+			}
+			if _, ok := targetIDs[r.LineID]; !ok {
+				add(rp+".line_id", fmt.Sprintf("出口 %q 不存在", r.LineID))
+			}
+		}
+
+		// Check single-instance endpoint constraint per scenario closure
+		closureLines := lib.ScenarioReachableLines(&sc)
+		ocCount, tsCount := 0, 0
+		for _, ln := range closureLines {
+			switch ln.Type {
+			case LineTypeOpenConnect:
+				ocCount++
+			case LineTypeTailscale:
+				tsCount++
+			}
+		}
+		if ocCount > 1 {
+			add(p, fmt.Sprintf("单个场景最多只能使用 1 条 OpenConnect/AnyConnect 线路（当前引用了 %d 条）", ocCount))
+		}
+		if tsCount > 1 {
+			add(p, fmt.Sprintf("单个场景最多只能使用 1 条 Tailscale 线路（当前引用了 %d 条）", tsCount))
+		}
+	}
+
+	if lib.Settings.ActiveScenarioID != "" && len(scenarioIDs) > 0 && !scenarioIDs[lib.Settings.ActiveScenarioID] {
+		add("settings.active_scenario_id", fmt.Sprintf("当前活动场景 %q 不存在", lib.Settings.ActiveScenarioID))
+	}
+
+	if len(issues) > 0 {
+		return &ValidationError{Issues: issues}
+	}
+	return nil
+}
+
+func validateLineFields(ln Line, path string, add func(string, string)) {
+	switch ln.Type {
+	case LineTypeShadowsocks, LineTypeTrojan, LineTypeVMess, LineTypeVLESS,
+		LineTypeHysteria2, LineTypeTUIC, LineTypeAnyTLS, LineTypeSOCKS, LineTypeHTTP, LineTypeSSH:
+		if strings.TrimSpace(ln.Server) == "" {
+			add(path+".server", "代理服务器地址不能为空")
+		}
+		if ln.ServerPort == 0 {
+			add(path+".server_port", "代理服务器端口不能为 0")
+		}
+		if (ln.Type == LineTypeVMess || ln.Type == LineTypeVLESS || ln.Type == LineTypeTUIC) && strings.TrimSpace(ln.UUID) == "" && ln.CredentialRef == "" {
+			add(path+".uuid", fmt.Sprintf("%s 线路需要填写 uuid 或 credential_ref", ln.Type))
+		}
+	case LineTypeOpenConnect:
+		if strings.TrimSpace(ln.Server) == "" {
+			add(path+".server", "OpenConnect/AnyConnect 服务器地址不能为空")
+		}
+	case LineTypeTailscale:
+		// Tailscale can use default controlplane.tailscale.com and interactive login
+	case LineTypeWireGuard:
+		if ln.WireGuard == nil || len(ln.WireGuard.LocalAddress) == 0 || len(ln.WireGuard.Peers) == 0 {
+			add(path+".wireguard", "WireGuard 线路需要配置 local_address 与至少一个 peer")
+		}
+	default:
+		add(path+".type", fmt.Sprintf("不支持的线路类型 %q", ln.Type))
+	}
+}
+
+// EffectiveGroupMembers returns explicit members plus enabled lines belonging to FollowSourceID.
+func (lib *Library) EffectiveGroupMembers(grp LineGroup) []string {
+	out := make([]string, 0, len(grp.Members)+8)
+	seen := map[string]bool{}
+	for _, m := range grp.Members {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	if grp.FollowSourceID != "" {
+		for _, ln := range lib.Lines {
+			if ln.SourceID == grp.FollowSourceID && ln.IsEnabled() && !seen[ln.ID] {
+				if grp.Mode == GroupModeURLTest && (ln.Type == LineTypeOpenConnect || ln.Type == LineTypeTailscale) {
+					continue
+				}
+				seen[ln.ID] = true
+				out = append(out, ln.ID)
+			}
+		}
+	}
+	return out
+}
+
+// ScenarioReachableLines returns enabled Lines reachable from the Scenario's enabled rules,
+// final_line_id, and referenced remote rule-set download detours, in deterministic order.
+func (lib *Library) ScenarioReachableLines(sc *Scenario) []Line {
+	lineMap := make(map[string]Line, len(lib.Lines))
+	for _, ln := range lib.Lines {
+		if ln.IsEnabled() {
+			lineMap[ln.ID] = ln
+		}
+	}
+	groupMap := make(map[string]LineGroup, len(lib.Groups))
+	for _, grp := range lib.Groups {
+		groupMap[grp.ID] = grp
+	}
+	ruleSetMap := make(map[string]RuleSet, len(lib.RuleSets))
+	for _, rs := range lib.RuleSets {
+		ruleSetMap[rs.ID] = rs
+	}
+
+	visitedTargets := map[string]bool{}
+	var ordered []Line
+	addedLines := map[string]bool{}
+
+	var visitTarget func(id string)
+	visitTarget = func(id string) {
+		if id == "" || isReservedLineID(id) || visitedTargets[id] {
+			return
+		}
+		visitedTargets[id] = true
+		if ln, ok := lineMap[id]; ok {
+			if !addedLines[ln.ID] {
+				addedLines[ln.ID] = true
+				ordered = append(ordered, ln)
+			}
+			return
+		}
+		if grp, ok := groupMap[id]; ok {
+			for _, m := range lib.EffectiveGroupMembers(grp) {
+				visitTarget(m)
+			}
+		}
+	}
+
+	for _, r := range sc.Rules {
+		if !r.IsEnabled() {
+			continue
+		}
+		visitTarget(r.LineID)
+		if rs, ok := ruleSetMap[r.RuleSetID]; ok && rs.Kind == RuleSetRemote && rs.DownloadDetour != "" {
+			visitTarget(rs.DownloadDetour)
+		}
+	}
+	finalID := sc.FinalLineID
+	if finalID == "" {
+		finalID = LineDirect
+	}
+	visitTarget(finalID)
+	return ordered
+}
+
+// FindScenario returns the scenario matching id, or ActiveScenarioID, or the first scenario.
+func (lib *Library) FindScenario(id string) (*Scenario, error) {
+	if len(lib.Scenarios) == 0 {
+		return nil, fmt.Errorf("配置中没有可用场景")
+	}
+	target := id
+	if target == "" {
+		target = lib.Settings.ActiveScenarioID
+	}
+	if target == "" {
+		return &lib.Scenarios[0], nil
+	}
+	for i := range lib.Scenarios {
+		if lib.Scenarios[i].ID == target {
+			return &lib.Scenarios[i], nil
+		}
+	}
+	return nil, fmt.Errorf("找不到场景 %q", target)
+}

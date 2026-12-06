@@ -1,0 +1,435 @@
+import Darwin
+import Foundation
+import XCTest
+
+final class ControlSocketServerTests: XCTestCase {
+    private var tempDirectory: URL!
+    private var socketDirectory: URL!
+    private var socketURL: URL!
+
+    override func setUp() {
+        super.setUp()
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xdial-mac-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+
+        // Keep Unix domain socket path well below macOS sun_path 104-byte limit.
+        socketDirectory = URL(fileURLWithPath: "/tmp/xdial-t-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        socketURL = socketDirectory.appendingPathComponent("ctrl.sock", isDirectory: false)
+    }
+
+    override func tearDown() {
+        if let socketDirectory {
+            try? FileManager.default.removeItem(at: socketDirectory)
+        }
+        if let tempDirectory {
+            try? FileManager.default.removeItem(at: tempDirectory)
+        }
+        super.tearDown()
+    }
+
+    @MainActor
+    func testControlSocketPermissionsAndRPCRoundTrips() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("library.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let backend = SimulatedTunnelBackend()
+        let tunnelController = TunnelController(backend: backend)
+        let core = MockMacCoreBridge()
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: core,
+            tunnelController: tunnelController
+        )
+
+        await store.bootstrap()
+        try store.upsertLine(XDialLine(
+            id: "hk-1",
+            name: "香港 01",
+            type: XDialConstants.lineTypeShadowsocks,
+            server: "hk.example.com",
+            serverPort: 8388
+        ))
+        try store.upsertGroup(XDialLineGroup(
+            id: "auto-grp",
+            name: "优选组",
+            mode: XDialConstants.groupModeSelector,
+            members: ["hk-1", XDialConstants.lineDirect],
+            selected: XDialConstants.lineDirect
+        ))
+        try store.upsertScenario(XDialScenario(
+            id: "work",
+            name: "办公",
+            icon: "briefcase",
+            finalLineID: "auto-grp"
+        ))
+
+        let server = ControlSocketServer(socketURL: socketURL, store: store)
+        try server.start()
+        defer { server.stop() }
+        XCTAssertTrue(server.running)
+
+        // Verify directory 0700 and socket 0600 permissions.
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: socketDirectory.path)
+        let dirMode = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(dirMode, 0o700)
+
+        let sockAttrs = try FileManager.default.attributesOfItem(atPath: socketURL.path)
+        let sockMode = (sockAttrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(sockMode, 0o600)
+
+        // 1. status
+        let statusResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"status","params":{}}"#
+        )
+        XCTAssertEqual(statusResp["ok"] as? Bool, true)
+        let statusData = try XCTUnwrap(statusResp["data"] as? [String: Any])
+        XCTAssertEqual(statusData["phase"] as? String, "disconnected")
+        XCTAssertEqual(statusData["active_scenario_id"] as? String, "default")
+
+        // 2. connect
+        let connectResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"connect","params":{"scenario_id":"default"}}"#
+        )
+        XCTAssertEqual(connectResp["ok"] as? Bool, true)
+        let connectData = try XCTUnwrap(connectResp["data"] as? [String: Any])
+        XCTAssertEqual(connectData["phase"] as? String, "connected")
+
+        // 3. switch
+        let switchResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"switch","params":{"scenario_id":"work"}}"#
+        )
+        XCTAssertEqual(switchResp["ok"] as? Bool, true)
+        let switchData = try XCTUnwrap(switchResp["data"] as? [String: Any])
+        XCTAssertEqual(switchData["active_scenario_id"] as? String, "work")
+        XCTAssertEqual(switchData["active_scenario_name"] as? String, "办公")
+        XCTAssertEqual(store.activeScenarioID, "work")
+
+        // 4. select
+        let selectResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"select","params":{"group_id":"auto-grp","outbound_id":"hk-1"}}"#
+        )
+        XCTAssertEqual(selectResp["ok"] as? Bool, true)
+        let selectData = try XCTUnwrap(selectResp["data"] as? [String: Any])
+        XCTAssertEqual(selectData["group_id"] as? String, "auto-grp")
+        XCTAssertEqual(selectData["outbound_id"] as? String, "hk-1")
+
+        // 5. logs
+        let logsResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"logs","params":{"limit":10}}"#
+        )
+        XCTAssertEqual(logsResp["ok"] as? Bool, true)
+        let logsData = try XCTUnwrap(logsResp["data"] as? [String: Any])
+        XCTAssertEqual(logsData["count"] as? Int, 0)
+
+        // 6. doctor
+        let doctorResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"doctor","params":{}}"#
+        )
+        XCTAssertEqual(doctorResp["ok"] as? Bool, true)
+        let doctorData = try XCTUnwrap(doctorResp["data"] as? [String: Any])
+        XCTAssertEqual(doctorData["scenario_count"] as? Int, 2)
+        XCTAssertEqual(doctorData["line_count"] as? Int, 1)
+        let checks = try XCTUnwrap(doctorData["checks"] as? [[String: Any]])
+        XCTAssertTrue(checks.contains(where: { ($0["name"] as? String) == "control_socket_listening" && ($0["ok"] as? Bool) == true }))
+        XCTAssertTrue(checks.contains(where: { ($0["name"] as? String) == "library_bootstrapped" && ($0["ok"] as? Bool) == true }))
+
+        // 7. disconnect
+        let disconnectResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"disconnect","params":{}}"#
+        )
+        XCTAssertEqual(disconnectResp["ok"] as? Bool, true)
+        let disconnectData = try XCTUnwrap(disconnectResp["data"] as? [String: Any])
+        XCTAssertEqual(disconnectData["phase"] as? String, "disconnected")
+
+        // 8. unknown method returns structured error
+        let unknownResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"non_existent","params":{}}"#
+        )
+        XCTAssertEqual(unknownResp["ok"] as? Bool, false)
+        let errObj = try XCTUnwrap(unknownResp["error"] as? [String: Any])
+        XCTAssertEqual(errObj["code"] as? String, "unknown_method")
+
+        // 9. Real Go CLI (`build/xdial`) <-> Swift ControlSocketServer end-to-end check
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let cliBinary = repoRoot.appendingPathComponent("build/xdial")
+        if FileManager.default.isExecutableFile(atPath: cliBinary.path) {
+            let cliConnect = try await Self.runCLICommand(
+                binary: cliBinary,
+                socketPath: socketURL.path,
+                args: ["connect", "work", "--json"]
+            )
+            XCTAssertEqual(cliConnect["schema_version"] as? Int, 1)
+            XCTAssertEqual(cliConnect["ok"] as? Bool, true)
+            let cliConnectData = try XCTUnwrap(cliConnect["data"] as? [String: Any])
+            XCTAssertEqual(cliConnectData["phase"] as? String, "connected")
+            XCTAssertEqual(cliConnectData["active_scenario_id"] as? String, "work")
+
+            let cliDoctor = try await Self.runCLICommand(
+                binary: cliBinary,
+                socketPath: socketURL.path,
+                args: ["doctor", "--json"]
+            )
+            XCTAssertEqual(cliDoctor["ok"] as? Bool, true)
+            let cliDoctorData = try XCTUnwrap(cliDoctor["data"] as? [String: Any])
+            XCTAssertEqual(cliDoctorData["host_running"] as? Bool, true)
+        }
+    }
+
+    private static func runCLICommand(binary: URL, socketPath: String, args: [String]) async throws -> [String: Any] {
+        let outData = try await Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = binary
+            proc.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            env["XDIAL_SOCKET"] = socketPath
+            proc.environment = env
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = Pipe()
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else {
+                throw NSError(domain: "XDialCLITest", code: Int(proc.terminationStatus))
+            }
+            return pipe.fileHandleForReading.readDataToEndOfFile()
+        }.value
+        let obj = try JSONSerialization.jsonObject(with: outData)
+        return try XCTUnwrap(obj as? [String: Any])
+    }
+
+    private static func sendSocketRequest(socketPath: String, line: String) async throws -> [String: Any] {
+        let jsonSlice = try await Task.detached(priority: .userInitiated) {
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { Darwin.close(fd) }
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(socketPath.utf8CString)
+            withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
+                for (i, b) in bytes.enumerated() {
+                    rawPtr.storeBytes(of: b, toByteOffset: i, as: CChar.self)
+                }
+            }
+            addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard rc == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+
+            let payload = Data((line + "\n").utf8)
+            _ = payload.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress, payload.count, 0)
+            }
+
+            var responseData = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n > 0 {
+                    responseData.append(contentsOf: buf[0..<n])
+                    if responseData.contains(0x0A) {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+
+            let lineEnd = responseData.firstIndex(of: 0x0A) ?? responseData.endIndex
+            return responseData.subdata(in: 0..<lineEnd)
+        }.value
+
+        let object = try JSONSerialization.jsonObject(with: jsonSlice)
+        return try XCTUnwrap(object as? [String: Any])
+    }
+}
+
+final class UpdateReleaseModelTests: XCTestCase {
+    private let sampleManifestJSON = """
+    {
+      "schema_version": 1,
+      "bundle_id": "com.kafeifei.xdial.app",
+      "channels": {
+        "stable": {
+          "latest_version": "3.1.0",
+          "download_url": "https://updates.xdial.app/v3/XDial-3.1.0.dmg",
+          "sha256": "abc123",
+          "release_notes": "Stability fixes",
+          "withdrawn_versions": [
+            {
+              "version": "3.0.9",
+              "rollback_target": "3.0.8",
+              "reason": "Critical DNS regression",
+              "rollback_download_url": "https://updates.xdial.app/v3/XDial-3.0.8.dmg",
+              "rollback_sha256": "deadbeef"
+            }
+          ]
+        },
+        "beta": {
+          "latest_version": "3.2.0-beta.1",
+          "download_url": "https://updates.xdial.app/v3/XDial-3.2.0-beta.1.dmg",
+          "sha256": "beta123"
+        }
+      }
+    }
+    """.data(using: .utf8)!
+
+    func testStableAndBetaChannelUpgrades() throws {
+        let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: sampleManifestJSON)
+
+        let stableUpgrade = manifest.evaluate(
+            currentVersion: "3.0.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false
+        )
+        guard case .updateAvailable(let cur, let target, _, _, _, let ch) = stableUpgrade else {
+            return XCTFail("Expected updateAvailable, got \(stableUpgrade)")
+        }
+        XCTAssertEqual(cur, "3.0.0")
+        XCTAssertEqual(target, "3.1.0")
+        XCTAssertEqual(ch, .stable)
+
+        let stableUpToDate = manifest.evaluate(
+            currentVersion: "3.1.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false
+        )
+        XCTAssertEqual(stableUpToDate, .upToDate(currentVersion: "3.1.0", channel: .stable))
+
+        let betaUpgrade = manifest.evaluate(
+            currentVersion: "3.1.0",
+            channel: .beta,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false
+        )
+        guard case .updateAvailable(_, let betaTarget, _, _, _, let betaCh) = betaUpgrade else {
+            return XCTFail("Expected beta updateAvailable, got \(betaUpgrade)")
+        }
+        XCTAssertEqual(betaTarget, "3.2.0-beta.1")
+        XCTAssertEqual(betaCh, .beta)
+    }
+
+    func testWithdrawnVersionTriggersRollbackTarget() throws {
+        let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: sampleManifestJSON)
+
+        let decision = manifest.evaluate(
+            currentVersion: "3.0.9",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false
+        )
+        guard case .rollbackRequired(let current, let rollbackTarget, let reason, let url, let sha, _) = decision else {
+            return XCTFail("Expected rollbackRequired, got \(decision)")
+        }
+        XCTAssertEqual(current, "3.0.9")
+        XCTAssertEqual(rollbackTarget, "3.0.8")
+        XCTAssertEqual(reason, "Critical DNS regression")
+        XCTAssertEqual(url?.absoluteString, "https://updates.xdial.app/v3/XDial-3.0.8.dmg")
+        XCTAssertEqual(sha, "deadbeef")
+        XCTAssertTrue(decision.isRollbackRequired)
+    }
+
+    func testIdentityIsolationBlocksDebugAndMismatchedBundleIDs() throws {
+        let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: sampleManifestJSON)
+
+        let debugIsolated = manifest.evaluate(
+            currentVersion: "3.0.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.debug",
+            isDevelopmentIdentity: true
+        )
+        guard case .identityIsolated(let curID, let manID, _) = debugIsolated else {
+            return XCTFail("Expected identityIsolated for debug identity, got \(debugIsolated)")
+        }
+        XCTAssertEqual(curID, "com.kafeifei.xdial.debug")
+        XCTAssertEqual(manID, "com.kafeifei.xdial.app")
+        XCTAssertFalse(debugIsolated.requiresAction)
+
+        let mismatchIsolated = manifest.evaluate(
+            currentVersion: "3.0.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.other",
+            isDevelopmentIdentity: false
+        )
+        guard case .identityIsolated = mismatchIsolated else {
+            return XCTFail("Expected identityIsolated for bundle mismatch, got \(mismatchIsolated)")
+        }
+    }
+}
+
+private final class MockMacCoreBridge: CoreDriving, Sendable {
+    func validateLibrary(_ library: XDialLibrary) throws {
+        _ = library
+    }
+
+    func compileScenario(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        includeLocalPort: Bool
+    ) throws -> CompiledScenarioPayload {
+        _ = (credentials, workingDir, includeLocalPort)
+        let name = library.scenarios.first(where: { $0.id == scenarioID })?.name ?? scenarioID
+        return CompiledScenarioPayload(scenarioID: scenarioID, scenarioName: name, singBoxJSON: "{}")
+    }
+
+    func explainTarget(_ library: XDialLibrary, scenarioID: String, target: String) throws -> ExplainReport {
+        ExplainReport(scenarioID: scenarioID, target: target, routeTargetID: XDialConstants.lineDirect)
+    }
+
+    func parseSubscription(
+        content: Data,
+        sourceID: String,
+        sourceName: String,
+        sourceURL: String,
+        linesOnly: Bool
+    ) throws -> SubscriptionImportResult {
+        _ = (content, linesOnly)
+        return SubscriptionImportResult(source: XDialSource(id: sourceID, name: sourceName, url: sourceURL))
+    }
+
+    func refreshSubscription(
+        library: XDialLibrary,
+        credentials: [String: String],
+        sourceID: String,
+        content: Data
+    ) throws -> SubscriptionRefreshResult {
+        _ = (sourceID, content)
+        return SubscriptionRefreshResult(library: library, credentials: credentials)
+    }
+
+    func migrateLegacyVault(encryptedData: Data, keyData: Data) throws -> MigrationSummary {
+        _ = (encryptedData, keyData)
+        return MigrationSummary(library: XDialLibrary.defaultLibrary())
+    }
+}

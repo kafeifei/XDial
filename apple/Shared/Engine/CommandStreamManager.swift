@@ -1,0 +1,615 @@
+import Foundation
+import Observation
+#if canImport(Libbox)
+@preconcurrency import Libbox
+#endif
+
+private struct SendableRef<T>: @unchecked Sendable {
+    let value: T
+}
+
+public enum CommandStreamError: Error, LocalizedError, Sendable {
+    case notConnected
+    case libboxUnavailable
+    case operationFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return "尚未连接到隧道运行时控制服务"
+        case .libboxUnavailable:
+            return "当前构建未链接 Libbox.xcframework"
+        case .operationFailed(let detail):
+            return detail
+        }
+    }
+}
+
+/// Manages live gRPC streams (`LibboxCommandClient`) for traffic stats, logs, outbound groups,
+/// Tailscale peer/login state, and OpenConnect auth challenges.
+@MainActor
+@Observable
+public final class CommandStreamManager {
+    public private(set) var traffic = RuntimeTrafficSnapshot()
+    public private(set) var groups: [RuntimeGroupSnapshot] = []
+    public private(set) var logs: [RuntimeLogEntry] = []
+    public private(set) var tailscaleEndpoints: [TailscaleRuntimeSnapshot] = []
+    public private(set) var openConnectEndpoints: [OpenConnectRuntimeSnapshot] = []
+    public private(set) var isConnected = false
+    public private(set) var lastError: String?
+
+    private let maxLogEntries = 500
+
+    #if canImport(Libbox)
+    private var commandClient: LibboxCommandClient?
+    private var clientAdapter: ClientHandlerAdapter?
+    private var tailscaleSubscription: LibboxTailscaleStatusSubscription?
+    private var tailscaleAdapter: TailscaleHandlerAdapter?
+    private var openConnectSubscription: LibboxOpenConnectStatusSubscription?
+    private var openConnectAdapter: OpenConnectHandlerAdapter?
+    #endif
+
+    public init() {}
+
+    public func connect(handshake: TunnelHandshakeResponse) {
+        disconnect()
+        #if canImport(Libbox)
+        let setupOptions = LibboxSetupOptions()
+        setupOptions.basePath = BuildIdentity.sharedRootDirectory.path
+        setupOptions.workingPath = BuildIdentity.workingDirectoryURL.path
+        setupOptions.tempPath = BuildIdentity.tempDirectoryURL.path
+        setupOptions.commandServerListenPort = Int32(handshake.commandPort)
+        setupOptions.commandServerSecret = handshake.commandSecret
+        setupOptions.crashReportSource = "app"
+        setupOptions.logMaxLines = Int(maxLogEntries)
+
+        try? FileManager.default.createDirectory(
+            at: BuildIdentity.workingDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        try? FileManager.default.createDirectory(
+            at: BuildIdentity.tempDirectoryURL,
+            withIntermediateDirectories: true
+        )
+
+        var setupErr: NSError?
+        _ = LibboxSetup(setupOptions, &setupErr)
+
+        let clientOptions = LibboxCommandClientOptions()
+        clientOptions.statusInterval = 1_000_000_000
+        clientOptions.addCommand(LibboxCommandStatus)
+        clientOptions.addCommand(LibboxCommandGroup)
+        clientOptions.addCommand(LibboxCommandLog)
+
+        let adapter = ClientHandlerAdapter(owner: self)
+        guard let client = LibboxNewCommandClient(adapter, clientOptions) else {
+            lastError = "无法初始化 LibboxCommandClient"
+            return
+        }
+
+        self.clientAdapter = adapter
+        self.commandClient = client
+
+        let clientBox = SendableRef(value: client)
+        Task.detached { [weak self] in
+            do {
+                try clientBox.value.connect()
+                await MainActor.run { [weak self] in
+                    self?.subscribeEndpointStreams(using: clientBox.value)
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isConnected = false
+                    self?.lastError = error.localizedDescription
+                }
+            }
+        }
+        #else
+        _ = handshake
+        #endif
+    }
+
+    public func disconnect() {
+        #if canImport(Libbox)
+        try? tailscaleSubscription?.close()
+        tailscaleSubscription = nil
+        tailscaleAdapter = nil
+
+        try? openConnectSubscription?.close()
+        openConnectSubscription = nil
+        openConnectAdapter = nil
+
+        try? commandClient?.disconnect()
+        commandClient = nil
+        clientAdapter = nil
+        #endif
+
+        isConnected = false
+        traffic = RuntimeTrafficSnapshot()
+        groups = []
+        tailscaleEndpoints = []
+        openConnectEndpoints = []
+    }
+
+    public func clearLogs() {
+        logs = []
+    }
+
+    public func selectOutbound(groupTag: String, outboundTag: String) async throws {
+        #if canImport(Libbox)
+        guard let client = commandClient else {
+            throw CommandStreamError.notConnected
+        }
+        let clientBox = SendableRef(value: client)
+        try await Task.detached {
+            try clientBox.value.selectOutbound(groupTag, outboundTag: outboundTag)
+        }.value
+        #else
+        _ = (groupTag, outboundTag)
+        throw CommandStreamError.libboxUnavailable
+        #endif
+    }
+
+    public func urlTest(outboundTag: String) async throws {
+        #if canImport(Libbox)
+        guard let client = commandClient else {
+            throw CommandStreamError.notConnected
+        }
+        let clientBox = SendableRef(value: client)
+        try await Task.detached {
+            try clientBox.value.urlTest(outboundTag)
+        }.value
+        #else
+        _ = outboundTag
+        throw CommandStreamError.libboxUnavailable
+        #endif
+    }
+
+    public func submitOpenConnectAuth(
+        endpointTag: String,
+        challengeID: String,
+        formValues: [String: String]
+    ) async throws {
+        #if canImport(Libbox)
+        guard let client = commandClient else {
+            throw CommandStreamError.notConnected
+        }
+        guard let values = LibboxNewOpenConnectFormValues() else {
+            throw CommandStreamError.operationFailed("无法创建 OpenConnect 表单")
+        }
+        for (key, value) in formValues {
+            values.add(key, value: value)
+        }
+        guard let response = LibboxNewOpenConnectAuthFormResponse(values) else {
+            throw CommandStreamError.operationFailed("无法构建 OpenConnect 认证响应")
+        }
+        let clientBox = SendableRef(value: client)
+        let responseBox = SendableRef(value: response)
+        try await Task.detached {
+            try clientBox.value.submitOpenConnectAuthResponse(endpointTag, challengeID: challengeID, response: responseBox.value)
+        }.value
+        #else
+        _ = (endpointTag, challengeID, formValues)
+        throw CommandStreamError.libboxUnavailable
+        #endif
+    }
+
+    public func submitOpenConnectBrowserAuth(
+        endpointTag: String,
+        challengeID: String,
+        finalURL: String,
+        cookies: [(String, String)],
+        headers: [(String, String)]
+    ) async throws {
+        #if canImport(Libbox)
+        guard let client = commandClient else {
+            throw CommandStreamError.notConnected
+        }
+        guard let result = LibboxNewOpenConnectBrowserResult(finalURL) else {
+            throw CommandStreamError.operationFailed("无法构建浏览器认证结果")
+        }
+        for (name, value) in cookies {
+            result.addCookie(name, value: value)
+        }
+        for (name, value) in headers {
+            result.addHeader(name, value: value)
+        }
+        guard let response = LibboxNewOpenConnectBrowserAuthResponse(result) else {
+            throw CommandStreamError.operationFailed("无法构建 OpenConnect 浏览器认证响应")
+        }
+        let clientBox = SendableRef(value: client)
+        let responseBox = SendableRef(value: response)
+        try await Task.detached {
+            try clientBox.value.submitOpenConnectAuthResponse(endpointTag, challengeID: challengeID, response: responseBox.value)
+        }.value
+        #else
+        _ = (endpointTag, challengeID, finalURL, cookies, headers)
+        throw CommandStreamError.libboxUnavailable
+        #endif
+    }
+
+    public func cancelOpenConnectAuth(endpointTag: String, challengeID: String) async throws {
+        #if canImport(Libbox)
+        guard let client = commandClient else {
+            throw CommandStreamError.notConnected
+        }
+        let clientBox = SendableRef(value: client)
+        try await Task.detached {
+            try clientBox.value.cancelOpenConnectAuthChallenge(endpointTag, challengeID: challengeID)
+        }.value
+        #else
+        _ = (endpointTag, challengeID)
+        throw CommandStreamError.libboxUnavailable
+        #endif
+    }
+
+    public func setTailscaleExitNode(endpointTag: String, stableID: String) async throws {
+        #if canImport(Libbox)
+        guard let client = commandClient else {
+            throw CommandStreamError.notConnected
+        }
+        let clientBox = SendableRef(value: client)
+        try await Task.detached {
+            try clientBox.value.setTailscaleExitNode(endpointTag, stableID: stableID)
+        }.value
+        #else
+        _ = (endpointTag, stableID)
+        throw CommandStreamError.libboxUnavailable
+        #endif
+    }
+
+    public func tailscaleLogout(endpointTag: String) async throws {
+        #if canImport(Libbox)
+        guard let client = commandClient else {
+            throw CommandStreamError.notConnected
+        }
+        let clientBox = SendableRef(value: client)
+        try await Task.detached {
+            try clientBox.value.tailscaleLogout(endpointTag)
+        }.value
+        #else
+        _ = endpointTag
+        throw CommandStreamError.libboxUnavailable
+        #endif
+    }
+
+    // MARK: - Internal State Mutators (MainActor)
+
+    fileprivate func handleConnected() {
+        isConnected = true
+        lastError = nil
+    }
+
+    fileprivate func handleDisconnected(_ message: String) {
+        isConnected = false
+        if !message.isEmpty {
+            lastError = message
+        }
+    }
+
+    fileprivate func appendLogs(_ entries: [RuntimeLogEntry]) {
+        guard !entries.isEmpty else { return }
+        logs.append(contentsOf: entries)
+        if logs.count > maxLogEntries {
+            logs.removeFirst(logs.count - maxLogEntries)
+        }
+    }
+
+    fileprivate func updateTraffic(_ snapshot: RuntimeTrafficSnapshot) {
+        traffic = snapshot
+    }
+
+    fileprivate func updateGroups(_ newGroups: [RuntimeGroupSnapshot]) {
+        groups = newGroups
+    }
+
+    fileprivate func updateTailscale(_ snapshots: [TailscaleRuntimeSnapshot]) {
+        tailscaleEndpoints = snapshots
+    }
+
+    fileprivate func updateOpenConnect(_ snapshots: [OpenConnectRuntimeSnapshot]) {
+        openConnectEndpoints = snapshots
+    }
+
+    fileprivate func recordStreamError(_ message: String) {
+        if !message.isEmpty {
+            lastError = message
+        }
+    }
+
+    #if canImport(Libbox)
+    private func subscribeEndpointStreams(using client: LibboxCommandClient) {
+        let tsAdapter = TailscaleHandlerAdapter(owner: self)
+        self.tailscaleAdapter = tsAdapter
+        if let tsSub = try? client.subscribeTailscaleStatus(tsAdapter) {
+            self.tailscaleSubscription = tsSub
+        }
+
+        let ocAdapter = OpenConnectHandlerAdapter(owner: self)
+        self.openConnectAdapter = ocAdapter
+        if let ocSub = try? client.subscribeOpenConnectStatus(ocAdapter) {
+            self.openConnectSubscription = ocSub
+        }
+    }
+    #endif
+}
+
+#if canImport(Libbox)
+private func drainStringIterator(_ iterator: (any LibboxStringIteratorProtocol)?) -> [String] {
+    guard let iterator else { return [] }
+    var values: [String] = []
+    while iterator.hasNext() {
+        values.append(iterator.next())
+    }
+    return values
+}
+
+private func mapTailscalePeer(_ peer: LibboxTailscalePeer?) -> TailscalePeerSnapshot? {
+    guard let peer else { return nil }
+    return TailscalePeerSnapshot(
+        stableID: peer.stableID,
+        hostName: peer.hostName,
+        dnsName: peer.dnsName,
+        os: peer.os,
+        tailscaleIPs: drainStringIterator(peer.tailscaleIPs()),
+        online: peer.online,
+        isExitNode: peer.exitNode,
+        isExitNodeOption: peer.exitNodeOption,
+        active: peer.active,
+        rxBytes: peer.rxBytes,
+        txBytes: peer.txBytes
+    )
+}
+
+private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerProtocol, @unchecked Sendable {
+    private weak var owner: CommandStreamManager?
+
+    init(owner: CommandStreamManager) {
+        self.owner = owner
+    }
+
+    func connected() {
+        Task { @MainActor [weak owner] in
+            owner?.handleConnected()
+        }
+    }
+
+    func disconnected(_ message: String?) {
+        let msg = message ?? ""
+        Task { @MainActor [weak owner] in
+            owner?.handleDisconnected(msg)
+        }
+    }
+
+    func setDefaultLogLevel(_ level: Int32) {
+        _ = level
+    }
+
+    func clearLogs() {
+        Task { @MainActor [weak owner] in
+            owner?.clearLogs()
+        }
+    }
+
+    func writeLogs(_ messageList: (any LibboxLogIteratorProtocol)?) {
+        guard let messageList else { return }
+        var parsed: [RuntimeLogEntry] = []
+        while messageList.hasNext() {
+            if let entry = messageList.next() {
+                parsed.append(RuntimeLogEntry(level: entry.level, message: entry.message))
+            }
+        }
+        Task { @MainActor [weak owner] in
+            owner?.appendLogs(parsed)
+        }
+    }
+
+    func writeStatus(_ message: LibboxStatusMessage?) {
+        guard let message else { return }
+        let snapshot = RuntimeTrafficSnapshot(
+            uplinkBytesPerSecond: message.uplink,
+            downlinkBytesPerSecond: message.downlink,
+            uplinkTotalBytes: message.uplinkTotal,
+            downlinkTotalBytes: message.downlinkTotal,
+            memoryBytes: message.memory,
+            connectionsIn: message.connectionsIn,
+            connectionsOut: message.connectionsOut,
+            trafficAvailable: message.trafficAvailable
+        )
+        Task { @MainActor [weak owner] in
+            owner?.updateTraffic(snapshot)
+        }
+    }
+
+    func writeGroups(_ message: (any LibboxOutboundGroupIteratorProtocol)?) {
+        guard let message else { return }
+        var parsedGroups: [RuntimeGroupSnapshot] = []
+        while message.hasNext() {
+            guard let group = message.next() else { continue }
+            var members: [RuntimeGroupMemberSnapshot] = []
+            if let itemIter = group.getItems() {
+                while itemIter.hasNext() {
+                    if let item = itemIter.next() {
+                        members.append(
+                            RuntimeGroupMemberSnapshot(
+                                tag: item.tag,
+                                type: item.type,
+                                urlTestTime: item.urlTestTime,
+                                urlTestDelayMS: item.urlTestDelay
+                            )
+                        )
+                    }
+                }
+            }
+            parsedGroups.append(
+                RuntimeGroupSnapshot(
+                    tag: group.tag,
+                    type: group.type,
+                    selectable: group.selectable,
+                    selected: group.selected,
+                    members: members
+                )
+            )
+        }
+        Task { @MainActor [weak owner] in
+            owner?.updateGroups(parsedGroups)
+        }
+    }
+
+    func writeOutbounds(_ message: (any LibboxOutboundGroupItemIteratorProtocol)?) {
+        _ = message
+    }
+
+    func initializeClashMode(_ modeList: (any LibboxStringIteratorProtocol)?, currentMode: String?) {
+        _ = (modeList, currentMode)
+    }
+
+    func updateClashMode(_ newMode: String?) {
+        _ = newMode
+    }
+
+    func write(_ events: LibboxConnectionEvents?) {
+        _ = events
+    }
+}
+
+private final class TailscaleHandlerAdapter: NSObject, LibboxTailscaleStatusHandlerProtocol, @unchecked Sendable {
+    private weak var owner: CommandStreamManager?
+
+    init(owner: CommandStreamManager) {
+        self.owner = owner
+    }
+
+    func onStatusUpdate(_ status: LibboxTailscaleStatusUpdate?) {
+        guard let iter = status?.endpoints() else { return }
+        var snapshots: [TailscaleRuntimeSnapshot] = []
+        while iter.hasNext() {
+            guard let ep = iter.next() else { continue }
+            var peers: [TailscalePeerSnapshot] = []
+            if let groupIter = ep.userGroups() {
+                while groupIter.hasNext() {
+                    guard let group = groupIter.next(), let peerIter = group.peers() else { continue }
+                    while peerIter.hasNext() {
+                        if let peer = mapTailscalePeer(peerIter.next()) {
+                            peers.append(peer)
+                        }
+                    }
+                }
+            }
+            snapshots.append(
+                TailscaleRuntimeSnapshot(
+                    endpointTag: ep.endpointTag,
+                    backendState: ep.backendState,
+                    stateText: ep.stateText,
+                    authURL: ep.authURL.isEmpty ? nil : ep.authURL,
+                    networkName: ep.networkName.isEmpty ? nil : ep.networkName,
+                    magicDNSSuffix: ep.magicDNSSuffix.isEmpty ? nil : ep.magicDNSSuffix,
+                    selfPeer: mapTailscalePeer(ep.self_),
+                    exitNode: mapTailscalePeer(ep.exitNode),
+                    peers: peers
+                )
+            )
+        }
+        Task { @MainActor [weak owner] in
+            owner?.updateTailscale(snapshots)
+        }
+    }
+
+    func onError(_ message: String?) {
+        let msg = message ?? ""
+        guard !msg.isEmpty else { return }
+        Task { @MainActor [weak owner] in
+            owner?.recordStreamError(msg)
+        }
+    }
+}
+
+private final class OpenConnectHandlerAdapter: NSObject, LibboxOpenConnectStatusHandlerProtocol, @unchecked Sendable {
+    private weak var owner: CommandStreamManager?
+
+    init(owner: CommandStreamManager) {
+        self.owner = owner
+    }
+
+    func onStatusUpdate(_ status: LibboxOpenConnectStatusUpdate?) {
+        guard let iter = status?.endpoints() else { return }
+        var snapshots: [OpenConnectRuntimeSnapshot] = []
+        while iter.hasNext() {
+            guard let ep = iter.next() else { continue }
+            var challengeSnapshot: OpenConnectAuthChallengeSnapshot?
+            if let challenge = ep.authChallenge {
+                var fields: [OpenConnectAuthFormFieldSnapshot] = []
+                if let formFields = challenge.form?.fields() {
+                    while formFields.hasNext() {
+                        guard let field = formFields.next() else { continue }
+                        var choices: [OpenConnectAuthChoiceSnapshot] = []
+                        if let optIter = field.options() {
+                            while optIter.hasNext() {
+                                if let opt = optIter.next() {
+                                    choices.append(OpenConnectAuthChoiceSnapshot(value: opt.value, label: opt.label))
+                                }
+                            }
+                        }
+                        fields.append(
+                            OpenConnectAuthFormFieldSnapshot(
+                                submissionKey: field.submissionKey,
+                                name: field.name,
+                                label: field.label,
+                                kind: field.kind,
+                                value: field.value,
+                                options: choices
+                            )
+                        )
+                    }
+                }
+                var browserSnapshot: OpenConnectBrowserRequestSnapshot?
+                if let browser = challenge.browser {
+                    browserSnapshot = OpenConnectBrowserRequestSnapshot(
+                        url: browser.url,
+                        finalURL: browser.finalURL,
+                        cacheID: browser.cacheID,
+                        cookieNames: drainStringIterator(browser.cookieNames()),
+                        earlyCookieNames: drainStringIterator(browser.earlyCookieNames()),
+                        headerNames: drainStringIterator(browser.headerNames()),
+                        callbackURLPrefixes: drainStringIterator(browser.callbackURLPrefixes())
+                    )
+                }
+                challengeSnapshot = OpenConnectAuthChallengeSnapshot(
+                    id: challenge.id_,
+                    banner: challenge.banner,
+                    message: challenge.message,
+                    error: challenge.error.isEmpty ? nil : challenge.error,
+                    formFields: fields,
+                    browserRequest: browserSnapshot
+                )
+            }
+            let tunnelInfo = ep.tunnelInfo
+            snapshots.append(
+                OpenConnectRuntimeSnapshot(
+                    endpointTag: ep.endpointTag,
+                    state: ep.state,
+                    stateText: ep.stateText,
+                    error: ep.error.isEmpty ? nil : ep.error,
+                    ipv4: drainStringIterator(tunnelInfo?.iPv4()),
+                    ipv6: drainStringIterator(tunnelInfo?.iPv6()),
+                    dns: drainStringIterator(tunnelInfo?.dns()),
+                    mtu: tunnelInfo?.mtu ?? 0,
+                    connectedSince: tunnelInfo?.connectedSince ?? 0,
+                    authChallenge: challengeSnapshot
+                )
+            )
+        }
+        Task { @MainActor [weak owner] in
+            owner?.updateOpenConnect(snapshots)
+        }
+    }
+
+    func onError(_ message: String?) {
+        let msg = message ?? ""
+        guard !msg.isEmpty else { return }
+        Task { @MainActor [weak owner] in
+            owner?.recordStreamError(msg)
+        }
+    }
+}
+#endif

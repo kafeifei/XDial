@@ -1,0 +1,1466 @@
+import Foundation
+
+// MARK: - AnyCodableValue
+
+/// Lossless JSON value wrapper used for preserving `Line.extra` protocol fields across Go and Swift.
+public enum AnyCodableValue: Codable, Sendable, Hashable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([AnyCodableValue])
+    case object([String: AnyCodableValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Int64.self) {
+            self = .int(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([AnyCodableValue].self) {
+            self = .array(value)
+        } else if let value = try? container.decode([String: AnyCodableValue].self) {
+            self = .object(value)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported JSON value in AnyCodableValue"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+}
+
+// MARK: - Canonical Constants
+
+public enum XDialConstants {
+    public static let currentSchemaVersion = 1
+
+    public static let lineDirect = "direct"
+    public static let lineBlock = "block"
+
+    public static let lineTypeShadowsocks = "shadowsocks"
+    public static let lineTypeTrojan = "trojan"
+    public static let lineTypeVMess = "vmess"
+    public static let lineTypeVLESS = "vless"
+    public static let lineTypeHysteria2 = "hysteria2"
+    public static let lineTypeTUIC = "tuic"
+    public static let lineTypeAnyTLS = "anytls"
+    public static let lineTypeSOCKS = "socks"
+    public static let lineTypeHTTP = "http"
+    public static let lineTypeSSH = "ssh"
+    public static let lineTypeOpenConnect = "openconnect"
+    public static let lineTypeTailscale = "tailscale"
+    public static let lineTypeWireGuard = "wireguard"
+
+    public static let groupModeSelector = "selector"
+    public static let groupModeURLTest = "urltest"
+
+    public static let ruleSetInline = "inline"
+    public static let ruleSetRemote = "remote"
+
+    public static let sourceManual = "manual"
+    public static let sourceSubscription = "subscription"
+    public static let sourceImported = "imported"
+    public static let sourceSeed = "seed"
+}
+
+// MARK: - Domain Configuration Models (Schema v1)
+
+public struct XDialLibrary: Codable, Sendable, Hashable {
+    public var schemaVersion: Int
+    public var sources: [XDialSource]
+    public var lines: [XDialLine]
+    public var groups: [XDialLineGroup]
+    public var ruleSets: [XDialRuleSet]
+    public var scenarios: [XDialScenario]
+    public var settings: XDialSettings
+
+    public enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case sources
+        case lines
+        case groups
+        case ruleSets = "rule_sets"
+        case scenarios
+        case settings
+    }
+
+    public init(
+        schemaVersion: Int = XDialConstants.currentSchemaVersion,
+        sources: [XDialSource] = [],
+        lines: [XDialLine] = [],
+        groups: [XDialLineGroup] = [],
+        ruleSets: [XDialRuleSet] = [],
+        scenarios: [XDialScenario] = [],
+        settings: XDialSettings = XDialSettings()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.sources = sources
+        self.lines = lines
+        self.groups = groups
+        self.ruleSets = ruleSets
+        self.scenarios = scenarios
+        self.settings = settings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
+        self.schemaVersion = decodedVersion == 0 ? XDialConstants.currentSchemaVersion : decodedVersion
+        self.sources = try container.decodeIfPresent([XDialSource].self, forKey: .sources) ?? []
+        self.lines = try container.decodeIfPresent([XDialLine].self, forKey: .lines) ?? []
+        self.groups = try container.decodeIfPresent([XDialLineGroup].self, forKey: .groups) ?? []
+        self.ruleSets = try container.decodeIfPresent([XDialRuleSet].self, forKey: .ruleSets) ?? []
+        self.scenarios = try container.decodeIfPresent([XDialScenario].self, forKey: .scenarios) ?? []
+        self.settings = try container.decodeIfPresent(XDialSettings.self, forKey: .settings) ?? XDialSettings()
+    }
+
+    public static func defaultLibrary() -> XDialLibrary {
+        XDialLibrary(
+            schemaVersion: XDialConstants.currentSchemaVersion,
+            scenarios: [
+                XDialScenario(
+                    id: "default",
+                    name: "默认直连",
+                    icon: "globe",
+                    rules: [],
+                    finalLineID: XDialConstants.lineDirect
+                )
+            ],
+            settings: XDialSettings(
+                activeScenarioID: "default",
+                ipv6Mode: "auto",
+                remoteDNSServer: "1.1.1.1",
+                remoteDNSPath: "/dns-query",
+                updateChannel: "stable"
+            )
+        )
+    }
+
+    public func activeScenario() -> XDialScenario? {
+        if let activeID = settings.activeScenarioID,
+           let matched = scenarios.first(where: { $0.id == activeID }) {
+            return matched
+        }
+        return scenarios.first
+    }
+
+    public func displayName(forTargetID targetID: String) -> String {
+        switch targetID {
+        case XDialConstants.lineDirect:
+            return "直连"
+        case XDialConstants.lineBlock:
+            return "阻断"
+        default:
+            if let line = lines.first(where: { $0.id == targetID }) {
+                return line.name
+            }
+            if let group = groups.first(where: { $0.id == targetID }) {
+                return group.name
+            }
+            return targetID
+        }
+    }
+}
+
+public struct XDialSource: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var kind: String
+    public var url: String?
+    public var updatedAt: Int64?
+    public var autoUpdateIntervalMinutes: Int?
+    public var importWarnings: [String]?
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case kind
+        case url
+        case updatedAt = "updated_at"
+        case autoUpdateIntervalMinutes = "auto_update_interval_minutes"
+        case importWarnings = "import_warnings"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        kind: String = XDialConstants.sourceManual,
+        url: String? = nil,
+        updatedAt: Int64? = nil,
+        autoUpdateIntervalMinutes: Int? = nil,
+        importWarnings: [String]? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.url = url
+        self.updatedAt = updatedAt
+        self.autoUpdateIntervalMinutes = autoUpdateIntervalMinutes
+        self.importWarnings = importWarnings
+    }
+}
+
+public struct XDialLine: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var sourceID: String?
+    public var type: String
+    public var enabled: Bool?
+    public var server: String?
+    public var serverPort: UInt16?
+    public var username: String?
+    public var credentialRef: String?
+
+    public var uuid: String?
+    public var method: String?
+    public var alterID: Int?
+    public var security: String?
+    public var flow: String?
+    public var plugin: String?
+    public var pluginOpts: String?
+    public var network: String?
+    public var upMbps: Int?
+    public var downMbps: Int?
+    public var congestionControl: String?
+    public var udpRelayMode: String?
+    public var zeroRTTHandshake: Bool?
+    public var udpOverTCP: Bool?
+    public var obfsType: String?
+    public var obfsPasswordRef: String?
+
+    public var tls: XDialTLSOptions?
+    public var transport: XDialTransportOptions?
+    public var multiplex: XDialMultiplexOptions?
+    public var openconnect: XDialOpenConnectOptions?
+    public var tailscale: XDialTailscaleOptions?
+    public var wireguard: XDialWireGuardOptions?
+
+    public var extra: [String: AnyCodableValue]?
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case sourceID = "source_id"
+        case type
+        case enabled
+        case server
+        case serverPort = "server_port"
+        case username
+        case credentialRef = "credential_ref"
+        case uuid
+        case method
+        case alterID = "alter_id"
+        case security
+        case flow
+        case plugin
+        case pluginOpts = "plugin_opts"
+        case network
+        case upMbps = "up_mbps"
+        case downMbps = "down_mbps"
+        case congestionControl = "congestion_control"
+        case udpRelayMode = "udp_relay_mode"
+        case zeroRTTHandshake = "zero_rtt_handshake"
+        case udpOverTCP = "udp_over_tcp"
+        case obfsType = "obfs_type"
+        case obfsPasswordRef = "obfs_password_ref"
+        case tls
+        case transport
+        case multiplex
+        case openconnect
+        case tailscale
+        case wireguard
+        case extra
+    }
+
+    public init(
+        id: String,
+        name: String,
+        sourceID: String? = nil,
+        type: String,
+        enabled: Bool? = nil,
+        server: String? = nil,
+        serverPort: UInt16? = nil,
+        username: String? = nil,
+        credentialRef: String? = nil,
+        uuid: String? = nil,
+        method: String? = nil,
+        alterID: Int? = nil,
+        security: String? = nil,
+        flow: String? = nil,
+        plugin: String? = nil,
+        pluginOpts: String? = nil,
+        network: String? = nil,
+        upMbps: Int? = nil,
+        downMbps: Int? = nil,
+        congestionControl: String? = nil,
+        udpRelayMode: String? = nil,
+        zeroRTTHandshake: Bool? = nil,
+        udpOverTCP: Bool? = nil,
+        obfsType: String? = nil,
+        obfsPasswordRef: String? = nil,
+        tls: XDialTLSOptions? = nil,
+        transport: XDialTransportOptions? = nil,
+        multiplex: XDialMultiplexOptions? = nil,
+        openconnect: XDialOpenConnectOptions? = nil,
+        tailscale: XDialTailscaleOptions? = nil,
+        wireguard: XDialWireGuardOptions? = nil,
+        extra: [String: AnyCodableValue]? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.sourceID = sourceID
+        self.type = type
+        self.enabled = enabled
+        self.server = server
+        self.serverPort = serverPort
+        self.username = username
+        self.credentialRef = credentialRef
+        self.uuid = uuid
+        self.method = method
+        self.alterID = alterID
+        self.security = security
+        self.flow = flow
+        self.plugin = plugin
+        self.pluginOpts = pluginOpts
+        self.network = network
+        self.upMbps = upMbps
+        self.downMbps = downMbps
+        self.congestionControl = congestionControl
+        self.udpRelayMode = udpRelayMode
+        self.zeroRTTHandshake = zeroRTTHandshake
+        self.udpOverTCP = udpOverTCP
+        self.obfsType = obfsType
+        self.obfsPasswordRef = obfsPasswordRef
+        self.tls = tls
+        self.transport = transport
+        self.multiplex = multiplex
+        self.openconnect = openconnect
+        self.tailscale = tailscale
+        self.wireguard = wireguard
+        self.extra = extra
+    }
+
+    public var isEnabled: Bool {
+        enabled ?? true
+    }
+
+    public var isEndpoint: Bool {
+        type == XDialConstants.lineTypeOpenConnect
+            || type == XDialConstants.lineTypeTailscale
+            || type == XDialConstants.lineTypeWireGuard
+    }
+}
+
+public struct XDialTLSOptions: Codable, Sendable, Hashable {
+    public var enabled: Bool?
+    public var serverName: String?
+    public var insecure: Bool?
+    public var alpn: [String]?
+    public var utlsFingerprint: String?
+    public var certificatePEM: String?
+    public var reality: XDialRealityOptions?
+
+    public enum CodingKeys: String, CodingKey {
+        case enabled
+        case serverName = "server_name"
+        case insecure
+        case alpn
+        case utlsFingerprint = "utls_fingerprint"
+        case certificatePEM = "certificate_pem"
+        case reality
+    }
+
+    public init(
+        enabled: Bool? = nil,
+        serverName: String? = nil,
+        insecure: Bool? = nil,
+        alpn: [String]? = nil,
+        utlsFingerprint: String? = nil,
+        certificatePEM: String? = nil,
+        reality: XDialRealityOptions? = nil
+    ) {
+        self.enabled = enabled
+        self.serverName = serverName
+        self.insecure = insecure
+        self.alpn = alpn
+        self.utlsFingerprint = utlsFingerprint
+        self.certificatePEM = certificatePEM
+        self.reality = reality
+    }
+}
+
+public struct XDialRealityOptions: Codable, Sendable, Hashable {
+    public var enabled: Bool?
+    public var publicKey: String?
+    public var shortID: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case enabled
+        case publicKey = "public_key"
+        case shortID = "short_id"
+    }
+
+    public init(enabled: Bool? = nil, publicKey: String? = nil, shortID: String? = nil) {
+        self.enabled = enabled
+        self.publicKey = publicKey
+        self.shortID = shortID
+    }
+}
+
+public struct XDialTransportOptions: Codable, Sendable, Hashable {
+    public var type: String
+    public var path: String?
+    public var host: [String]?
+    public var headers: [String: String]?
+    public var serviceName: String?
+    public var maxEarlyData: UInt32?
+    public var earlyDataHeaderName: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case type
+        case path
+        case host
+        case headers
+        case serviceName = "service_name"
+        case maxEarlyData = "max_early_data"
+        case earlyDataHeaderName = "early_data_header_name"
+    }
+
+    public init(
+        type: String,
+        path: String? = nil,
+        host: [String]? = nil,
+        headers: [String: String]? = nil,
+        serviceName: String? = nil,
+        maxEarlyData: UInt32? = nil,
+        earlyDataHeaderName: String? = nil
+    ) {
+        self.type = type
+        self.path = path
+        self.host = host
+        self.headers = headers
+        self.serviceName = serviceName
+        self.maxEarlyData = maxEarlyData
+        self.earlyDataHeaderName = earlyDataHeaderName
+    }
+}
+
+public struct XDialMultiplexOptions: Codable, Sendable, Hashable {
+    public var enabled: Bool?
+    public var protocolName: String?
+    public var maxConnections: Int?
+    public var padding: Bool?
+
+    public enum CodingKeys: String, CodingKey {
+        case enabled
+        case protocolName = "protocol"
+        case maxConnections = "max_connections"
+        case padding
+    }
+
+    public init(
+        enabled: Bool? = nil,
+        protocolName: String? = nil,
+        maxConnections: Int? = nil,
+        padding: Bool? = nil
+    ) {
+        self.enabled = enabled
+        self.protocolName = protocolName
+        self.maxConnections = maxConnections
+        self.padding = padding
+    }
+}
+
+public struct XDialOpenConnectOptions: Codable, Sendable, Hashable {
+    public var flavor: String?
+    public var authGroup: String?
+    public var reportedOS: String?
+    public var userAgent: String?
+    public var noUDP: Bool?
+    public var dpdInterval: String?
+    public var totpCredentialRef: String?
+    public var tokenMode: String?
+    public var cookieRef: String?
+    public var domains: [String]?
+
+    public enum CodingKeys: String, CodingKey {
+        case flavor
+        case authGroup = "auth_group"
+        case reportedOS = "reported_os"
+        case userAgent = "user_agent"
+        case noUDP = "no_udp"
+        case dpdInterval = "dpd_interval"
+        case totpCredentialRef = "totp_credential_ref"
+        case tokenMode = "token_mode"
+        case cookieRef = "cookie_ref"
+        case domains
+    }
+
+    public init(
+        flavor: String? = nil,
+        authGroup: String? = nil,
+        reportedOS: String? = nil,
+        userAgent: String? = nil,
+        noUDP: Bool? = nil,
+        dpdInterval: String? = nil,
+        totpCredentialRef: String? = nil,
+        tokenMode: String? = nil,
+        cookieRef: String? = nil,
+        domains: [String]? = nil
+    ) {
+        self.flavor = flavor
+        self.authGroup = authGroup
+        self.reportedOS = reportedOS
+        self.userAgent = userAgent
+        self.noUDP = noUDP
+        self.dpdInterval = dpdInterval
+        self.totpCredentialRef = totpCredentialRef
+        self.tokenMode = tokenMode
+        self.cookieRef = cookieRef
+        self.domains = domains
+    }
+}
+
+public struct XDialTailscaleOptions: Codable, Sendable, Hashable {
+    public var stateDirectory: String?
+    public var controlURL: String?
+    public var hostname: String?
+    public var acceptRoutes: Bool?
+    public var exitNode: String?
+    public var exitNodeAllowLAN: Bool?
+    public var authKeyRef: String?
+    public var ephemeral: Bool?
+    public var domains: [String]?
+
+    public enum CodingKeys: String, CodingKey {
+        case stateDirectory = "state_directory"
+        case controlURL = "control_url"
+        case hostname
+        case acceptRoutes = "accept_routes"
+        case exitNode = "exit_node"
+        case exitNodeAllowLAN = "exit_node_allow_lan"
+        case authKeyRef = "auth_key_ref"
+        case ephemeral
+        case domains
+    }
+
+    public init(
+        stateDirectory: String? = nil,
+        controlURL: String? = nil,
+        hostname: String? = nil,
+        acceptRoutes: Bool? = nil,
+        exitNode: String? = nil,
+        exitNodeAllowLAN: Bool? = nil,
+        authKeyRef: String? = nil,
+        ephemeral: Bool? = nil,
+        domains: [String]? = nil
+    ) {
+        self.stateDirectory = stateDirectory
+        self.controlURL = controlURL
+        self.hostname = hostname
+        self.acceptRoutes = acceptRoutes
+        self.exitNode = exitNode
+        self.exitNodeAllowLAN = exitNodeAllowLAN
+        self.authKeyRef = authKeyRef
+        self.ephemeral = ephemeral
+        self.domains = domains
+    }
+}
+
+public struct XDialWireGuardOptions: Codable, Sendable, Hashable {
+    public var localAddress: [String]
+    public var privateKeyRef: String
+    public var mtu: UInt32?
+    public var peers: [XDialWireGuardPeer]
+
+    public enum CodingKeys: String, CodingKey {
+        case localAddress = "local_address"
+        case privateKeyRef = "private_key_ref"
+        case mtu
+        case peers
+    }
+
+    public init(
+        localAddress: [String],
+        privateKeyRef: String,
+        mtu: UInt32? = nil,
+        peers: [XDialWireGuardPeer]
+    ) {
+        self.localAddress = localAddress
+        self.privateKeyRef = privateKeyRef
+        self.mtu = mtu
+        self.peers = peers
+    }
+}
+
+public struct XDialWireGuardPeer: Codable, Sendable, Hashable {
+    public var server: String
+    public var serverPort: UInt16
+    public var publicKey: String
+    public var preSharedKeyRef: String?
+    public var allowedIPs: [String]?
+    public var reserved: [UInt8]?
+    public var persistentKeepalive: UInt16?
+
+    public enum CodingKeys: String, CodingKey {
+        case server
+        case serverPort = "server_port"
+        case publicKey = "public_key"
+        case preSharedKeyRef = "pre_shared_key_ref"
+        case allowedIPs = "allowed_ips"
+        case reserved
+        case persistentKeepalive = "persistent_keepalive"
+    }
+
+    public init(
+        server: String,
+        serverPort: UInt16,
+        publicKey: String,
+        preSharedKeyRef: String? = nil,
+        allowedIPs: [String]? = nil,
+        reserved: [UInt8]? = nil,
+        persistentKeepalive: UInt16? = nil
+    ) {
+        self.server = server
+        self.serverPort = serverPort
+        self.publicKey = publicKey
+        self.preSharedKeyRef = preSharedKeyRef
+        self.allowedIPs = allowedIPs
+        self.reserved = reserved
+        self.persistentKeepalive = persistentKeepalive
+    }
+}
+
+public struct XDialLineGroup: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var mode: String
+    public var members: [String]?
+    public var followSourceID: String?
+    public var selected: String?
+    public var testURL: String?
+    public var interval: String?
+    public var toleranceMS: UInt16?
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case mode
+        case members
+        case followSourceID = "follow_source_id"
+        case selected
+        case testURL = "test_url"
+        case interval
+        case toleranceMS = "tolerance_ms"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        mode: String = XDialConstants.groupModeSelector,
+        members: [String]? = nil,
+        followSourceID: String? = nil,
+        selected: String? = nil,
+        testURL: String? = nil,
+        interval: String? = nil,
+        toleranceMS: UInt16? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.mode = mode
+        self.members = members
+        self.followSourceID = followSourceID
+        self.selected = selected
+        self.testURL = testURL
+        self.interval = interval
+        self.toleranceMS = toleranceMS
+    }
+}
+
+public struct XDialRuleSet: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var sourceID: String?
+    public var kind: String
+    public var domains: [String]?
+    public var domainSuffixes: [String]?
+    public var domainKeywords: [String]?
+    public var domainRegexes: [String]?
+    public var ipCIDRs: [String]?
+    public var ports: [UInt16]?
+    public var portRanges: [String]?
+    public var url: String?
+    public var format: String?
+    public var downloadDetour: String?
+    public var updateInterval: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case sourceID = "source_id"
+        case kind
+        case domains
+        case domainSuffixes = "domain_suffixes"
+        case domainKeywords = "domain_keywords"
+        case domainRegexes = "domain_regexes"
+        case ipCIDRs = "ip_cidrs"
+        case ports
+        case portRanges = "port_ranges"
+        case url
+        case format
+        case downloadDetour = "download_detour"
+        case updateInterval = "update_interval"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        sourceID: String? = nil,
+        kind: String = XDialConstants.ruleSetInline,
+        domains: [String]? = nil,
+        domainSuffixes: [String]? = nil,
+        domainKeywords: [String]? = nil,
+        domainRegexes: [String]? = nil,
+        ipCIDRs: [String]? = nil,
+        ports: [UInt16]? = nil,
+        portRanges: [String]? = nil,
+        url: String? = nil,
+        format: String? = nil,
+        downloadDetour: String? = nil,
+        updateInterval: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.sourceID = sourceID
+        self.kind = kind
+        self.domains = domains
+        self.domainSuffixes = domainSuffixes
+        self.domainKeywords = domainKeywords
+        self.domainRegexes = domainRegexes
+        self.ipCIDRs = ipCIDRs
+        self.ports = ports
+        self.portRanges = portRanges
+        self.url = url
+        self.format = format
+        self.downloadDetour = downloadDetour
+        self.updateInterval = updateInterval
+    }
+}
+
+public struct XDialScenario: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var icon: String?
+    public var rules: [XDialScenarioRule]
+    public var finalLineID: String
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case icon
+        case rules
+        case finalLineID = "final_line_id"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        icon: String? = nil,
+        rules: [XDialScenarioRule] = [],
+        finalLineID: String = XDialConstants.lineDirect
+    ) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.rules = rules
+        self.finalLineID = finalLineID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.icon = try container.decodeIfPresent(String.self, forKey: .icon)
+        self.rules = try container.decodeIfPresent([XDialScenarioRule].self, forKey: .rules) ?? []
+        self.finalLineID = try container.decodeIfPresent(String.self, forKey: .finalLineID) ?? XDialConstants.lineDirect
+    }
+}
+
+public struct XDialScenarioRule: Codable, Sendable, Hashable, Identifiable {
+    public var ruleSetID: String
+    public var lineID: String
+    public var enabled: Bool?
+    public var invert: Bool?
+
+    public var id: String {
+        "\(ruleSetID):\(lineID):\(invert ?? false)"
+    }
+
+    public var isEnabled: Bool {
+        enabled ?? true
+    }
+
+    public enum CodingKeys: String, CodingKey {
+        case ruleSetID = "rule_set_id"
+        case lineID = "line_id"
+        case enabled
+        case invert
+    }
+
+    public init(
+        ruleSetID: String,
+        lineID: String,
+        enabled: Bool? = nil,
+        invert: Bool? = nil
+    ) {
+        self.ruleSetID = ruleSetID
+        self.lineID = lineID
+        self.enabled = enabled
+        self.invert = invert
+    }
+}
+
+public struct XDialSettings: Codable, Sendable, Hashable {
+    public var activeScenarioID: String?
+    public var localMixedPort: UInt16?
+    public var ipv6Mode: String?
+    public var remoteDNSServer: String?
+    public var remoteDNSPath: String?
+    public var updateChannel: String?
+    public var launchAtLogin: Bool?
+
+    public enum CodingKeys: String, CodingKey {
+        case activeScenarioID = "active_scenario_id"
+        case localMixedPort = "local_mixed_port"
+        case ipv6Mode = "ipv6_mode"
+        case remoteDNSServer = "remote_dns_server"
+        case remoteDNSPath = "remote_dns_path"
+        case updateChannel = "update_channel"
+        case launchAtLogin = "launch_at_login"
+    }
+
+    public init(
+        activeScenarioID: String? = nil,
+        localMixedPort: UInt16? = nil,
+        ipv6Mode: String? = nil,
+        remoteDNSServer: String? = nil,
+        remoteDNSPath: String? = nil,
+        updateChannel: String? = nil,
+        launchAtLogin: Bool? = nil
+    ) {
+        self.activeScenarioID = activeScenarioID
+        self.localMixedPort = localMixedPort
+        self.ipv6Mode = ipv6Mode
+        self.remoteDNSServer = remoteDNSServer
+        self.remoteDNSPath = remoteDNSPath
+        self.updateChannel = updateChannel
+        self.launchAtLogin = launchAtLogin
+    }
+}
+
+// MARK: - Runtime State Models
+
+public enum TunnelConnectionPhase: Sendable, Hashable {
+    case disconnected
+    case connecting
+    case connected
+    case reasserting
+    case disconnecting
+    case failed(String)
+
+    public var isConnected: Bool {
+        if case .connected = self {
+            return true
+        }
+        return false
+    }
+
+    public var isActive: Bool {
+        switch self {
+        case .connecting, .connected, .reasserting:
+            return true
+        case .disconnected, .disconnecting, .failed:
+            return false
+        }
+    }
+
+    public var localizedLabel: String {
+        switch self {
+        case .disconnected:
+            return "未连接"
+        case .connecting:
+            return "正在连接"
+        case .connected:
+            return "已连接"
+        case .reasserting:
+            return "正在重连"
+        case .disconnecting:
+            return "正在断开"
+        case .failed(let message):
+            return "连接失败：\(message)"
+        }
+    }
+}
+
+public struct RuntimeTrafficSnapshot: Sendable, Hashable {
+    public var uplinkBytesPerSecond: Int64
+    public var downlinkBytesPerSecond: Int64
+    public var uplinkTotalBytes: Int64
+    public var downlinkTotalBytes: Int64
+    public var memoryBytes: Int64
+    public var connectionsIn: Int32
+    public var connectionsOut: Int32
+    public var trafficAvailable: Bool
+
+    public init(
+        uplinkBytesPerSecond: Int64 = 0,
+        downlinkBytesPerSecond: Int64 = 0,
+        uplinkTotalBytes: Int64 = 0,
+        downlinkTotalBytes: Int64 = 0,
+        memoryBytes: Int64 = 0,
+        connectionsIn: Int32 = 0,
+        connectionsOut: Int32 = 0,
+        trafficAvailable: Bool = false
+    ) {
+        self.uplinkBytesPerSecond = uplinkBytesPerSecond
+        self.downlinkBytesPerSecond = downlinkBytesPerSecond
+        self.uplinkTotalBytes = uplinkTotalBytes
+        self.downlinkTotalBytes = downlinkTotalBytes
+        self.memoryBytes = memoryBytes
+        self.connectionsIn = connectionsIn
+        self.connectionsOut = connectionsOut
+        self.trafficAvailable = trafficAvailable
+    }
+}
+
+public struct RuntimeGroupMemberSnapshot: Sendable, Hashable, Identifiable {
+    public var tag: String
+    public var type: String
+    public var urlTestTime: Int64
+    public var urlTestDelayMS: Int32
+
+    public var id: String { tag }
+
+    public init(
+        tag: String,
+        type: String = "",
+        urlTestTime: Int64 = 0,
+        urlTestDelayMS: Int32 = 0
+    ) {
+        self.tag = tag
+        self.type = type
+        self.urlTestTime = urlTestTime
+        self.urlTestDelayMS = urlTestDelayMS
+    }
+}
+
+public struct RuntimeGroupSnapshot: Sendable, Hashable, Identifiable {
+    public var tag: String
+    public var type: String
+    public var selectable: Bool
+    public var selected: String
+    public var members: [RuntimeGroupMemberSnapshot]
+
+    public var id: String { tag }
+
+    public init(
+        tag: String,
+        type: String,
+        selectable: Bool,
+        selected: String,
+        members: [RuntimeGroupMemberSnapshot]
+    ) {
+        self.tag = tag
+        self.type = type
+        self.selectable = selectable
+        self.selected = selected
+        self.members = members
+    }
+}
+
+public struct TailscalePeerSnapshot: Sendable, Hashable, Identifiable {
+    public var stableID: String
+    public var hostName: String
+    public var dnsName: String
+    public var os: String
+    public var tailscaleIPs: [String]
+    public var online: Bool
+    public var isExitNode: Bool
+    public var isExitNodeOption: Bool
+    public var active: Bool
+    public var rxBytes: Int64
+    public var txBytes: Int64
+
+    public var id: String { stableID }
+
+    public init(
+        stableID: String,
+        hostName: String,
+        dnsName: String = "",
+        os: String = "",
+        tailscaleIPs: [String] = [],
+        online: Bool = false,
+        isExitNode: Bool = false,
+        isExitNodeOption: Bool = false,
+        active: Bool = false,
+        rxBytes: Int64 = 0,
+        txBytes: Int64 = 0
+    ) {
+        self.stableID = stableID
+        self.hostName = hostName
+        self.dnsName = dnsName
+        self.os = os
+        self.tailscaleIPs = tailscaleIPs
+        self.online = online
+        self.isExitNode = isExitNode
+        self.isExitNodeOption = isExitNodeOption
+        self.active = active
+        self.rxBytes = rxBytes
+        self.txBytes = txBytes
+    }
+}
+
+public struct TailscaleRuntimeSnapshot: Sendable, Hashable, Identifiable {
+    public var endpointTag: String
+    public var backendState: String
+    public var stateText: String
+    public var authURL: String?
+    public var networkName: String?
+    public var magicDNSSuffix: String?
+    public var selfPeer: TailscalePeerSnapshot?
+    public var exitNode: TailscalePeerSnapshot?
+    public var peers: [TailscalePeerSnapshot]
+
+    public var id: String { endpointTag }
+
+    public init(
+        endpointTag: String,
+        backendState: String,
+        stateText: String = "",
+        authURL: String? = nil,
+        networkName: String? = nil,
+        magicDNSSuffix: String? = nil,
+        selfPeer: TailscalePeerSnapshot? = nil,
+        exitNode: TailscalePeerSnapshot? = nil,
+        peers: [TailscalePeerSnapshot] = []
+    ) {
+        self.endpointTag = endpointTag
+        self.backendState = backendState
+        self.stateText = stateText
+        self.authURL = authURL
+        self.networkName = networkName
+        self.magicDNSSuffix = magicDNSSuffix
+        self.selfPeer = selfPeer
+        self.exitNode = exitNode
+        self.peers = peers
+    }
+}
+
+public struct OpenConnectAuthChoiceSnapshot: Sendable, Hashable, Identifiable {
+    public var value: String
+    public var label: String
+
+    public var id: String { value }
+
+    public init(value: String, label: String) {
+        self.value = value
+        self.label = label
+    }
+}
+
+public struct OpenConnectAuthFormFieldSnapshot: Sendable, Hashable, Identifiable {
+    public var submissionKey: String
+    public var name: String
+    public var label: String
+    public var kind: String
+    public var value: String
+    public var options: [OpenConnectAuthChoiceSnapshot]
+
+    public var id: String { submissionKey.isEmpty ? name : submissionKey }
+
+    public init(
+        submissionKey: String,
+        name: String,
+        label: String,
+        kind: String,
+        value: String = "",
+        options: [OpenConnectAuthChoiceSnapshot] = []
+    ) {
+        self.submissionKey = submissionKey
+        self.name = name
+        self.label = label
+        self.kind = kind
+        self.value = value
+        self.options = options
+    }
+}
+
+public struct OpenConnectBrowserRequestSnapshot: Sendable, Hashable {
+    public var url: String
+    public var finalURL: String
+    public var cacheID: String
+    public var cookieNames: [String]
+    public var earlyCookieNames: [String]
+    public var headerNames: [String]
+    public var callbackURLPrefixes: [String]
+
+    public init(
+        url: String,
+        finalURL: String = "",
+        cacheID: String = "",
+        cookieNames: [String] = [],
+        earlyCookieNames: [String] = [],
+        headerNames: [String] = [],
+        callbackURLPrefixes: [String] = []
+    ) {
+        self.url = url
+        self.finalURL = finalURL
+        self.cacheID = cacheID
+        self.cookieNames = cookieNames
+        self.earlyCookieNames = earlyCookieNames
+        self.headerNames = headerNames
+        self.callbackURLPrefixes = callbackURLPrefixes
+    }
+}
+
+public struct OpenConnectAuthChallengeSnapshot: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var banner: String
+    public var message: String
+    public var error: String?
+    public var formFields: [OpenConnectAuthFormFieldSnapshot]
+    public var browserRequest: OpenConnectBrowserRequestSnapshot?
+
+    public init(
+        id: String,
+        banner: String = "",
+        message: String = "",
+        error: String? = nil,
+        formFields: [OpenConnectAuthFormFieldSnapshot] = [],
+        browserRequest: OpenConnectBrowserRequestSnapshot? = nil
+    ) {
+        self.id = id
+        self.banner = banner
+        self.message = message
+        self.error = error
+        self.formFields = formFields
+        self.browserRequest = browserRequest
+    }
+}
+
+public struct OpenConnectRuntimeSnapshot: Sendable, Hashable, Identifiable {
+    public var endpointTag: String
+    public var state: String
+    public var stateText: String
+    public var error: String?
+    public var ipv4: [String]
+    public var ipv6: [String]
+    public var dns: [String]
+    public var mtu: Int32
+    public var connectedSince: Int64
+    public var authChallenge: OpenConnectAuthChallengeSnapshot?
+
+    public var id: String { endpointTag }
+
+    public init(
+        endpointTag: String,
+        state: String,
+        stateText: String = "",
+        error: String? = nil,
+        ipv4: [String] = [],
+        ipv6: [String] = [],
+        dns: [String] = [],
+        mtu: Int32 = 0,
+        connectedSince: Int64 = 0,
+        authChallenge: OpenConnectAuthChallengeSnapshot? = nil
+    ) {
+        self.endpointTag = endpointTag
+        self.state = state
+        self.stateText = stateText
+        self.error = error
+        self.ipv4 = ipv4
+        self.ipv6 = ipv6
+        self.dns = dns
+        self.mtu = mtu
+        self.connectedSince = connectedSince
+        self.authChallenge = authChallenge
+    }
+}
+
+public struct RuntimeLogEntry: Sendable, Hashable, Identifiable {
+    public var id: UUID
+    public var timestamp: Date
+    public var level: Int32
+    public var message: String
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        level: Int32,
+        message: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.level = level
+        self.message = message
+    }
+}
+
+// MARK: - Compiler, Explain, Subscription & Migration Payloads
+
+public struct CompiledScenarioPayload: Codable, Sendable, Hashable {
+    public var scenarioID: String
+    public var scenarioName: String
+    public var singBoxJSON: String
+    public var activeLineIDs: [String]
+    public var warnings: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case scenarioID = "scenario_id"
+        case scenarioName = "scenario_name"
+        case singBoxJSON = "sing_box_json"
+        case activeLineIDs = "active_line_ids"
+        case warnings
+    }
+
+    public init(
+        scenarioID: String,
+        scenarioName: String,
+        singBoxJSON: String,
+        activeLineIDs: [String] = [],
+        warnings: [String] = []
+    ) {
+        self.scenarioID = scenarioID
+        self.scenarioName = scenarioName
+        self.singBoxJSON = singBoxJSON
+        self.activeLineIDs = activeLineIDs
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.scenarioID = try container.decodeIfPresent(String.self, forKey: .scenarioID) ?? ""
+        self.scenarioName = try container.decodeIfPresent(String.self, forKey: .scenarioName) ?? ""
+        self.singBoxJSON = try container.decode(String.self, forKey: .singBoxJSON)
+        self.activeLineIDs = try container.decodeIfPresent([String].self, forKey: .activeLineIDs) ?? []
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+}
+
+public struct ExplainReport: Codable, Sendable, Hashable {
+    public var scenarioID: String
+    public var target: String
+    public var targetKind: String
+    public var matchedRuleSetID: String?
+    public var matchedRuleSetName: String?
+    public var matchedCondition: String?
+    public var routeTargetID: String
+    public var routeTargetName: String
+    public var dnsServerTag: String
+    public var dnsResolutionDescription: String
+    public var isFallback: Bool
+    public var notes: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case scenarioID = "scenario_id"
+        case target
+        case targetKind = "target_kind"
+        case matchedRuleSetID = "matched_rule_set_id"
+        case matchedRuleSetName = "matched_rule_set_name"
+        case matchedCondition = "matched_condition"
+        case routeTargetID = "route_target_id"
+        case routeTargetName = "route_target_name"
+        case dnsServerTag = "dns_server_tag"
+        case dnsResolutionDescription = "dns_resolution_description"
+        case isFallback = "is_fallback"
+        case notes
+    }
+
+    public init(
+        scenarioID: String,
+        target: String,
+        targetKind: String = "domain",
+        matchedRuleSetID: String? = nil,
+        matchedRuleSetName: String? = nil,
+        matchedCondition: String? = nil,
+        routeTargetID: String,
+        routeTargetName: String = "",
+        dnsServerTag: String = "",
+        dnsResolutionDescription: String = "",
+        isFallback: Bool = false,
+        notes: [String] = []
+    ) {
+        self.scenarioID = scenarioID
+        self.target = target
+        self.targetKind = targetKind
+        self.matchedRuleSetID = matchedRuleSetID
+        self.matchedRuleSetName = matchedRuleSetName
+        self.matchedCondition = matchedCondition
+        self.routeTargetID = routeTargetID
+        self.routeTargetName = routeTargetName.isEmpty ? routeTargetID : routeTargetName
+        self.dnsServerTag = dnsServerTag
+        self.dnsResolutionDescription = dnsResolutionDescription
+        self.isFallback = isFallback
+        self.notes = notes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.scenarioID = try container.decodeIfPresent(String.self, forKey: .scenarioID) ?? ""
+        self.target = try container.decodeIfPresent(String.self, forKey: .target) ?? ""
+        self.targetKind = try container.decodeIfPresent(String.self, forKey: .targetKind) ?? "domain"
+        self.matchedRuleSetID = try container.decodeIfPresent(String.self, forKey: .matchedRuleSetID)
+        self.matchedRuleSetName = try container.decodeIfPresent(String.self, forKey: .matchedRuleSetName)
+        self.matchedCondition = try container.decodeIfPresent(String.self, forKey: .matchedCondition)
+        self.routeTargetID = try container.decodeIfPresent(String.self, forKey: .routeTargetID) ?? XDialConstants.lineDirect
+        self.routeTargetName = try container.decodeIfPresent(String.self, forKey: .routeTargetName) ?? self.routeTargetID
+        self.dnsServerTag = try container.decodeIfPresent(String.self, forKey: .dnsServerTag) ?? ""
+        self.dnsResolutionDescription = try container.decodeIfPresent(String.self, forKey: .dnsResolutionDescription) ?? ""
+        self.isFallback = try container.decodeIfPresent(Bool.self, forKey: .isFallback) ?? false
+        self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
+    }
+}
+
+public struct SubscriptionImportResult: Codable, Sendable, Hashable {
+    public var source: XDialSource
+    public var lines: [XDialLine]
+    public var groups: [XDialLineGroup]
+    public var ruleSets: [XDialRuleSet]
+    public var credentials: [String: String]
+    public var warnings: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case source
+        case lines
+        case groups
+        case ruleSets = "rule_sets"
+        case credentials
+        case warnings
+    }
+
+    public init(
+        source: XDialSource,
+        lines: [XDialLine] = [],
+        groups: [XDialLineGroup] = [],
+        ruleSets: [XDialRuleSet] = [],
+        credentials: [String: String] = [:],
+        warnings: [String] = []
+    ) {
+        self.source = source
+        self.lines = lines
+        self.groups = groups
+        self.ruleSets = ruleSets
+        self.credentials = credentials
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.source = try container.decode(XDialSource.self, forKey: .source)
+        self.lines = try container.decodeIfPresent([XDialLine].self, forKey: .lines) ?? []
+        self.groups = try container.decodeIfPresent([XDialLineGroup].self, forKey: .groups) ?? []
+        self.ruleSets = try container.decodeIfPresent([XDialRuleSet].self, forKey: .ruleSets) ?? []
+        self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+}
+
+public struct SubscriptionRefreshResult: Codable, Sendable, Hashable {
+    public var library: XDialLibrary
+    public var credentials: [String: String]
+    public var warnings: [String]
+
+    public init(
+        library: XDialLibrary,
+        credentials: [String: String] = [:],
+        warnings: [String] = []
+    ) {
+        self.library = library
+        self.credentials = credentials
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.library = try container.decode(XDialLibrary.self, forKey: .library)
+        self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+}
+
+public struct MigrationSummary: Codable, Sendable, Hashable {
+    public var library: XDialLibrary
+    public var credentials: [String: String]
+    public var importedProfiles: Int
+    public var importedLines: Int
+    public var importedRuleSets: Int
+    public var importedScenarios: Int
+    public var warnings: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case library
+        case credentials
+        case importedProfiles = "imported_profiles"
+        case importedLines = "imported_lines"
+        case importedRuleSets = "imported_rule_sets"
+        case importedScenarios = "imported_scenarios"
+        case warnings
+    }
+
+    public init(
+        library: XDialLibrary,
+        credentials: [String: String] = [:],
+        importedProfiles: Int = 0,
+        importedLines: Int = 0,
+        importedRuleSets: Int = 0,
+        importedScenarios: Int = 0,
+        warnings: [String] = []
+    ) {
+        self.library = library
+        self.credentials = credentials
+        self.importedProfiles = importedProfiles
+        self.importedLines = importedLines
+        self.importedRuleSets = importedRuleSets
+        self.importedScenarios = importedScenarios
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.library = try container.decode(XDialLibrary.self, forKey: .library)
+        self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
+        self.importedProfiles = try container.decodeIfPresent(Int.self, forKey: .importedProfiles) ?? 0
+        self.importedLines = try container.decodeIfPresent(Int.self, forKey: .importedLines) ?? 0
+        self.importedRuleSets = try container.decodeIfPresent(Int.self, forKey: .importedRuleSets) ?? 0
+        self.importedScenarios = try container.decodeIfPresent(Int.self, forKey: .importedScenarios) ?? 0
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+}

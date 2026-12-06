@@ -1,0 +1,353 @@
+package compiler
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/kafeifei/xdial/core/model"
+)
+
+// ExplainResult describes which rule, exit line, and DNS perspective apply to a target in a scenario.
+type ExplainResult struct {
+	Target                  string   `json:"target"`
+	ParsedHost              string   `json:"parsed_host,omitempty"`
+	ParsedIP                string   `json:"parsed_ip,omitempty"`
+	ParsedPort              uint16   `json:"parsed_port,omitempty"`
+	ScenarioID              string   `json:"scenario_id"`
+	ScenarioName            string   `json:"scenario_name"`
+	MatchedRuleIndex        int      `json:"matched_rule_index"` // -1 表示命中 final 或第一层内网权威规则
+	MatchedRuleSetID        string   `json:"matched_rule_set_id,omitempty"`
+	MatchedReason           string   `json:"matched_reason"`
+	SelectedLineID          string   `json:"selected_line_id"`
+	SelectedLineType        string   `json:"selected_line_type"`
+	DNSServerTag            string   `json:"dns_server_tag"`
+	DNSPerspective          string   `json:"dns_perspective"`
+	CandidateRemoteRuleSets []string `json:"candidate_remote_rule_sets,omitempty"`
+}
+
+// Explain simulates the compiled 3-layer DNS and routing rules for target within scenarioID.
+func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResult, error) {
+	if err := lib.Validate(); err != nil {
+		return nil, err
+	}
+	sc, err := lib.FindScenario(scenarioID)
+	if err != nil {
+		return nil, err
+	}
+
+	parsedHost, parsedAddr, parsedPort, err := parseExplainTarget(target)
+	if err != nil {
+		return nil, err
+	}
+
+	finalLineID := sc.FinalLineID
+	if finalLineID == "" {
+		finalLineID = model.LineDirect
+	}
+
+	lineTypes := map[string]string{
+		model.LineDirect: model.LineDirect,
+		model.LineBlock:  model.LineBlock,
+	}
+	for _, ln := range lib.Lines {
+		lineTypes[ln.ID] = ln.Type
+	}
+	for _, grp := range lib.Groups {
+		lineTypes[grp.ID] = grp.Mode
+	}
+
+	ruleSetMap := make(map[string]model.RuleSet, len(lib.RuleSets))
+	for _, rs := range lib.RuleSets {
+		ruleSetMap[rs.ID] = rs
+	}
+
+	var tsLine, ocLine *model.Line
+	for _, ln := range lib.ScenarioReachableLines(sc) {
+		lnCopy := ln
+		switch ln.Type {
+		case model.LineTypeTailscale:
+			tsLine = &lnCopy
+		case model.LineTypeOpenConnect:
+			ocLine = &lnCopy
+		}
+	}
+
+	buildResult := func(ruleIdx int, ruleSetID, reason, lineID string, layer1TS, layer1OC bool, candidates []string) *ExplainResult {
+		dnsTag, dnsPerspective := explainDNS(lineID, ocLine, tsLine, layer1TS, layer1OC, parsedAddr.IsValid() && parsedHost == "")
+		res := &ExplainResult{
+			Target:                  target,
+			ParsedHost:              parsedHost,
+			ParsedPort:              parsedPort,
+			ScenarioID:              sc.ID,
+			ScenarioName:            sc.Name,
+			MatchedRuleIndex:        ruleIdx,
+			MatchedRuleSetID:        ruleSetID,
+			MatchedReason:           reason,
+			SelectedLineID:          lineID,
+			SelectedLineType:        lineTypes[lineID],
+			DNSServerTag:            dnsTag,
+			DNSPerspective:          dnsPerspective,
+			CandidateRemoteRuleSets: candidates,
+		}
+		if parsedAddr.IsValid() {
+			res.ParsedIP = parsedAddr.String()
+		}
+		return res
+	}
+
+	// Layer 1: Intranet authoritative names (Tailscale & OpenConnect)
+	if parsedHost != "" {
+		if tsLine != nil {
+			if matchDomainSuffix(parsedHost, ".ts.net") {
+				return buildResult(-1, "", "第一层内网权威域名优先（匹配 Tailscale .ts.net）", tsLine.ID, true, false, nil), nil
+			}
+			if tsLine.Tailscale != nil {
+				for _, suf := range normalizeDomains(tsLine.Tailscale.Domains) {
+					if matchDomainSuffix(parsedHost, suf) {
+						return buildResult(-1, "", fmt.Sprintf("第一层内网权威域名优先（匹配 Tailscale 后缀 %s）", suf), tsLine.ID, true, false, nil), nil
+					}
+				}
+			}
+		}
+		if ocLine != nil && ocLine.OpenConnect != nil {
+			for _, suf := range normalizeDomains(ocLine.OpenConnect.Domains) {
+				if matchDomainSuffix(parsedHost, suf) {
+					return buildResult(-1, "", fmt.Sprintf("第一层内网权威域名优先（匹配 OpenConnect 后缀 %s）", suf), ocLine.ID, false, true, nil), nil
+				}
+			}
+		}
+	}
+
+	// Layer 2: Scenario rules in order
+	var candidates []string
+	for idx, r := range sc.Rules {
+		if !r.IsEnabled() {
+			continue
+		}
+		rs, ok := ruleSetMap[r.RuleSetID]
+		if !ok {
+			continue
+		}
+		if rs.Kind == model.RuleSetRemote {
+			candidates = append(candidates, rs.ID)
+			continue
+		}
+
+		applicable, rawMatched, reason := matchInlineRuleSet(rs, parsedHost, parsedAddr, parsedPort)
+		if !applicable {
+			continue
+		}
+		matched := rawMatched
+		if r.Invert {
+			matched = !rawMatched
+			if matched {
+				reason = fmt.Sprintf("取反命中规则集 %s（未命中其正向条件）", rs.ID)
+			}
+		}
+		if matched {
+			return buildResult(idx, rs.ID, reason, r.LineID, false, false, candidates), nil
+		}
+	}
+
+	// Layer 3: Final fallback
+	return buildResult(-1, "", "未命中前置规则，回落到场景默认出口 final", finalLineID, false, false, candidates), nil
+}
+
+func explainDNS(lineID string, ocLine, tsLine *model.Line, layer1TS, layer1OC, isIPOnly bool) (string, string) {
+	var tag, perspective string
+	switch {
+	case lineID == model.LineBlock:
+		tag = "reject"
+		perspective = "阻断解析（直接拒绝，不发起上游 DNS 查询）"
+	case lineID == model.LineDirect:
+		tag = "dns-direct"
+		perspective = "直连本地 DNS（经物理网络默认接口）"
+	case ocLine != nil && lineID == ocLine.ID:
+		tag = "dns-oc-" + ocLine.ID
+		perspective = fmt.Sprintf("经 OpenConnect 端点 %s 内网 DNS 解析", ocLine.ID)
+	case tsLine != nil && lineID == tsLine.ID:
+		if layer1TS {
+			tag = "dns-ts-" + tsLine.ID
+			perspective = fmt.Sprintf("经 Tailscale 端点 %s MagicDNS 解析", tsLine.ID)
+		} else {
+			tag = "dns-via-" + tsLine.ID
+			perspective = fmt.Sprintf("经 Tailscale 端点 %s 隧道远端 DoH 解析", tsLine.ID)
+		}
+	default:
+		tag = "dns-via-" + lineID
+		perspective = fmt.Sprintf("经出口 %s 隧道加密 DoH 解析", lineID)
+	}
+	if isIPOnly && lineID != model.LineBlock {
+		perspective += "（目标为字面 IP，连接时无需 DNS 解析）"
+	}
+	return tag, perspective
+}
+
+func parseExplainTarget(raw string) (host string, addr netip.Addr, port uint16, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", netip.Addr{}, 0, fmt.Errorf("explain 目标不能为空")
+	}
+
+	if strings.Contains(s, "://") {
+		u, parseErr := url.Parse(s)
+		if parseErr != nil || u.Hostname() == "" {
+			return "", netip.Addr{}, 0, fmt.Errorf("无法解析目标 URL %q", raw)
+		}
+		h := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if pStr := u.Port(); pStr != "" {
+			p64, pErr := strconv.ParseUint(pStr, 10, 16)
+			if pErr != nil || p64 == 0 {
+				return "", netip.Addr{}, 0, fmt.Errorf("无效端口 %q", pStr)
+			}
+			port = uint16(p64)
+		} else {
+			port = defaultSchemePort(u.Scheme)
+		}
+		if ip, ipErr := netip.ParseAddr(h); ipErr == nil {
+			return "", ip, port, nil
+		}
+		return h, netip.Addr{}, port, nil
+	}
+
+	// Bare IP (including IPv6 without brackets)
+	if ip, ipErr := netip.ParseAddr(strings.Trim(s, "[]")); ipErr == nil {
+		return "", ip, 0, nil
+	}
+
+	// host:port or [ipv6]:port
+	if h, pStr, splitErr := net.SplitHostPort(s); splitErr == nil {
+		p64, pErr := strconv.ParseUint(pStr, 10, 16)
+		if pErr != nil || p64 == 0 {
+			return "", netip.Addr{}, 0, fmt.Errorf("无效端口 %q", pStr)
+		}
+		port = uint16(p64)
+		h = strings.TrimSuffix(strings.ToLower(strings.Trim(h, "[]")), ".")
+		if ip, ipErr := netip.ParseAddr(h); ipErr == nil {
+			return "", ip, port, nil
+		}
+		return h, netip.Addr{}, port, nil
+	}
+
+	// Bare domain
+	h := strings.TrimSuffix(strings.ToLower(s), ".")
+	if h == "" {
+		return "", netip.Addr{}, 0, fmt.Errorf("无效目标 %q", raw)
+	}
+	return h, netip.Addr{}, 0, nil
+}
+
+func defaultSchemePort(scheme string) uint16 {
+	switch strings.ToLower(scheme) {
+	case "https", "wss":
+		return 443
+	case "http", "ws":
+		return 80
+	case "ssh":
+		return 22
+	case "ftp":
+		return 21
+	default:
+		return 0
+	}
+}
+
+func matchInlineRuleSet(rs model.RuleSet, host string, addr netip.Addr, port uint16) (applicable bool, matched bool, reason string) {
+	hasDomain := host != "" && rs.HasDomainConditions()
+	hasIP := addr.IsValid() && rs.HasIPConditions()
+	hasPort := port > 0 && (len(rs.Ports) > 0 || len(rs.PortRanges) > 0)
+	applicable = hasDomain || hasIP || hasPort
+	if !applicable {
+		return false, false, ""
+	}
+
+	if hasDomain {
+		for _, d := range normalizeDomains(rs.Domains) {
+			if host == d {
+				return true, true, fmt.Sprintf("命中规则集 %s 精确域名 %s", rs.ID, d)
+			}
+		}
+		for _, suf := range normalizeDomains(rs.DomainSuffixes) {
+			if matchDomainSuffix(host, suf) {
+				return true, true, fmt.Sprintf("命中规则集 %s 域名后缀 %s", rs.ID, suf)
+			}
+		}
+		for _, kw := range normalizeStrings(rs.DomainKeywords) {
+			if strings.Contains(host, kw) {
+				return true, true, fmt.Sprintf("命中规则集 %s 域名关键词 %s", rs.ID, kw)
+			}
+		}
+		for _, expr := range normalizeRawStrings(rs.DomainRegexes) {
+			re, err := regexp.Compile(expr)
+			if err == nil && re.MatchString(host) {
+				return true, true, fmt.Sprintf("命中规则集 %s 域名正则 %s", rs.ID, expr)
+			}
+		}
+	}
+
+	if hasIP {
+		for _, rawCIDR := range normalizeRawStrings(rs.IPCIDRs) {
+			if prefix, err := netip.ParsePrefix(rawCIDR); err == nil {
+				if prefix.Contains(addr) {
+					return true, true, fmt.Sprintf("命中规则集 %s IP CIDR %s", rs.ID, rawCIDR)
+				}
+			} else if ip, ipErr := netip.ParseAddr(rawCIDR); ipErr == nil {
+				if ip == addr {
+					return true, true, fmt.Sprintf("命中规则集 %s IP %s", rs.ID, rawCIDR)
+				}
+			}
+		}
+	}
+
+	if hasPort {
+		if slices.Contains(rs.Ports, port) {
+			return true, true, fmt.Sprintf("命中规则集 %s 目标端口 %d", rs.ID, port)
+		}
+		for _, pr := range normalizePortRanges(rs.PortRanges) {
+			if matchPortRange(port, pr) {
+				return true, true, fmt.Sprintf("命中规则集 %s 端口范围 %s", rs.ID, pr)
+			}
+		}
+	}
+
+	return true, false, ""
+}
+
+func matchDomainSuffix(host string, suffix string) bool {
+	if suffix == "" {
+		return false
+	}
+	if strings.HasPrefix(suffix, ".") {
+		return strings.HasSuffix(host, suffix)
+	}
+	return host == suffix || strings.HasSuffix(host, "."+suffix)
+}
+
+func matchPortRange(port uint16, portRange string) bool {
+	parts := strings.SplitN(portRange, ":", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	start := uint64(0)
+	end := uint64(65535)
+	var err error
+	if parts[0] != "" {
+		start, err = strconv.ParseUint(parts[0], 10, 16)
+		if err != nil {
+			return false
+		}
+	}
+	if parts[1] != "" {
+		end, err = strconv.ParseUint(parts[1], 10, 16)
+		if err != nil {
+			return false
+		}
+	}
+	return uint64(port) >= start && uint64(port) <= end
+}

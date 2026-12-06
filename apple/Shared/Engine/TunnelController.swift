@@ -1,0 +1,380 @@
+import Foundation
+import NetworkExtension
+import Observation
+
+public enum TunnelControllerError: Error, LocalizedError, Sendable {
+    case managerUnavailable
+    case invalidProviderSession
+    case invalidIPCResponse
+    case reloadFailed(String)
+    case startFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .managerUnavailable:
+            return "未找到可用的 VPN 隧道配置"
+        case .invalidProviderSession:
+            return "隧道会话未就绪"
+        case .invalidIPCResponse:
+            return "隧道扩展返回了无效的控制响应"
+        case .reloadFailed(let message):
+            return "切换场景重载失败：\(message)"
+        case .startFailed(let message):
+            return "启动隧道失败：\(message)"
+        }
+    }
+}
+
+/// Abstract tunnel backend allowing unit tests and unsigned simulators to exercise full UI state transitions.
+@MainActor
+public protocol TunnelBackendControlling: AnyObject {
+    var phase: TunnelConnectionPhase { get }
+    var activeScenarioID: String? { get }
+    var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)? { get set }
+
+    func prepare() async
+    func startTunnel(singBoxJSON: String, scenarioID: String) async throws
+    func stopTunnel() async
+    func sendMessage(_ message: TunnelIPCMessage) async throws -> Data?
+}
+
+@MainActor
+public final class SimulatedTunnelBackend: TunnelBackendControlling {
+    public private(set) var phase: TunnelConnectionPhase = .disconnected {
+        didSet {
+            onPhaseChanged?(phase)
+        }
+    }
+    public private(set) var activeScenarioID: String?
+    public private(set) var lastSingBoxJSON: String?
+    public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
+
+    public init() {}
+
+    public func prepare() async {}
+
+    public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
+        phase = .connecting
+        lastSingBoxJSON = singBoxJSON
+        activeScenarioID = scenarioID
+        phase = .connected
+    }
+
+    public func stopTunnel() async {
+        phase = .disconnecting
+        phase = .disconnected
+    }
+
+    public func sendMessage(_ message: TunnelIPCMessage) async throws -> Data? {
+        switch message {
+        case .handshake:
+            let response = TunnelHandshakeResponse(
+                commandPort: 0,
+                commandSecret: "",
+                scenarioID: activeScenarioID ?? "",
+                lastError: nil
+            )
+            return try JSONEncoder().encode(response)
+        case .reloadConfig(let singBoxJSON, let scenarioID):
+            lastSingBoxJSON = singBoxJSON
+            activeScenarioID = scenarioID
+            let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
+            return try JSONEncoder().encode(response)
+        case .status:
+            let response = TunnelStatusResponse(
+                scenarioID: activeScenarioID ?? "",
+                running: phase.isConnected,
+                lastError: nil
+            )
+            return try JSONEncoder().encode(response)
+        }
+    }
+}
+
+@MainActor
+public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
+    public private(set) var phase: TunnelConnectionPhase = .disconnected {
+        didSet {
+            if oldValue != phase {
+                onPhaseChanged?(phase)
+            }
+        }
+    }
+    public private(set) var activeScenarioID: String?
+    public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
+
+    private var manager: NETunnelProviderManager?
+    nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
+
+    public init() {}
+
+    deinit {
+        if let observer = statusObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    public func prepare() async {
+        registerStatusObserverIfNeeded()
+        do {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            if let existing = managers.first(where: { managerMatchesIdentity($0) }) {
+                self.manager = existing
+                syncPhase(from: existing.connection.status)
+            }
+        } catch {
+            // Delay throwing until explicit connect attempt so simulator fallback can trigger cleanly.
+        }
+    }
+
+    public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
+        registerStatusObserverIfNeeded()
+        let manager = try await ensureManager()
+        manager.isEnabled = true
+        try await saveAndReload(manager)
+
+        guard let session = manager.connection as? NETunnelProviderSession else {
+            throw TunnelControllerError.invalidProviderSession
+        }
+
+        activeScenarioID = scenarioID
+        let options: [String: NSObject] = [
+            TunnelProviderOptionKey.singBoxJSON: singBoxJSON as NSString,
+            TunnelProviderOptionKey.scenarioID: scenarioID as NSString,
+            TunnelProviderOptionKey.workingDir: BuildIdentity.workingDirectoryURL.path as NSString
+        ]
+
+        do {
+            try session.startTunnel(options: options)
+            syncPhase(from: session.status)
+        } catch {
+            phase = .failed(error.localizedDescription)
+            throw TunnelControllerError.startFailed(error.localizedDescription)
+        }
+    }
+
+    public func stopTunnel() async {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            phase = .disconnected
+            return
+        }
+        session.stopTunnel()
+        syncPhase(from: session.status)
+    }
+
+    public func sendMessage(_ message: TunnelIPCMessage) async throws -> Data? {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            throw TunnelControllerError.invalidProviderSession
+        }
+        let payload = try message.encoded()
+        return try await withCheckedThrowingContinuation { continuation in
+            do {
+                try session.sendProviderMessage(payload) { responseData in
+                    continuation.resume(returning: responseData)
+                }
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private func ensureManager() async throws -> NETunnelProviderManager {
+        if let manager {
+            return manager
+        }
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        if let existing = managers.first(where: { managerMatchesIdentity($0) }) {
+            self.manager = existing
+            return existing
+        }
+
+        let created = NETunnelProviderManager()
+        let proto = NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = BuildIdentity.tunnelBundleID
+        proto.serverAddress = "XDial"
+        created.protocolConfiguration = proto
+        created.localizedDescription = BuildIdentity.tunnelDisplayName
+        created.isEnabled = true
+
+        try await saveAndReload(created)
+        self.manager = created
+        return created
+    }
+
+    private func saveAndReload(_ manager: NETunnelProviderManager) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            manager.saveToPreferences { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            manager.loadFromPreferences { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private func managerMatchesIdentity(_ manager: NETunnelProviderManager) -> Bool {
+        guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
+            return false
+        }
+        return proto.providerBundleIdentifier == BuildIdentity.tunnelBundleID
+    }
+
+    private func registerStatusObserverIfNeeded() {
+        guard statusObserver == nil else { return }
+        statusObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let connection = notification.object as? NEVPNConnection else { return }
+            let connectionID = ObjectIdentifier(connection)
+            let status = connection.status
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.manager?.connection, ObjectIdentifier(current) == connectionID else { return }
+                self.syncPhase(from: status)
+            }
+        }
+    }
+
+    private func syncPhase(from status: NEVPNStatus) {
+        switch status {
+        case .invalid, .disconnected:
+            phase = .disconnected
+        case .connecting:
+            phase = .connecting
+        case .connected:
+            phase = .connected
+        case .reasserting:
+            phase = .reasserting
+        case .disconnecting:
+            phase = .disconnecting
+        @unknown default:
+            phase = .disconnected
+        }
+    }
+}
+
+/// Cross-platform tunnel lifecycle controller with hot scenario reload and simulator fallback.
+@MainActor
+@Observable
+public final class TunnelController {
+    public private(set) var phase: TunnelConnectionPhase = .disconnected
+    public private(set) var activeScenarioID: String?
+    public private(set) var lastHandshake: TunnelHandshakeResponse?
+    public private(set) var usingSimulatedBackend: Bool
+
+    private var backend: any TunnelBackendControlling
+
+    public init(backend: (any TunnelBackendControlling)? = nil) {
+        if let backend {
+            self.backend = backend
+            self.usingSimulatedBackend = backend is SimulatedTunnelBackend
+        } else {
+            self.backend = NetworkExtensionTunnelBackend()
+            self.usingSimulatedBackend = false
+        }
+        self.bindBackendCallbacks()
+    }
+
+    public func prepare() async {
+        await backend.prepare()
+        phase = backend.phase
+        activeScenarioID = backend.activeScenarioID
+        if phase.isConnected {
+            _ = try? await requestHandshake()
+        }
+    }
+
+    public func connectOrReload(singBoxJSON: String, scenarioID: String) async throws -> TunnelHandshakeResponse? {
+        if phase.isConnected {
+            do {
+                let data = try await backend.sendMessage(.reloadConfig(singBoxJSON: singBoxJSON, scenarioID: scenarioID))
+                if let data {
+                    let response = try JSONDecoder().decode(TunnelReloadResponse.self, from: data)
+                    if !response.ok {
+                        throw TunnelControllerError.reloadFailed(response.error ?? "未知错误")
+                    }
+                    activeScenarioID = response.scenarioID
+                } else {
+                    activeScenarioID = scenarioID
+                }
+                return try await requestHandshake()
+            } catch let error as TunnelControllerError {
+                throw error
+            } catch {
+                // If IPC failed because the extension stopped, fall through to fresh start.
+            }
+        }
+
+        do {
+            try await backend.startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+        } catch {
+            #if targetEnvironment(simulator)
+            if !(backend is SimulatedTunnelBackend) {
+                let simulated = SimulatedTunnelBackend()
+                self.backend = simulated
+                self.usingSimulatedBackend = true
+                bindBackendCallbacks()
+                try await simulated.startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+            } else {
+                throw error
+            }
+            #else
+            throw error
+            #endif
+        }
+
+        activeScenarioID = scenarioID
+        phase = backend.phase
+        if phase.isConnected {
+            return try? await requestHandshake()
+        }
+        return nil
+    }
+
+    public func disconnect() async {
+        await backend.stopTunnel()
+        phase = backend.phase
+        lastHandshake = nil
+    }
+
+    @discardableResult
+    public func requestHandshake() async throws -> TunnelHandshakeResponse? {
+        guard let data = try await backend.sendMessage(.handshake) else {
+            return nil
+        }
+        let response = try JSONDecoder().decode(TunnelHandshakeResponse.self, from: data)
+        self.lastHandshake = response
+        if !response.scenarioID.isEmpty {
+            self.activeScenarioID = response.scenarioID
+        }
+        return response
+    }
+
+    public func queryStatus() async throws -> TunnelStatusResponse? {
+        guard let data = try await backend.sendMessage(.status) else {
+            return nil
+        }
+        return try JSONDecoder().decode(TunnelStatusResponse.self, from: data)
+    }
+
+    private func bindBackendCallbacks() {
+        backend.onPhaseChanged = { [weak self] newPhase in
+            guard let self else { return }
+            self.phase = newPhase
+            if !newPhase.isActive {
+                self.lastHandshake = nil
+            }
+        }
+    }
+}

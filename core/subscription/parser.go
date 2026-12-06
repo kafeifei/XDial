@@ -1,0 +1,572 @@
+package subscription
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/kafeifei/xdial/core/model"
+)
+
+type ParseOptions struct {
+	SourceID   string
+	SourceName string
+	SourceURL  string
+	LinesOnly  bool // 为 true 时只导入节点并生成默认选择组，忽略订阅内的分流规则
+}
+
+type ParseResult struct {
+	Source      model.Source      `json:"source"`
+	Lines       []model.Line      `json:"lines"`
+	Groups      []model.LineGroup `json:"groups,omitempty"`
+	RuleSets    []model.RuleSet   `json:"rule_sets,omitempty"`
+	Scenario    *model.Scenario   `json:"scenario,omitempty"`
+	Credentials model.Credentials `json:"credentials"`
+}
+
+var lanCIDRs = []string{
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"127.0.0.0/8",
+	"100.64.0.0/10",
+	"fc00::/7",
+	"fe80::/10",
+}
+
+// Parse auto-detects Clash/Mihomo YAML, Surge configuration, or URI/Base64 subscription
+// content and converts it into canonical XDial v3 structures.
+func Parse(content []byte, opts ParseOptions) (*ParseResult, error) {
+	trimmed := bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
+	trimmed = bytes.TrimSpace(trimmed)
+	if len(trimmed) == 0 {
+		return nil, errors.New("订阅内容为空")
+	}
+
+	sourceID := normalizeSourceID(opts)
+	sourceName := strings.TrimSpace(opts.SourceName)
+	if sourceName == "" {
+		sourceName = "订阅导入"
+	}
+
+	src := model.Source{
+		ID:   sourceID,
+		Name: sourceName,
+		Kind: model.SourceSubscription,
+		URL:  strings.TrimSpace(opts.SourceURL),
+	}
+	if src.URL == "" {
+		src.Kind = model.SourceImported
+	}
+
+	text := string(trimmed)
+
+	// 1. Surge INI format check
+	if isSurgeConfig(text) {
+		return parseSurge(text, src, opts)
+	}
+
+	// 2. Clash / Mihomo YAML format check
+	if looksLikeClashYAML(text) {
+		res, ok, err := parseClashYAML(trimmed, src, opts)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return res, nil
+		}
+	}
+
+	// 3. URI list or Base64-encoded URI list
+	return parseURISubscription(text, src, opts)
+}
+
+func normalizeSourceID(opts ParseOptions) string {
+	if s := strings.TrimSpace(opts.SourceID); s != "" {
+		return sanitizeID(s, "sub", 48)
+	}
+	if u := strings.TrimSpace(opts.SourceURL); u != "" {
+		return "sub-" + shortHash(u, 8)
+	}
+	if n := strings.TrimSpace(opts.SourceName); n != "" {
+		slug := sanitizeSlug(n, 24)
+		if slug == "" {
+			return "sub-" + shortHash(n, 6)
+		}
+		return slug + "-" + shortHash(n, 6)
+	}
+	return "sub-import"
+}
+
+var nonSlugChars = regexp.MustCompile(`[^a-z0-9]+`)
+
+func sanitizeSlug(s string, maxLen int) string {
+	out := strings.Trim(nonSlugChars.ReplaceAllString(strings.ToLower(s), "-"), "-")
+	if maxLen > 0 && len(out) > maxLen {
+		out = strings.TrimRight(out[:maxLen], "-")
+	}
+	return out
+}
+
+var validIDChar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+func sanitizeID(raw, fallbackPrefix string, maxLen int) string {
+	if validIDChar.MatchString(raw) && raw != model.LineDirect && raw != model.LineBlock {
+		if maxLen > 0 && len(raw) > maxLen {
+			return raw[:maxLen]
+		}
+		return raw
+	}
+	slug := sanitizeSlug(raw, maxLen)
+	if slug == "" || slug == model.LineDirect || slug == model.LineBlock {
+		return fallbackPrefix + "-" + shortHash(raw, 6)
+	}
+	return slug
+}
+
+func shortHash(s string, hexLen int) string {
+	sum := sha256.Sum256([]byte(s))
+	full := hex.EncodeToString(sum[:])
+	if hexLen <= 0 || hexLen >= len(full) {
+		return full
+	}
+	return full[:hexLen]
+}
+
+// stableIDTracker allocates deterministic, collision-free IDs within a parse pass.
+type stableIDTracker struct {
+	sourceID string
+	used     map[string]bool
+}
+
+func newStableIDTracker(sourceID string) *stableIDTracker {
+	return &stableIDTracker{
+		sourceID: sourceID,
+		used: map[string]bool{
+			model.LineDirect: true,
+			model.LineBlock:  true,
+		},
+	}
+}
+
+func (t *stableIDTracker) lineID(name, proto string) string {
+	srcSlug := sanitizeSlug(t.sourceID, 20)
+	if srcSlug == "" {
+		srcSlug = "sub"
+	}
+	nameSlug := sanitizeSlug(name, 32)
+	protoSlug := sanitizeSlug(proto, 16)
+	if protoSlug == "" {
+		protoSlug = "node"
+	}
+	h := shortHash(t.sourceID+"\x00"+name+"\x00"+proto, 6)
+
+	var base string
+	if nameSlug != "" {
+		base = fmt.Sprintf("%s-%s-%s-%s", srcSlug, nameSlug, protoSlug, h)
+	} else {
+		base = fmt.Sprintf("%s-%s-%s", srcSlug, protoSlug, h)
+	}
+	if len(base) > 120 {
+		base = strings.TrimRight(base[:120], "-")
+	}
+	id := base
+	for n := 2; t.used[id]; n++ {
+		id = fmt.Sprintf("%s-%d", base, n)
+	}
+	t.used[id] = true
+	return id
+}
+
+func (t *stableIDTracker) groupID(name string) string {
+	srcSlug := sanitizeSlug(t.sourceID, 20)
+	if srcSlug == "" {
+		srcSlug = "sub"
+	}
+	nameSlug := sanitizeSlug(name, 32)
+	h := shortHash(t.sourceID+"\x00group\x00"+name, 6)
+	var base string
+	if nameSlug != "" {
+		base = fmt.Sprintf("%s-grp-%s-%s", srcSlug, nameSlug, h)
+	} else {
+		base = fmt.Sprintf("%s-grp-%s", srcSlug, h)
+	}
+	if len(base) > 120 {
+		base = strings.TrimRight(base[:120], "-")
+	}
+	id := base
+	for n := 2; t.used[id]; n++ {
+		id = fmt.Sprintf("%s-%d", base, n)
+	}
+	t.used[id] = true
+	return id
+}
+
+func (t *stableIDTracker) ruleSetID(hint string) string {
+	srcSlug := sanitizeSlug(t.sourceID, 20)
+	if srcSlug == "" {
+		srcSlug = "sub"
+	}
+	hintSlug := sanitizeSlug(hint, 32)
+	h := shortHash(t.sourceID+"\x00rs\x00"+hint, 6)
+	var base string
+	if hintSlug != "" {
+		base = fmt.Sprintf("%s-rs-%s-%s", srcSlug, hintSlug, h)
+	} else {
+		base = fmt.Sprintf("%s-rs-%s", srcSlug, h)
+	}
+	if len(base) > 120 {
+		base = strings.TrimRight(base[:120], "-")
+	}
+	id := base
+	for n := 2; t.used[id]; n++ {
+		id = fmt.Sprintf("%s-%d", base, n)
+	}
+	t.used[id] = true
+	return id
+}
+
+func (t *stableIDTracker) scenarioID() string {
+	srcSlug := sanitizeSlug(t.sourceID, 32)
+	if srcSlug == "" {
+		srcSlug = "sub"
+	}
+	return srcSlug + "-scenario"
+}
+
+// ruleAggregator merges adjacent inline rules with the same target into clean RuleSets.
+type ruleAggregator struct {
+	sourceID   string
+	tracker    *stableIDTracker
+	ruleSets   []model.RuleSet
+	scenRules  []model.ScenarioRule
+	remoteByID map[string]string // cacheKey (url) -> ruleSetID
+
+	// Current inline buffer
+	curTarget string
+	curBuf    *model.RuleSet
+	segCount  int
+}
+
+func newRuleAggregator(sourceID string, tracker *stableIDTracker) *ruleAggregator {
+	return &ruleAggregator{
+		sourceID:   sourceID,
+		tracker:    tracker,
+		remoteByID: map[string]string{},
+	}
+}
+
+func (a *ruleAggregator) ensureInline(target string) *model.RuleSet {
+	if a.curBuf != nil && a.curTarget == target {
+		return a.curBuf
+	}
+	a.flush()
+	a.segCount++
+	a.curTarget = target
+	hint := fmt.Sprintf("%s-%d", target, a.segCount)
+	a.curBuf = &model.RuleSet{
+		ID:       a.tracker.ruleSetID(hint),
+		Name:     fmt.Sprintf("订阅规则 -> %s (#%d)", target, a.segCount),
+		SourceID: a.sourceID,
+		Kind:     model.RuleSetInline,
+	}
+	return a.curBuf
+}
+
+func (a *ruleAggregator) flush() {
+	if a.curBuf == nil {
+		return
+	}
+	rs := *a.curBuf
+	a.curBuf = nil
+	target := a.curTarget
+	a.curTarget = ""
+
+	if !rs.HasDomainConditions() && !rs.HasIPConditions() && len(rs.Ports) == 0 && len(rs.PortRanges) == 0 {
+		return
+	}
+	a.ruleSets = append(a.ruleSets, rs)
+	a.scenRules = append(a.scenRules, model.ScenarioRule{
+		RuleSetID: rs.ID,
+		LineID:    target,
+	})
+}
+
+func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarning func(string)) {
+	ruleType = strings.ToUpper(strings.TrimSpace(ruleType))
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return
+	}
+
+	switch ruleType {
+	case "DOMAIN":
+		rs := a.ensureInline(target)
+		appendUniqueStr(&rs.Domains, value)
+	case "DOMAIN-SUFFIX":
+		rs := a.ensureInline(target)
+		appendUniqueStr(&rs.DomainSuffixes, value)
+	case "DOMAIN-KEYWORD":
+		rs := a.ensureInline(target)
+		appendUniqueStr(&rs.DomainKeywords, value)
+	case "DOMAIN-REGEX":
+		if _, err := regexp.Compile(value); err != nil {
+			addWarning(fmt.Sprintf("已忽略无效正则规则 %q: %v", value, err))
+			return
+		}
+		rs := a.ensureInline(target)
+		appendUniqueStr(&rs.DomainRegexes, value)
+	case "IP-CIDR", "IP-CIDR6":
+		if _, err := netip.ParsePrefix(value); err != nil {
+			if _, addrErr := netip.ParseAddr(value); addrErr != nil {
+				addWarning(fmt.Sprintf("已忽略无效 IP/CIDR 规则 %q", value))
+				return
+			}
+		}
+		rs := a.ensureInline(target)
+		appendUniqueStr(&rs.IPCIDRs, value)
+	case "DST-PORT":
+		port, portRange, ok := parsePortOrRange(value)
+		if !ok {
+			addWarning(fmt.Sprintf("已忽略无效端口规则 %q", value))
+			return
+		}
+		rs := a.ensureInline(target)
+		if port > 0 {
+			appendUniquePort(&rs.Ports, port)
+		} else if portRange != "" {
+			appendUniqueStr(&rs.PortRanges, portRange)
+		}
+	}
+}
+
+func (a *ruleAggregator) addLANRule(target string) {
+	rs := a.ensureInline(target)
+	for _, cidr := range lanCIDRs {
+		appendUniqueStr(&rs.IPCIDRs, cidr)
+	}
+}
+
+func (a *ruleAggregator) addRemoteRuleSet(name, rawURL, format, target string) {
+	a.flush()
+	if format == "" {
+		if strings.HasSuffix(strings.ToLower(rawURL), ".json") {
+			format = "source"
+		} else {
+			format = "binary"
+		}
+	}
+	rsID, ok := a.remoteByID[rawURL]
+	if !ok {
+		rsID = a.tracker.ruleSetID(name)
+		a.remoteByID[rawURL] = rsID
+		a.ruleSets = append(a.ruleSets, model.RuleSet{
+			ID:       rsID,
+			Name:     name,
+			SourceID: a.sourceID,
+			Kind:     model.RuleSetRemote,
+			URL:      rawURL,
+			Format:   format,
+		})
+	}
+	a.scenRules = append(a.scenRules, model.ScenarioRule{
+		RuleSetID: rsID,
+		LineID:    target,
+	})
+}
+
+func (a *ruleAggregator) finish() ([]model.RuleSet, []model.ScenarioRule) {
+	a.flush()
+	return a.ruleSets, a.scenRules
+}
+
+func parsePortOrRange(s string) (uint16, string, bool) {
+	s = strings.TrimSpace(s)
+	if p, err := strconv.Atoi(s); err == nil {
+		if p > 0 && p <= 65535 {
+			return uint16(p), "", true
+		}
+		return 0, "", false
+	}
+	sep := "-"
+	if strings.Contains(s, ":") {
+		sep = ":"
+	}
+	parts := strings.Split(s, sep)
+	if len(parts) != 2 {
+		return 0, "", false
+	}
+	start, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	end, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil || start <= 0 || end > 65535 || start > end {
+		return 0, "", false
+	}
+	return 0, fmt.Sprintf("%d:%d", start, end), true
+}
+
+func appendUniqueStr(slice *[]string, val string) {
+	for _, existing := range *slice {
+		if existing == val {
+			return
+		}
+	}
+	*slice = append(*slice, val)
+}
+
+func appendUniquePort(slice *[]uint16, val uint16) {
+	for _, existing := range *slice {
+		if existing == val {
+			return
+		}
+	}
+	*slice = append(*slice, val)
+}
+
+// parseBandwidthMbps parses bandwidth strings such as "100 Mbps", "1 Gbps", "5000 kbps", or "100".
+func parseBandwidthMbps(v any) int {
+	switch x := v.(type) {
+	case int:
+		if x > 0 {
+			return x
+		}
+		return 0
+	case int64:
+		if x > 0 {
+			return int(x)
+		}
+		return 0
+	case float64:
+		if x > 0 {
+			return int(x)
+		}
+		return 0
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		if s == "" {
+			return 0
+		}
+		var numStr strings.Builder
+		var unitStr strings.Builder
+		for _, r := range s {
+			if (r >= '0' && r <= '9') || r == '.' {
+				if unitStr.Len() == 0 {
+					numStr.WriteRune(r)
+					continue
+				}
+			}
+			if r != ' ' && r != '\t' {
+				unitStr.WriteRune(r)
+			}
+		}
+		val, err := strconv.ParseFloat(numStr.String(), 64)
+		if err != nil || val <= 0 {
+			return 0
+		}
+		unit := unitStr.String()
+		switch {
+		case strings.HasPrefix(unit, "g"):
+			val *= 1000
+		case strings.HasPrefix(unit, "k"):
+			val /= 1000
+		case strings.HasPrefix(unit, "b") && !strings.HasPrefix(unit, "by"):
+			val /= 1_000_000
+		}
+		if val > 0 && val < 1 {
+			return 1
+		}
+		return int(val)
+	}
+	return 0
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	clean := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+	if clean == "" {
+		return nil, errors.New("empty base64 string")
+	}
+
+	// Try URL-safe or Std based on characters present, with and without padding.
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		if b, err := enc.DecodeString(clean); err == nil {
+			return b, nil
+		}
+	}
+	// Try adding missing padding to Std / URL
+	if m := len(clean) % 4; m != 0 {
+		padded := clean + strings.Repeat("=", 4-m)
+		if b, err := base64.StdEncoding.DecodeString(padded); err == nil {
+			return b, nil
+		}
+		if b, err := base64.URLEncoding.DecodeString(padded); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64 payload")
+}
+
+// buildDefaultGroups builds a selector and (if proxy lines exist) a urltest group for lines-only or URI imports.
+func buildDefaultGroups(source model.Source, lines []model.Line, tracker *stableIDTracker) []model.LineGroup {
+	if len(lines) == 0 {
+		return nil
+	}
+	var allIDs []string
+	var proxyIDs []string
+	for _, ln := range lines {
+		allIDs = append(allIDs, ln.ID)
+		if ln.Type != model.LineTypeOpenConnect && ln.Type != model.LineTypeTailscale {
+			proxyIDs = append(proxyIDs, ln.ID)
+		}
+	}
+
+	var groups []model.LineGroup
+	autoID := ""
+	if len(proxyIDs) > 0 {
+		autoID = tracker.groupID(source.Name + " 自动选优")
+		groups = append(groups, model.LineGroup{
+			ID:             autoID,
+			Name:           source.Name + " 自动选优",
+			Mode:           model.GroupModeURLTest,
+			FollowSourceID: source.ID,
+			TestURL:        "https://www.gstatic.com/generate_204",
+			Interval:       "300s",
+			ToleranceMS:    50,
+		})
+	}
+
+	selID := tracker.groupID(source.Name + " 节点选择")
+	sel := model.LineGroup{
+		ID:             selID,
+		Name:           source.Name,
+		Mode:           model.GroupModeSelector,
+		FollowSourceID: source.ID,
+	}
+	if autoID != "" {
+		sel.Members = []string{autoID}
+		sel.Selected = autoID
+	} else {
+		sel.Selected = allIDs[0]
+	}
+
+	// Place selector first so callers looking for groups[0] find the main selector.
+	return append([]model.LineGroup{sel}, groups...)
+}

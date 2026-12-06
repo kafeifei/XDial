@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rewrite-v3]
+  pull_request:
+
+jobs:
+  go-and-cli:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - name: Purity Gate
+        run: bash scripts/check-purity.sh
+      - name: Go Vet & Race Tests (with sing-box check)
+        run: make test-go
+      - name: Build CLI & Verify JSON Schema Contract
+        run: |
+          make cli
+          ./build/xdial schema --json | jq -e '.schema_version == 1'
+
+  apple-builds:
+    runs-on: macos-15
+    needs: go-and-cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - name: Install SagerNet gomobile & xcodegen
+        run: |
+          brew install xcodegen
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+      - name: Run macOS Swift Unit Tests
+        run: make test-macos
+      - name: Build macOS App & Tunnel System Extension
+        run: make build-macos
+      - name: Build iOS App & Tunnel Extension
+        run: make build-ios
+      - name: Build tvOS App & Tunnel Extension
+        run: make build-tvos

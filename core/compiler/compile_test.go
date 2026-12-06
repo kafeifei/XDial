@@ -1,0 +1,944 @@
+package compiler
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/kafeifei/xdial/core/model"
+	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	sjson "github.com/sagernet/sing/common/json"
+)
+
+func TestCompileDefaultDirectScenario(t *testing.T) {
+	lib := model.DefaultLibrary()
+	lib.Settings.LocalMixedPort = 7890
+	lib.Settings.IPv6Mode = "ipv4_only"
+
+	res, err := Compile(lib, CompileOptions{
+		EnableTUN:        true,
+		IncludeLocalPort: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig failed: %v\n%s", err, string(res.SingBoxJSON))
+	}
+
+	inbounds := mustSliceMap(t, res.Config["inbounds"])
+	if len(inbounds) != 2 {
+		t.Fatalf("expected 2 inbounds, got %d", len(inbounds))
+	}
+	if inbounds[0]["type"] != "tun" || inbounds[0]["stack"] != "mixed" {
+		t.Fatalf("unexpected tun inbound: %#v", inbounds[0])
+	}
+	tunAddrs := inbounds[0]["address"].([]string)
+	if len(tunAddrs) != 1 || tunAddrs[0] != "172.19.0.1/30" {
+		t.Fatalf("expected ipv4_only tun address, got %#v", tunAddrs)
+	}
+	if inbounds[1]["type"] != "mixed" || inbounds[1]["listen"] != "127.0.0.1" {
+		t.Fatalf("unexpected mixed inbound: %#v", inbounds[1])
+	}
+
+	dnsCfg := res.Config["dns"].(map[string]any)
+	if dnsCfg["final"] != "dns-direct" || dnsCfg["strategy"] != "ipv4_only" {
+		t.Fatalf("unexpected dns config: %#v", dnsCfg)
+	}
+	routeCfg := res.Config["route"].(map[string]any)
+	if routeCfg["final"] != "direct" {
+		t.Fatalf("unexpected route final: %v", routeCfg["final"])
+	}
+}
+
+func TestCompileGlobalProxyGroupsAndProtocols(t *testing.T) {
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Sources: []model.Source{
+			{ID: "sub-1", Name: "Airport", Kind: model.SourceSubscription},
+		},
+		Lines: []model.Line{
+			{
+				ID:         "vless-reality",
+				Name:       "VLESS Reality",
+				SourceID:   "sub-1",
+				Type:       model.LineTypeVLESS,
+				Server:     "reality.example.com",
+				ServerPort: 443,
+				UUID:       "11111111-2222-3333-4444-555555555555",
+				Flow:       "xtls-rprx-vision",
+				TLS: &model.TLSOptions{
+					Enabled:         true,
+					ServerName:      "www.microsoft.com",
+					UTLSFingerprint: "chrome",
+					Reality: &model.RealityOptions{
+						Enabled:   true,
+						PublicKey: "o3mV0V6R8zK9X1Y2Z3A4B5C6D7E8F9G0H1I2J3K4L5M",
+						ShortID:   "abcd1234",
+					},
+				},
+			},
+			{
+				ID:            "hy2-1",
+				Name:          "Hysteria2",
+				SourceID:      "sub-1",
+				Type:          model.LineTypeHysteria2,
+				Server:        "hy2.example.com",
+				ServerPort:    8443,
+				CredentialRef: "cred-hy2",
+				UpMbps:        50,
+				DownMbps:      200,
+				ObfsType:      "salamander",
+				ObfsPasswordRef: "cred-hy2-obfs",
+				TLS: &model.TLSOptions{
+					Enabled:    true,
+					ServerName: "hy2.example.com",
+					ALPN:       []string{"h3"},
+				},
+			},
+			{
+				ID:            "ss-1",
+				Name:          "Shadowsocks",
+				SourceID:      "sub-1",
+				Type:          model.LineTypeShadowsocks,
+				Server:        "ss.example.com",
+				ServerPort:    8388,
+				Method:        "aes-256-gcm",
+				CredentialRef: "cred-ss",
+				UDPOverTCP:    true,
+			},
+			{
+				ID:         "vmess-ws",
+				Name:       "VMess WS TLS",
+				SourceID:   "sub-1",
+				Type:       model.LineTypeVMess,
+				Server:     "vmess.example.com",
+				ServerPort: 443,
+				UUID:       "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+				Security:   "auto",
+				TLS: &model.TLSOptions{
+					Enabled:    true,
+					ServerName: "vmess.example.com",
+				},
+				Transport: &model.TransportOptions{
+					Type:                "ws",
+					Path:                "/ws",
+					Host:                []string{"cdn.example.com"},
+					MaxEarlyData:        2048,
+					EarlyDataHeaderName: "Sec-WebSocket-Protocol",
+				},
+				Multiplex: &model.MultiplexOptions{
+					Enabled:        true,
+					Protocol:       "h2mux",
+					MaxConnections: 4,
+					Padding:        true,
+				},
+			},
+			{
+				ID:            "trojan-grpc",
+				Name:          "Trojan gRPC",
+				Type:          model.LineTypeTrojan,
+				Server:        "trojan.example.com",
+				ServerPort:    443,
+				CredentialRef: "cred-trojan",
+				TLS:           &model.TLSOptions{Enabled: true, ServerName: "trojan.example.com"},
+				Transport:     &model.TransportOptions{Type: "grpc", ServiceName: "tun"},
+			},
+			{
+				ID:                "tuic-1",
+				Name:              "TUIC",
+				Type:              model.LineTypeTUIC,
+				Server:            "tuic.example.com",
+				ServerPort:        443,
+				UUID:              "11111111-2222-3333-4444-555555555555",
+				CredentialRef:     "cred-tuic",
+				CongestionControl: "bbr",
+				UDPRelayMode:      "quic",
+				ZeroRTTHandshake:  true,
+				TLS:               &model.TLSOptions{Enabled: true, ALPN: []string{"h3"}},
+			},
+			{
+				ID:            "anytls-1",
+				Name:          "AnyTLS",
+				Type:          model.LineTypeAnyTLS,
+				Server:        "anytls.example.com",
+				ServerPort:    443,
+				CredentialRef: "cred-anytls",
+				TLS:           &model.TLSOptions{Enabled: true, ServerName: "anytls.example.com"},
+			},
+			{
+				ID:            "unused-socks",
+				Name:          "Unused",
+				Type:          model.LineTypeSOCKS,
+				Server:        "unused.example.com",
+				ServerPort:    1080,
+				CredentialRef: "missing-unused", // must NOT fail because unreachable
+			},
+		},
+		Groups: []model.LineGroup{
+			{
+				ID:             "auto-best",
+				Name:           "自动测速",
+				Mode:           model.GroupModeURLTest,
+				FollowSourceID: "sub-1",
+				TestURL:        "https://www.gstatic.com/generate_204",
+				Interval:       "3m",
+				ToleranceMS:    50,
+			},
+			{
+				ID:       "proxy-select",
+				Name:     "手动选线",
+				Mode:     model.GroupModeSelector,
+				Members:  []string{"auto-best", "trojan-grpc", "tuic-1", "anytls-1"},
+				Selected: "auto-best",
+			},
+			{
+				ID:      "unused-group",
+				Name:    "Unused Group",
+				Mode:    model.GroupModeSelector,
+				Members: []string{"unused-socks"},
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-cn", Name: "Direct CN", Kind: model.RuleSetInline, DomainSuffixes: []string{"cn"}},
+			{ID: "rs-unused", Name: "Unused", Kind: model.RuleSetInline, Domains: []string{"unused.invalid"}},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "global",
+				Name: "全局代理",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-cn", LineID: model.LineDirect},
+				},
+				FinalLineID: "proxy-select",
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "global",
+			IPv6Mode:         "prefer_ipv4",
+			RemoteDNSServer:  "dns.google",
+			RemoteDNSPath:    "/dns-query",
+		},
+	}
+
+	creds := model.Credentials{
+		"cred-hy2":      "hy2-pass",
+		"cred-hy2-obfs": "obfs-pass",
+		"cred-ss":       "ss-pass",
+		"cred-trojan":   "trojan-pass",
+		"cred-tuic":     "tuic-pass",
+		"cred-anytls":   "anytls-pass",
+	}
+
+	res, err := Compile(lib, CompileOptions{
+		ScenarioID:  "global",
+		Credentials: creds,
+		EnableTUN:   true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig failed: %v\n%s", err, string(res.SingBoxJSON))
+	}
+
+	if slices.Contains(res.ActiveLines, "unused-socks") {
+		t.Fatalf("unused-socks leaked into ActiveLines: %v", res.ActiveLines)
+	}
+	if slices.Contains(res.ActiveGroups, "unused-group") {
+		t.Fatalf("unused-group leaked into ActiveGroups: %v", res.ActiveGroups)
+	}
+	if slices.Contains(res.RuleSets, "rs-unused") {
+		t.Fatalf("rs-unused leaked into RuleSets: %v", res.RuleSets)
+	}
+
+	// Verify RemoteDNSServer as domain gets domain_resolver: dns-direct
+	dnsCfg := res.Config["dns"].(map[string]any)
+	if dnsCfg["final"] != "dns-via-proxy-select" {
+		t.Fatalf("expected dns.final=dns-via-proxy-select, got %v", dnsCfg["final"])
+	}
+	servers := mustSliceMap(t, dnsCfg["servers"])
+	var foundDoH map[string]any
+	for _, s := range servers {
+		if s["tag"] == "dns-via-proxy-select" {
+			foundDoH = s
+		}
+	}
+	if foundDoH == nil || foundDoH["domain_resolver"] != "dns-direct" || foundDoH["detour"] != "proxy-select" {
+		t.Fatalf("expected dns-via-proxy-select with domain_resolver=dns-direct, got %#v", foundDoH)
+	}
+
+	// Missing credential in Credentials map must error cleanly.
+	delete(creds, "cred-trojan")
+	if _, err := Compile(lib, CompileOptions{ScenarioID: "global", Credentials: creds}); err == nil {
+		t.Fatal("expected error for missing credential, got nil")
+	}
+}
+
+func TestCompileEnterpriseHybridAndPureIPRuleSet(t *testing.T) {
+	wgKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	wgPeerPub := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	wgPSK := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	workDir := t.TempDir()
+
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:            "oc-corp",
+				Name:          "Corp VPN",
+				Type:          model.LineTypeOpenConnect,
+				Server:        "vpn.corp.example.com",
+				ServerPort:    8443,
+				Username:      "alice",
+				CredentialRef: "cred-oc-pass",
+				OpenConnect: &model.OpenConnectOptions{
+					Flavor:            "anyconnect",
+					AuthGroup:         "engineering",
+					TOTPCredentialRef: "cred-oc-totp",
+					Domains:           []string{"corp.internal", "corp.example.com"},
+				},
+			},
+			{
+				ID:   "ts-home",
+				Name: "Tailnet",
+				Type: model.LineTypeTailscale,
+				Tailscale: &model.TailscaleOptions{
+					Hostname:         "macbook",
+					AcceptRoutes:     true,
+					ExitNode:         "exit-tokyo",
+					ExitNodeAllowLAN: true,
+					AuthKeyRef:       "cred-ts-auth",
+					Domains:          []string{"home.arpa"},
+				},
+			},
+			{
+				ID:   "wg-edge",
+				Name: "WG Edge",
+				Type: model.LineTypeWireGuard,
+				WireGuard: &model.WireGuardOptions{
+					LocalAddress:  []string{"10.8.0.2/32"},
+					PrivateKeyRef: "cred-wg-priv",
+					MTU:           1420,
+					Peers: []model.WireGuardPeer{
+						{
+							Server:              "wg.example.com",
+							ServerPort:          51820,
+							PublicKey:           wgPeerPub,
+							PreSharedKeyRef:     "cred-wg-psk",
+							AllowedIPs:          []string{"0.0.0.0/0"},
+							PersistentKeepalive: 25,
+						},
+					},
+				},
+			},
+			{
+				ID:            "hk-ss",
+				Name:          "HK SS",
+				Type:          model.LineTypeShadowsocks,
+				Server:        "hk.example.com",
+				ServerPort:    8388,
+				Method:        "aes-256-gcm",
+				CredentialRef: "cred-hk-ss",
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{
+				ID:             "rs-ads",
+				Name:           "Ads",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"doubleclick.net"},
+			},
+			{
+				ID:      "rs-pure-ip",
+				Name:    "LAN Pure IP",
+				Kind:    model.RuleSetInline,
+				IPCIDRs: []string{"10.0.0.0/8", "192.168.0.0/16"},
+			},
+			{
+				ID:             "rs-ai",
+				Name:           "AI",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"anthropic.com", "claude.ai"},
+			},
+			{
+				ID:             "rs-remote-cn",
+				Name:           "Remote CN",
+				Kind:           model.RuleSetRemote,
+				URL:            "https://example.com/geosite-cn.srs",
+				Format:         "binary",
+				DownloadDetour: "hk-ss",
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "hybrid",
+				Name: "企业混合办公",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-ads", LineID: model.LineBlock},
+					{RuleSetID: "rs-pure-ip", LineID: model.LineDirect},
+					{RuleSetID: "rs-ai", LineID: "wg-edge"},
+					{RuleSetID: "rs-remote-cn", LineID: model.LineDirect},
+				},
+				FinalLineID: "hk-ss",
+			},
+			{
+				ID:          "oc-full",
+				Name:        "AnyConnect 全隧道",
+				FinalLineID: "oc-corp",
+			},
+			{
+				ID:          "ts-exit",
+				Name:        "Tailscale ExitNode",
+				FinalLineID: "ts-home",
+			},
+			{
+				ID:   "lockdown",
+				Name: "全部阻断",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-ads", LineID: model.LineBlock},
+				},
+				FinalLineID: model.LineBlock,
+			},
+		},
+	}
+
+	creds := model.Credentials{
+		"cred-oc-pass": "oc-pass",
+		"cred-oc-totp": "JBSWY3DPEHPK3PXP",
+		"cred-ts-auth": "tskey-auth-1234",
+		"cred-wg-priv": wgKey,
+		"cred-wg-psk":  wgPSK,
+		"cred-hk-ss":   "hk-pass",
+	}
+
+	res, err := Compile(lib, CompileOptions{
+		ScenarioID:  "hybrid",
+		Credentials: creds,
+		WorkingDir:  workDir,
+		EnableTUN:   true,
+	})
+	if err != nil {
+		t.Fatalf("Compile hybrid failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig hybrid failed: %v\n%s", err, string(res.SingBoxJSON))
+	}
+
+	// Ensure oc-corp and ts-home are NOT in active lines because hybrid only references direct, wg-edge, hk-ss.
+	if slices.Contains(res.ActiveLines, "oc-corp") || slices.Contains(res.ActiveLines, "ts-home") {
+		t.Fatalf("unreferenced endpoints leaked into hybrid scenario: %v", res.ActiveLines)
+	}
+
+	// Verify pure-IP rule_set is NOT emitted in dns.rules, while rs-ads & rs-ai ARE emitted.
+	dnsCfg := res.Config["dns"].(map[string]any)
+	dnsRules := mustSliceMap(t, dnsCfg["rules"])
+	for _, dr := range dnsRules {
+		if rsList, ok := dr["rule_set"].([]string); ok && slices.Contains(rsList, "rs-pure-ip") {
+			t.Fatalf("pure-IP rule_set must NOT appear in dns.rules: %#v", dr)
+		}
+	}
+	if dnsCfg["final"] != "dns-via-hk-ss" {
+		t.Fatalf("expected dns.final=dns-via-hk-ss (no physical leak), got %v", dnsCfg["final"])
+	}
+
+	// Add explicit rules referencing oc-corp and ts-home to test Layer 1 + endpoints.
+	lib.Scenarios[0].Rules = append([]model.ScenarioRule{
+		{RuleSetID: "rs-ai", LineID: "oc-corp"},
+	}, lib.Scenarios[0].Rules...)
+	lib.Scenarios[0].Rules = append(lib.Scenarios[0].Rules, model.ScenarioRule{
+		RuleSetID: "rs-ads", LineID: "ts-home",
+	})
+	resWithEndpoints, err := Compile(lib, CompileOptions{
+		ScenarioID:  "hybrid",
+		Credentials: creds,
+		WorkingDir:  workDir,
+		EnableTUN:   true,
+	})
+	if err != nil {
+		t.Fatalf("Compile hybrid with endpoints failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(resWithEndpoints.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig hybrid with endpoints failed: %v\n%s", err, string(resWithEndpoints.SingBoxJSON))
+	}
+	endpoints := mustSliceMap(t, resWithEndpoints.Config["endpoints"])
+	if len(endpoints) != 3 {
+		t.Fatalf("expected 3 endpoints (oc, ts, wg), got %d", len(endpoints))
+	}
+	for _, ep := range endpoints {
+		switch ep["tag"] {
+		case "oc-corp":
+			if ep["server"] != "vpn.corp.example.com:8443" || ep["flavor"] != "anyconnect" {
+				t.Fatalf("unexpected openconnect endpoint: %#v", ep)
+			}
+		case "ts-home":
+			wantDir := filepath.Join(workDir, "tailscale", "ts-home")
+			if ep["state_directory"] != wantDir {
+				t.Fatalf("expected tailscale state_directory=%q, got %v", wantDir, ep["state_directory"])
+			}
+		case "wg-edge":
+			if ep["private_key"] != wgKey {
+				t.Fatalf("missing wireguard private_key")
+			}
+		}
+	}
+
+	// Check oc-full, ts-exit, lockdown scenarios all pass CheckSingBoxConfig.
+	for _, scID := range []string{"oc-full", "ts-exit", "lockdown"} {
+		r, err := Compile(lib, CompileOptions{
+			ScenarioID:  scID,
+			Credentials: creds,
+			WorkingDir:  workDir,
+			EnableTUN:   true,
+		})
+		if err != nil {
+			t.Fatalf("Compile %s failed: %v", scID, err)
+		}
+		if err := CheckSingBoxConfig(r.SingBoxJSON); err != nil {
+			t.Fatalf("CheckSingBoxConfig %s failed: %v\n%s", scID, err, string(r.SingBoxJSON))
+		}
+	}
+}
+
+func TestCheckSingBoxConfigRejectsUnknownFields(t *testing.T) {
+	bad := []byte(`{"unknown_top_field": 123, "outbounds": [{"type": "direct", "tag": "direct"}]}`)
+	if err := CheckSingBoxConfig(bad); err == nil {
+		t.Fatal("expected CheckSingBoxConfig to reject unknown field, got nil")
+	}
+}
+
+func TestExplainThreeLayersAndTargets(t *testing.T) {
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:     "oc-corp",
+				Name:   "Corp",
+				Type:   model.LineTypeOpenConnect,
+				Server: "vpn.corp.example.com",
+				OpenConnect: &model.OpenConnectOptions{
+					Domains: []string{"corp.internal"},
+				},
+			},
+			{
+				ID:   "ts-home",
+				Name: "Tailnet",
+				Type: model.LineTypeTailscale,
+				Tailscale: &model.TailscaleOptions{
+					Domains: []string{"home.arpa"},
+				},
+			},
+			{
+				ID:         "hk-proxy",
+				Name:       "HK",
+				Type:       model.LineTypeSOCKS,
+				Server:     "127.0.0.1",
+				ServerPort: 1080,
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-ads", Name: "Ads", Kind: model.RuleSetInline, DomainKeywords: []string{"adservice"}},
+			{ID: "rs-remote", Name: "Remote", Kind: model.RuleSetRemote, URL: "https://example.com/list.srs"},
+			{ID: "rs-ai", Name: "AI", Kind: model.RuleSetInline, DomainSuffixes: []string{"claude.ai"}},
+			{ID: "rs-lan", Name: "LAN", Kind: model.RuleSetInline, IPCIDRs: []string{"10.0.0.0/8"}},
+			{ID: "rs-ssh", Name: "SSH", Kind: model.RuleSetInline, Ports: []uint16{22}, PortRanges: []string{"2200:2299"}},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "work",
+				Name: "Work",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-ads", LineID: model.LineBlock},
+					{RuleSetID: "rs-remote", LineID: model.LineDirect},
+					{RuleSetID: "rs-ai", LineID: "hk-proxy"},
+					{RuleSetID: "rs-lan", LineID: model.LineDirect},
+					{RuleSetID: "rs-ssh", LineID: model.LineDirect},
+					{RuleSetID: "rs-ads", LineID: "oc-corp"}, // reaches oc-corp in closure
+					{RuleSetID: "rs-ads", LineID: "ts-home"}, // reaches ts-home in closure
+				},
+				FinalLineID: "hk-proxy",
+			},
+		},
+	}
+
+	// 1. Layer 1 Tailscale
+	r1, err := Explain(lib, "work", "nas.tail123.ts.net")
+	if err != nil {
+		t.Fatalf("Explain ts.net failed: %v", err)
+	}
+	if r1.SelectedLineID != "ts-home" || r1.DNSServerTag != "dns-ts-ts-home" || r1.MatchedRuleIndex != -1 {
+		t.Fatalf("unexpected Layer 1 Tailscale explain: %+v", r1)
+	}
+
+	// 2. Layer 1 OpenConnect
+	r2, err := Explain(lib, "work", "https://git.corp.internal/repo")
+	if err != nil {
+		t.Fatalf("Explain corp.internal failed: %v", err)
+	}
+	if r2.SelectedLineID != "oc-corp" || r2.DNSServerTag != "dns-oc-oc-corp" || r2.ParsedPort != 443 {
+		t.Fatalf("unexpected Layer 1 OpenConnect explain: %+v", r2)
+	}
+
+	// 3. Layer 2 block
+	r3, err := Explain(lib, "work", "adservice.google.com")
+	if err != nil {
+		t.Fatalf("Explain adservice failed: %v", err)
+	}
+	if r3.SelectedLineID != model.LineBlock || r3.DNSServerTag != "reject" || r3.MatchedRuleIndex != 0 {
+		t.Fatalf("unexpected Layer 2 block explain: %+v", r3)
+	}
+
+	// 4. Layer 2 after remote rule-set records CandidateRemoteRuleSets
+	r4, err := Explain(lib, "work", "https://claude.ai/chats")
+	if err != nil {
+		t.Fatalf("Explain claude.ai failed: %v", err)
+	}
+	if r4.SelectedLineID != "hk-proxy" || r4.DNSServerTag != "dns-via-hk-proxy" || r4.MatchedRuleIndex != 2 {
+		t.Fatalf("unexpected Layer 2 claude.ai explain: %+v", r4)
+	}
+	if !slices.Equal(r4.CandidateRemoteRuleSets, []string{"rs-remote"}) {
+		t.Fatalf("expected candidate remote rule_sets [rs-remote], got %v", r4.CandidateRemoteRuleSets)
+	}
+
+	// 5. Pure IP match
+	r5, err := Explain(lib, "work", "10.20.30.40:8080")
+	if err != nil {
+		t.Fatalf("Explain IP failed: %v", err)
+	}
+	if r5.ParsedIP != "10.20.30.40" || r5.ParsedPort != 8080 || r5.SelectedLineID != model.LineDirect || r5.MatchedRuleIndex != 3 {
+		t.Fatalf("unexpected IP explain: %+v", r5)
+	}
+
+	// 6. Port range match
+	r6, err := Explain(lib, "work", "example.org:2222")
+	if err != nil {
+		t.Fatalf("Explain port range failed: %v", err)
+	}
+	if r6.SelectedLineID != model.LineDirect || r6.MatchedRuleIndex != 4 {
+		t.Fatalf("unexpected port range explain: %+v", r6)
+	}
+
+	// 7. Layer 3 final fallback
+	r7, err := Explain(lib, "work", "unknown.example.org")
+	if err != nil {
+		t.Fatalf("Explain final failed: %v", err)
+	}
+	if r7.MatchedRuleIndex != -1 || r7.SelectedLineID != "hk-proxy" || r7.DNSServerTag != "dns-via-hk-proxy" {
+		t.Fatalf("unexpected final explain: %+v", r7)
+	}
+}
+
+func TestCompileAdditionalTransportsAndExplainInvert(t *testing.T) {
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:            "ssh-jump",
+				Name:          "SSH Jump",
+				Type:          model.LineTypeSSH,
+				Server:        "jump.example.com",
+				ServerPort:    22,
+				Username:      "ops",
+				CredentialRef: "cred-ssh-key",
+			},
+			{
+				ID:            "http-up",
+				Name:          "HTTP Proxy",
+				Type:          model.LineTypeHTTP,
+				Server:        "http.example.com",
+				ServerPort:    8443,
+				Username:      "u",
+				CredentialRef: "cred-http-pass",
+				TLS:           &model.TLSOptions{Enabled: true, ServerName: "http.example.com"},
+			},
+			{
+				ID:         "vless-upgrade",
+				Name:       "VLESS HTTPUpgrade",
+				Type:       model.LineTypeVLESS,
+				Server:     "up.example.com",
+				ServerPort: 443,
+				UUID:       "11111111-2222-3333-4444-555555555555",
+				TLS:        &model.TLSOptions{Enabled: true, ServerName: "up.example.com"},
+				Transport: &model.TransportOptions{
+					Type: "httpupgrade",
+					Host: []string{"up.example.com"},
+					Path: "/up",
+				},
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-exact-regex", Name: "Exact+Regex", Kind: model.RuleSetInline, Domains: []string{"api.example.com"}, DomainRegexes: []string{`^svc-[0-9]+\.internal$`}},
+			{ID: "rs-pure-ip", Name: "PureIP", Kind: model.RuleSetInline, IPCIDRs: []string{"192.168.0.0/16"}},
+			{ID: "rs-cn-only", Name: "CN", Kind: model.RuleSetInline, DomainSuffixes: []string{"cn"}},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "extra",
+				Name: "Extra",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-exact-regex", LineID: "ssh-jump"},
+					{RuleSetID: "rs-pure-ip", LineID: model.LineDirect, Invert: true},
+					{RuleSetID: "rs-cn-only", LineID: "http-up", Invert: true},
+				},
+				FinalLineID: "vless-upgrade",
+			},
+		},
+	}
+
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey failed: %v", err)
+	}
+	der, err := x509.MarshalECPrivateKey(privKey)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey failed: %v", err)
+	}
+	pemKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}))
+
+	creds := model.Credentials{
+		"cred-ssh-key":   pemKey,
+		"cred-http-pass": "secret",
+	}
+
+	res, err := Compile(lib, CompileOptions{
+		ScenarioID:  "extra",
+		Credentials: creds,
+		EnableTUN:   true,
+	})
+	if err != nil {
+		t.Fatalf("Compile extra failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig extra failed: %v\n%s", err, string(res.SingBoxJSON))
+	}
+
+	// Exact + regex match
+	e1, err := Explain(lib, "extra", "svc-42.internal")
+	if err != nil {
+		t.Fatalf("Explain regex failed: %v", err)
+	}
+	if e1.SelectedLineID != "ssh-jump" || e1.MatchedRuleIndex != 0 {
+		t.Fatalf("expected ssh-jump for svc-42.internal, got %+v", e1)
+	}
+
+	// Domain target must NOT invert-match pure-IP rule index 1; should hit invert domain rule index 2 (http-up).
+	e2, err := Explain(lib, "extra", "example.com")
+	if err != nil {
+		t.Fatalf("Explain invert domain failed: %v", err)
+	}
+	if e2.SelectedLineID != "http-up" || e2.MatchedRuleIndex != 2 {
+		t.Fatalf("expected http-up via invert rule 2, got %+v", e2)
+	}
+
+	// IP target outside 192.168.0.0/16 invert-matches pure-IP rule index 1 (direct).
+	e3, err := Explain(lib, "extra", "8.8.8.8")
+	if err != nil {
+		t.Fatalf("Explain invert IP failed: %v", err)
+	}
+	if e3.SelectedLineID != model.LineDirect || e3.MatchedRuleIndex != 1 {
+		t.Fatalf("expected direct via invert pure-IP rule 1, got %+v", e3)
+	}
+}
+
+func TestDataPlaneSmokeWithRealSingBox(t *testing.T) {
+	// 1. Start a local TCP echo server on 127.0.0.1:0
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			conn, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(conn)
+		}
+	}()
+	echoPort := uint16(echoLn.Addr().(*net.TCPAddr).Port)
+
+	// 2. Start an upstream sing-box socks inbound on a free port
+	upstreamPort := reserveFreePort(t)
+	upstreamJSON, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []map[string]any{
+			{
+				"type":        "socks",
+				"tag":         "upstream-socks-in",
+				"listen":      "127.0.0.1",
+				"listen_port": upstreamPort,
+			},
+		},
+		"outbounds": []map[string]any{
+			{"type": "direct", "tag": "direct"},
+		},
+		"route": map[string]any{
+			"final": "direct",
+		},
+	})
+	upstreamBox := startRealBox(t, upstreamJSON)
+	defer upstreamBox.Close()
+
+	// 3. Compile a Library using compiler.Compile targeting upstreamPort and mixed-in
+	mixedPort := reserveFreePort(t)
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:         "local-socks",
+				Name:       "Local Upstream SOCKS",
+				Type:       model.LineTypeSOCKS,
+				Server:     "127.0.0.1",
+				ServerPort: upstreamPort,
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{
+				ID:      "rs-echo",
+				Name:    "Echo Port",
+				Kind:    model.RuleSetInline,
+				Ports:   []uint16{echoPort},
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "smoke",
+				Name: "Smoke",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-echo", LineID: "local-socks"},
+				},
+				FinalLineID: model.LineDirect,
+			},
+		},
+		Settings: model.Settings{
+			LocalMixedPort: mixedPort,
+		},
+	}
+
+	res, err := Compile(lib, CompileOptions{
+		ScenarioID:       "smoke",
+		EnableTUN:        false,
+		IncludeLocalPort: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile smoke failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig smoke failed: %v", err)
+	}
+
+	// Remove auto_detect_interface if test environment has no default route; keep real compiled config as-is first.
+	mainBox := startRealBox(t, res.SingBoxJSON)
+	defer mainBox.Close()
+
+	// 4. Send HTTP CONNECT through mixed-in to 127.0.0.1:echoPort and verify round-trip echo.
+	proxyURL, _ := url.Parse("http://127.0.0.1:" + itoa(int(mixedPort)))
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).Dial("tcp", proxyURL.Host)
+	if err != nil {
+		t.Fatalf("dial mixed-in: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	target := net.JoinHostPort("127.0.0.1", itoa(int(echoPort)))
+	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+
+	payload := "xdial-v3-smoke-payload"
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	buf := make([]byte, len(payload))
+	if _, err := io.ReadFull(br, buf); err != nil {
+		t.Fatalf("read echoed payload: %v", err)
+	}
+	if string(buf) != payload {
+		t.Fatalf("echo mismatch: got %q, want %q", string(buf), payload)
+	}
+}
+
+func startRealBox(t *testing.T, rawJSON []byte) *box.Box {
+	t.Helper()
+	ctx := include.Context(context.Background())
+	options, err := sjson.UnmarshalExtendedContext[option.Options](ctx, rawJSON)
+	if err != nil {
+		t.Fatalf("decode box options: %v\n%s", err, string(rawJSON))
+	}
+	instance, err := box.New(box.Options{
+		Context: ctx,
+		Options: options,
+	})
+	if err != nil {
+		t.Fatalf("box.New: %v", err)
+	}
+	if err := instance.Start(); err != nil {
+		_ = instance.Close()
+		t.Fatalf("box.Start: %v", err)
+	}
+	return instance
+}
+
+func reserveFreePort(t *testing.T) uint16 {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserveFreePort: %v", err)
+	}
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+	return port
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	i := len(digits)
+	for n > 0 {
+		i--
+		digits[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(digits[i:])
+}
+
+func mustSliceMap(t *testing.T, v any) []map[string]any {
+	t.Helper()
+	s, ok := v.([]map[string]any)
+	if ok {
+		return s
+	}
+	t.Fatalf("expected []map[string]any, got %T", v)
+	return nil
+}

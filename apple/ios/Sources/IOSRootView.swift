@@ -1,0 +1,416 @@
+import SwiftUI
+
+public struct IOSRootView: View {
+    @Bindable var store: AppStore
+
+    @State private var selectedTab: IOSTab = .home
+    @State private var showOpenConnectSheet = false
+    @State private var inspectingTailscale: TailscaleRuntimeSnapshot?
+    @State private var actionError: String?
+
+    enum IOSTab: Hashable {
+        case home
+        case config
+        case diagnostics
+        case settings
+    }
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        TabView(selection: $selectedTab) {
+            homeTab
+                .tabItem {
+                    Label("连接", systemImage: "dial.high.fill")
+                }
+                .tag(IOSTab.home)
+
+            IOSConfigView(store: store)
+                .tabItem {
+                    Label("配置", systemImage: "slider.horizontal.3")
+                }
+                .tag(IOSTab.config)
+
+            diagnosticsTab
+                .tabItem {
+                    Label("诊断", systemImage: "stethoscope")
+                }
+                .tag(IOSTab.diagnostics)
+
+            settingsTab
+                .tabItem {
+                    Label("设置", systemImage: "gearshape")
+                }
+                .tag(IOSTab.settings)
+        }
+        .sheet(isPresented: $showOpenConnectSheet) {
+            if let challenge = store.activeOpenConnectChallenge {
+                OpenConnectAuthSheet(
+                    endpointTag: challenge.endpointTag,
+                    challenge: challenge.challenge,
+                    onSubmitForm: { values in
+                        try await store.submitOpenConnectForm(
+                            endpointTag: challenge.endpointTag,
+                            challengeID: challenge.challenge.id,
+                            values: values
+                        )
+                    },
+                    onSubmitBrowserFinalURL: { finalURL in
+                        try await store.submitOpenConnectBrowserResult(
+                            endpointTag: challenge.endpointTag,
+                            challengeID: challenge.challenge.id,
+                            finalURL: finalURL
+                        )
+                    },
+                    onCancel: {
+                        try await store.cancelOpenConnectAuth(
+                            endpointTag: challenge.endpointTag,
+                            challengeID: challenge.challenge.id
+                        )
+                    }
+                )
+            }
+        }
+        .sheet(item: $inspectingTailscale) { snapshot in
+            TailscaleStatusSheet(
+                snapshot: snapshot,
+                onSelectExitNode: { stableID in
+                    try await store.setTailscaleExitNode(endpointTag: snapshot.endpointTag, stableID: stableID)
+                },
+                onLogout: {
+                    try await store.tailscaleLogout(endpointTag: snapshot.endpointTag)
+                }
+            )
+        }
+    }
+
+    // MARK: - 1. Home Tab
+
+    private var homeTab: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    heroConnectionCard
+
+                    if let err = actionError ?? store.lastError {
+                        statusBanner(err, tint: XDialTheme.failed) {
+                            actionError = nil
+                            store.clearError()
+                        }
+                    }
+
+                    if let challenge = store.activeOpenConnectChallenge {
+                        Button {
+                            showOpenConnectSheet = true
+                        } label: {
+                            HStack {
+                                Image(systemName: "key.fill")
+                                    .foregroundStyle(XDialTheme.connecting)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("OpenConnect 需要认证")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(challenge.challenge.message.isEmpty ? challenge.endpointTag : challenge.challenge.message)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding()
+                            .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !store.tailscaleEndpoints.isEmpty {
+                        ForEach(store.tailscaleEndpoints) { ts in
+                            Button {
+                                inspectingTailscale = ts
+                            } label: {
+                                HStack {
+                                    Image(systemName: "network.badge.shield.half.filled")
+                                        .foregroundStyle(ts.authURL != nil ? XDialTheme.connecting : XDialTheme.connected)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Tailscale · \(store.library.displayName(forTargetID: ts.endpointTag))")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text(ts.authURL != nil ? "需要登录授权（点击查看链接或二维码）" : (ts.stateText.isEmpty ? ts.backendState : ts.stateText))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding()
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("网络场景")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
+                            ForEach(store.library.scenarios) { scenario in
+                                let isSelected = scenario.id == store.activeScenarioID
+                                ScenarioOrbCard(
+                                    scenario: scenario,
+                                    finalLineName: store.library.displayName(forTargetID: scenario.finalLineID),
+                                    isSelected: isSelected,
+                                    phase: store.connectionPhase
+                                ) {
+                                    Task { await handleScenarioTap(scenario, isSelected: isSelected) }
+                                }
+                            }
+                        }
+                    }
+
+                    if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
+                        quickGroupsSection
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("XDial")
+        }
+    }
+
+    private var heroConnectionCard: some View {
+        let phaseColor = XDialTheme.phaseColor(store.connectionPhase)
+        return VStack(spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(store.activeScenario?.name ?? "默认直连")
+                        .font(.title2.bold())
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(phaseColor)
+                            .frame(width: 9, height: 9)
+                        Text(store.connectionPhase.localizedLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button {
+                    Task { await togglePrimaryConnection() }
+                } label: {
+                    Text(store.connectionPhase.isActive ? "断开" : "连接")
+                        .font(.headline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(store.connectionPhase.isActive ? XDialTheme.failed : XDialTheme.accent)
+                .disabled(store.isBusy)
+            }
+
+            if store.connectionPhase.isConnected || store.traffic.trafficAvailable {
+                TrafficRateBadge(traffic: store.traffic, compact: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(phaseColor.opacity(store.connectionPhase.isActive ? 0.5 : 0.15), lineWidth: 1.5)
+        )
+    }
+
+    private var quickGroupsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("线路组")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !store.runtimeGroups.isEmpty {
+                ForEach(store.runtimeGroups) { group in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(store.library.displayName(forTargetID: group.tag))
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button {
+                                Task { try? await store.triggerURLTest(groupTag: group.tag) }
+                            } label: {
+                                Label("测速", systemImage: "bolt.horizontal")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        ForEach(group.members) { member in
+                            Button {
+                                Task {
+                                    try? await store.selectOutbound(groupTag: group.tag, outboundTag: member.tag)
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
+                                    Text(store.library.displayName(forTargetID: member.tag))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    LineLatencyBadge(delayMS: member.urlTestDelayMS)
+                                }
+                                .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!group.selectable)
+                        }
+                    }
+                    .padding(14)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            } else {
+                ForEach(store.library.groups) { group in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(group.name)
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(group.mode) · \(group.members?.count ?? 0) 个成员")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("连接后可实时选线")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(14)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
+        }
+    }
+
+    // MARK: - 3. Diagnostics Tab
+
+    private var diagnosticsTab: some View {
+        NavigationStack {
+            List {
+                Section("路由与 DNS 归因分析 (Explain)") {
+                    ExplainInspectorView(scenarioName: store.activeScenario?.name ?? "默认") { target in
+                        try store.explain(target: target)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section {
+                    if store.logs.isEmpty {
+                        Text("暂无运行日志，连接隧道后自动接收实时日志。")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.logs.suffix(120).reversed()) { entry in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.timestamp.formatted(date: .omitted, time: .standard))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Text(entry.message)
+                                    .font(.caption.monospaced())
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("运行日志")
+                        Spacer()
+                        Button("清空") { store.commandStreams.clearLogs() }
+                            .font(.caption)
+                    }
+                }
+            }
+            .navigationTitle("诊断")
+        }
+    }
+
+    // MARK: - 4. Settings Tab
+
+    private var settingsTab: some View {
+        NavigationStack {
+            Form {
+                Section("网络与 DNS") {
+                    Picker("IPv6 策略", selection: Binding(
+                        get: { store.library.settings.ipv6Mode ?? "auto" },
+                        set: { next in try? store.updateSettings { $0.ipv6Mode = next } }
+                    )) {
+                        Text("自动 (auto)").tag("auto")
+                        Text("优先 IPv4 (prefer_ipv4)").tag("prefer_ipv4")
+                        Text("仅 IPv4 (ipv4_only)").tag("ipv4_only")
+                    }
+
+                    TextField("远端 DoH 服务器", text: Binding(
+                        get: { store.library.settings.remoteDNSServer ?? "1.1.1.1" },
+                        set: { next in try? store.updateSettings { $0.remoteDNSServer = next } }
+                    ))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                    TextField("DoH 路径", text: Binding(
+                        get: { store.library.settings.remoteDNSPath ?? "/dns-query" },
+                        set: { next in try? store.updateSettings { $0.remoteDNSPath = next } }
+                    ))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                }
+
+                Section("应用与扩展信息") {
+                    LabeledContent("Bundle ID", value: BuildIdentity.appBundleID)
+                    LabeledContent("Tunnel ID", value: BuildIdentity.tunnelBundleID)
+                    if let groupID = BuildIdentity.appGroupID {
+                        LabeledContent("App Group", value: groupID)
+                    }
+                    LabeledContent("核心引擎", value: "sing-box + libbox")
+                    LabeledContent("Schema 版本", value: "v\(XDialConstants.currentSchemaVersion)")
+                }
+            }
+            .navigationTitle("设置")
+        }
+    }
+
+    // MARK: - Actions
+
+    private func statusBanner(_ text: String, tint: Color, onDismiss: @escaping () -> Void) -> some View {
+        HStack {
+            Text(text)
+                .font(.caption)
+            Spacer()
+            Button("关闭", action: onDismiss)
+                .font(.caption.weight(.semibold))
+        }
+        .padding(12)
+        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func togglePrimaryConnection() async {
+        actionError = nil
+        do {
+            try await store.toggleConnection()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
+        actionError = nil
+        do {
+            if isSelected && store.connectionPhase.isActive {
+                await store.disconnect()
+            } else if store.connectionPhase.isActive {
+                try await store.switchScenario(scenario.id)
+            } else {
+                try await store.connect(scenarioID: scenario.id)
+            }
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+}
