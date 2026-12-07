@@ -849,10 +849,21 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			"preferred_by": []string{ocDNSTag},
 			"server":       ocDNSTag,
 		})
-		routeRules = append(routeRules, map[string]any{
-			"preferred_by": []string{c.ocLine.ID},
-			"outbound":     c.ocLine.ID,
-		})
+		if c.finalLineID == c.ocLine.ID {
+			routeRules = append(routeRules, map[string]any{
+				"preferred_by": []string{c.ocLine.ID},
+				"outbound":     c.ocLine.ID,
+			})
+		} else {
+			// Corporate AnyConnect gateways often push a 0.0.0.0/0 route even when used in a split-tunnel scenario.
+			// Restrict automatic Layer 1 IP route capture to enterprise private ranges (10/8, 172.16/12) so public IPs
+			// and 192.168/16 home LANs still follow the user's explicit Layer 2 rules and Layer 3 final exit.
+			routeRules = append(routeRules, map[string]any{
+				"preferred_by": []string{c.ocLine.ID},
+				"ip_cidr":      []string{"10.0.0.0/8", "172.16.0.0/12"},
+				"outbound":     c.ocLine.ID,
+			})
+		}
 	}
 
 	// Layer 2: Scenario rules in deterministic order (same-source DNS & route)

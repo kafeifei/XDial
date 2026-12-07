@@ -3,6 +3,7 @@ BUILD_DIR := build
 GOBIN := $(shell go env GOPATH)/bin
 SINGBOX_TAGS := with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale,with_openconnect
 MACOS_MIN_VERSION := 15.0
+BUILD_NUMBER ?= $(shell date +%s)
 
 .PHONY: all purity test test-go cli icons \
 	xcframework-macos xcframework-ios xcframework-tvos \
@@ -70,21 +71,21 @@ build-macos: xcframework-macos icons cli
 	xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMac \
 		-configuration Debug -destination 'platform=macOS,arch=arm64' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/derived-macos \
-		CODE_SIGNING_ALLOWED=NO build
+		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) CODE_SIGNING_ALLOWED=NO build
 
 build-macos-signed: xcframework-macos icons cli
 	cd apple/macos && xcodegen generate
 	xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMac \
 		-configuration Debug -destination 'platform=macOS,arch=arm64' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-macos-debug \
-		-allowProvisioningUpdates build
+		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) -allowProvisioningUpdates build
 
 release-macos: xcframework-macos icons cli
 	cd apple/macos && xcodegen generate
 	xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMac \
 		-configuration Release -destination 'platform=macOS,arch=arm64' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-macos-release \
-		build
+		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) build
 
 test-macos: xcframework-macos icons
 	cd apple/macos && xcodegen generate

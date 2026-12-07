@@ -12,6 +12,11 @@ final class MacAppRuntimeCoordinator {
     init() {
         let store = AppStore()
         let installer = SystemExtensionInstaller()
+        if Bundle.main.bundlePath.hasPrefix("/Applications/") {
+            store.preConnectHook = { [weak installer] in
+                try await installer?.ensureActivated()
+            }
+        }
         self.store = store
         self.extensionInstaller = installer
         self.updateManager = UpdateReleaseManager()
@@ -24,8 +29,12 @@ final class MacAppRuntimeCoordinator {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.store.bootstrap()
             try? self.controlServer.start()
+            self.extensionInstaller.unregisterLegacyDaemonIfPresent()
+            if Bundle.main.bundlePath.hasPrefix("/Applications/") {
+                self.extensionInstaller.activateExtension()
+            }
+            await self.store.bootstrap()
         }
     }
 }

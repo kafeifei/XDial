@@ -32,7 +32,7 @@ public extension SecretStoring {
     func loadCredentials() throws -> [String: String] {
         guard let data = try loadSecretData(
             service: BuildIdentity.credentialKeychainService,
-            account: "credentials-v3",
+            account: BuildIdentity.credentialKeychainAccount,
             accessGroup: KeychainStore.defaultAccessGroup
         ) else {
             return [:]
@@ -56,7 +56,7 @@ public extension SecretStoring {
         try saveSecretData(
             data,
             service: BuildIdentity.credentialKeychainService,
-            account: "credentials-v3",
+            account: BuildIdentity.credentialKeychainAccount,
             accessGroup: KeychainStore.defaultAccessGroup
         )
     }

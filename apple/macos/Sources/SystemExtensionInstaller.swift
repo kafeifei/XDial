@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import ServiceManagement
 import SystemExtensions
 
 public enum SystemExtensionState: Sendable, Equatable {
@@ -55,9 +56,30 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
 
     private var activeRequest: OSSystemExtensionRequest?
     private var pendingOperation: PendingOperation?
+    private var activationContinuations: [CheckedContinuation<Void, Error>] = []
 
     public override init() {
         super.init()
+    }
+
+    /// Best-effort cleanup of the legacy v0.9 SMAppService LaunchDaemon without needing root password prompts.
+    public func unregisterLegacyDaemonIfPresent() {
+        let daemon = SMAppService.daemon(plistName: "\(BuildIdentity.appBundleID).daemon.plist")
+        if daemon.status == .enabled || daemon.status == .requiresApproval {
+            daemon.unregister { _ in }
+        }
+    }
+
+    public func ensureActivated() async throws {
+        if case .activated = state {
+            return
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            activationContinuations.append(continuation)
+            if activeRequest == nil {
+                activateExtension()
+            }
+        }
     }
 
     public func activateExtension() {
@@ -104,6 +126,11 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         needsApprovalHint = true
         state = .needsUserApproval
         statusDetail = "请在“系统设置 → 通用 → 登录项与扩展 / 隐私与安全性”中允许 \(BuildIdentity.tunnelDisplayName) 网络扩展。"
+        resumeActivationWaiters(throwing: NSError(
+            domain: "com.kafeifei.xdial.sysex",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: statusDetail]
+        ))
     }
 
     fileprivate func handleFinished(result: OSSystemExtensionRequest.Result) {
@@ -126,6 +153,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             @unknown default:
                 statusDetail = "系统扩展请求已完成"
             }
+            resumeActivationWaiters(throwing: nil)
         }
     }
 
@@ -135,6 +163,19 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         needsApprovalHint = false
         state = .failed(error.localizedDescription)
         statusDetail = "系统扩展请求失败：\(error.localizedDescription)"
+        resumeActivationWaiters(throwing: error)
+    }
+
+    private func resumeActivationWaiters(throwing error: Error?) {
+        let waiters = activationContinuations
+        activationContinuations.removeAll()
+        for waiter in waiters {
+            if let error {
+                waiter.resume(throwing: error)
+            } else {
+                waiter.resume()
+            }
+        }
     }
 }
 

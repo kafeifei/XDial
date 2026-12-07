@@ -78,6 +78,10 @@ public enum BuildIdentity: Sendable {
         return "com.kafeifei.xdial.v3.credentials"
     }
 
+    public static var credentialKeychainAccount: String {
+        isDevelopmentIdentity ? "credentials-v3-debug" : "credentials-v3"
+    }
+
     public static var libraryKeychainService: String {
         "com.kafeifei.xdial.v3.library"
     }
@@ -123,7 +127,10 @@ public enum BuildIdentity: Sendable {
     }
 
     public static var libraryFileURL: URL {
-        sharedRootDirectory.appendingPathComponent("library.enc", isDirectory: false)
+        let fileName = (platform == .macOS && isDevelopmentIdentity && customHomeTag == nil)
+            ? "library-debug.enc"
+            : "library.enc"
+        return sharedRootDirectory.appendingPathComponent(fileName, isDirectory: false)
     }
 
     public static var runtimeSubdirectoryName: String {

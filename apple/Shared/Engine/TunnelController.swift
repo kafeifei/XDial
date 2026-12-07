@@ -156,6 +156,38 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             phase = .failed(error.localizedDescription)
             throw TunnelControllerError.startFailed(error.localizedDescription)
         }
+
+        // Wait up to 15s for the extension to finish opening utun and report .connected (or fail after entering .connecting).
+        var sawNonDisconnected = false
+        for tick in 0..<150 {
+            let currentStatus = session.status
+            syncPhase(from: currentStatus)
+            if currentStatus == .connected {
+                return
+            }
+            if currentStatus != .disconnected {
+                sawNonDisconnected = true
+            }
+            if (sawNonDisconnected || tick >= 20) && (currentStatus == .disconnected || currentStatus == .invalid) {
+                if let disconnectError = await fetchDisconnectError(from: session) {
+                    let msg = disconnectError.localizedDescription
+                    phase = .failed(msg)
+                    throw TunnelControllerError.startFailed(msg)
+                }
+                let fallbackMsg = "隧道启动后断开"
+                phase = .failed(fallbackMsg)
+                throw TunnelControllerError.startFailed(fallbackMsg)
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    private func fetchDisconnectError(from session: NETunnelProviderSession) async -> Error? {
+        await withCheckedContinuation { continuation in
+            session.fetchLastDisconnectError { error in
+                continuation.resume(returning: error)
+            }
+        }
     }
 
     public func stopTunnel() async {

@@ -16,6 +16,7 @@ public final class AppStore {
 
     public let tunnelController: TunnelController
     public let commandStreams: CommandStreamManager
+    public var preConnectHook: (@MainActor () async throws -> Void)?
 
     private let libraryStore: LibraryStore
     private let secretStore: any SecretStoring
@@ -43,6 +44,7 @@ public final class AppStore {
             guard let self else { return }
             switch newPhase {
             case .connected:
+                self.lastError = nil
                 Task { @MainActor [weak self] in
                     await self?.attachCommandStreamsIfConnected()
                 }
@@ -399,6 +401,9 @@ public final class AppStore {
         defer { isBusy = false }
 
         do {
+            if !tunnelController.usingSimulatedBackend, let preConnectHook {
+                try await preConnectHook()
+            }
             let compiled = try coreBridge.compileScenario(
                 library,
                 credentials: credentials,

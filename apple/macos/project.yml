@@ -45,7 +45,7 @@ targets:
         INFOPLIST_KEY_CFBundlePackageType: SYSX
         CODE_SIGN_ENTITLEMENTS: Entitlements/XDialTunnelExtension.entitlements
         MARKETING_VERSION: "3.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        CURRENT_PROJECT_VERSION: "1796677200"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
       configs:
         Debug:
@@ -62,8 +62,10 @@ targets:
       path: Support/TunnelExtension-Info.plist
       properties:
         CFBundlePackageType: SYSX
-        NEProviderClasses:
-          com.apple.networkextension.packet-tunnel: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
+        NSSystemExtensionUsageDescription: "XDial 使用网络扩展通过原生 Packet Tunnel 执行场景分流与防泄漏 DNS。"
+        NetworkExtension:
+          NEProviderClasses:
+            com.apple.networkextension.packet-tunnel: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
     dependencies:
       - framework: ../../build/frameworks/macos/Libbox.xcframework
         embed: false
@@ -90,7 +92,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: Entitlements/XDialMac.entitlements
         MARKETING_VERSION: "3.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        CURRENT_PROJECT_VERSION: "1796677200"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
       configs:
         Debug:
@@ -109,6 +111,7 @@ targets:
       path: Support/XDialMac-Info.plist
       properties:
         LSUIElement: true
+        NSSystemExtensionUsageDescription: "XDial 使用网络扩展通过原生 Packet Tunnel 执行场景分流与防泄漏 DNS。"
     dependencies:
       - target: XDialTunnelExtension
         embed: false
@@ -116,6 +119,7 @@ targets:
         embed: false
       - sdk: NetworkExtension.framework
       - sdk: SystemExtensions.framework
+      - sdk: ServiceManagement.framework
       - sdk: Security.framework
       - sdk: libresolv.tbd
     postCompileScripts:

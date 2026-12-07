@@ -20,5 +20,7 @@
 	<string>1</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>XDial 使用网络扩展通过原生 Packet Tunnel 执行场景分流与防泄漏 DNS。</string>
 </dict>
 </plist>

@@ -53,7 +53,11 @@ func resolveControlSocket(identityFlag string) (sockPath string, resolvedIdentit
 
 	id := identityFlag
 	if id == "" {
-		if _, statErr := os.Stat(releaseSock); statErr == nil {
+		if isUnixSocketAlive(releaseSock) {
+			id = "release"
+		} else if isUnixSocketAlive(debugSock) {
+			id = "debug"
+		} else if _, statErr := os.Stat(releaseSock); statErr == nil {
 			id = "release"
 		} else if _, statErr := os.Stat(debugSock); statErr == nil {
 			id = "debug"
@@ -66,6 +70,15 @@ func resolveControlSocket(identityFlag string) (sockPath string, resolvedIdentit
 		return debugSock, "debug", false, nil
 	}
 	return releaseSock, "release", false, nil
+}
+
+func isUnixSocketAlive(sockPath string) bool {
+	c, err := net.DialTimeout("unix", sockPath, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
 }
 
 func callControlSocket(sockPath string, method string, params map[string]any) (json.RawMessage, *cliError) {
