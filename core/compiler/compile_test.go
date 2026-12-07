@@ -7,10 +7,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -513,6 +515,12 @@ func TestCompileEnterpriseHybridAndPureIPRuleSet(t *testing.T) {
 		if err := CheckSingBoxConfig(r.SingBoxJSON); err != nil {
 			t.Fatalf("CheckSingBoxConfig %s failed: %v\n%s", scID, err, string(r.SingBoxJSON))
 		}
+		if scID == "oc-full" {
+			ocDNS := r.Config["dns"].(map[string]any)
+			if ocDNS["final"] != "dns-via-oc-corp" {
+				t.Fatalf("expected oc-full dns.final=dns-via-oc-corp, got %v", ocDNS["final"])
+			}
+		}
 	}
 }
 
@@ -884,6 +892,167 @@ func TestDataPlaneSmokeWithRealSingBox(t *testing.T) {
 	}
 	if string(buf) != payload {
 		t.Fatalf("echo mismatch: got %q, want %q", string(buf), payload)
+	}
+}
+
+func TestCompiledAnyTLSLoopbackDataplane(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	defer echoLn.Close()
+	echoPort := uint16(echoLn.Addr().(*net.TCPAddr).Port)
+	go func() {
+		for {
+			c, acceptErr := echoLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "v1-dy.ixigua.com"},
+		DNSNames:     []string{"v1-dy.ixigua.com"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
+
+	anytlsPort := reserveFreePort(t)
+	upstreamCfg := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []map[string]any{
+			{
+				"type":        "anytls",
+				"tag":         "anytls-in",
+				"listen":      "127.0.0.1",
+				"listen_port": anytlsPort,
+				"users": []map[string]any{
+					{"name": "u1", "password": "anytls-test-password"},
+				},
+				"tls": map[string]any{
+					"enabled":     true,
+					"server_name": "v1-dy.ixigua.com",
+					"alpn":        []string{"h2", "http/1.1"},
+					"certificate": []string{certPEM},
+					"key":         []string{keyPEM},
+				},
+			},
+		},
+		"outbounds": []map[string]any{
+			{"type": "direct", "tag": "direct"},
+		},
+	}
+	upstreamJSON, _ := json.Marshal(upstreamCfg)
+	upstreamBox := startRealBox(t, upstreamJSON)
+	defer upstreamBox.Close()
+
+	mixedPort := reserveFreePort(t)
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:            "anytls-node",
+				Name:          "AnyTLS Node",
+				Type:          model.LineTypeAnyTLS,
+				Server:        "127.0.0.1",
+				ServerPort:    anytlsPort,
+				CredentialRef: "cred:anytls-node",
+				TLS: &model.TLSOptions{
+					Enabled:         true,
+					ServerName:      "v1-dy.ixigua.com",
+					Insecure:        true,
+					ALPN:            []string{"h2"},
+					UTLSFingerprint: "chrome",
+				},
+				Extra: map[string]any{
+					"idle_session_check_interval": "30s",
+					"idle_session_timeout":        "30s",
+				},
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{
+				ID:      "rs-echo",
+				Name:    "Echo",
+				Kind:    model.RuleSetInline,
+				IPCIDRs: []string{"127.0.0.1/32"},
+				Ports:   []uint16{echoPort},
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "anytls-smoke",
+				Name: "AnyTLS Smoke",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-echo", LineID: "anytls-node"},
+				},
+				FinalLineID: model.LineDirect,
+			},
+		},
+		Settings: model.Settings{LocalMixedPort: mixedPort},
+	}
+
+	res, err := Compile(lib, CompileOptions{
+		ScenarioID:       "anytls-smoke",
+		Credentials:      model.Credentials{"cred:anytls-node": "anytls-test-password"},
+		EnableTUN:        false,
+		IncludeLocalPort: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile AnyTLS failed: %v", err)
+	}
+	clientBox := startRealBox(t, res.SingBoxJSON)
+	defer clientBox.Close()
+
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(int(mixedPort))))
+	if err != nil {
+		t.Fatalf("dial mixed-in: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	target := net.JoinHostPort("127.0.0.1", itoa(int(echoPort)))
+	if _, err := conn.Write([]byte("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", resp, err)
+	}
+	want := "xdial-anytls-roundtrip-ok"
+	if _, err := conn.Write([]byte(want)); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(br, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("AnyTLS echo mismatch: got %q, want %q", string(got), want)
 	}
 }
 

@@ -6,7 +6,8 @@ MACOS_MIN_VERSION := 15.0
 
 .PHONY: all purity test test-go cli icons \
 	xcframework-macos xcframework-ios xcframework-tvos \
-	build-macos test-macos build-ios build-tvos clean
+	build-macos build-macos-signed release-macos test-macos \
+	build-ios build-ios-signed build-tvos clean
 
 all: test cli build-macos
 
@@ -71,6 +72,20 @@ build-macos: xcframework-macos icons cli
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/derived-macos \
 		CODE_SIGNING_ALLOWED=NO build
 
+build-macos-signed: xcframework-macos icons cli
+	cd apple/macos && xcodegen generate
+	xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMac \
+		-configuration Debug -destination 'platform=macOS,arch=arm64' \
+		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-macos-debug \
+		-allowProvisioningUpdates build
+
+release-macos: xcframework-macos icons cli
+	cd apple/macos && xcodegen generate
+	xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMac \
+		-configuration Release -destination 'platform=macOS,arch=arm64' \
+		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-macos-release \
+		build
+
 test-macos: icons
 	cd apple/macos && xcodegen generate
 	xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMacTests \
@@ -85,6 +100,13 @@ build-ios: xcframework-ios icons
 		-destination 'generic/platform=iOS Simulator' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/derived-ios \
 		CODE_SIGNING_ALLOWED=NO build
+
+build-ios-signed: xcframework-ios icons
+	cd apple/ios && xcodegen generate
+	xcodebuild -project apple/ios/XDialIOS.xcodeproj -scheme XDialIOS \
+		-configuration Debug -destination 'generic/platform=iOS' \
+		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-ios-debug \
+		-allowProvisioningUpdates build
 
 build-tvos: xcframework-tvos icons
 	cd apple/tvos && xcodegen generate

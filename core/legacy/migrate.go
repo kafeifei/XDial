@@ -209,7 +209,11 @@ func MigrateVaultFile(encPath string, key []byte) (*MigrationResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := DecryptVault(sealed, key)
+	normKey, err := ParseKeychainKey(key)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := DecryptVault(sealed, normKey)
 	if err != nil {
 		return nil, err
 	}
@@ -572,6 +576,9 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 	case "tailscale":
 		ln.Type = model.LineTypeTailscale
 		hostname := firstNonEmpty(l.TailscaleHostname, rec.Profile.Tailscale.Hostname)
+		if strings.HasPrefix(hostname, "xdial-next-") {
+			hostname = "xdial-" + strings.TrimPrefix(hostname, "xdial-next-")
+		}
 		tsOpts := &model.TailscaleOptions{
 			Hostname:     hostname,
 			ControlURL:   l.TailscaleControlURL,
@@ -1075,12 +1082,7 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 		}
 		if r.FetchLineID != "" && r.FetchLineID != model.LineDirect {
 			if target, ok := m.resolveTarget(r.FetchLineID); ok && target != "" && target != model.LineBlock {
-				lt := m.lineTypes[target]
-				if lt == model.LineTypeOpenConnect || lt == model.LineTypeTailscale {
-					m.addSkipped("规则 "+label+" 的下载代理", "远程规则集下载不再经由 VPN/Tailscale 端点，已改为直连下载")
-				} else {
-					rs.DownloadDetour = target
-				}
+				rs.DownloadDetour = target
 			} else {
 				m.addSkipped("规则 "+label+" 的下载代理", "原下载线路不可用，已改为直连下载")
 			}

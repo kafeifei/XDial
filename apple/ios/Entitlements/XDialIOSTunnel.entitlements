@@ -12,7 +12,7 @@
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)group.com.kafeifei.xdial.ios</string>
+		<string>$(AppIdentifierPrefix)com.kafeifei.xdial.shared</string>
 	</array>
 </dict>
 </plist>

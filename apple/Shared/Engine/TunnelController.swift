@@ -223,6 +223,11 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     private func managerMatchesIdentity(_ manager: NETunnelProviderManager) -> Bool {
+        #if os(macOS)
+        if manager is NETransparentProxyManager {
+            return false
+        }
+        #endif
         guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
             return false
         }
@@ -279,6 +284,9 @@ public final class TunnelController {
         if let backend {
             self.backend = backend
             self.usingSimulatedBackend = backend is SimulatedTunnelBackend
+        } else if ProcessInfo.processInfo.environment["XDIAL_SIMULATE_TUNNEL"] == "1" {
+            self.backend = SimulatedTunnelBackend()
+            self.usingSimulatedBackend = true
         } else {
             self.backend = NetworkExtensionTunnelBackend()
             self.usingSimulatedBackend = false

@@ -785,7 +785,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			"tag":                      ocDNSTag,
 			"endpoint":                 c.ocLine.ID,
 			"accept_search_domain":     true,
-			"accept_default_resolvers": c.finalLineID == c.ocLine.ID,
+			"accept_default_resolvers": true,
 		})
 	}
 
@@ -900,7 +900,10 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			case r.LineID == model.LineDirect:
 				targetDNS = "dns-direct"
 			case c.ocLine != nil && r.LineID == c.ocLine.ID:
-				targetDNS = ocDNSTag
+				// Layer 1 already directs server-pushed SplitDNS/SearchDomains (preferred_by) and
+				// explicit oc.Domains to dns-oc-<id>; general domain rules targeting OpenConnect
+				// use encrypted DoH detoured over the OpenConnect tunnel so public domains work reliably.
+				targetDNS = ensureRemoteDNS(r.LineID)
 			case c.tsLine != nil && r.LineID == c.tsLine.ID:
 				// Tailscale DNS transport only forwards tailnet routes unless DefaultResolvers are pushed;
 				// explicit rules targeting Tailscale fall back to DoH via Tailscale unless matched in Layer 1.
@@ -939,7 +942,9 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		dnsFinal = "dns-direct"
 	case c.ocLine != nil && c.finalLineID == c.ocLine.ID:
 		routeFinal = c.finalLineID
-		dnsFinal = ocDNSTag
+		// Layer 1 already directs server-pushed SplitDNS/SearchDomains and oc.Domains to dns-oc-<id>;
+		// general public DNS queries route through encrypted DoH detoured over the OpenConnect endpoint.
+		dnsFinal = ensureRemoteDNS(c.finalLineID)
 	case c.tsLine != nil && c.finalLineID == c.tsLine.ID:
 		routeFinal = c.finalLineID
 		// Per sing-box protocol/tailscale/dns_transport.go, Tailscale DNSTransport returns

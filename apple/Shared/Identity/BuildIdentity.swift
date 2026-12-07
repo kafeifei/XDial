@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Canonical bundle, extension, keychain, and directory identities shared across macOS, iOS, and tvOS.
@@ -35,7 +36,13 @@ public enum BuildIdentity: Sendable {
     }
 
     public static var tunnelBundleID: String {
-        "\(appBundleID).tunnel"
+        #if os(macOS)
+        // Reuse the provisioned macOS NetworkExtension App IDs which already hold
+        // packet-tunnel-provider & packet-tunnel-provider-systemextension entitlements.
+        return "\(appBundleID).transparent-proxy"
+        #else
+        return "\(appBundleID).tunnel"
+        #endif
     }
 
     public static var appGroupID: String? {
@@ -56,8 +63,19 @@ public enum BuildIdentity: Sendable {
         #endif
     }
 
+    private static var customHomeTag: String? {
+        guard let customHome = ProcessInfo.processInfo.environment["XDIAL_HOME"], !customHome.isEmpty else {
+            return nil
+        }
+        let digest = SHA256.hash(data: Data(customHome.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
     public static var credentialKeychainService: String {
-        "com.kafeifei.xdial.v3.credentials"
+        if let tag = customHomeTag {
+            return "com.kafeifei.xdial.v3.credentials.\(tag)"
+        }
+        return "com.kafeifei.xdial.v3.credentials"
     }
 
     public static var libraryKeychainService: String {
@@ -65,7 +83,11 @@ public enum BuildIdentity: Sendable {
     }
 
     public static var libraryKeychainAccount: String {
-        isDevelopmentIdentity ? "library-key-v3-debug" : "library-key-v3"
+        let base = isDevelopmentIdentity ? "library-key-v3-debug" : "library-key-v3"
+        if let tag = customHomeTag {
+            return "\(base)-\(tag)"
+        }
+        return base
     }
 
     public static var legacyProfilesPath: URL? {
@@ -83,6 +105,9 @@ public enum BuildIdentity: Sendable {
     public static let legacyKeychainAccount = "profile-library-key-v1"
 
     public static var sharedRootDirectory: URL {
+        if let customHome = ProcessInfo.processInfo.environment["XDIAL_HOME"], !customHome.isEmpty {
+            return URL(fileURLWithPath: customHome, isDirectory: true)
+        }
         #if os(macOS)
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".xdial", isDirectory: true)

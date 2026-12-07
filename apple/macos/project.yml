@@ -13,9 +13,11 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     CODE_SIGN_STYLE: Automatic
     ENABLE_HARDENED_RUNTIME: YES
+    XDIAL_TUNNEL_BUNDLE_ID: com.kafeifei.xdial.app.transparent-proxy
   configs:
     Debug:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG XDIAL_DEVELOPMENT_IDENTITY"
+      XDIAL_TUNNEL_BUNDLE_ID: com.kafeifei.xdial.debug.transparent-proxy
 
 targets:
   XDialTunnelExtension:
@@ -36,10 +38,10 @@ targets:
       - path: ../TunnelExtension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.kafeifei.xdial.app.tunnel
-        PRODUCT_NAME: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        PRODUCT_BUNDLE_IDENTIFIER: "$(XDIAL_TUNNEL_BUNDLE_ID)"
+        PRODUCT_NAME: "$(XDIAL_TUNNEL_BUNDLE_ID)"
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: XDial Tunnel
+        INFOPLIST_KEY_CFBundleDisplayName: XDial Network Extension
         INFOPLIST_KEY_CFBundlePackageType: SYSX
         CODE_SIGN_ENTITLEMENTS: Entitlements/XDialTunnelExtension.entitlements
         MARKETING_VERSION: "3.0.0"
@@ -47,8 +49,15 @@ targets:
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
       configs:
         Debug:
-          PRODUCT_BUNDLE_IDENTIFIER: com.kafeifei.xdial.debug.tunnel
-          INFOPLIST_KEY_CFBundleDisplayName: XDial Debug Tunnel
+          INFOPLIST_KEY_CFBundleDisplayName: XDial Debug Network Extension
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: Apple Development
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Developer ID Application
+          PROVISIONING_PROFILE_SPECIFIER: XDial Developer ID App Transparent Proxy
+          CODE_SIGN_ENTITLEMENTS: Entitlements/XDialTunnelExtensionRelease.entitlements
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
     info:
       path: Support/TunnelExtension-Info.plist
       properties:
@@ -88,19 +97,37 @@ targets:
           PRODUCT_BUNDLE_IDENTIFIER: com.kafeifei.xdial.debug
           PRODUCT_NAME: XDial Debug
           INFOPLIST_KEY_CFBundleDisplayName: XDial Debug
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: Apple Development
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Developer ID Application
+          PROVISIONING_PROFILE_SPECIFIER: XDial Developer ID App Host 2026
+          CODE_SIGN_ENTITLEMENTS: Entitlements/XDialMacRelease.entitlements
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
     info:
       path: Support/XDialMac-Info.plist
       properties:
         LSUIElement: true
     dependencies:
       - target: XDialTunnelExtension
-        embed: true
+        embed: false
       - framework: ../../build/frameworks/macos/Libbox.xcframework
         embed: false
       - sdk: NetworkExtension.framework
       - sdk: SystemExtensions.framework
       - sdk: Security.framework
       - sdk: libresolv.tbd
+    postCompileScripts:
+      - name: Embed System Extension
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          SRC="${BUILT_PRODUCTS_DIR}/${XDIAL_TUNNEL_BUNDLE_ID}.systemextension"
+          DST="${BUILT_PRODUCTS_DIR}/${SYSTEM_EXTENSIONS_FOLDER_PATH}"
+          mkdir -p "${DST}"
+          rm -rf "${DST}/${XDIAL_TUNNEL_BUNDLE_ID}.systemextension"
+          /usr/bin/ditto "${SRC}" "${DST}/${XDIAL_TUNNEL_BUNDLE_ID}.systemextension"
 
   XDialMacTests:
     type: bundle.unit-test

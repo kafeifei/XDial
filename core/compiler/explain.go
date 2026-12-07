@@ -169,8 +169,13 @@ func explainDNS(lineID string, ocLine, tsLine *model.Line, layer1TS, layer1OC, i
 		tag = "dns-direct"
 		perspective = "直连本地 DNS（经物理网络默认接口）"
 	case ocLine != nil && lineID == ocLine.ID:
-		tag = "dns-oc-" + ocLine.ID
-		perspective = fmt.Sprintf("经 OpenConnect 端点 %s 内网 DNS 解析", ocLine.ID)
+		if layer1OC {
+			tag = "dns-oc-" + ocLine.ID
+			perspective = fmt.Sprintf("经 OpenConnect 端点 %s 内网 DNS 解析", ocLine.ID)
+		} else {
+			tag = "dns-via-" + ocLine.ID
+			perspective = fmt.Sprintf("经 OpenConnect 端点 %s 隧道远端 DoH 解析", ocLine.ID)
+		}
 	case tsLine != nil && lineID == tsLine.ID:
 		if layer1TS {
 			tag = "dns-ts-" + tsLine.ID

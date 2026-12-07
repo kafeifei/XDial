@@ -148,7 +148,11 @@ func RefreshSubscription(libraryJSON string, credentialsJSON string, sourceID st
 
 // MigrateLegacyVault decrypts and converts an AES-256-GCM encrypted legacy profiles.enc payload.
 func MigrateLegacyVault(encryptedData []byte, keyData []byte) (string, error) {
-	plain, err := legacy.DecryptVault(encryptedData, keyData)
+	normKey, err := legacy.ParseKeychainKey(keyData)
+	if err != nil {
+		return "", err
+	}
+	plain, err := legacy.DecryptVault(encryptedData, normKey)
 	if err != nil {
 		return "", err
 	}

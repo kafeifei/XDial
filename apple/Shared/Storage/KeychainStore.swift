@@ -77,14 +77,12 @@ public extension SecretStoring {
     }
 }
 
-/// Keychain-backed secret storage supporting macOS login/data-protection keychain and iOS/tvOS App Group access groups.
+/// Keychain-backed secret storage supporting macOS login keychain and iOS/tvOS shared keychain-access-groups.
 public final class KeychainStore: SecretStoring, Sendable {
+    /// Both host and tunnel targets place their shared keychain-access-group first in Entitlements,
+    /// so nil automatically selects that shared group on signed iOS/tvOS devices without hardcoding TeamID.
     public static var defaultAccessGroup: String? {
-        #if os(macOS)
-        return nil
-        #else
-        return BuildIdentity.appGroupID
-        #endif
+        nil
     }
 
     private let accessGroup: String?
@@ -103,6 +101,11 @@ public final class KeychainStore: SecretStoring, Sendable {
         if status == errSecItemNotFound {
             return nil
         }
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement {
+            return try simulatorFallbackLoad(service: service, account: account)
+        }
+        #endif
         guard status == errSecSuccess else {
             throw SecretStoreError.unexpectedStatus(status, operation: "读取")
         }
@@ -123,6 +126,12 @@ public final class KeychainStore: SecretStoring, Sendable {
         if updateStatus == errSecSuccess {
             return
         }
+        #if targetEnvironment(simulator)
+        if updateStatus == errSecMissingEntitlement {
+            try simulatorFallbackSave(data, service: service, account: account)
+            return
+        }
+        #endif
         if updateStatus != errSecItemNotFound {
             throw SecretStoreError.unexpectedStatus(updateStatus, operation: "更新")
         }
@@ -132,6 +141,12 @@ public final class KeychainStore: SecretStoring, Sendable {
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
 
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        #if targetEnvironment(simulator)
+        if addStatus == errSecMissingEntitlement {
+            try simulatorFallbackSave(data, service: service, account: account)
+            return
+        }
+        #endif
         guard addStatus == errSecSuccess else {
             throw SecretStoreError.unexpectedStatus(addStatus, operation: "写入")
         }
@@ -140,11 +155,45 @@ public final class KeychainStore: SecretStoring, Sendable {
     public func deleteSecret(service: String, account: String, accessGroup: String? = nil) throws {
         let query = baseQuery(service: service, account: account, accessGroup: accessGroup ?? self.accessGroup)
         let status = SecItemDelete(query as CFDictionary)
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement {
+            simulatorFallbackDelete(service: service, account: account)
+            return
+        }
+        #endif
         if status == errSecItemNotFound || status == errSecSuccess {
             return
         }
         throw SecretStoreError.unexpectedStatus(status, operation: "删除")
     }
+
+    #if targetEnvironment(simulator)
+    private func simulatorFallbackFileURL(service: String, account: String) -> URL {
+        let safeName = "\(service)--\(account)".replacingOccurrences(of: "/", with: "_")
+        return BuildIdentity.sharedRootDirectory
+            .appendingPathComponent(".sim-keychain", isDirectory: true)
+            .appendingPathComponent(safeName, isDirectory: false)
+    }
+
+    private func simulatorFallbackLoad(service: String, account: String) throws -> Data? {
+        let url = simulatorFallbackFileURL(service: service, account: account)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        return try Data(contentsOf: url)
+    }
+
+    private func simulatorFallbackSave(_ data: Data, service: String, account: String) throws {
+        let url = simulatorFallbackFileURL(service: service, account: account)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+
+    private func simulatorFallbackDelete(service: String, account: String) {
+        let url = simulatorFallbackFileURL(service: service, account: account)
+        try? FileManager.default.removeItem(at: url)
+    }
+    #endif
 
     private func baseQuery(service: String, account: String, accessGroup: String?) -> [String: Any] {
         var query: [String: Any] = [
