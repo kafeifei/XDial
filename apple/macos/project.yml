@@ -136,6 +136,7 @@ targets:
       - path: Tests
       - path: Sources/ControlSocketServer.swift
       - path: Sources/UpdateReleaseModel.swift
+      - path: ../TunnelExtension/ExtensionPlatformInterface.swift
       - path: ../Shared
     settings:
       base:
@@ -143,6 +144,12 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         MACOSX_DEPLOYMENT_TARGET: "15.0"
         SWIFT_VERSION: "6.0"
+    dependencies:
+      - framework: ../../build/frameworks/macos/Libbox.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: libresolv.tbd
 
 schemes:
   XDialMac:

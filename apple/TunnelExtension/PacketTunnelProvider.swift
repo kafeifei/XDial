@@ -4,6 +4,10 @@ import NetworkExtension
 import Libbox
 #endif
 
+private struct UnsafeSendableBox<T>: @unchecked Sendable {
+    let value: T
+}
+
 /// Single cross-platform `NEPacketTunnelProvider` shared by macOS System Extension,
 /// iOS App Extension, and tvOS App Extension.
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
@@ -22,13 +26,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        let workingRoot = resolveWorkingDirectory(options: options)
+        let workingRoot = resolveWorkingDirectory()
         let tempRoot = resolveTempDirectory()
         let baseRoot = resolveBaseDirectory(workingFallback: workingRoot)
+        let providerCfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
 
         let singBoxJSON = (options?[TunnelProviderOptionKey.singBoxJSON] as? String)
+            ?? (providerCfg?[TunnelProviderOptionKey.singBoxJSON] as? String)
             ?? loadFallbackConfig(in: workingRoot)
         let scenarioID = (options?[TunnelProviderOptionKey.scenarioID] as? String)
+            ?? (providerCfg?[TunnelProviderOptionKey.scenarioID] as? String)
             ?? loadFallbackScenarioID(in: workingRoot)
             ?? ""
 
@@ -41,6 +48,35 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             return
         }
 
+        // Dispatch off NEProvider's internal serial XPC queue so ExtensionPlatformInterface.openTun
+        // can call setTunnelNetworkSettings(...) and wait for its completion without deadlocking.
+        let completionBox = UnsafeSendableBox(value: completionHandler)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                completionBox.value(NSError(domain: "com.kafeifei.xdial.tunnel", code: 9, userInfo: [
+                    NSLocalizedDescriptionKey: "NEPacketTunnelProvider 已释放"
+                ]))
+                return
+            }
+            self.startTunnelOffQueue(
+                singBoxJSON: singBoxJSON,
+                scenarioID: scenarioID,
+                baseRoot: baseRoot,
+                workingRoot: workingRoot,
+                tempRoot: tempRoot,
+                completionHandler: completionBox.value
+            )
+        }
+    }
+
+    private func startTunnelOffQueue(
+        singBoxJSON: String,
+        scenarioID: String,
+        baseRoot: URL,
+        workingRoot: URL,
+        tempRoot: URL,
+        completionHandler: (Error?) -> Void
+    ) {
         #if canImport(Libbox)
         do {
             try FileManager.default.createDirectory(at: baseRoot, withIntermediateDirectories: true)
@@ -167,27 +203,34 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
         case .reloadConfig(let singBoxJSON, let scenarioID):
             #if canImport(Libbox)
-            stateLock.lock()
-            let server = commandServer
-            stateLock.unlock()
-            guard let server else {
-                let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "隧道服务未启动")
-                completionHandler?(try? JSONEncoder().encode(response))
-                return
-            }
-            do {
-                try server.startOrReloadService(singBoxJSON, options: LibboxOverrideOptions())
-                stateLock.lock()
-                currentScenarioID = scenarioID
-                lastError = nil
-                stateLock.unlock()
-                saveFallbackSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID, in: resolveWorkingDirectory(options: nil))
-                let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
-                completionHandler?(try? JSONEncoder().encode(response))
-            } catch {
-                recordError(error.localizedDescription)
-                let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: error.localizedDescription)
-                completionHandler?(try? JSONEncoder().encode(response))
+            let completionBox = UnsafeSendableBox(value: completionHandler)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else {
+                    completionBox.value?(nil)
+                    return
+                }
+                self.stateLock.lock()
+                let server = self.commandServer
+                self.stateLock.unlock()
+                guard let server else {
+                    let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "隧道服务未启动")
+                    completionBox.value?(try? JSONEncoder().encode(response))
+                    return
+                }
+                do {
+                    try server.startOrReloadService(singBoxJSON, options: LibboxOverrideOptions())
+                    self.stateLock.lock()
+                    self.currentScenarioID = scenarioID
+                    self.lastError = nil
+                    self.stateLock.unlock()
+                    self.saveFallbackSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID, in: self.resolveWorkingDirectory())
+                    let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
+                    completionBox.value?(try? JSONEncoder().encode(response))
+                } catch {
+                    self.recordError(error.localizedDescription)
+                    let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: error.localizedDescription)
+                    completionBox.value?(try? JSONEncoder().encode(response))
+                }
             }
             #else
             _ = (singBoxJSON, scenarioID)
@@ -247,18 +290,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         #endif
     }
 
-    private func resolveWorkingDirectory(options: [String: NSObject]?) -> URL {
+    private func resolveWorkingDirectory() -> URL {
         #if os(macOS)
-        if let provided = options?[TunnelProviderOptionKey.workingDir] as? String, !provided.isEmpty {
-            return URL(fileURLWithPath: provided, isDirectory: true)
-        }
+        // Always use the System Extension's own sandboxed container rather than a host user path.
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return appSupport
             .appendingPathComponent(BuildIdentity.tunnelBundleID, isDirectory: true)
             .appendingPathComponent("working", isDirectory: true)
         #else
-        _ = options
         return BuildIdentity.workingDirectoryURL
         #endif
     }
@@ -301,7 +341,7 @@ extension PacketTunnelProvider: LibboxCommandServerHandlerProtocol {
     }
 
     public func serviceReload() throws {
-        let workingRoot = resolveWorkingDirectory(options: nil)
+        let workingRoot = resolveWorkingDirectory()
         guard let singBoxJSON = loadFallbackConfig(in: workingRoot), !singBoxJSON.isEmpty else {
             throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 20, userInfo: [
                 NSLocalizedDescriptionKey: "没有可重载的配置快照"

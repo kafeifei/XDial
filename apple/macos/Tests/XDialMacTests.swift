@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
+import NetworkExtension
 import XCTest
+#if canImport(Libbox)
+@preconcurrency import Libbox
+#endif
 
 final class ControlSocketServerTests: XCTestCase {
     private var tempDirectory: URL!
@@ -433,3 +437,142 @@ private final class MockMacCoreBridge: CoreDriving, Sendable {
         return MigrationSummary(library: XDialLibrary.defaultLibrary())
     }
 }
+
+#if canImport(Libbox)
+private final class DummyServerHandler: NSObject, LibboxCommandServerHandlerProtocol, @unchecked Sendable {
+    func serviceStop() throws {}
+    func serviceReload() throws {}
+    func getSystemProxyStatus() throws -> LibboxSystemProxyStatus {
+        let s = LibboxSystemProxyStatus()
+        s.available = false
+        s.enabled = false
+        return s
+    }
+    func setSystemProxyEnabled(_ enabled: Bool) throws { _ = enabled }
+    func triggerNativeCrash() throws {}
+    func writeDebugMessage(_ message: String?) { _ = message }
+    func connectSSHAgent(_ ret0_: UnsafeMutablePointer<Int32>?) throws {
+        _ = ret0_
+        throw NSError(domain: "test", code: 1)
+    }
+}
+
+final class LibboxCommandStreamE2ETests: XCTestCase {
+    @MainActor
+    func testLiveLibboxCommandServerAndClientStreamRoundTrip() async throws {
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xdial-libbox-e2e-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let bridge = LibboxCoreBridge()
+        var lib = XDialLibrary.defaultLibrary()
+        lib.lines.append(XDialLine(
+            id: "hk-socks",
+            name: "HK SOCKS",
+            type: XDialConstants.lineTypeSOCKS,
+            server: "127.0.0.1",
+            serverPort: 19999
+        ))
+        lib.groups.append(XDialLineGroup(
+            id: "auto-grp",
+            name: "优选组",
+            mode: XDialConstants.groupModeSelector,
+            members: ["hk-socks", XDialConstants.lineDirect],
+            selected: XDialConstants.lineDirect
+        ))
+        lib.scenarios = [
+            XDialScenario(id: "work", name: "办公", icon: "briefcase", finalLineID: "auto-grp")
+        ]
+        lib.settings.activeScenarioID = "work"
+        lib.settings.localMixedPort = 0
+
+        let compiled = try bridge.compileScenario(
+            lib,
+            credentials: [:],
+            scenarioID: "work",
+            workingDir: "",
+            includeLocalPort: false
+        )
+
+        // Strip TUN inbound so we exercise real LibboxCommandServer + ExtensionPlatformInterface + CommandStreamManager
+        // without opening a host utun device.
+        var configObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(compiled.singBoxJSON.utf8)) as? [String: Any]
+        )
+        configObj["inbounds"] = []
+        let nonTunData = try JSONSerialization.data(withJSONObject: configObj)
+        let nonTunJSON = try XCTUnwrap(String(data: nonTunData, encoding: .utf8))
+
+        var listenPort: Int32 = 0
+        var portErr: NSError?
+        XCTAssertTrue(LibboxAvailablePort(39100, &listenPort, &portErr))
+        XCTAssertNil(portErr)
+        let secret = LibboxRandomHex(32)?.value ?? "0123456789abcdef0123456789abcdef"
+
+        let setup = LibboxSetupOptions()
+        setup.basePath = workDir.path
+        setup.workingPath = workDir.appendingPathComponent("working").path
+        setup.tempPath = workDir.appendingPathComponent("tmp").path
+        setup.commandServerListenPort = listenPort
+        setup.commandServerSecret = secret
+        setup.crashReportSource = "test"
+        setup.logMaxLines = 200
+        var setupErr: NSError?
+        XCTAssertTrue(LibboxSetup(setup, &setupErr))
+        XCTAssertNil(setupErr)
+
+        let dummyProvider = NEPacketTunnelProvider()
+        let platform = ExtensionPlatformInterface(provider: dummyProvider)
+        let handler = DummyServerHandler()
+        var srvErr: NSError?
+        let server = try XCTUnwrap(LibboxNewCommandServer(handler, platform, &srvErr))
+        XCTAssertNil(srvErr)
+
+        try server.start()
+        defer {
+            platform.stopMonitoring()
+            try? server.closeService()
+            server.close()
+        }
+
+        try server.startOrReloadService(nonTunJSON, options: LibboxOverrideOptions())
+
+        let streamManager = CommandStreamManager()
+        defer { streamManager.disconnect() }
+
+        streamManager.connect(handshake: TunnelHandshakeResponse(
+            commandPort: Int(listenPort),
+            commandSecret: secret,
+            scenarioID: "work",
+            lastError: nil
+        ))
+
+        for _ in 0..<40 {
+            if streamManager.isConnected && !streamManager.groups.isEmpty {
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        XCTAssertTrue(streamManager.isConnected, "CommandStreamManager failed to connect: \(streamManager.lastError ?? "nil")")
+        let groupSnap = try XCTUnwrap(streamManager.groups.first(where: { $0.tag == "auto-grp" }))
+        XCTAssertEqual(groupSnap.selected, XDialConstants.lineDirect)
+
+        try await streamManager.selectOutbound(groupTag: "auto-grp", outboundTag: "hk-socks")
+
+        for _ in 0..<30 {
+            if streamManager.groups.first(where: { $0.tag == "auto-grp" })?.selected == "hk-socks" {
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        XCTAssertEqual(
+            streamManager.groups.first(where: { $0.tag == "auto-grp" })?.selected,
+            "hk-socks"
+        )
+        XCTAssertFalse(streamManager.logs.isEmpty, "Expected real sing-box logs over LibboxCommandClient stream")
+    }
+}
+#endif

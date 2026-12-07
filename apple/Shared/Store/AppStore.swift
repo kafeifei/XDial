@@ -38,6 +38,20 @@ public final class AppStore {
         self.urlSession = urlSession
         self.library = XDialLibrary.defaultLibrary()
         self.credentials = [:]
+
+        self.tunnelController.onPhaseChanged = { [weak self] newPhase in
+            guard let self else { return }
+            switch newPhase {
+            case .connected:
+                Task { @MainActor [weak self] in
+                    await self?.attachCommandStreamsIfConnected()
+                }
+            case .disconnected, .failed:
+                self.commandStreams.disconnect()
+            default:
+                break
+            }
+        }
     }
 
     // MARK: - Computed Runtime Accessors
@@ -389,7 +403,7 @@ public final class AppStore {
                 library,
                 credentials: credentials,
                 scenarioID: targetID,
-                workingDir: BuildIdentity.workingDirectoryURL.path,
+                workingDir: "",
                 includeLocalPort: BuildIdentity.platform == .macOS
             )
             self.lastCompiledPayload = compiled

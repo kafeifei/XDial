@@ -130,6 +130,12 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
         registerStatusObserverIfNeeded()
         let manager = try await ensureManager()
+        if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+            proto.providerConfiguration = [
+                TunnelProviderOptionKey.singBoxJSON: singBoxJSON,
+                TunnelProviderOptionKey.scenarioID: scenarioID
+            ]
+        }
         manager.isEnabled = true
         try await saveAndReload(manager)
 
@@ -140,8 +146,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         activeScenarioID = scenarioID
         let options: [String: NSObject] = [
             TunnelProviderOptionKey.singBoxJSON: singBoxJSON as NSString,
-            TunnelProviderOptionKey.scenarioID: scenarioID as NSString,
-            TunnelProviderOptionKey.workingDir: BuildIdentity.workingDirectoryURL.path as NSString
+            TunnelProviderOptionKey.scenarioID: scenarioID as NSString
         ]
 
         do {
@@ -277,6 +282,7 @@ public final class TunnelController {
     public private(set) var activeScenarioID: String?
     public private(set) var lastHandshake: TunnelHandshakeResponse?
     public private(set) var usingSimulatedBackend: Bool
+    public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
 
     private var backend: any TunnelBackendControlling
 
@@ -383,6 +389,7 @@ public final class TunnelController {
             if !newPhase.isActive {
                 self.lastHandshake = nil
             }
+            self.onPhaseChanged?(newPhase)
         }
     }
 }
