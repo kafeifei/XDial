@@ -158,12 +158,15 @@ public final class AppStore {
         _ updated: XDialLibrary,
         credentials updatedCredentials: [String: String]? = nil
     ) throws {
+        guard isBootstrapped else {
+            throw LibraryStoreError.corruptedVault("配置库尚未成功加载，已拒绝写入以保护现有数据")
+        }
         try coreBridge.validateLibrary(updated)
+        try libraryStore.save(updated)
         let targetCredentials = updatedCredentials ?? self.credentials
         if updatedCredentials != nil {
             try secretStore.saveCredentials(targetCredentials)
         }
-        try libraryStore.save(updated)
         self.library = updated
         self.credentials = targetCredentials
         self.lastError = nil

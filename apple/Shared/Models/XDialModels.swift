@@ -1425,9 +1425,31 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
     public var importedScenarios: Int
     public var warnings: [String]
 
+    private struct GoSkippedItem: Decodable {
+        var name: String
+        var reason: String
+    }
+
+    private struct GoMigrationReport: Decodable {
+        var sources: Int?
+        var lines: Int?
+        var ruleSets: Int?
+        var scenarios: Int?
+        var skipped: [GoSkippedItem]?
+
+        enum CodingKeys: String, CodingKey {
+            case sources
+            case lines
+            case ruleSets = "rule_sets"
+            case scenarios
+            case skipped
+        }
+    }
+
     public enum CodingKeys: String, CodingKey {
         case library
         case credentials
+        case report
         case importedProfiles = "imported_profiles"
         case importedLines = "imported_lines"
         case importedRuleSets = "imported_rule_sets"
@@ -1457,10 +1479,29 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.library = try container.decode(XDialLibrary.self, forKey: .library)
         self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
-        self.importedProfiles = try container.decodeIfPresent(Int.self, forKey: .importedProfiles) ?? 0
-        self.importedLines = try container.decodeIfPresent(Int.self, forKey: .importedLines) ?? 0
-        self.importedRuleSets = try container.decodeIfPresent(Int.self, forKey: .importedRuleSets) ?? 0
-        self.importedScenarios = try container.decodeIfPresent(Int.self, forKey: .importedScenarios) ?? 0
-        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        if let report = try container.decodeIfPresent(GoMigrationReport.self, forKey: .report) {
+            self.importedProfiles = report.sources ?? 0
+            self.importedLines = report.lines ?? 0
+            self.importedRuleSets = report.ruleSets ?? 0
+            self.importedScenarios = report.scenarios ?? 0
+            self.warnings = (report.skipped ?? []).map { "\($0.name)：\($0.reason)" }
+        } else {
+            self.importedProfiles = try container.decodeIfPresent(Int.self, forKey: .importedProfiles) ?? 0
+            self.importedLines = try container.decodeIfPresent(Int.self, forKey: .importedLines) ?? 0
+            self.importedRuleSets = try container.decodeIfPresent(Int.self, forKey: .importedRuleSets) ?? 0
+            self.importedScenarios = try container.decodeIfPresent(Int.self, forKey: .importedScenarios) ?? 0
+            self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(library, forKey: .library)
+        try container.encode(credentials, forKey: .credentials)
+        try container.encode(importedProfiles, forKey: .importedProfiles)
+        try container.encode(importedLines, forKey: .importedLines)
+        try container.encode(importedRuleSets, forKey: .importedRuleSets)
+        try container.encode(importedScenarios, forKey: .importedScenarios)
+        try container.encode(warnings, forKey: .warnings)
     }
 }

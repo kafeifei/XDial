@@ -125,9 +125,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		hasNonReject := false
 		for _, m := range g.Proxies {
 			up := strings.ToUpper(strings.TrimSpace(m))
-			if up == "REJECT" || up == "REJECT-DROP" || up == "PASS" {
+			if up == "REJECT" || up == "REJECT-DROP" {
 				hasReject = true
-			} else if up != "" {
+			} else if up != "" && up != "PASS" {
 				hasNonReject = true
 			}
 		}
@@ -367,7 +367,11 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 				addWarning(fmt.Sprintf("rule-provider %q 缺少有效 http/https URL，已忽略", providerName))
 				continue
 			}
-			format := clashProviderFormat(pURL, prov.Format)
+			format, ok := clashProviderFormat(pURL, prov.Format)
+			if !ok {
+				addWarning(fmt.Sprintf("rule-provider %q 格式 %q (%s) 不是 sing-box 支持的 .srs/.json 规则集，已忽略", providerName, prov.Format, pURL))
+				continue
+			}
 			agg.addRemoteRuleSet(providerName, pURL, format, target)
 
 		default:
@@ -391,17 +395,33 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	return res, true, nil
 }
 
-func clashProviderFormat(rawURL, provFormat string) string {
+func clashProviderFormat(rawURL, provFormat string) (string, bool) {
+	lowerURL := strings.ToLower(strings.TrimSpace(rawURL))
+	if idx := strings.IndexAny(lowerURL, "?#"); idx >= 0 {
+		lowerURL = lowerURL[:idx]
+	}
+	switch {
+	case strings.HasSuffix(lowerURL, ".srs"):
+		return "binary", true
+	case strings.HasSuffix(lowerURL, ".json"):
+		return "source", true
+	case strings.HasSuffix(lowerURL, ".mrs"),
+		strings.HasSuffix(lowerURL, ".yaml"),
+		strings.HasSuffix(lowerURL, ".yml"),
+		strings.HasSuffix(lowerURL, ".txt"),
+		strings.HasSuffix(lowerURL, ".list"):
+		return "", false
+	}
 	switch strings.ToLower(strings.TrimSpace(provFormat)) {
-	case "mrs", "binary", "srs":
-		return "binary"
+	case "binary", "srs":
+		return "binary", true
 	case "json", "source":
-		return "source"
+		return "source", true
+	case "mrs", "yaml", "yml", "text", "txt", "list":
+		return "", false
+	default:
+		return "binary", true
 	}
-	if strings.HasSuffix(strings.ToLower(rawURL), ".json") {
-		return "source"
-	}
-	return "binary"
 }
 
 func splitRuleParts(line string) []string {
@@ -709,9 +729,15 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		}
 		extra := map[string]any{}
 		if v := mapInt(pm, "idle-session-check-interval"); v > 0 {
+			if v < 6 {
+				v = 30
+			}
 			extra["idle_session_check_interval"] = fmt.Sprintf("%ds", v)
 		}
 		if v := mapInt(pm, "idle-session-timeout"); v > 0 {
+			if v < 6 {
+				v = 30
+			}
 			extra["idle_session_timeout"] = fmt.Sprintf("%ds", v)
 		}
 		if v := mapInt(pm, "min-idle-session"); v > 0 {

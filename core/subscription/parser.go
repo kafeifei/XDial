@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/kafeifei/xdial/core/model"
 )
@@ -301,7 +302,12 @@ func (a *ruleAggregator) flush() {
 
 func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarning func(string)) {
 	ruleType = strings.ToUpper(strings.TrimSpace(ruleType))
-	value = strings.TrimSpace(value)
+	value = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, value))
 	if value == "" {
 		return
 	}

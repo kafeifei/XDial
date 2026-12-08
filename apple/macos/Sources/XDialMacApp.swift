@@ -9,10 +9,18 @@ final class MacAppRuntimeCoordinator {
     let controlServer: ControlSocketServer
     private var didStart = false
 
+    private static var isInstalledInApplications: Bool {
+        let canonical = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath().path
+        return canonical.hasPrefix("/Applications/")
+    }
+
     init() {
+        ProcessInfo.processInfo.disableAutomaticTermination("XDial menu bar host")
+        ProcessInfo.processInfo.disableSuddenTermination()
+
         let store = AppStore()
         let installer = SystemExtensionInstaller()
-        if Bundle.main.bundlePath.hasPrefix("/Applications/") {
+        if Self.isInstalledInApplications {
             store.preConnectHook = { [weak installer] in
                 try await installer?.ensureActivated()
             }
@@ -31,7 +39,7 @@ final class MacAppRuntimeCoordinator {
             guard let self else { return }
             try? self.controlServer.start()
             self.extensionInstaller.unregisterLegacyDaemonIfPresent()
-            if Bundle.main.bundlePath.hasPrefix("/Applications/") {
+            if Self.isInstalledInApplications {
                 self.extensionInstaller.activateExtension()
             }
             await self.store.bootstrap()
@@ -72,15 +80,22 @@ struct XDialMacApp: App {
                 extensionInstaller: coordinator.extensionInstaller,
                 updateManager: coordinator.updateManager
             )
+            .onAppear {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            .onDisappear {
+                NSApp.setActivationPolicy(.accessory)
+            }
         }
         .defaultSize(width: 1040, height: 680)
-
-        Settings {
-            WorkspaceWindowView(
-                store: coordinator.store,
-                extensionInstaller: coordinator.extensionInstaller,
-                updateManager: coordinator.updateManager
-            )
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("配置与诊断…") {
+                    openWorkspaceWindow()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
         }
     }
 
@@ -98,6 +113,7 @@ struct XDialMacApp: App {
     }
 
     private func openWorkspaceWindow() {
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "workspace")
     }

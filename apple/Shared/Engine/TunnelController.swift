@@ -34,6 +34,7 @@ public protocol TunnelBackendControlling: AnyObject {
 
     func prepare() async
     func startTunnel(singBoxJSON: String, scenarioID: String) async throws
+    func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async
     func stopTunnel() async
     func sendMessage(_ message: TunnelIPCMessage) async throws -> Data?
 }
@@ -58,6 +59,11 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
         lastSingBoxJSON = singBoxJSON
         activeScenarioID = scenarioID
         phase = .connected
+    }
+
+    public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
+        lastSingBoxJSON = singBoxJSON
+        activeScenarioID = scenarioID
     }
 
     public func stopTunnel() async {
@@ -179,6 +185,22 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 throw TunnelControllerError.startFailed(fallbackMsg)
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        let timeoutMsg = "等待隧道连接就绪超时（15 秒）"
+        phase = .failed(timeoutMsg)
+        throw TunnelControllerError.startFailed(timeoutMsg)
+    }
+
+    public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
+        activeScenarioID = scenarioID
+        guard let manager else { return }
+        if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+            proto.providerConfiguration = [
+                TunnelProviderOptionKey.singBoxJSON: singBoxJSON,
+                TunnelProviderOptionKey.scenarioID: scenarioID
+            ]
+            try? await saveAndReload(manager)
         }
     }
 
@@ -354,6 +376,7 @@ public final class TunnelController {
                 } else {
                     activeScenarioID = scenarioID
                 }
+                await backend.persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: activeScenarioID ?? scenarioID)
                 return try await requestHandshake()
             } catch let error as TunnelControllerError {
                 throw error

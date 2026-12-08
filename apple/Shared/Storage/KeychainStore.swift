@@ -120,7 +120,8 @@ public final class KeychainStore: SecretStoring, Sendable {
         let query = baseQuery(service: service, account: account, accessGroup: effectiveGroup)
 
         let updateAttributes: [String: Any] = [
-            kSecValueData as String: data
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
         if updateStatus == errSecSuccess {
@@ -138,7 +139,7 @@ public final class KeychainStore: SecretStoring, Sendable {
 
         var addQuery = query
         addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         #if targetEnvironment(simulator)

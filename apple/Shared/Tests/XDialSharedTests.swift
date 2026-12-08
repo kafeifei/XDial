@@ -184,6 +184,55 @@ final class XDialSharedTests: XCTestCase {
         await store.disconnect()
         XCTAssertEqual(store.connectionPhase, .disconnected)
     }
+
+    @MainActor
+    func testAppStoreRefusesToOverwriteVaultWhenBootstrapFails() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("corrupted-library.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(fileURL: vaultURL, legacyProfilesURL: nil, secretStore: secretStore, keychainAccessGroup: nil)
+        try libraryStore.save(XDialLibrary.defaultLibrary())
+
+        let corruptedBytes = Data("corrupted-ciphertext-do-not-overwrite".utf8)
+        try corruptedBytes.write(to: vaultURL)
+
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: MockCoreBridge(),
+            tunnelController: TunnelController(backend: SimulatedTunnelBackend())
+        )
+        await store.bootstrap()
+        XCTAssertFalse(store.isBootstrapped)
+        XCTAssertNotNil(store.lastError)
+
+        XCTAssertThrowsError(try store.upsertScenario(XDialScenario(id: "new", name: "ShouldFail")))
+        XCTAssertEqual(try Data(contentsOf: vaultURL), corruptedBytes)
+    }
+
+    func testMigrationSummaryDecodesGoNestedReportSchema() throws {
+        let payload = """
+        {
+          "library": {
+            "schema_version": 1,
+            "scenarios": [{"id": "default", "name": "默认", "final_line_id": "direct"}]
+          },
+          "credentials": {"cred:1": "pw"},
+          "report": {
+            "sources": 4,
+            "lines": 288,
+            "rule_sets": 132,
+            "scenarios": 10,
+            "skipped": [{"name": "规则 Claude App", "reason": "已跳过"}]
+          }
+        }
+        """.data(using: .utf8)!
+        let summary = try JSONDecoder().decode(MigrationSummary.self, from: payload)
+        XCTAssertEqual(summary.importedProfiles, 4)
+        XCTAssertEqual(summary.importedLines, 288)
+        XCTAssertEqual(summary.importedRuleSets, 132)
+        XCTAssertEqual(summary.importedScenarios, 10)
+        XCTAssertEqual(summary.warnings, ["规则 Claude App：已跳过"])
+    }
 }
 
 private final class MockCoreBridge: CoreDriving, Sendable {

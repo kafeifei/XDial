@@ -49,6 +49,66 @@ public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
         defer { stateLock.unlock() }
         return myInterfaces.contains(name)
     }
+
+    private func isExcludedUnderlayInterfaceName(_ name: String) -> Bool {
+        if name.isEmpty || isMyInterface(name) {
+            return true
+        }
+        let lower = name.lowercased()
+        return lower.hasPrefix("lo") ||
+            lower.hasPrefix("utun") ||
+            lower.hasPrefix("awdl") ||
+            lower.hasPrefix("llw") ||
+            lower.hasPrefix("anpi") ||
+            lower.hasPrefix("gif") ||
+            lower.hasPrefix("stf") ||
+            lower.hasPrefix("xhc")
+    }
+
+    /// Returns true only when an active physical (non-loopback, non-point-to-point, non-tunnel)
+    /// interface holds a global unicast IPv6 address (2000::/3). Prevents installing a fake
+    /// IPv6 default route on utun that would defeat Happy Eyeballs on IPv4-only Wi-Fi/Ethernet.
+    private func hasPhysicalGlobalIPv6() -> Bool {
+        var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrsPtr) == 0, let firstAddr = ifaddrsPtr else {
+            return false
+        }
+        defer { freeifaddrs(firstAddr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let cName = entry.pointee.ifa_name,
+                  let addr = entry.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET6) else {
+                continue
+            }
+            let flags = Int32(entry.pointee.ifa_flags)
+            if (flags & Int32(IFF_UP)) == 0 ||
+                (flags & Int32(IFF_LOOPBACK)) != 0 ||
+                (flags & Int32(IFF_POINTOPOINT)) != 0 {
+                continue
+            }
+            let name = String(cString: cName)
+            let lower = name.lowercased()
+            if name.isEmpty ||
+                isMyInterface(name) ||
+                lower.hasPrefix("utun") ||
+                lower.hasPrefix("awdl") ||
+                lower.hasPrefix("llw") ||
+                lower.hasPrefix("anpi") {
+                continue
+            }
+            let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            let firstByte = withUnsafeBytes(of: sin6.sin6_addr) { raw in
+                raw.first ?? 0
+            }
+            if (firstByte & 0xE0) == 0x20 {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 #if canImport(Libbox)
@@ -115,7 +175,7 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
         }
 
         let inet6Addresses = drainRoutePrefixes(options.getInet6Address())
-        if !inet6Addresses.isEmpty {
+        if !inet6Addresses.isEmpty && hasPhysicalGlobalIPv6() {
             let ipv6 = NEIPv6Settings(
                 addresses: inet6Addresses.map { $0.address() },
                 networkPrefixLengths: inet6Addresses.map { NSNumber(value: Int($0.prefix())) }
@@ -146,7 +206,7 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             dnsServers = drainStrings(dnsIter)
         }
         if dnsServers.isEmpty {
-            dnsServers = ["172.19.0.2"]
+            dnsServers = ["198.18.0.2"]
         }
         let dnsSettings = NEDNSSettings(servers: dnsServers)
         dnsSettings.matchDomains = [""]
@@ -179,22 +239,24 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             errorBox.store(error)
             semaphore.signal()
         }
-        semaphore.wait()
+        if semaphore.wait(timeout: .now() + 15) == .timedOut {
+            throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 15, userInfo: [
+                NSLocalizedDescriptionKey: "提交系统隧道网络设置超时（15 秒）"
+            ])
+        }
 
         if let applyError = errorBox.error {
             throw applyError
         }
 
-        var tunFD = LibboxGetTunnelFileDescriptor()
-        if tunFD < 0 {
-            if let fallbackFD = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, fallbackFD >= 0 {
-                tunFD = fallbackFD
-            }
-        }
+        let tunFD = LibboxGetTunnelFileDescriptor()
         guard tunFD >= 0 else {
             throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 3, userInfo: [
                 NSLocalizedDescriptionKey: "无法获取 utun 文件描述符"
             ])
+        }
+        if let utunName = queryUtunInterfaceName(fd: tunFD) {
+            registerMyInterface(utunName)
         }
         ret0_.pointee = tunFD
     }
@@ -241,9 +303,14 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
     }
 
     public func getInterfaces() throws -> any LibboxNetworkInterfaceIteratorProtocol {
-        let currentInterfaces = pathMonitor?.currentPath.availableInterfaces ?? []
+        stateLock.lock()
+        let activeMonitor = pathMonitor
+        stateLock.unlock()
+        let currentInterfaces = activeMonitor?.currentPath.availableInterfaces ?? []
+        var activePathNames: Set<String> = []
         var typeByName: [String: Int32] = [:]
         for iface in currentInterfaces {
+            activePathNames.insert(iface.name)
             switch iface.type {
             case .wifi:
                 typeByName[iface.name] = LibboxInterfaceTypeWIFI
@@ -275,11 +342,14 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             defer { cursor = entry.pointee.ifa_next }
             guard let cName = entry.pointee.ifa_name else { continue }
             let name = String(cString: cName)
-            if name.isEmpty || isMyInterface(name) {
+            let flags = Int32(entry.pointee.ifa_flags)
+            if (flags & Int32(IFF_UP)) == 0 ||
+                (flags & Int32(IFF_LOOPBACK)) != 0 ||
+                (flags & Int32(IFF_POINTOPOINT)) != 0 ||
+                isExcludedUnderlayInterfaceName(name) {
                 continue
             }
 
-            let flags = Int32(entry.pointee.ifa_flags)
             let index = Int32(if_nametoindex(cName))
             guard index > 0 else { continue }
 
@@ -303,7 +373,7 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
 
         var items: [LibboxNetworkInterface] = []
         for (name, acc) in accumulators.sorted(by: { $0.value.index < $1.value.index }) {
-            guard !acc.addresses.isEmpty else { continue }
+            guard !acc.addresses.isEmpty || activePathNames.contains(name) else { continue }
             let item = LibboxNetworkInterface()
             item.index = acc.index
             item.mtu = acc.mtu
@@ -352,8 +422,15 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
     public func registerMyInterface(_ name: String?) {
         guard let name, !name.isEmpty else { return }
         stateLock.lock()
-        myInterfaces.insert(name)
+        let inserted = myInterfaces.insert(name).inserted
+        let monitor = pathMonitor
+        let activeListener = interfaceListener
         stateLock.unlock()
+        if inserted, let monitor, let activeListener {
+            monitorQueue.async { [weak self] in
+                self?.handlePathUpdate(monitor.currentPath, listener: activeListener)
+            }
+        }
     }
 
     public func usePlatformShell() -> Bool {
@@ -401,7 +478,11 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
         #if os(macOS)
         return Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         #else
-        return ProcessInfo.processInfo.hostName
+        let raw = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty || raw.lowercased().hasPrefix("localhost") {
+            return "xdial-\(BuildIdentity.platform.rawValue)"
+        }
+        return raw
         #endif
     }
 
@@ -419,8 +500,16 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
     // MARK: - Path & Socket Helpers
 
     private func handlePathUpdate(_ path: Network.NWPath, listener: any LibboxInterfaceUpdateListenerProtocol) {
-        let candidates = path.availableInterfaces.filter { !isMyInterface($0.name) }
-        guard path.status != .unsatisfied, let primary = candidates.first else {
+        let candidates = path.availableInterfaces.filter { !isExcludedUnderlayInterfaceName($0.name) }
+        let primary = candidates.first(where: { iface in
+            switch iface.type {
+            case .wiredEthernet, .wifi, .cellular:
+                return true
+            default:
+                return false
+            }
+        }) ?? candidates.first
+        guard path.status != .unsatisfied, let primary else {
             listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
             listener.updateNetworkPath("unsatisfied")
             return
@@ -497,6 +586,17 @@ private final class NetworkInterfaceIteratorAdapter: NSObject, LibboxNetworkInte
         defer { index += 1 }
         return values[index]
     }
+}
+
+private func queryUtunInterfaceName(fd: Int32) -> String? {
+    var buffer = [CChar](repeating: 0, count: Int(IFNAMSIZ) + 1)
+    var length = socklen_t(IFNAMSIZ)
+    // SYSPROTO_CONTROL = 2, UTUN_OPT_IFNAME = 2 on Darwin
+    guard getsockopt(fd, 2, 2, &buffer, &length) == 0, length > 0 else {
+        return nil
+    }
+    let name = String(cString: buffer)
+    return name.isEmpty ? nil : name
 }
 
 private func queryInterfaceMTU(name: String) -> Int32 {

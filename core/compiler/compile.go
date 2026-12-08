@@ -10,18 +10,20 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/kafeifei/xdial/core/model"
 )
 
 // CompileOptions controls how a scenario in a model.Library is compiled into a sing-box configuration.
 type CompileOptions struct {
-	ScenarioID       string
-	Credentials      model.Credentials
-	WorkingDir       string
-	EnableTUN        bool
-	TUNStack         string // 默认 "mixed"
-	IncludeLocalPort bool
+	ScenarioID        string
+	Credentials       model.Credentials
+	WorkingDir        string
+	EnableTUN         bool
+	TUNStack          string // 默认 "mixed"
+	IncludeLocalPort  bool
+	HostHasGlobalIPv6 *bool // nil 时在 ipv6_mode="auto" 下自动检测宿主物理网卡是否具备全局公网 IPv6
 }
 
 // CompileResult contains the compiled sing-box configuration and closure metadata.
@@ -64,6 +66,7 @@ func Compile(lib *model.Library, opts CompileOptions) (*CompileResult, error) {
 		visitedRuleSets:     make(map[string]bool),
 		groupEnabledMembers: make(map[string][]string),
 		remoteDNSByLine:     make(map[string]string),
+		hostHasGlobalIPv6:   resolveHostGlobalIPv6(opts.HostHasGlobalIPv6),
 	}
 	for _, ln := range lib.Lines {
 		c.lineMap[ln.ID] = ln
@@ -120,10 +123,11 @@ type compilerState struct {
 	activeRuleSets   []model.RuleSet
 	activeRuleSetIDs []string
 
-	ocLine          *model.Line
-	tsLine          *model.Line
-	remoteDNSByLine map[string]string
-	warnings        []string
+	ocLine            *model.Line
+	tsLine            *model.Line
+	remoteDNSByLine   map[string]string
+	warnings          []string
+	hostHasGlobalIPv6 bool
 }
 
 func (c *compilerState) collectClosure() error {
@@ -233,6 +237,34 @@ func (c *compilerState) buildConfig() (map[string]any, error) {
 	return cfg, nil
 }
 
+func (c *compilerState) effectiveIPv6Enabled() bool {
+	switch strings.TrimSpace(c.lib.Settings.IPv6Mode) {
+	case "ipv4_only":
+		return false
+	case "", "auto", "prefer_ipv4":
+		return c.hostHasGlobalIPv6
+	default:
+		return c.hostHasGlobalIPv6
+	}
+}
+
+func (c *compilerState) effectiveDNSStrategy() string {
+	switch strings.TrimSpace(c.lib.Settings.IPv6Mode) {
+	case "ipv4_only":
+		return "ipv4_only"
+	case "", "auto", "prefer_ipv4":
+		if !c.hostHasGlobalIPv6 {
+			return "ipv4_only"
+		}
+		return "prefer_ipv4"
+	default:
+		if !c.hostHasGlobalIPv6 {
+			return "ipv4_only"
+		}
+		return "prefer_ipv4"
+	}
+}
+
 func (c *compilerState) buildInbounds() []map[string]any {
 	inbounds := make([]map[string]any, 0, 2)
 	if c.opts.EnableTUN {
@@ -240,15 +272,17 @@ func (c *compilerState) buildInbounds() []map[string]any {
 		if stack == "" {
 			stack = "mixed"
 		}
-		addrs := []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"}
-		if c.lib.Settings.IPv6Mode == "ipv4_only" {
-			addrs = []string{"172.19.0.1/30"}
+		// Use RFC 2544 benchmark block 198.18.0.1/30 (rather than 172.19.0.1/30) so TUN never
+		// collides with corporate OpenConnect 172.16.0.0/12 routes, and omit hardcoded MTU 9000
+		// so sing-box automatically selects 4064 under Apple NetworkExtension (utun headroom limit).
+		addrs := []string{"198.18.0.1/30"}
+		if c.effectiveIPv6Enabled() {
+			addrs = append(addrs, "fd00::1/126")
 		}
 		inbounds = append(inbounds, map[string]any{
 			"type":         "tun",
 			"tag":          "tun-in",
 			"address":      addrs,
-			"mtu":          9000,
 			"auto_route":   true,
 			"strict_route": false,
 			"stack":        stack,
@@ -338,7 +372,7 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 	out := map[string]any{
 		"type":        ln.Type,
 		"tag":         ln.ID,
-		"server":      ln.Server,
+		"server":      stripInvisibleRunes(strings.TrimSpace(ln.Server)),
 		"server_port": ln.ServerPort,
 	}
 
@@ -549,6 +583,9 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 	}
 
 	mergeExtra(out, ln.Extra)
+	if ln.Type == model.LineTypeAnyTLS {
+		delete(out, "tcp_fast_open")
+	}
 	return out, nil
 }
 
@@ -634,11 +671,11 @@ func (c *compilerState) compileEndpoint(ln model.Line) (map[string]any, error) {
 
 	case model.LineTypeTailscale:
 		ts := ln.Tailscale
+		// Always keep Tailscale state inside the extension/runtime working directory
+		// so host paths never violate System Extension or App Extension sandboxes.
 		var stateDir string
 		if c.opts.WorkingDir != "" {
 			stateDir = filepath.Join(c.opts.WorkingDir, "tailscale", ln.ID)
-		} else if ts != nil && ts.StateDirectory != "" {
-			stateDir = ts.StateDirectory
 		} else {
 			stateDir = filepath.Join("tailscale", ln.ID)
 		}
@@ -739,6 +776,13 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			"type": "local",
 			"tag":  "dns-direct",
 		},
+		{
+			"type":        "https",
+			"tag":         "dns-bootstrap",
+			"server":      "1.1.1.1",
+			"server_port": 443,
+			"path":        "/dns-query",
+		},
 	}
 
 	ensureRemoteDNS := func(lineID string) string {
@@ -755,7 +799,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			"detour":      lineID,
 		}
 		if remoteIsDomain {
-			srv["domain_resolver"] = "dns-direct"
+			srv["domain_resolver"] = "dns-bootstrap"
 		}
 		dnsServers = append(dnsServers, srv)
 		c.remoteDNSByLine[lineID] = tag
@@ -796,7 +840,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
 	)
 
-	// Layer 1: Intranet authoritative names (Tailscale & OpenConnect)
+	// Layer 1: Intranet authoritative domain suffixes & server-pushed Split-DNS (Tailscale & OpenConnect)
 	if c.tsLine != nil {
 		tsSuffixes := []string{".ts.net"}
 		var explicitTS []string
@@ -824,10 +868,6 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 				"outbound":      c.tsLine.ID,
 			})
 		}
-		routeRules = append(routeRules, map[string]any{
-			"preferred_by": []string{c.tsLine.ID},
-			"outbound":     c.tsLine.ID,
-		})
 	}
 
 	if c.ocLine != nil {
@@ -849,24 +889,10 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			"preferred_by": []string{ocDNSTag},
 			"server":       ocDNSTag,
 		})
-		if c.finalLineID == c.ocLine.ID {
-			routeRules = append(routeRules, map[string]any{
-				"preferred_by": []string{c.ocLine.ID},
-				"outbound":     c.ocLine.ID,
-			})
-		} else {
-			// Corporate AnyConnect gateways often push a 0.0.0.0/0 route even when used in a split-tunnel scenario.
-			// Restrict automatic Layer 1 IP route capture to enterprise private ranges (10/8, 172.16/12) so public IPs
-			// and 192.168/16 home LANs still follow the user's explicit Layer 2 rules and Layer 3 final exit.
-			routeRules = append(routeRules, map[string]any{
-				"preferred_by": []string{c.ocLine.ID},
-				"ip_cidr":      []string{"10.0.0.0/8", "172.16.0.0/12"},
-				"outbound":     c.ocLine.ID,
-			})
-		}
 	}
 
-	// Layer 2: Scenario rules in deterministic order (same-source DNS & route)
+	// Layer 2: Scenario rules in deterministic order (same-source DNS & route).
+	// Explicit user Scenario bindings always precede automatic endpoint subnet capture.
 	for _, r := range c.sc.Rules {
 		if !r.IsEnabled() {
 			continue
@@ -883,14 +909,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			}
 			routeRules = append(routeRules, routeRule)
 
-			if !rs.IsPureIPInline() {
-				dnsRule := map[string]any{
-					"rule_set": []string{rs.ID},
-					"action":   "reject",
-				}
-				if r.Invert {
-					dnsRule["invert"] = true
-				}
+			if dnsRule, ok := buildScenarioDNSRule(rs, r.Invert, map[string]any{"action": "reject"}); ok {
 				dnsRules = append(dnsRules, dnsRule)
 			}
 			continue
@@ -905,31 +924,57 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		}
 		routeRules = append(routeRules, routeRule)
 
-		if !rs.IsPureIPInline() {
-			var targetDNS string
-			switch {
-			case r.LineID == model.LineDirect:
-				targetDNS = "dns-direct"
-			case c.ocLine != nil && r.LineID == c.ocLine.ID:
-				// Layer 1 already directs server-pushed SplitDNS/SearchDomains (preferred_by) and
-				// explicit oc.Domains to dns-oc-<id>; general domain rules targeting OpenConnect
-				// use encrypted DoH detoured over the OpenConnect tunnel so public domains work reliably.
-				targetDNS = ensureRemoteDNS(r.LineID)
-			case c.tsLine != nil && r.LineID == c.tsLine.ID:
-				// Tailscale DNS transport only forwards tailnet routes unless DefaultResolvers are pushed;
-				// explicit rules targeting Tailscale fall back to DoH via Tailscale unless matched in Layer 1.
-				targetDNS = ensureRemoteDNS(r.LineID)
-			default:
-				targetDNS = ensureRemoteDNS(r.LineID)
-			}
-			dnsRule := map[string]any{
-				"rule_set": []string{rs.ID},
-				"server":   targetDNS,
-			}
-			if r.Invert {
-				dnsRule["invert"] = true
-			}
+		var targetDNS string
+		switch {
+		case r.LineID == model.LineDirect:
+			targetDNS = "dns-direct"
+		case c.ocLine != nil && r.LineID == c.ocLine.ID:
+			// Layer 1 already directs server-pushed SplitDNS/SearchDomains (preferred_by) and
+			// explicit oc.Domains to dns-oc-<id>; general domain rules targeting OpenConnect
+			// use encrypted DoH detoured over the OpenConnect tunnel so public domains work reliably.
+			targetDNS = ensureRemoteDNS(r.LineID)
+		case c.tsLine != nil && r.LineID == c.tsLine.ID:
+			// Tailscale DNS transport only forwards tailnet routes unless DefaultResolvers are pushed;
+			// explicit rules targeting Tailscale fall back to DoH via Tailscale unless matched in Layer 1.
+			targetDNS = ensureRemoteDNS(r.LineID)
+		default:
+			targetDNS = ensureRemoteDNS(r.LineID)
+		}
+		if dnsRule, ok := buildScenarioDNSRule(rs, r.Invert, map[string]any{"server": targetDNS}); ok {
 			dnsRules = append(dnsRules, dnsRule)
+		}
+	}
+
+	// Post-Layer 2 endpoint IP route capture: placed AFTER explicit user Scenario rules so
+	// user bindings always override implicit endpoint routes, and restricted to Tailnet /
+	// enterprise private ranges in split-tunnel scenarios so exit_node or gateway 0.0.0.0/0
+	// never hijacks public traffic away from FinalLineID.
+	if c.tsLine != nil {
+		if c.finalLineID == c.tsLine.ID {
+			routeRules = append(routeRules, map[string]any{
+				"preferred_by": []string{c.tsLine.ID},
+				"outbound":     c.tsLine.ID,
+			})
+		} else {
+			routeRules = append(routeRules, map[string]any{
+				"preferred_by": []string{c.tsLine.ID},
+				"ip_cidr":      []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"},
+				"outbound":     c.tsLine.ID,
+			})
+		}
+	}
+	if c.ocLine != nil {
+		if c.finalLineID == c.ocLine.ID {
+			routeRules = append(routeRules, map[string]any{
+				"preferred_by": []string{c.ocLine.ID},
+				"outbound":     c.ocLine.ID,
+			})
+		} else {
+			routeRules = append(routeRules, map[string]any{
+				"preferred_by": []string{c.ocLine.ID},
+				"ip_cidr":      []string{"10.0.0.0/8", "172.16.0.0/12"},
+				"outbound":     c.ocLine.ID,
+			})
 		}
 	}
 
@@ -975,9 +1020,8 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		"independent_cache": true,
 		"timeout":           "5s",
 	}
-	switch c.lib.Settings.IPv6Mode {
-	case "prefer_ipv4", "ipv4_only":
-		dnsConfig["strategy"] = c.lib.Settings.IPv6Mode
+	if strategy := c.effectiveDNSStrategy(); strategy != "" {
+		dnsConfig["strategy"] = strategy
 	}
 
 	compiledRuleSets := make([]map[string]any, 0, len(c.activeRuleSets))
@@ -988,7 +1032,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 	routeConfig := map[string]any{
 		"auto_detect_interface": true,
 		"default_domain_resolver": map[string]any{
-			"server": "dns-direct",
+			"server": "dns-bootstrap",
 		},
 		"rules": routeRules,
 		"final": routeFinal,
@@ -1241,7 +1285,7 @@ func normalizeDomains(in []string) []string {
 	out := make([]string, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, s := range in {
-		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.ToLower(strings.TrimSpace(stripInvisibleRunes(s)))
 		s = strings.TrimSuffix(s, ".")
 		if s == "" || seen[s] {
 			continue
@@ -1256,7 +1300,7 @@ func normalizeStrings(in []string) []string {
 	out := make([]string, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, s := range in {
-		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.ToLower(strings.TrimSpace(stripInvisibleRunes(s)))
 		if s == "" || seen[s] {
 			continue
 		}
@@ -1270,7 +1314,7 @@ func normalizeRawStrings(in []string) []string {
 	out := make([]string, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, s := range in {
-		s = strings.TrimSpace(s)
+		s = strings.TrimSpace(stripInvisibleRunes(s))
 		if s == "" || seen[s] {
 			continue
 		}
@@ -1278,6 +1322,15 @@ func normalizeRawStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+func stripInvisibleRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func normalizePortRanges(in []string) []string {
@@ -1304,4 +1357,128 @@ func cloneHeaders(h map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// buildScenarioDNSRule emits a domain-only DNS rule corresponding to rs without ever
+// referencing ip_cidr sub-rules in dns.rules (which would otherwise force sing-box into
+// legacyDNSMode speculative destination-IP DNS resolution across all queries).
+func buildScenarioDNSRule(rs model.RuleSet, invert bool, actionFields map[string]any) (map[string]any, bool) {
+	var dnsRule map[string]any
+
+	if rs.Kind == model.RuleSetRemote {
+		// Remote rule-sets whose content cannot be statically proven pure-domain must not
+		// use invert in dns.rules (inverting only the domain portion of a mixed rule-set
+		// would misroute nearly all public DNS queries), and GeoIP/IP remote lists are skipped.
+		if invert || isLikelyPureIPRemoteRuleSet(rs) {
+			return nil, false
+		}
+		dnsRule = map[string]any{
+			"rule_set":                      []string{rs.ID},
+			"rule_set_ip_cidr_match_source": true,
+		}
+	} else {
+		if !rs.HasDomainConditions() {
+			return nil, false
+		}
+		hasNonDomain := rs.HasIPConditions() || len(rs.Ports) > 0 || len(rs.PortRanges) > 0
+		if invert && hasNonDomain {
+			// !(domain OR ip) == (!domain AND !ip); emitting !domain alone in dns.rules
+			// would falsely hijack unrelated domains before IP resolution.
+			return nil, false
+		}
+		if !hasNonDomain {
+			dnsRule = map[string]any{
+				"rule_set": []string{rs.ID},
+			}
+		} else {
+			dnsRule = map[string]any{}
+			if domains := normalizeDomains(rs.Domains); len(domains) > 0 {
+				dnsRule["domain"] = domains
+			}
+			if suffixes := normalizeDomains(rs.DomainSuffixes); len(suffixes) > 0 {
+				dnsRule["domain_suffix"] = suffixes
+			}
+			if keywords := normalizeStrings(rs.DomainKeywords); len(keywords) > 0 {
+				dnsRule["domain_keyword"] = keywords
+			}
+			if regexes := normalizeRawStrings(rs.DomainRegexes); len(regexes) > 0 {
+				dnsRule["domain_regex"] = regexes
+			}
+			if len(dnsRule) == 0 {
+				return nil, false
+			}
+		}
+	}
+
+	if invert {
+		dnsRule["invert"] = true
+	}
+	for k, v := range actionFields {
+		dnsRule[k] = v
+	}
+	return dnsRule, true
+}
+
+func isLikelyPureIPRemoteRuleSet(rs model.RuleSet) bool {
+	for _, candidate := range []string{rs.ID, rs.Name, rs.URL} {
+		lower := strings.ToLower(strings.TrimSpace(candidate))
+		if lower == "" {
+			continue
+		}
+		for _, marker := range []string{"geoip", "ip-cidr", "ipcidr", "-ip.", "_ip.", "/ip/", "-asn", "_asn"} {
+			if strings.Contains(lower, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveHostGlobalIPv6(override *bool) bool {
+	if override != nil {
+		return *override
+	}
+	return DetectPhysicalGlobalIPv6()
+}
+
+// DetectPhysicalGlobalIPv6 returns true iff at least one active non-loopback,
+// non-point-to-point physical network interface holds a global unicast IPv6 address (2000::/3).
+func DetectPhysicalGlobalIPv6() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
+			continue
+		}
+		lowerName := strings.ToLower(iface.Name)
+		if strings.HasPrefix(lowerName, "utun") ||
+			strings.HasPrefix(lowerName, "awdl") ||
+			strings.HasPrefix(lowerName, "llw") ||
+			strings.HasPrefix(lowerName, "anpi") {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if len(ip) == 0 || ip.To4() != nil {
+				continue
+			}
+			ip16 := ip.To16()
+			if ip16 != nil && (ip16[0]&0xe0) == 0x20 {
+				return true
+			}
+		}
+	}
+	return false
 }

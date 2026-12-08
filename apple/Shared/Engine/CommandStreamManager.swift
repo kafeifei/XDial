@@ -54,21 +54,26 @@ public final class CommandStreamManager {
     public func connect(handshake: TunnelHandshakeResponse) {
         disconnect()
         #if canImport(Libbox)
+        let hostClientWorkingDir = BuildIdentity.workingDirectoryURL
+            .appendingPathComponent("host-client", isDirectory: true)
+        let hostClientTempDir = BuildIdentity.tempDirectoryURL
+            .appendingPathComponent("host-client", isDirectory: true)
+
         let setupOptions = LibboxSetupOptions()
         setupOptions.basePath = BuildIdentity.sharedRootDirectory.path
-        setupOptions.workingPath = BuildIdentity.workingDirectoryURL.path
-        setupOptions.tempPath = BuildIdentity.tempDirectoryURL.path
+        setupOptions.workingPath = hostClientWorkingDir.path
+        setupOptions.tempPath = hostClientTempDir.path
         setupOptions.commandServerListenPort = Int32(handshake.commandPort)
         setupOptions.commandServerSecret = handshake.commandSecret
         setupOptions.crashReportSource = "app"
         setupOptions.logMaxLines = Int(maxLogEntries)
 
         try? FileManager.default.createDirectory(
-            at: BuildIdentity.workingDirectoryURL,
+            at: hostClientWorkingDir,
             withIntermediateDirectories: true
         )
         try? FileManager.default.createDirectory(
-            at: BuildIdentity.tempDirectoryURL,
+            at: hostClientTempDir,
             withIntermediateDirectories: true
         )
 

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/kafeifei/xdial/core/model"
 )
@@ -44,10 +45,18 @@ type legacyLibrary struct {
 	ActiveScenarioID string           `json:"activeScenarioID"`
 }
 
+type legacyProfileSource struct {
+	URL             string  `json:"url"`
+	NodesOnly       bool    `json:"nodesOnly"`
+	Format          string  `json:"format"`
+	RefreshInterval float64 `json:"refreshInterval"`
+}
+
 type legacyRecord struct {
-	ID      string        `json:"id"`
-	Name    string        `json:"name"`
-	Profile legacyProfile `json:"profile"`
+	ID      string               `json:"id"`
+	Name    string               `json:"name"`
+	Profile legacyProfile        `json:"profile"`
+	Source  *legacyProfileSource `json:"source"`
 }
 
 type legacyProfile struct {
@@ -336,6 +345,15 @@ func makeUniqueID(kind, name string, used map[string]bool) string {
 	return id
 }
 
+func sanitizeLegacyRuleEntry(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s))
+}
+
 func (m *migrator) addSkipped(name, reason string) {
 	m.report.Skipped = append(m.report.Skipped, SkippedItem{Name: name, Reason: reason})
 }
@@ -360,7 +378,23 @@ func (m *migrator) migrateSourcesAndLines() {
 			Name: srcName,
 			Kind: model.SourceImported,
 		}
-		if len(rec.Profile.Subscriptions) > 0 {
+		if rec.Source != nil && strings.TrimSpace(rec.Source.URL) != "" {
+			src.Kind = model.SourceSubscription
+			src.URL = strings.TrimSpace(rec.Source.URL)
+			if rec.Source.RefreshInterval >= 60 {
+				src.AutoUpdateIntervalMinutes = int(rec.Source.RefreshInterval / 60)
+			}
+		} else if len(rec.Profile.Subscriptions) > 0 {
+			for _, rawSub := range rec.Profile.Subscriptions {
+				var subObj struct {
+					URL string `json:"url"`
+				}
+				if json.Unmarshal(rawSub, &subObj) == nil && strings.TrimSpace(subObj.URL) != "" {
+					src.Kind = model.SourceSubscription
+					src.URL = strings.TrimSpace(subObj.URL)
+					break
+				}
+			}
 			src.ImportWarnings = append(src.ImportWarnings, fmt.Sprintf("旧配置包含 %d 条订阅记录，已保留导入的节点与规则", len(rec.Profile.Subscriptions)))
 		}
 		m.lib.Sources = append(m.lib.Sources, src)
@@ -596,10 +630,14 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 	}
 
 	if l.TFO {
-		if ln.Extra == nil {
-			ln.Extra = map[string]any{}
+		if ln.Type == model.LineTypeAnyTLS {
+			m.addSkipped(fmt.Sprintf("线路 %s TFO", ln.Name), "AnyTLS 与 TCP Fast Open 不兼容，已自动移除 tcp_fast_open")
+		} else {
+			if ln.Extra == nil {
+				ln.Extra = map[string]any{}
+			}
+			ln.Extra["tcp_fast_open"] = true
 		}
-		ln.Extra["tcp_fast_open"] = true
 	}
 
 	if err := applyNativeOptions(&ln, l.NativeOptions); err != nil {
@@ -1016,13 +1054,13 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 			Kind:     model.RuleSetInline,
 		}
 		for _, d := range r.Domains {
-			d = strings.TrimSpace(d)
+			d = sanitizeLegacyRuleEntry(d)
 			if d != "" {
 				rs.DomainSuffixes = append(rs.DomainSuffixes, d)
 			}
 		}
 		for _, cidr := range r.CIDRs {
-			cidr = strings.TrimSpace(cidr)
+			cidr = sanitizeLegacyRuleEntry(cidr)
 			if cidr == "" {
 				continue
 			}

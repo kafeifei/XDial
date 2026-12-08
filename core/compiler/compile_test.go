@@ -52,8 +52,11 @@ func TestCompileDefaultDirectScenario(t *testing.T) {
 		t.Fatalf("unexpected tun inbound: %#v", inbounds[0])
 	}
 	tunAddrs := inbounds[0]["address"].([]string)
-	if len(tunAddrs) != 1 || tunAddrs[0] != "172.19.0.1/30" {
-		t.Fatalf("expected ipv4_only tun address, got %#v", tunAddrs)
+	if len(tunAddrs) != 1 || tunAddrs[0] != "198.18.0.1/30" {
+		t.Fatalf("expected ipv4_only tun address 198.18.0.1/30, got %#v", tunAddrs)
+	}
+	if _, hasMTU := inbounds[0]["mtu"]; hasMTU {
+		t.Fatalf("tun inbound should omit hardcoded mtu so sing-box selects 4064 under NE: %#v", inbounds[0])
 	}
 	if inbounds[1]["type"] != "mixed" || inbounds[1]["listen"] != "127.0.0.1" {
 		t.Fatalf("unexpected mixed inbound: %#v", inbounds[1])
@@ -282,8 +285,8 @@ func TestCompileGlobalProxyGroupsAndProtocols(t *testing.T) {
 			foundDoH = s
 		}
 	}
-	if foundDoH == nil || foundDoH["domain_resolver"] != "dns-direct" || foundDoH["detour"] != "proxy-select" {
-		t.Fatalf("expected dns-via-proxy-select with domain_resolver=dns-direct, got %#v", foundDoH)
+	if foundDoH == nil || foundDoH["domain_resolver"] != "dns-bootstrap" || foundDoH["detour"] != "proxy-select" {
+		t.Fatalf("expected dns-via-proxy-select with domain_resolver=dns-bootstrap, got %#v", foundDoH)
 	}
 
 	// Missing credential in Credentials map must error cleanly.
@@ -1110,4 +1113,135 @@ func mustSliceMap(t *testing.T, v any) []map[string]any {
 	}
 	t.Fatalf("expected []map[string]any, got %T", v)
 	return nil
+}
+
+func TestMixedDomainIPRuleSetDoesNotPolluteDNSRulesAndAutoIPv6(t *testing.T) {
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:            "xdvpn",
+				Name:          "XDVPN",
+				Type:          model.LineTypeOpenConnect,
+				Server:        "vpn.example.com",
+				ServerPort:    8443,
+				Username:      "alice",
+				CredentialRef: "cred:xdvpn",
+			},
+			{
+				ID:            "proxy-us",
+				Name:          "US Proxy",
+				Type:          model.LineTypeSOCKS,
+				Server:        "127.0.0.1",
+				ServerPort:    1080,
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{
+				ID:             "intranet-mixed",
+				Name:           "内部域名与私网段",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"xindong.com", "cindy.com.cn"},
+				IPCIDRs:        []string{"10.0.0.0/8", "172.16.0.0/12"},
+			},
+			{
+				ID:   "remote-geoip-cn",
+				Name: "GeoIP CN",
+				Kind: model.RuleSetRemote,
+				URL:  "https://example.com/geoip-cn.srs",
+			},
+			{
+				ID:   "remote-geosite-gfw",
+				Name: "GFW Domains",
+				Kind: model.RuleSetRemote,
+				URL:  "https://example.com/geosite-gfw.srs",
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "us",
+				Name: "US",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "intranet-mixed", LineID: "xdvpn"},
+					{RuleSetID: "remote-geoip-cn", LineID: model.LineDirect},
+					{RuleSetID: "remote-geosite-gfw", LineID: "proxy-us"},
+				},
+				FinalLineID: model.LineDirect,
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "us",
+			IPv6Mode:         "auto",
+			RemoteDNSServer:  "1.1.1.1",
+			RemoteDNSPath:    "/dns-query",
+		},
+	}
+	creds := model.Credentials{"cred:xdvpn": "secret"}
+
+	// 1. Host without global IPv6 => TUN is IPv4-only and DNS strategy is ipv4_only.
+	noV6 := false
+	resNoV6, err := Compile(lib, CompileOptions{
+		ScenarioID:        "us",
+		Credentials:       creds,
+		EnableTUN:         true,
+		HostHasGlobalIPv6: &noV6,
+	})
+	if err != nil {
+		t.Fatalf("Compile (no IPv6) failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(resNoV6.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig (no IPv6) failed: %v\n%s", err, string(resNoV6.SingBoxJSON))
+	}
+
+	inboundsNoV6 := mustSliceMap(t, resNoV6.Config["inbounds"])
+	addrsNoV6 := inboundsNoV6[0]["address"].([]string)
+	if !slices.Equal(addrsNoV6, []string{"198.18.0.1/30"}) {
+		t.Fatalf("expected IPv4-only TUN address when host lacks global IPv6, got %#v", addrsNoV6)
+	}
+	dnsNoV6 := resNoV6.Config["dns"].(map[string]any)
+	if dnsNoV6["strategy"] != "ipv4_only" {
+		t.Fatalf("expected ipv4_only DNS strategy when host lacks global IPv6, got %#v", dnsNoV6["strategy"])
+	}
+
+	dnsRules := mustSliceMap(t, dnsNoV6["rules"])
+	// Expected DNS rules:
+	// [0] preferred_by: [dns-oc-xdvpn]
+	// [1] domain_suffix: [xindong.com, cindy.com.cn] => dns-via-xdvpn (NO rule_set reference to ip_cidr!)
+	// [2] rule_set: [remote-geosite-gfw] with rule_set_ip_cidr_match_source: true (remote-geoip-cn skipped!)
+	if len(dnsRules) != 3 {
+		t.Fatalf("expected 3 DNS rules, got %d: %#v", len(dnsRules), dnsRules)
+	}
+	if _, hasRS := dnsRules[1]["rule_set"]; hasRS {
+		t.Fatalf("mixed domain+IP inline ruleset must NOT emit rule_set in dns.rules: %#v", dnsRules[1])
+	}
+	if !slices.Equal(dnsRules[1]["domain_suffix"].([]string), []string{"xindong.com", "cindy.com.cn"}) {
+		t.Fatalf("unexpected domain_suffix on mixed inline DNS rule: %#v", dnsRules[1])
+	}
+	if dnsRules[2]["rule_set_ip_cidr_match_source"] != true {
+		t.Fatalf("expected rule_set_ip_cidr_match_source=true on remote DNS rule: %#v", dnsRules[2])
+	}
+
+	// 2. Host with global IPv6 => TUN includes IPv6 subnet and DNS strategy is prefer_ipv4.
+	hasV6 := true
+	resV6, err := Compile(lib, CompileOptions{
+		ScenarioID:        "us",
+		Credentials:       creds,
+		EnableTUN:         true,
+		HostHasGlobalIPv6: &hasV6,
+	})
+	if err != nil {
+		t.Fatalf("Compile (with IPv6) failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(resV6.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig (with IPv6) failed: %v", err)
+	}
+	inboundsV6 := mustSliceMap(t, resV6.Config["inbounds"])
+	addrsV6 := inboundsV6[0]["address"].([]string)
+	if len(addrsV6) != 2 || addrsV6[1] != "fd00::1/126" {
+		t.Fatalf("expected dual-stack TUN addresses when host has global IPv6, got %#v", addrsV6)
+	}
+	dnsV6 := resV6.Config["dns"].(map[string]any)
+	if dnsV6["strategy"] != "prefer_ipv4" {
+		t.Fatalf("expected prefer_ipv4 DNS strategy when host has global IPv6, got %#v", dnsV6["strategy"])
+	}
 }

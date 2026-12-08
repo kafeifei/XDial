@@ -31,12 +31,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let baseRoot = resolveBaseDirectory(workingFallback: workingRoot)
         let providerCfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
 
+        // Prefer explicit start options first, then the latest in-tunnel reload snapshot,
+        // and finally NETunnelProviderProtocol.providerConfiguration so hot-reloaded scenarios
+        // never silently roll back on system reconnect or cold start.
         let singBoxJSON = (options?[TunnelProviderOptionKey.singBoxJSON] as? String)
-            ?? (providerCfg?[TunnelProviderOptionKey.singBoxJSON] as? String)
             ?? loadFallbackConfig(in: workingRoot)
+            ?? (providerCfg?[TunnelProviderOptionKey.singBoxJSON] as? String)
         let scenarioID = (options?[TunnelProviderOptionKey.scenarioID] as? String)
-            ?? (providerCfg?[TunnelProviderOptionKey.scenarioID] as? String)
             ?? loadFallbackScenarioID(in: workingRoot)
+            ?? (providerCfg?[TunnelProviderOptionKey.scenarioID] as? String)
             ?? ""
 
         guard let singBoxJSON, !singBoxJSON.isEmpty else {
@@ -176,7 +179,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         stateLock.lock()
         let server = commandServer
         stateLock.unlock()
-        server?.wake()
+        // Upstream CommandServer.Wake() is Android-only (`if !C.IsAndroid { return }`);
+        // WakeNow() unpauses PauseManager and triggers network recovery across Apple platforms.
+        server?.wakeNow()
         #endif
     }
 

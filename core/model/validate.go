@@ -336,6 +336,11 @@ func validateLineFields(ln Line, path string, add func(string, string)) {
 		if (ln.Type == LineTypeVMess || ln.Type == LineTypeVLESS || ln.Type == LineTypeTUIC) && strings.TrimSpace(ln.UUID) == "" && ln.CredentialRef == "" {
 			add(path+".uuid", fmt.Sprintf("%s 线路需要填写 uuid 或 credential_ref", ln.Type))
 		}
+		if ln.Type == LineTypeAnyTLS {
+			if tfo, ok := ln.Extra["tcp_fast_open"].(bool); ok && tfo {
+				add(path+".extra.tcp_fast_open", "AnyTLS 线路不支持开启 tcp_fast_open")
+			}
+		}
 	case LineTypeOpenConnect:
 		if strings.TrimSpace(ln.Server) == "" {
 			add(path+".server", "OpenConnect/AnyConnect 服务器地址不能为空")

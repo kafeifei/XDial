@@ -221,6 +221,11 @@ public final class ControlSocketServer: @unchecked Sendable {
                 break
             }
 
+            let clientFlags = Darwin.fcntl(clientFD, F_GETFL, 0)
+            if clientFlags >= 0 && (clientFlags & O_NONBLOCK) != 0 {
+                _ = Darwin.fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
+            }
+
             var noSigPipe: Int32 = 1
             _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 

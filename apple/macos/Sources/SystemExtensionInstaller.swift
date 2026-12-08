@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import NetworkExtension
 import Observation
 import ServiceManagement
 import SystemExtensions
@@ -62,11 +63,23 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         super.init()
     }
 
-    /// Best-effort cleanup of the legacy v0.9 SMAppService LaunchDaemon without needing root password prompts.
+    /// Best-effort cleanup of legacy v0.9 SMAppService LaunchDaemon and NETransparentProxyManager entries.
     public func unregisterLegacyDaemonIfPresent() {
         let daemon = SMAppService.daemon(plistName: "\(BuildIdentity.appBundleID).daemon.plist")
         if daemon.status == .enabled || daemon.status == .requiresApproval {
             daemon.unregister { _ in }
+        }
+        Task { @MainActor in
+            guard let legacyManagers = try? await NETransparentProxyManager.loadAllFromPreferences() else {
+                return
+            }
+            for manager in legacyManagers {
+                let bundleID = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                if bundleID == BuildIdentity.tunnelBundleID {
+                    manager.connection.stopVPNTunnel()
+                    try? await manager.removeFromPreferences()
+                }
+            }
         }
     }
 
@@ -83,6 +96,9 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     }
 
     public func activateExtension() {
+        if activeRequest != nil, pendingOperation == .activation {
+            return
+        }
         let request = OSSystemExtensionRequest.activationRequest(
             forExtensionWithIdentifier: BuildIdentity.tunnelBundleID,
             queue: .main
@@ -144,16 +160,25 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             state = .unknown
             statusDetail = "系统扩展已停用"
         case .activation, .none:
-            state = .activated
             switch result {
             case .completed:
+                state = .activated
                 statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)）"
+                resumeActivationWaiters(throwing: nil)
             case .willCompleteAfterReboot:
-                statusDetail = "系统扩展更新将在重启 Mac 后生效"
+                let msg = "系统扩展更新已登记，需重启 Mac 后生效"
+                state = .failed(msg)
+                statusDetail = msg
+                resumeActivationWaiters(throwing: NSError(
+                    domain: "com.kafeifei.xdial.sysex",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: msg]
+                ))
             @unknown default:
+                state = .activated
                 statusDetail = "系统扩展请求已完成"
+                resumeActivationWaiters(throwing: nil)
             }
-            resumeActivationWaiters(throwing: nil)
         }
     }
 
