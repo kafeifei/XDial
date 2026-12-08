@@ -339,7 +339,7 @@ public struct TVRootView: View {
                 Circle()
                     .fill(activeColor.opacity(isSelected ? 0.2 : 0.1))
                     .frame(width: 64, height: 64)
-                Image(systemName: scenario.icon?.isEmpty == false ? scenario.icon! : "globe")
+                Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
                     .font(.system(size: 26, weight: .semibold))
                     .foregroundStyle(isSelected ? activeColor : .primary)
             }
@@ -1195,7 +1195,7 @@ private struct TVNewScenarioSheet: View {
         let scenario = XDialScenario(
             id: "sc-\(UUID().uuidString.prefix(6).lowercased())",
             name: cleanName,
-            icon: "globe",
+            icon: nil,
             finalLineID: finalLineID
         )
         do {

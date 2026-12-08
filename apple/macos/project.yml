@@ -139,6 +139,7 @@ targets:
     platform: macOS
     sources:
       - path: Tests
+      - path: Sources/BrandIcons.swift
       - path: Sources/ControlSocketServer.swift
       - path: Sources/HostLifecycleServices.swift
       - path: Sources/UpdateReleaseModel.swift

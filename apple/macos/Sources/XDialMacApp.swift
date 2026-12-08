@@ -62,6 +62,75 @@ final class MacAppRuntimeCoordinator {
     }
 }
 
+private struct MenuBarLabel: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let store: AppStore
+    let updateManager: UpdateReleaseManager
+    @State private var animationFrame = 0
+
+    private var connection: MenuBarStatusIcon.ConnectionState {
+        switch store.connectionPhase {
+        case .connected:
+            return .connected
+        case .connecting, .reasserting, .disconnecting:
+            return .connecting
+        case .disconnected, .failed:
+            return .disconnected
+        }
+    }
+
+    private var hasError: Bool {
+        if case .failed = store.connectionPhase {
+            return true
+        }
+        return store.lastError != nil
+    }
+
+    private var updateAvailable: Bool {
+        updateManager.lastDecision?.requiresAction == true
+    }
+
+    private var animates: Bool {
+        connection == .connecting && !reduceMotion
+    }
+
+    var body: some View {
+        let isConnected = store.connectionPhase.isConnected
+        Image(nsImage: MenuBarStatusIcon.image(
+            connection: connection,
+            badge: .resolve(hasError: hasError, updateAvailable: updateAvailable),
+            menuBarTone: colorScheme == .dark ? .dark : .light,
+            animationFrame: animationFrame,
+            accessibilityDescription: BuildIdentity.tunnelDisplayName
+        ))
+        .frame(width: MenuBarStatusIcon.canvasSize, height: MenuBarStatusIcon.canvasSize)
+        .frame(width: 16, height: 22)
+        .accessibilityLabel(BuildIdentity.tunnelDisplayName)
+        .task(id: animates) {
+            guard animates else {
+                animationFrame = 0
+                return
+            }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: MenuBarStatusIcon.animationFrameInterval)
+                } catch {
+                    return
+                }
+                animationFrame = (animationFrame + 1) % MenuBarStatusIcon.animationFramesPerCycle
+            }
+        }
+        .onAppear {
+            AppIcon.applyDockState(connected: isConnected)
+        }
+        .onChange(of: isConnected) { _, nextConnected in
+            AppIcon.applyDockState(connected: nextConnected)
+        }
+    }
+}
+
 @main
 struct XDialMacApp: App {
     @NSApplicationDelegateAdaptor(MacHostAppDelegate.self) private var appDelegate
@@ -93,15 +162,14 @@ struct XDialMacApp: App {
                 }
             )
         } label: {
-            Image(systemName: menuBarSymbolName)
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(
-                    coordinator.store.connectionPhase.isConnected ? XDialTheme.connected : .primary
-                )
+            MenuBarLabel(
+                store: coordinator.store,
+                updateManager: coordinator.updateManager
+            )
         }
         .menuBarExtraStyle(.window)
 
-        Window("XDial", id: "workspace") {
+        Window(BuildIdentity.tunnelDisplayName, id: "workspace") {
             WorkspaceWindowView(
                 store: coordinator.store,
                 extensionInstaller: coordinator.extensionInstaller,
@@ -109,6 +177,7 @@ struct XDialMacApp: App {
                 deepLink: $coordinator.pendingDeepLink
             )
             .onAppear {
+                AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
                 NSApp.setActivationPolicy(.regular)
                 NSApp.activate(ignoringOtherApps: true)
             }
@@ -127,20 +196,8 @@ struct XDialMacApp: App {
         }
     }
 
-    private var menuBarSymbolName: String {
-        switch coordinator.store.connectionPhase {
-        case .connected:
-            return "dial.high.fill"
-        case .connecting, .reasserting, .disconnecting:
-            return "dial.medium.fill"
-        case .failed:
-            return "exclamationmark.triangle.fill"
-        case .disconnected:
-            return "dial.low"
-        }
-    }
-
     private func openWorkspaceWindow() {
+        AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "workspace")

@@ -289,7 +289,7 @@ struct IOSConfigView: View {
                     IOSScenarioEditorView(store: store, scenario: scenario)
                 } label: {
                     HStack {
-                        Image(systemName: scenario.icon?.isEmpty == false ? scenario.icon! : "globe")
+                        Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
                             .foregroundStyle(XDialTheme.accent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scenario.name)
@@ -519,7 +519,7 @@ struct IOSConfigView: View {
         let sc = XDialScenario(
             id: "sc-\(UUID().uuidString.prefix(6).lowercased())",
             name: clean,
-            icon: "globe",
+            icon: nil,
             finalLineID: XDialConstants.lineDirect
         )
         do {
@@ -666,15 +666,6 @@ private struct IOSScenarioEditorView: View {
     @State private var showDeleteConfirm = false
     @State private var errorMessage: String?
 
-    private static let iconOptions: [(id: String, title: String)] = [
-        ("globe", "全球"),
-        ("briefcase", "办公"),
-        ("house", "居家"),
-        ("lock.shield", "安全"),
-        ("airplane", "出行"),
-        ("gamecontroller", "游戏")
-    ]
-
     var body: some View {
         let ruleSetNames = store.library.ruleSetNameMap()
         let ruleIndexByID = Dictionary(uniqueKeysWithValues: scenario.rules.enumerated().map { ($0.element.id, $0.offset) })
@@ -683,11 +674,15 @@ private struct IOSScenarioEditorView: View {
                 TextField("名称", text: $scenario.name)
 
                 Picker("图标", selection: Binding(
-                    get: { scenario.icon?.isEmpty == false ? scenario.icon! : "globe" },
-                    set: { scenario.icon = $0 }
+                    get: { ScenarioIconCatalog.pickerSelectionKey(for: scenario.icon) },
+                    set: { nextKey in
+                        scenario.icon = nextKey.isEmpty ? nil : nextKey
+                    }
                 )) {
-                    ForEach(Self.iconOptions, id: \.id) { item in
-                        Label(item.title, systemImage: item.id).tag(item.id)
+                    let autoPreset = ScenarioIconCatalog.automaticPreset(name: scenario.name)
+                    Label("自动（\(autoPreset.zhName)）", systemImage: autoPreset.symbol).tag("")
+                    ForEach(ScenarioIconCatalog.presets) { item in
+                        Label(item.zhName, systemImage: item.symbol).tag(item.id)
                     }
                 }
 

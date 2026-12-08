@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import NetworkExtension
@@ -562,6 +563,177 @@ final class HostSingleInstanceLockTests: XCTestCase {
 
         first.release()
         XCTAssertTrue(second.tryAcquire(lockURL: lockURL))
+    }
+}
+
+final class BrandAndScenarioIconTests: XCTestCase {
+    private let menuBarPixels = 128
+    private var unit: CGFloat { CGFloat(menuBarPixels) / MenuBarStatusIcon.designGrid }
+    private let holes: [(CGFloat, CGFloat)] = [
+        (11.9, 5.75), (9.16, 3.65), (5.75, 4.1),
+        (3.65, 6.84), (4.1, 10.25), (6.84, 12.35),
+    ]
+
+    func testPrimaryAndDockIconsUseSlateRotaryDialInsideRoundedTile() throws {
+        let primary = try render(AppIcon.primary(size: 128, connected: true))
+        XCTAssertLessThan(primary.colorAt(x: 1, y: 1)?.alphaComponent ?? 1, 0.05)
+        XCTAssertLessThan(primary.colorAt(x: 126, y: 126)?.alphaComponent ?? 1, 0.05)
+
+        let tile = try XCTUnwrap(primary.colorAt(x: 20, y: 20)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(tile.alphaComponent, 0.99)
+        XCTAssertLessThan(tile.brightnessComponent, 0.45)
+        XCTAssertGreaterThan(tile.blueComponent, tile.redComponent + 0.06)
+
+        let dialCenter = try XCTUnwrap(primary.colorAt(x: 64, y: 64)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(dialCenter.brightnessComponent, 0.9)
+
+        // Connection state must use luminance rather than success green.
+        for connected in [false, true] {
+            let bmp = try render(AppIcon.primary(size: 128, connected: connected))
+            for y in 0..<bmp.pixelsHigh {
+                for x in 0..<bmp.pixelsWide {
+                    guard let c = bmp.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.5 else {
+                        continue
+                    }
+                    let isPineGreen = c.greenComponent > c.redComponent + 0.08
+                        && c.greenComponent > c.blueComponent + 0.025
+                    XCTAssertFalse(isPineGreen, "Rotary dial icon must not use green tinting")
+                }
+            }
+        }
+
+        // Dock gear badge + shadow must stay strictly inside the 824/1024 rounded tile.
+        let dock = try render(AppIcon.dock(size: 128, connected: true))
+        for (x, y) in [(122, 6), (118, 60), (60, 4), (124, 124), (4, 4)] {
+            XCTAssertLessThan(dock.colorAt(x: x, y: y)?.alphaComponent ?? 1, 0.02)
+        }
+        let badge = try XCTUnwrap(dock.colorAt(x: 93, y: 93)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(badge.brightnessComponent, 0.85)
+    }
+
+    func testMenuBarStatusIconStatesPulseAndBadges() throws {
+        XCTAssertEqual(
+            MenuBarStatusIcon.image(connection: .connected, badge: .none, menuBarTone: .light).size,
+            NSSize(width: 20, height: 20)
+        )
+        XCTAssertTrue(MenuBarStatusIcon.image(connection: .connected, badge: .none, menuBarTone: .light).isTemplate)
+        XCTAssertTrue(MenuBarStatusIcon.image(connection: .disconnected, badge: .error, menuBarTone: .dark).isTemplate)
+        XCTAssertFalse(MenuBarStatusIcon.image(connection: .connected, badge: .update, menuBarTone: .dark).isTemplate)
+        XCTAssertEqual(MenuBarStatusIcon.Badge.resolve(hasError: true, updateAvailable: true), .error)
+
+        let disconnected = try renderMenuBar(.disconnected, badge: .none)
+        XCTAssertEqual(alpha(disconnected, x: 8, y: 1.8), 0.45, accuracy: 0.05)
+        XCTAssertLessThan(alpha(disconnected, x: 8, y: 8), 0.05)
+        for (x, y) in holes {
+            XCTAssertEqual(alpha(disconnected, x: x, y: y), 0.45, accuracy: 0.05)
+        }
+
+        let connected = try renderMenuBar(.connected, badge: .none)
+        XCTAssertGreaterThan(alpha(connected, x: 8, y: 8), 0.9)
+        for (x, y) in holes {
+            XCTAssertLessThan(alpha(connected, x: x, y: y), 0.1)
+        }
+        XCTAssertLessThan(alpha(connected, x: 10.97, y: 10.97), 0.1)
+
+        let frame0 = try renderMenuBar(.connecting, badge: .none, animationFrame: 0)
+        let frameHalf = try renderMenuBar(.connecting, badge: .none, animationFrame: MenuBarStatusIcon.animationFramesPerCycle / 2)
+        XCTAssertEqual(alpha(frame0, x: 11.9, y: 5.75), 0.25, accuracy: 0.05)
+        XCTAssertGreaterThan(alpha(frameHalf, x: 11.9, y: 5.75), 0.95)
+    }
+
+    func testScenarioIconCatalogResolvesLegacyKeysAndAutoNames() {
+        XCTAssertEqual(
+            ScenarioIconCatalog.symbolName(for: XDialScenario(id: "1", name: "公司办公", icon: nil)),
+            "building.2"
+        )
+        XCTAssertEqual(
+            ScenarioIconCatalog.symbolName(for: XDialScenario(id: "2", name: "全季", icon: nil)),
+            "bed.double"
+        )
+        XCTAssertEqual(
+            ScenarioIconCatalog.symbolName(for: XDialScenario(id: "3", name: "自定义", icon: "office")),
+            "building.2"
+        )
+        XCTAssertEqual(
+            ScenarioIconCatalog.symbolName(for: XDialScenario(id: "4", name: "自定义", icon: "regional")),
+            "globe.asia.australia"
+        )
+        XCTAssertEqual(
+            ScenarioIconCatalog.symbolName(for: XDialScenario(id: "5", name: "默认直连", icon: "direct")),
+            "arrow.left.arrow.right"
+        )
+    }
+
+    private func render(_ image: NSImage) throws -> NSBitmapImageRep {
+        let pixels = Int(image.size.width)
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixels,
+            pixelsHigh: pixels,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        bitmap.size = image.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        image.draw(
+            in: NSRect(origin: .zero, size: image.size),
+            from: NSRect(origin: .zero, size: image.size),
+            operation: .copy,
+            fraction: 1
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap
+    }
+
+    private func renderMenuBar(
+        _ connection: MenuBarStatusIcon.ConnectionState,
+        badge: MenuBarStatusIcon.Badge,
+        tone: MenuBarStatusIcon.MenuBarTone = .light,
+        animationFrame: Int = 0
+    ) throws -> NSBitmapImageRep {
+        let image = MenuBarStatusIcon.image(
+            connection: connection,
+            badge: badge,
+            menuBarTone: tone,
+            animationFrame: animationFrame
+        )
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: menuBarPixels,
+            pixelsHigh: menuBarPixels,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        bitmap.size = NSSize(width: menuBarPixels, height: menuBarPixels)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        image.draw(
+            in: NSRect(x: 0, y: 0, width: menuBarPixels, height: menuBarPixels),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap
+    }
+
+    private func alpha(_ bitmap: NSBitmapImageRep, x: CGFloat, y: CGFloat) -> CGFloat {
+        bitmap.colorAt(x: Int(x * unit), y: Int(y * unit))?.usingColorSpace(.sRGB)?.alphaComponent ?? 0
     }
 }
 

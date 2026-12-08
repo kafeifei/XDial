@@ -440,7 +440,7 @@ public struct WorkspaceWindowView: View {
 
                 List(store.library.scenarios, selection: $selectedScenarioID) { scenario in
                     HStack(spacing: 8) {
-                        Image(systemName: scenario.icon?.isEmpty == false ? scenario.icon! : "globe")
+                        Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
                             .foregroundStyle(scenario.id == store.activeScenarioID ? XDialTheme.accent : .secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scenario.name)
@@ -543,19 +543,19 @@ public struct WorkspaceWindowView: View {
                         GridRow {
                             Text("图标").foregroundStyle(.secondary)
                             Picker("图标", selection: Binding(
-                                get: { scenario.icon ?? "globe" },
-                                set: { newIcon in
+                                get: { ScenarioIconCatalog.pickerSelectionKey(for: scenario.icon) },
+                                set: { nextKey in
                                     var copy = scenario
-                                    copy.icon = newIcon
+                                    copy.icon = nextKey.isEmpty ? nil : nextKey
                                     saveScenarioQuietly(copy)
                                 }
                             )) {
-                                Label("全球", systemImage: "globe").tag("globe")
-                                Label("办公", systemImage: "briefcase").tag("briefcase")
-                                Label("居家", systemImage: "house").tag("house")
-                                Label("安全", systemImage: "lock.shield").tag("lock.shield")
-                                Label("出行", systemImage: "airplane").tag("airplane")
-                                Label("游戏", systemImage: "gamecontroller").tag("gamecontroller")
+                                let autoPreset = ScenarioIconCatalog.automaticPreset(name: scenario.name)
+                                Label("自动（\(autoPreset.zhName)）", systemImage: autoPreset.symbol).tag("")
+                                Divider()
+                                ForEach(ScenarioIconCatalog.presets) { preset in
+                                    Label(preset.zhName, systemImage: preset.symbol).tag(preset.id)
+                                }
                             }
                             .labelsHidden()
                         }
@@ -1659,7 +1659,7 @@ public struct WorkspaceWindowView: View {
         let clean = newScenarioName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         let newID = "sc-\(UUID().uuidString.prefix(6).lowercased())"
-        let scenario = XDialScenario(id: newID, name: clean, icon: "globe", rules: [], finalLineID: XDialConstants.lineDirect)
+        let scenario = XDialScenario(id: newID, name: clean, icon: nil, rules: [], finalLineID: XDialConstants.lineDirect)
         do {
             try store.upsertScenario(scenario)
             selectedScenarioID = newID

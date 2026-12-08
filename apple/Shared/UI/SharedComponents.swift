@@ -236,7 +236,7 @@ public struct ScenarioOrbCard: View {
                     Circle()
                         .strokeBorder(activeColor.opacity(isSelected ? 0.7 : 0.2), lineWidth: isSelected ? 2 : 1)
                         .frame(width: 44, height: 44)
-                    Image(systemName: scenario.icon?.isEmpty == false ? scenario.icon! : "globe")
+                    Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(isSelected ? activeColor : .primary)
                 }

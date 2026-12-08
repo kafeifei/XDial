@@ -27,7 +27,7 @@ cli: purity
 
 icons:
 	@mkdir -p $(BUILD_DIR)/module-cache
-	xcrun swiftc -O -module-cache-path $(BUILD_DIR)/module-cache tools/gen_icons.swift -o $(BUILD_DIR)/gen_icons
+	xcrun swiftc -O -module-cache-path $(BUILD_DIR)/module-cache tools/gen_icons.swift apple/macos/Sources/BrandIcons.swift -o $(BUILD_DIR)/gen_icons
 	./$(BUILD_DIR)/gen_icons "$(CURDIR)"
 
 GO_CORE_SOURCES := $(shell find core -name '*.go') go.mod go.sum
