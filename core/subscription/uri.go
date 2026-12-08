@@ -592,6 +592,12 @@ func parseSocksOrHTTPURI(raw, lineType, sourceID string, tracker *stableIDTracke
 		} else {
 			user = u.userinfo
 		}
+		if unesc, err := url.PathUnescape(user); err == nil {
+			user = unesc
+		}
+		if unesc, err := url.PathUnescape(pw); err == nil {
+			pw = unesc
+		}
 	}
 	name := strings.TrimSpace(u.fragment)
 	if name == "" {
@@ -637,9 +643,6 @@ func extractURITLS(q url.Values, defaultHost string, defaultEnabled bool) *model
 
 	if !enabled && sni == "" && !insecure && fp == "" && len(alpn) == 0 && reality == nil {
 		return nil
-	}
-	if sni == "" && enabled && defaultHost != "" && net.ParseIP(defaultHost) == nil {
-		// Keep explicit sni if provided; don't force if user omitted unless needed.
 	}
 	return &model.TLSOptions{
 		Enabled:         enabled,

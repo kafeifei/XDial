@@ -1660,3 +1660,115 @@ func TestCacheRemoteRuleSetAndCompile(t *testing.T) {
 		t.Fatalf("expected mixed cached remote ruleset in dns.rules with rule_set_ip_cidr_match_source=true: %#v", mixedDNS)
 	}
 }
+
+func TestNormalizeRemoteDoHAndExplainSplitTunnelSubnetsAndRelocatedCache(t *testing.T) {
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:         "us-proxy",
+				Name:       "US Proxy",
+				Type:       model.LineTypeSOCKS,
+				Server:     "1.2.3.4",
+				ServerPort: 1080,
+			},
+			{
+				ID:   "ts-corp",
+				Name: "Tailscale",
+				Type: model.LineTypeTailscale,
+				Tailscale: &model.TailscaleOptions{
+					Domains: []string{"corp.ts.net"},
+				},
+			},
+			{
+				ID:     "oc-corp",
+				Name:   "Corp AnyConnect",
+				Type:   model.LineTypeOpenConnect,
+				Server: "vpn.corp.example.com",
+				OpenConnect: &model.OpenConnectOptions{
+					Domains: []string{"oa.corp.example.com"},
+				},
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-ts", Name: "TS Trigger", Kind: model.RuleSetInline, DomainSuffixes: []string{"corp.ts.net"}},
+			{ID: "rs-oc", Name: "OC Trigger", Kind: model.RuleSetInline, DomainSuffixes: []string{"oa.corp.example.com"}},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "hybrid",
+				Name: "Hybrid",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-ts", LineID: "ts-corp"},
+					{RuleSetID: "rs-oc", LineID: "oc-corp"},
+				},
+				FinalLineID: "us-proxy",
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "hybrid",
+			IPv6Mode:         "ipv4_only",
+			RemoteDNSServer:  "https://dns.alidns.com:8443/custom-dns",
+			RemoteDNSPath:    "dns-query",
+		},
+	}
+
+	res, err := Compile(lib, CompileOptions{ScenarioID: "hybrid", EnableTUN: true})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig failed: %v", err)
+	}
+
+	dnsCfg := res.Config["dns"].(map[string]any)
+	servers := mustSliceMap(t, dnsCfg["servers"])
+	var remoteSrv map[string]any
+	for _, s := range servers {
+		if s["tag"] == "dns-via-us-proxy" {
+			remoteSrv = s
+		}
+	}
+	if remoteSrv == nil || remoteSrv["server"] != "dns.alidns.com" || remoteSrv["server_port"] != 8443 || remoteSrv["path"] != "/dns-query" {
+		t.Fatalf("unexpected normalized remote DoH server: %#v", remoteSrv)
+	}
+
+	// Explain Post-Layer 2 Tailscale CGNAT & OpenConnect private IP capture
+	tsExp, err := Explain(lib, "hybrid", "100.88.1.5")
+	if err != nil {
+		t.Fatalf("Explain Tailscale IP failed: %v", err)
+	}
+	if tsExp.SelectedLineID != "ts-corp" {
+		t.Fatalf("expected 100.88.1.5 routed to ts-corp, got %+v", tsExp)
+	}
+
+	ocExp, err := Explain(lib, "hybrid", "10.20.30.40")
+	if err != nil {
+		t.Fatalf("Explain OpenConnect IP failed: %v", err)
+	}
+	if ocExp.SelectedLineID != "oc-corp" {
+		t.Fatalf("expected 10.20.30.40 routed to oc-corp, got %+v", ocExp)
+	}
+
+	// Verify LookupCachedRuleSet survives container directory relocation (e.g. App Group UUID rotation)
+	origDir := filepath.Join(t.TempDir(), "old-container", "rule_sets")
+	relocatedDir := filepath.Join(t.TempDir(), "new-container", "rule_sets")
+	rawURL := "https://rules.example.com/domain.json"
+	sourceJSON := []byte(`{"version":2,"rules":[{"domain_suffix":["example.com"]}]}`)
+	if _, err := CacheRemoteRuleSet(origDir, rawURL, "source", sourceJSON, 0); err != nil {
+		t.Fatalf("CacheRemoteRuleSet failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(relocatedDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(origDir, relocatedDir); err != nil {
+		t.Fatal(err)
+	}
+	relocatedMeta, ok := LookupCachedRuleSet(relocatedDir, rawURL)
+	if !ok {
+		t.Fatal("expected LookupCachedRuleSet to succeed after directory relocation")
+	}
+	if filepath.Dir(relocatedMeta.FilePath) != filepath.Clean(relocatedDir) {
+		t.Fatalf("expected relocated FilePath under %q, got %q", relocatedDir, relocatedMeta.FilePath)
+	}
+}

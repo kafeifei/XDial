@@ -255,6 +255,7 @@ public final class ControlSocketServer: @unchecked Sendable {
 
         var timeout = timeval(tv_sec: 10, tv_usec: 0)
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -304,21 +305,38 @@ public final class ControlSocketServer: @unchecked Sendable {
     private func processLineBlocking(_ lineData: Data) -> Data {
         let semaphore = DispatchSemaphore(value: 0)
         final class Box: @unchecked Sendable {
-            var response: ControlSocketResponse = .failure(code: "internal_error", message: "未收到响应")
+            private let lock = NSLock()
+            private var value: ControlSocketResponse = .failure(code: "internal_error", message: "未收到响应")
+            func set(_ next: ControlSocketResponse) {
+                lock.lock()
+                value = next
+                lock.unlock()
+            }
+            func get() -> ControlSocketResponse {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
         }
         let box = Box()
 
         Task { @MainActor [weak self] in
             if let self {
-                box.response = await self.handleRequestData(lineData)
+                box.set(await self.handleRequestData(lineData))
             } else {
-                box.response = .failure(code: "server_stopped", message: "控制服务已停止")
+                box.set(.failure(code: "server_stopped", message: "控制服务已停止"))
             }
             semaphore.signal()
         }
 
-        semaphore.wait()
-        return encodeResponseLine(box.response)
+        if semaphore.wait(timeout: .now() + 30) == .timedOut {
+            return encodeResponseLine(.failure(
+                code: "request_timeout",
+                message: "宿主处理控制请求超时（30s）",
+                hint: "请检查宿主应用主线程或网络扩展状态"
+            ))
+        }
+        return encodeResponseLine(box.get())
     }
 
     private func writeAll(_ data: Data, to fd: Int32) -> Bool {
@@ -581,9 +599,12 @@ public final class ControlSocketServer: @unchecked Sendable {
         }()
 
         return .object([
+            "app_version": .string(BuildIdentity.appMarketingVersion),
+            "build_number": .string(BuildIdentity.appBuildNumber),
             "phase": .string(phaseText),
             "active_scenario_id": .string(store.activeScenarioID),
             "active_scenario_name": .string(activeScenario?.name ?? ""),
+            "has_pending_changes": .bool(store.hasPendingRuntimeChanges),
             "uplink_bps": .int(traffic.uplinkBytesPerSecond),
             "downlink_bps": .int(traffic.downlinkBytesPerSecond),
             "uplink_total": .int(traffic.uplinkTotalBytes),
@@ -633,9 +654,12 @@ public final class ControlSocketServer: @unchecked Sendable {
 
         return .object([
             "identity": .string(BuildIdentity.runtimeSubdirectoryName),
+            "app_version": .string(BuildIdentity.appMarketingVersion),
+            "build_number": .string(BuildIdentity.appBuildNumber),
             "app_bundle_id": .string(BuildIdentity.appBundleID),
             "tunnel_bundle_id": .string(BuildIdentity.tunnelBundleID),
             "phase": .string(phaseText),
+            "has_pending_changes": .bool(store.hasPendingRuntimeChanges),
             "scenario_count": .int(Int64(store.library.scenarios.count)),
             "line_count": .int(Int64(store.library.lines.count)),
             "group_count": .int(Int64(store.library.groups.count)),

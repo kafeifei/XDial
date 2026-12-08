@@ -169,12 +169,13 @@ func (c *execContext) handleConfig(args []string) int {
 }
 
 type scenarioCheckSummary struct {
-	ScenarioID   string   `json:"scenario_id"`
-	ScenarioName string   `json:"scenario_name"`
-	ActiveLines  []string `json:"active_lines"`
-	ActiveGroups []string `json:"active_groups"`
-	RuleSets     []string `json:"rule_sets"`
-	Warnings     []string `json:"warnings,omitempty"`
+	ScenarioID         string   `json:"scenario_id"`
+	ScenarioName       string   `json:"scenario_name"`
+	RuntimeFingerprint string   `json:"runtime_fingerprint"`
+	ActiveLines        []string `json:"active_lines"`
+	ActiveGroups       []string `json:"active_groups"`
+	RuleSets           []string `json:"rule_sets"`
+	Warnings           []string `json:"warnings,omitempty"`
 }
 
 func (c *execContext) handleConfigCheck(args []string) int {
@@ -254,12 +255,13 @@ func (c *execContext) handleConfigCheck(args []string) int {
 			})
 		}
 		summaries = append(summaries, scenarioCheckSummary{
-			ScenarioID:   res.ScenarioID,
-			ScenarioName: res.ScenarioName,
-			ActiveLines:  nonNilSlice(res.ActiveLines),
-			ActiveGroups: nonNilSlice(res.ActiveGroups),
-			RuleSets:     nonNilSlice(res.RuleSets),
-			Warnings:     res.Warnings,
+			ScenarioID:         res.ScenarioID,
+			ScenarioName:       res.ScenarioName,
+			RuntimeFingerprint: res.RuntimeFingerprint,
+			ActiveLines:        nonNilSlice(res.ActiveLines),
+			ActiveGroups:       nonNilSlice(res.ActiveGroups),
+			RuleSets:           nonNilSlice(res.RuleSets),
+			Warnings:           res.Warnings,
 		})
 	}
 
@@ -355,21 +357,23 @@ func (c *execContext) handleConfigCompile(args []string) int {
 	}
 
 	payload := struct {
-		ScenarioID    string         `json:"scenario_id"`
-		ScenarioName  string         `json:"scenario_name"`
-		ActiveLines   []string       `json:"active_lines"`
-		ActiveGroups  []string       `json:"active_groups"`
-		RuleSets      []string       `json:"rule_sets"`
-		Warnings      []string       `json:"warnings,omitempty"`
-		SingBoxConfig map[string]any `json:"sing_box_config"`
+		ScenarioID         string         `json:"scenario_id"`
+		ScenarioName       string         `json:"scenario_name"`
+		RuntimeFingerprint string         `json:"runtime_fingerprint"`
+		ActiveLines        []string       `json:"active_lines"`
+		ActiveGroups       []string       `json:"active_groups"`
+		RuleSets           []string       `json:"rule_sets"`
+		Warnings           []string       `json:"warnings,omitempty"`
+		SingBoxConfig      map[string]any `json:"sing_box_config"`
 	}{
-		ScenarioID:    res.ScenarioID,
-		ScenarioName:  res.ScenarioName,
-		ActiveLines:   nonNilSlice(res.ActiveLines),
-		ActiveGroups:  nonNilSlice(res.ActiveGroups),
-		RuleSets:      nonNilSlice(res.RuleSets),
-		Warnings:      res.Warnings,
-		SingBoxConfig: res.Config,
+		ScenarioID:         res.ScenarioID,
+		ScenarioName:       res.ScenarioName,
+		RuntimeFingerprint: res.RuntimeFingerprint,
+		ActiveLines:        nonNilSlice(res.ActiveLines),
+		ActiveGroups:       nonNilSlice(res.ActiveGroups),
+		RuleSets:           nonNilSlice(res.RuleSets),
+		Warnings:           res.Warnings,
+		SingBoxConfig:      res.Config,
 	}
 
 	return c.success(cmdName, payload, func(w io.Writer) error {
@@ -607,12 +611,13 @@ func (c *execContext) handleSubImport(args []string) int {
 	var updatedLib *model.Library
 	var updatedCreds model.Credentials
 	var targetSrc model.Source
+	var mergedWarnings []string
 	refreshed := false
 
 	if *sourceID != "" && hasSourceID(lib, *sourceID) {
 		refreshed = true
 		var err error
-		updatedLib, updatedCreds, err = subscription.Refresh(lib, existingCreds, *sourceID, content)
+		updatedLib, updatedCreds, mergedWarnings, err = subscription.RefreshWithWarnings(lib, existingCreds, *sourceID, content)
 		if err != nil {
 			return c.fail(cmdName, &cliError{
 				ExitCode: ExitValidation,
@@ -633,39 +638,61 @@ func (c *execContext) handleSubImport(args []string) int {
 					break
 				}
 			}
+			if err := updatedLib.Validate(); err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitValidation,
+					Code:     "ERR_CONFIG_INVALID",
+					Message:  err.Error(),
+				})
+			}
 		}
 	} else {
-		res, err := subscription.Parse(content, subscription.ParseOptions{
-			SourceID:   *sourceID,
-			SourceName: *name,
-			SourceURL:  sourceURL,
-			LinesOnly:  *linesOnly,
-		})
-		if err != nil {
-			return c.fail(cmdName, &cliError{
-				ExitCode: ExitValidation,
-				Code:     "ERR_SUBSCRIPTION_INVALID",
-				Message:  fmt.Sprintf("订阅解析失败: %v", err),
+		parsed, warnings, libOut, credsOutMap, err := func() (*subscription.ParseResult, []string, *model.Library, model.Credentials, error) {
+			if strings.TrimSpace(*sourceID) == "" {
+				l, cr, p, w, e := subscription.ImportAndApply(lib, existingCreds, content, subscription.ParseOptions{
+					SourceName: *name,
+					SourceURL:  sourceURL,
+					LinesOnly:  *linesOnly,
+				})
+				return p, w, l, cr, e
+			}
+			p, e := subscription.Parse(content, subscription.ParseOptions{
+				SourceID:   *sourceID,
+				SourceName: *name,
+				SourceURL:  sourceURL,
+				LinesOnly:  *linesOnly,
 			})
-		}
-		updatedLib, updatedCreds, err = subscription.ApplyToLibrary(lib, existingCreds, res)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			l, cr, w, applyErr := subscription.ApplyToLibraryWithWarnings(lib, existingCreds, p)
+			return p, w, l, cr, applyErr
+		}()
 		if err != nil {
+			errCode := "ERR_SUBSCRIPTION_INVALID"
+			if parsed != nil {
+				errCode = "ERR_CONFIG_INVALID"
+			}
 			return c.fail(cmdName, &cliError{
 				ExitCode: ExitValidation,
-				Code:     "ERR_CONFIG_INVALID",
+				Code:     errCode,
 				Message:  err.Error(),
 			})
 		}
-		targetSrc = res.Source
+		updatedLib = libOut
+		updatedCreds = credsOutMap
+		mergedWarnings = warnings
+		targetSrc = parsed.Source
 	}
 
-	if refreshed {
-		for _, s := range updatedLib.Sources {
-			if s.ID == *sourceID {
-				targetSrc = s
-				break
-			}
+	for _, s := range updatedLib.Sources {
+		if (refreshed && s.ID == *sourceID) || (!refreshed && s.ID == targetSrc.ID) {
+			targetSrc = s
+			break
 		}
+	}
+	if len(mergedWarnings) == 0 {
+		mergedWarnings = targetSrc.ImportWarnings
 	}
 
 	libRaw, err := json.MarshalIndent(updatedLib, "", "  ")
@@ -728,7 +755,7 @@ func (c *execContext) handleSubImport(args []string) int {
 		TotalRuleSets:   len(updatedLib.RuleSets),
 		TotalScenarios:  len(updatedLib.Scenarios),
 		CredentialRefs:  credRefs,
-		Warnings:        targetSrc.ImportWarnings,
+		Warnings:        mergedWarnings,
 	}
 
 	return c.success(cmdName, payload, func(w io.Writer) error {
@@ -741,6 +768,9 @@ func (c *execContext) handleSubImport(args []string) int {
 			payload.TotalLines, payload.TotalGroups, payload.TotalRuleSets, payload.TotalScenarios)
 		if *credsOut != "" {
 			fmt.Fprintf(w, "已合并写入 %d 项凭据到 %s (0600)\n", len(credRefs), *credsOut)
+		}
+		for _, warn := range mergedWarnings {
+			fmt.Fprintf(w, "提示: %s\n", warn)
 		}
 		return nil
 	})

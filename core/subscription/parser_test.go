@@ -1020,11 +1020,66 @@ proxies:
 				FinalLineID: "deleted-node",
 			},
 		},
-	}, "sub-empty")
+	}, "sub-empty", nil)
 	if len(pruneWarns) != 1 || !strings.Contains(pruneWarns[0], "已回退为直连 (direct)") {
 		t.Errorf("expected direct fallback warning, got %v", pruneWarns)
 	}
 	_ = libDirectFallback
+}
+
+func TestRefreshClashWhenAllNodesRenamedAndHysteria2PortHopping(t *testing.T) {
+	initialYAML := []byte(`
+proxies:
+  - name: "HK Old 01"
+    type: hysteria2
+    server: hk1.example.com
+    port: 443
+    ports: "20000-30000, 443"
+    password: "pw1"
+proxy-groups:
+  - name: "主力选择"
+    type: select
+    proxies:
+      - "HK Old 01"
+rules:
+  - MATCH,主力选择
+`)
+	lib, creds, parsed, _, err := ImportAndApply(model.DefaultLibrary(), nil, initialYAML, ParseOptions{
+		SourceName: "Airport",
+		SourceURL:  "https://sub.example.com/clash.yaml",
+	})
+	if err != nil {
+		t.Fatalf("ImportAndApply failed: %v", err)
+	}
+	if len(parsed.Lines) != 1 {
+		t.Fatalf("expected 1 line, got %d", len(parsed.Lines))
+	}
+	portsExtra, _ := parsed.Lines[0].Extra["server_ports"].([]string)
+	if len(portsExtra) != 2 || portsExtra[0] != "20000:30000" || portsExtra[1] != "443:443" {
+		t.Fatalf("expected hysteria2 server_ports normalized to colon ranges, got %#v", parsed.Lines[0].Extra["server_ports"])
+	}
+
+	refreshedYAML := []byte(`
+proxies:
+  - name: "HK IPLC New 01"
+    type: trojan
+    server: hk-new.example.com
+    port: 443
+    password: "pw2"
+`)
+	updatedLib, updatedCreds, warnings, err := RefreshWithWarnings(lib, creds, parsed.Source.ID, refreshedYAML)
+	if err != nil {
+		t.Fatalf("RefreshWithWarnings failed when all static group nodes were renamed: %v", err)
+	}
+	if len(updatedLib.Groups) != 1 || len(updatedLib.Groups[0].Members) != 1 {
+		t.Fatalf("expected static group repopulated with renamed node, got %+v", updatedLib.Groups)
+	}
+	if len(updatedCreds) != 1 {
+		t.Fatalf("expected stale credential pruned and new credential retained, got %v", updatedCreds)
+	}
+	if len(warnings) == 0 {
+		t.Fatalf("expected group repopulation warning, got empty warnings")
+	}
 }
 
 

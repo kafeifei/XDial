@@ -61,6 +61,9 @@ public struct TVRootView: View {
                 }
                 .tag(TVTab.diagnostics)
         }
+        .onChange(of: selectedTab) { _, _ in
+            actionError = nil
+        }
         .sheet(isPresented: $showOpenConnectSheet) {
             if let challenge = store.activeOpenConnectChallenge {
                 OpenConnectAuthSheet(
@@ -208,7 +211,8 @@ public struct TVRootView: View {
     // MARK: - 1. Dashboard Tab
 
     private var dashboardTab: some View {
-        ScrollView {
+        let targetNames = store.library.targetDisplayNameMap()
+        return ScrollView {
             VStack(alignment: .leading, spacing: 36) {
                 heroBanner
 
@@ -255,7 +259,11 @@ public struct TVRootView: View {
                             Button {
                                 Task { await handleScenarioTap(scenario, isSelected: isSelected) }
                             } label: {
-                                tvScenarioCardContent(scenario, isSelected: isSelected)
+                                tvScenarioCardContent(
+                                    scenario,
+                                    isSelected: isSelected,
+                                    finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID
+                                )
                             }
                             .buttonStyle(.card)
                         }
@@ -265,7 +273,7 @@ public struct TVRootView: View {
 
                 // Groups & Latency
                 if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
-                    tvGroupsSection
+                    tvGroupsSection(targetNames: targetNames)
                         .focusSection()
                 }
             }
@@ -290,13 +298,11 @@ public struct TVRootView: View {
                 Text(store.activeScenario?.name ?? "默认直连")
                     .font(.largeTitle.bold())
 
-                if store.connectionPhase.isConnected || store.traffic.trafficAvailable {
-                    TrafficRateBadge(traffic: store.traffic, compact: false)
-                } else {
-                    Text("使用 Siri Remote 选中下方场景，再点击右侧「立即连接」；已连接时点击其他场景可热切换")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
+                LiveTrafficRateBadge(
+                    store: store,
+                    compact: false,
+                    emptyHint: "使用 Siri Remote 选中下方场景，再点击右侧「立即连接」；已连接时点击其他场景可热切换"
+                )
             }
 
             Spacer()
@@ -324,7 +330,7 @@ public struct TVRootView: View {
         )
     }
 
-    private func tvScenarioCardContent(_ scenario: XDialScenario, isSelected: Bool) -> some View {
+    private func tvScenarioCardContent(_ scenario: XDialScenario, isSelected: Bool, finalLineName: String) -> some View {
         let activeColor = isSelected
             ? (store.connectionPhase.isActive ? XDialTheme.phaseColor(store.connectionPhase) : XDialTheme.accent)
             : Color.secondary
@@ -351,7 +357,7 @@ public struct TVRootView: View {
                             .foregroundStyle(activeColor)
                     }
                 }
-                Text("\(scenario.rules.filter(\.isEnabled).count) 条规则 · 兜底 \(store.library.displayName(forTargetID: scenario.finalLineID))")
+                Text("\(scenario.rules.filter(\.isEnabled).count) 条规则 · 兜底 \(finalLineName)")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -396,7 +402,7 @@ public struct TVRootView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
-    private var tvGroupsSection: some View {
+    private func tvGroupsSection(targetNames: [String: String]) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("线路组选线与测速")
                 .font(.title3.weight(.semibold))
@@ -405,7 +411,7 @@ public struct TVRootView: View {
                 ForEach(store.runtimeGroups) { group in
                     VStack(alignment: .leading, spacing: 16) {
                         HStack {
-                            Text(store.library.displayName(forTargetID: group.tag))
+                            Text(targetNames[group.tag] ?? group.tag)
                                 .font(.headline)
                             Text(group.type)
                                 .font(.caption)
@@ -429,7 +435,7 @@ public struct TVRootView: View {
                                     HStack(spacing: 12) {
                                         Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
                                             .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                                        Text(store.library.displayName(forTargetID: member.tag))
+                                        Text(targetNames[member.tag] ?? member.tag)
                                             .lineLimit(1)
                                         Spacer()
                                         LineLatencyBadge(delayMS: member.urlTestDelayMS)
@@ -480,7 +486,7 @@ public struct TVRootView: View {
                                             HStack(spacing: 12) {
                                                 Image(systemName: isMemberSelected ? "checkmark.circle.fill" : "circle")
                                                     .foregroundStyle(isMemberSelected ? XDialTheme.accent : .secondary)
-                                                Text(store.library.displayName(forTargetID: memberID))
+                                                Text(targetNames[memberID] ?? memberID)
                                                     .lineLimit(1)
                                                 Spacer()
                                             }
@@ -491,7 +497,7 @@ public struct TVRootView: View {
                                 }
                             }
                         } else if !members.isEmpty {
-                            let previewNames = members.prefix(6).map { store.library.displayName(forTargetID: $0) }
+                            let previewNames = members.prefix(6).map { targetNames[$0] ?? $0 }
                             Text(previewNames.joined(separator: " · ") + (members.count > 6 ? " · 等 \(members.count) 个节点" : ""))
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
@@ -600,7 +606,12 @@ public struct TVRootView: View {
     }
 
     private var sourcesSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let lineCountBySourceID = store.library.lines.reduce(into: [String: Int]()) { acc, line in
+            if let sid = line.sourceID, !sid.isEmpty {
+                acc[sid, default: 0] += 1
+            }
+        }
+        return VStack(alignment: .leading, spacing: 14) {
             Text("已导入来源 (\(store.library.sources.count)) · 线路 (\(store.library.lines.count))")
                 .font(.title3.weight(.semibold))
 
@@ -609,7 +620,7 @@ public struct TVRootView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(store.library.sources) { source in
-                    let lineCount = store.library.lines.filter { $0.sourceID == source.id }.count
+                    let lineCount = lineCountBySourceID[source.id] ?? 0
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 16) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -867,6 +878,11 @@ public struct TVRootView: View {
                     Divider()
 
                     HStack {
+                        Text("应用版本").foregroundStyle(.secondary)
+                        Spacer()
+                        Text(BuildIdentity.versionDisplayString)
+                    }
+                    HStack {
                         Text("Bundle ID").foregroundStyle(.secondary)
                         Spacer()
                         Text(BuildIdentity.appBundleID)
@@ -881,29 +897,8 @@ public struct TVRootView: View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .focusSection()
 
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("实时运行日志")
-                            .font(.title3.weight(.semibold))
-                        Spacer()
-                        Button("清空") {
-                            store.commandStreams.clearLogs()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    if store.logs.isEmpty {
-                        Text("暂无运行日志")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.logs.suffix(40).reversed()) { entry in
-                            Text("[\(entry.timestamp.formatted(date: .omitted, time: .standard))] \(entry.message)")
-                                .font(.caption.monospaced())
-                        }
-                    }
-                }
-                .padding(24)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .focusSection()
+                TVLiveLogsCard(store: store)
+                    .focusSection()
             }
             .padding(.horizontal, 48)
             .padding(.vertical, 32)
@@ -1215,6 +1210,37 @@ private struct TVNewScenarioSheet: View {
     }
 }
 
+private struct TVLiveLogsCard: View {
+    let store: AppStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("实时运行日志")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Button("清空") {
+                    store.commandStreams.clearLogs()
+                }
+                .buttonStyle(.bordered)
+            }
+            if store.logs.isEmpty {
+                Text("暂无运行日志")
+                    .foregroundStyle(.secondary)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(store.logs.suffix(40).reversed())) { entry in
+                        Text("[\(XDialTheme.formatLogTime(entry.timestamp))] \(entry.message)")
+                            .font(.caption.monospaced())
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
 private struct TVScenarioEditorSheet: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -1231,7 +1257,9 @@ private struct TVScenarioEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let ruleSetNames = store.library.ruleSetNameMap()
+        let targetNames = store.library.targetDisplayNameMap()
+        return NavigationStack {
             Form {
                 Section("基本信息与兜底出口") {
                     TextField("场景名称", text: $scenario.name)
@@ -1249,17 +1277,17 @@ private struct TVScenarioEditorSheet: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(Array(scenario.rules.enumerated()), id: \.offset) { index, rule in
+                        ForEach(scenario.rules) { rule in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(ruleSetName(for: rule.ruleSetID))
-                                    Text("→ \(store.library.displayName(forTargetID: rule.lineID))")
+                                    Text(ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID)
+                                    Text("→ \(targetNames[rule.lineID] ?? rule.lineID)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Button("移除", role: .destructive) {
-                                    removeRule(at: index)
+                                    removeRule(id: rule.id)
                                 }
                             }
                         }
@@ -1331,10 +1359,6 @@ private struct TVScenarioEditorSheet: View {
         }
     }
 
-    private func ruleSetName(for id: String) -> String {
-        store.library.ruleSets.first(where: { $0.id == id })?.name ?? id
-    }
-
     private func addRule() {
         let rsID = newRuleSetID.isEmpty ? (store.library.ruleSets.first?.id ?? "") : newRuleSetID
         guard !rsID.isEmpty else { return }
@@ -1343,8 +1367,8 @@ private struct TVScenarioEditorSheet: View {
         persistCandidate(candidate, dismissAfter: false)
     }
 
-    private func removeRule(at index: Int) {
-        guard scenario.rules.indices.contains(index) else { return }
+    private func removeRule(id: String) {
+        guard let index = scenario.rules.firstIndex(where: { $0.id == id }) else { return }
         var candidate = scenario
         candidate.rules.remove(at: index)
         persistCandidate(candidate, dismissAfter: false)

@@ -261,16 +261,29 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             throw TunnelControllerError.invalidProviderSession
         }
         let payload = try message.encoded()
+        let timeoutSeconds: TimeInterval
+        switch message {
+        case .reloadConfig:
+            timeoutSeconds = 15.0
+        case .handshake, .status, .wake:
+            timeoutSeconds = 5.0
+        }
         return try await withCheckedThrowingContinuation { continuation in
             let gate = IPCContinuationGate(continuation)
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5.0) {
+            let timeoutItem = DispatchWorkItem {
                 gate.resume(throwing: TunnelControllerError.invalidIPCResponse)
             }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + timeoutSeconds,
+                execute: timeoutItem
+            )
             do {
                 try session.sendProviderMessage(payload) { responseData in
+                    timeoutItem.cancel()
                     gate.resume(returning: responseData)
                 }
             } catch {
+                timeoutItem.cancel()
                 gate.resume(throwing: error)
             }
         }
@@ -322,7 +335,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
 
     private func managerMatchesIdentity(_ manager: NETunnelProviderManager) -> Bool {
         #if os(macOS)
-        if manager is NETransparentProxyManager {
+        if NSStringFromClass(type(of: manager)).contains("TransparentProxy") {
             return false
         }
         #endif

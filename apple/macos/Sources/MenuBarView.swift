@@ -27,7 +27,8 @@ public struct MenuBarView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let targetNames = store.library.targetDisplayNameMap()
+        return VStack(alignment: .leading, spacing: 12) {
             headerSection
 
             if let errorText = localActionError ?? store.lastError {
@@ -74,11 +75,11 @@ public struct MenuBarView: View {
 
             Divider()
 
-            scenariosSection
+            scenariosSection(targetNames: targetNames)
 
             if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
                 Divider()
-                groupsSection
+                groupsSection(targetNames: targetNames)
             }
 
             Divider()
@@ -129,16 +130,13 @@ public struct MenuBarView: View {
                 .disabled(store.isBusy)
             }
 
-            if store.connectionPhase.isConnected || store.traffic.trafficAvailable {
-                TrafficRateBadge(traffic: store.traffic, compact: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            LiveTrafficRateBadge(store: store, compact: false, fillsLeadingWidth: true)
         }
     }
 
     // MARK: - Scenarios
 
-    private var scenariosSection: some View {
+    private func scenariosSection(targetNames: [String: String]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("网络场景")
@@ -153,12 +151,12 @@ public struct MenuBarView: View {
             }
 
             ScrollView {
-                VStack(spacing: 6) {
+                LazyVStack(spacing: 6) {
                     ForEach(store.library.scenarios) { scenario in
                         let isSelected = scenario.id == store.activeScenarioID
                         ScenarioOrbCard(
                             scenario: scenario,
-                            finalLineName: store.library.displayName(forTargetID: scenario.finalLineID),
+                            finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
                             isSelected: isSelected,
                             phase: store.connectionPhase
                         ) {
@@ -173,16 +171,16 @@ public struct MenuBarView: View {
 
     // MARK: - Groups
 
-    private var groupsSection: some View {
+    private func groupsSection(targetNames: [String: String]) -> some View {
         DisclosureGroup(isExpanded: $groupsExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 if !store.runtimeGroups.isEmpty {
                     ForEach(store.runtimeGroups) { group in
-                        runtimeGroupRow(group)
+                        runtimeGroupRow(group, targetNames: targetNames)
                     }
                 } else {
                     ForEach(store.library.groups) { group in
-                        configuredGroupRow(group)
+                        configuredGroupRow(group, targetNames: targetNames)
                     }
                 }
             }
@@ -194,10 +192,10 @@ public struct MenuBarView: View {
         }
     }
 
-    private func runtimeGroupRow(_ group: RuntimeGroupSnapshot) -> some View {
+    private func runtimeGroupRow(_ group: RuntimeGroupSnapshot, targetNames: [String: String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("\(store.library.displayName(forTargetID: group.tag)) (\(group.members.count))")
+                Text("\(targetNames[group.tag] ?? group.tag) (\(group.members.count))")
                     .font(.caption.weight(.semibold))
                 Text(group.type)
                     .font(.caption2)
@@ -223,19 +221,19 @@ public struct MenuBarView: View {
 
             if group.members.count > 6 {
                 ScrollView {
-                    runtimeMemberRows(group)
+                    runtimeMemberRows(group, targetNames: targetNames)
                 }
                 .frame(maxHeight: 190)
             } else {
-                runtimeMemberRows(group)
+                runtimeMemberRows(group, targetNames: targetNames)
             }
         }
         .padding(8)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func runtimeMemberRows(_ group: RuntimeGroupSnapshot) -> some View {
-        VStack(spacing: 4) {
+    private func runtimeMemberRows(_ group: RuntimeGroupSnapshot, targetNames: [String: String]) -> some View {
+        LazyVStack(spacing: 4) {
             ForEach(group.members) { member in
                 Button {
                     Task { await selectMember(groupTag: group.tag, outboundTag: member.tag) }
@@ -244,7 +242,7 @@ public struct MenuBarView: View {
                         Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
                             .font(.caption)
                             .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                        Text(store.library.displayName(forTargetID: member.tag))
+                        Text(targetNames[member.tag] ?? member.tag)
                             .font(.caption)
                             .lineLimit(1)
                         Spacer()
@@ -263,7 +261,7 @@ public struct MenuBarView: View {
         }
     }
 
-    private func configuredGroupRow(_ group: XDialLineGroup) -> some View {
+    private func configuredGroupRow(_ group: XDialLineGroup, targetNames: [String: String]) -> some View {
         let members = store.library.effectiveGroupMembers(group)
         let currentTarget = group.selected.flatMap { members.contains($0) ? $0 : nil }
         return VStack(alignment: .leading, spacing: 6) {
@@ -271,7 +269,7 @@ public struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(group.name) (\(members.count))")
                         .font(.caption.weight(.medium))
-                    Text("模式：\(group.mode) · 当前：\(currentTarget.map { store.library.displayName(forTargetID: $0) } ?? "自动")")
+                    Text("模式：\(group.mode) · 当前：\(currentTarget.map { targetNames[$0] ?? $0 } ?? "自动")")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -294,7 +292,7 @@ public struct MenuBarView: View {
                         Text("自动（首个成员）").tag("")
                     }
                     ForEach(members, id: \.self) { memberID in
-                        Text(store.library.displayName(forTargetID: memberID)).tag(memberID)
+                        Text(targetNames[memberID] ?? memberID).tag(memberID)
                     }
                 }
                 .pickerStyle(.menu)
@@ -322,10 +320,17 @@ public struct MenuBarView: View {
             }
             .font(.callout)
 
-            HStack {
+            HStack(spacing: 6) {
                 Text("扩展：\(extensionInstaller.state.summaryLabel)")
                     .font(.caption2)
                     .foregroundStyle(extensionInstaller.needsApprovalHint ? XDialTheme.connecting : .secondary)
+                    .lineLimit(1)
+                Text("·")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Text(BuildIdentity.versionDisplayString)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
                 Button("退出") {

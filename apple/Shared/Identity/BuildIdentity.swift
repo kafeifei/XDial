@@ -63,6 +63,27 @@ public enum BuildIdentity: Sendable {
         #endif
     }
 
+    public static var appMarketingVersion: String {
+        let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw! : "3.0.0"
+    }
+
+    public static var appBuildNumber: String {
+        let raw = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw! : "1"
+    }
+
+    public static var versionDisplayString: String {
+        let ver = appMarketingVersion
+        let build = appBuildNumber
+        if build.isEmpty || build == ver {
+            return "v\(ver)"
+        }
+        return "v\(ver) (\(build))"
+    }
+
     private static var customHomeTag: String? {
         guard let customHome = ProcessInfo.processInfo.environment["XDIAL_HOME"], !customHome.isEmpty else {
             return nil

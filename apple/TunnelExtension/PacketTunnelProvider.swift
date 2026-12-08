@@ -12,6 +12,7 @@ private struct UnsafeSendableBox<T>: @unchecked Sendable {
 /// iOS App Extension, and tvOS App Extension.
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let stateLock = NSLock()
+    private let lifecycleQueue = DispatchQueue(label: "com.kafeifei.xdial.tunnel.lifecycle", qos: .userInitiated)
     private var tunnelGeneration: UInt64 = 0
     private var platformInterface: ExtensionPlatformInterface?
     private var currentScenarioID: String = ""
@@ -52,10 +53,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             return
         }
 
-        // Dispatch off NEProvider's internal serial XPC queue so ExtensionPlatformInterface.openTun
-        // can call setTunnelNetworkSettings(...) and wait for its completion without deadlocking.
+        // Dispatch onto a dedicated serial lifecycle queue (off NEProvider's internal serial XPC queue)
+        // so openTun can call setTunnelNetworkSettings(...) without deadlocking while serializing starts & reloads.
         let completionBox = UnsafeSendableBox(value: completionHandler)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        lifecycleQueue.async { [weak self] in
             guard let self else {
                 completionBox.value(NSError(domain: "com.kafeifei.xdial.tunnel", code: 9, userInfo: [
                     NSLocalizedDescriptionKey: "NEPacketTunnelProvider 已释放"
@@ -263,12 +264,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         case .reloadConfig(let singBoxJSON, let scenarioID):
             #if canImport(Libbox)
             let completionBox = UnsafeSendableBox(value: completionHandler)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            lifecycleQueue.async { [weak self] in
                 guard let self else {
                     completionBox.value?(nil)
                     return
                 }
                 self.stateLock.lock()
+                let generation = self.tunnelGeneration
                 let server = self.commandServer
                 self.stateLock.unlock()
                 guard let server else {
@@ -279,6 +281,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 do {
                     try server.startOrReloadService(singBoxJSON, options: LibboxOverrideOptions())
                     self.stateLock.lock()
+                    guard self.tunnelGeneration == generation else {
+                        self.stateLock.unlock()
+                        let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "隧道重载已被取消")
+                        completionBox.value?(try? JSONEncoder().encode(response))
+                        return
+                    }
                     self.currentScenarioID = scenarioID
                     self.lastError = nil
                     self.stateLock.unlock()
@@ -290,7 +298,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
                     completionBox.value?(try? JSONEncoder().encode(response))
                 } catch {
-                    self.recordError(error.localizedDescription)
+                    self.recordError(error.localizedDescription, ifGeneration: generation)
                     let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: error.localizedDescription)
                     completionBox.value?(try? JSONEncoder().encode(response))
                 }
@@ -453,27 +461,50 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 #if canImport(Libbox)
 extension PacketTunnelProvider: LibboxCommandServerHandlerProtocol {
     public func serviceStop() throws {
+        stateLock.lock()
+        tunnelGeneration &+= 1
+        stateLock.unlock()
         cleanupRuntime()
         cancelTunnelWithError(nil)
     }
 
     public func serviceReload() throws {
         let workingRoot = resolveWorkingDirectory()
+        let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)
         #if !os(macOS)
-        let resolvedJSON = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)?.singBoxJSON
-            ?? (try? TunnelEnvelopeStore.loadSharedEnvelope())?.singBoxJSON
+        let sharedEnvelope = try? TunnelEnvelopeStore.loadSharedEnvelope()
+        let resolvedEnvelope: TunnelStartEnvelope?
+        if let localEnvelope, let sharedEnvelope {
+            resolvedEnvelope = sharedEnvelope.updatedAt > localEnvelope.updatedAt ? sharedEnvelope : localEnvelope
+        } else {
+            resolvedEnvelope = localEnvelope ?? sharedEnvelope
+        }
         #else
-        let resolvedJSON = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)?.singBoxJSON
+        let resolvedEnvelope = localEnvelope
         #endif
-        guard let singBoxJSON = resolvedJSON, !singBoxJSON.isEmpty else {
+        guard let envelope = resolvedEnvelope, !envelope.singBoxJSON.isEmpty else {
             throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 20, userInfo: [
                 NSLocalizedDescriptionKey: "没有可重载的配置快照"
             ])
         }
         stateLock.lock()
+        let generation = tunnelGeneration
         let server = commandServer
         stateLock.unlock()
-        try server?.startOrReloadService(singBoxJSON, options: LibboxOverrideOptions())
+        guard let server else {
+            throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 22, userInfo: [
+                NSLocalizedDescriptionKey: "隧道服务未启动"
+            ])
+        }
+        try server.startOrReloadService(envelope.singBoxJSON, options: LibboxOverrideOptions())
+        stateLock.lock()
+        if tunnelGeneration == generation {
+            if !envelope.scenarioID.isEmpty {
+                currentScenarioID = envelope.scenarioID
+            }
+            lastError = nil
+        }
+        stateLock.unlock()
     }
 
     public func getSystemProxyStatus() throws -> LibboxSystemProxyStatus {

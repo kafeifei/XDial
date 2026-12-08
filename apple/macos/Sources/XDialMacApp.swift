@@ -26,9 +26,7 @@ final class MacAppRuntimeCoordinator {
         }
         self.store = store
         self.extensionInstaller = installer
-        let parsedBuildNumber = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        self.updateManager = UpdateReleaseManager(currentBuildNumber: parsedBuildNumber)
+        self.updateManager = UpdateReleaseManager(currentBuildNumber: Int(BuildIdentity.appBuildNumber))
         self.controlServer = ControlSocketServer(store: store, extensionStatusProvider: installer)
     }
 

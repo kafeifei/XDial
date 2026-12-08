@@ -456,7 +456,7 @@ public final class UpdateReleaseManager {
     private let urlSession: URLSession
 
     public init(
-        currentVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0",
+        currentVersion: String = BuildIdentity.appMarketingVersion,
         urlSession: URLSession = .shared,
         currentBuildNumber: Int? = nil
     ) {
@@ -466,11 +466,10 @@ public final class UpdateReleaseManager {
     }
 
     private static func defaultAppBuildNumber() -> Int? {
-        guard Bundle.main.bundleIdentifier == BuildIdentity.appBundleID,
-              let raw = Bundle.main.infoDictionary?["CFBundleVersion"] as? String else {
+        guard Bundle.main.bundleIdentifier == BuildIdentity.appBundleID else {
             return nil
         }
-        return Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        return Int(BuildIdentity.appBuildNumber)
     }
 
     public static func verifySHA256(of data: Data, expectedHex: String) -> Bool {

@@ -231,10 +231,6 @@ func (r RuleSet) HasIPConditions() bool {
 	return len(r.IPCIDRs) > 0
 }
 
-func (r RuleSet) IsPureIPInline() bool {
-	return r.Kind == RuleSetInline && r.HasIPConditions() && !r.HasDomainConditions() && len(r.Ports) == 0 && len(r.PortRanges) == 0
-}
-
 type Scenario struct {
 	ID          string         `json:"id"`
 	Name        string         `json:"name"`

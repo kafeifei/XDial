@@ -87,11 +87,15 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 
 	key := ruleSetCacheKey(trimmedURL)
 	ext := ".srs"
+	staleExt := ".json"
 	if format == "source" {
 		ext = ".json"
+		staleExt = ".srs"
 	}
-	dataPath := filepath.Join(filepath.Clean(cleanDir), key+ext)
-	metaPath := filepath.Join(filepath.Clean(cleanDir), key+".meta.json")
+	baseDir := filepath.Clean(cleanDir)
+	dataPath := filepath.Join(baseDir, key+ext)
+	stalePath := filepath.Join(baseDir, key+staleExt)
+	metaPath := filepath.Join(baseDir, key+".meta.json")
 
 	if err := writeFileAtomic(dataPath, content, 0o600); err != nil {
 		return nil, fmt.Errorf("写入规则集缓存文件失败: %w", err)
@@ -114,6 +118,7 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 	if err := writeFileAtomic(metaPath, metaJSON, 0o600); err != nil {
 		return nil, fmt.Errorf("写入规则集元数据失败: %w", err)
 	}
+	_ = os.Remove(stalePath)
 	return &meta, nil
 }
 
@@ -126,7 +131,8 @@ func LookupCachedRuleSet(cacheDir, rawURL string) (*CachedRuleSetMeta, bool) {
 	}
 
 	key := ruleSetCacheKey(trimmedURL)
-	metaPath := filepath.Join(filepath.Clean(cleanDir), key+".meta.json")
+	baseDir := filepath.Clean(cleanDir)
+	metaPath := filepath.Join(baseDir, key+".meta.json")
 	raw, err := os.ReadFile(metaPath)
 	if err != nil {
 		return nil, false
@@ -136,17 +142,27 @@ func LookupCachedRuleSet(cacheDir, rawURL string) (*CachedRuleSetMeta, bool) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, false
 	}
-	if meta.URL != trimmedURL || meta.FilePath == "" {
+	if meta.URL != trimmedURL {
 		return nil, false
 	}
-	if meta.Format != "binary" && meta.Format != "source" {
+	var ext string
+	switch meta.Format {
+	case "binary":
+		ext = ".srs"
+	case "source":
+		ext = ".json"
+	default:
 		return nil, false
 	}
 
-	info, err := os.Stat(meta.FilePath)
+	// Recompute FilePath inside cleanDir so container relocation (e.g. iOS/tvOS AppGroup UUID rotation)
+	// never strands or leaks paths outside the active cache directory.
+	resolvedPath := filepath.Join(baseDir, key+ext)
+	info, err := os.Stat(resolvedPath)
 	if err != nil || info.IsDir() || info.Size() == 0 {
 		return nil, false
 	}
+	meta.FilePath = resolvedPath
 	return &meta, true
 }
 

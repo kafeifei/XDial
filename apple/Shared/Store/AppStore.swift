@@ -110,15 +110,16 @@ public final class AppStore {
         }
 
         self.recoveryCoordinator.onReconnectRequested = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPerformingConnectOrDisconnect, !self.connectionPhase.isActive else { return }
             try? await self.performConnect(scenarioID: self.activeScenarioID, isAutomaticRetry: true)
         }
 
         self.recoveryCoordinator.onPhysicalIPv6Changed = { [weak self] _ in
             guard let self else { return }
-            if self.connectionPhase.isConnected && !self.isBusy {
+            if self.connectionPhase.isConnected && !self.isBusy && !self.isPerformingConnectOrDisconnect {
                 Task { @MainActor [weak self] in
-                    try? await self?.applyPendingChanges()
+                    guard let self, self.connectionPhase.isConnected, !self.isPerformingConnectOrDisconnect else { return }
+                    try? await self.performConnect(scenarioID: self.activeScenarioID, isAutomaticRetry: false)
                 }
             }
         }
@@ -373,6 +374,11 @@ public final class AppStore {
                     blockingRefs.append("规则集「\(ruleSet.name)」")
                 }
             }
+            for line in library.lines where line.sourceID != id {
+                if let detour = line.detourTargetID, removedTargets.contains(detour) {
+                    blockingRefs.append("线路「\(line.name)」")
+                }
+            }
             if !blockingRefs.isEmpty {
                 let message = "无法删除来源：仍被 \(blockingRefs.joined(separator: "、")) 引用，请先调整对应配置或使用强制删除"
                 self.lastError = message
@@ -381,10 +387,7 @@ public final class AppStore {
         }
 
         var nextLib = library
-        var nextCreds = credentials
-        for line in nextLib.lines where line.sourceID == id {
-            removeCredentials(for: line, from: &nextCreds)
-        }
+        let removedSourceLines = nextLib.lines.filter { $0.sourceID == id }
 
         nextLib.sources.removeAll { $0.id == id }
         nextLib.lines.removeAll { $0.sourceID == id }
@@ -402,6 +405,14 @@ public final class AppStore {
 
         nextLib.scenarios.removeAll { $0.id == ownedScenarioID }
         if forceCascade {
+            for i in nextLib.lines.indices {
+                if let detour = nextLib.lines[i].detourTargetID, removedTargets.contains(detour) {
+                    nextLib.lines[i].extra?.removeValue(forKey: "detour")
+                    if nextLib.lines[i].extra?.isEmpty == true {
+                        nextLib.lines[i].extra = nil
+                    }
+                }
+            }
             for i in nextLib.ruleSets.indices {
                 if let detour = nextLib.ruleSets[i].downloadDetour, removedTargets.contains(detour) {
                     nextLib.ruleSets[i].downloadDetour = nil
@@ -424,6 +435,9 @@ public final class AppStore {
             || !nextLib.scenarios.contains(where: { $0.id == nextLib.settings.activeScenarioID }) {
             nextLib.settings.activeScenarioID = nextLib.scenarios.first?.id
         }
+
+        var nextCreds = credentials
+        pruneUnreferencedCredentials(removedLines: removedSourceLines, remainingLibrary: nextLib, from: &nextCreds)
 
         try saveLibrary(nextLib, credentials: nextCreds)
     }
@@ -485,6 +499,9 @@ public final class AppStore {
         for ruleSet in library.ruleSets where ruleSet.downloadDetour == id {
             blockingRefs.append("规则集「\(ruleSet.name)」下载经由")
         }
+        for line in library.lines where line.id != id && line.detourTargetID == id {
+            blockingRefs.append("线路「\(line.name)」前置代理")
+        }
         if !blockingRefs.isEmpty {
             let message = "无法删除线路：仍被 \(blockingRefs.joined(separator: "、")) 引用，请先修改对应场景或规则集出口"
             self.lastError = message
@@ -529,7 +546,7 @@ public final class AppStore {
 
         var nextCreds = credentials
         if let removedLine {
-            removeCredentials(for: removedLine, from: &nextCreds)
+            pruneUnreferencedCredentials(removedLines: [removedLine], remainingLibrary: nextLib, from: &nextCreds)
         }
 
         try saveLibrary(nextLib, credentials: nextCreds)
@@ -598,6 +615,11 @@ public final class AppStore {
     }
 
     public func deleteScenario(id: String) throws {
+        guard library.scenarios.count > 1 else {
+            let message = "至少需要保留一个分流场景"
+            self.lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
         var nextLib = library
         nextLib.scenarios.removeAll { $0.id == id }
         if nextLib.settings.activeScenarioID == id {
@@ -768,13 +790,18 @@ public final class AppStore {
     }
 
     public func selectOutbound(groupTag: String, outboundTag: String) async throws {
-        if tunnelController.phase.isConnected && !tunnelController.usingSimulatedBackend {
+        let wasConnected = tunnelController.phase.isConnected
+        let hadPendingBefore = hasPendingRuntimeChanges
+        if wasConnected && !tunnelController.usingSimulatedBackend {
             try await commandStreams.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
         }
         if let index = library.groups.firstIndex(where: { $0.id == groupTag }) {
             var nextLib = library
             nextLib.groups[index].selected = outboundTag
             try saveLibrary(nextLib)
+            if wasConnected && !hadPendingBefore && appliedScenarioID == activeScenarioID {
+                syncAppliedRuntimeFingerprintIfCurrent()
+            }
         }
     }
 
@@ -828,7 +855,9 @@ public final class AppStore {
     }
 
     public func setTailscaleExitNode(endpointTag: String, stableID: String) async throws {
-        if tunnelController.phase.isConnected && !tunnelController.usingSimulatedBackend {
+        let wasConnected = tunnelController.phase.isConnected
+        let hadPendingBefore = hasPendingRuntimeChanges
+        if wasConnected && !tunnelController.usingSimulatedBackend {
             try await commandStreams.setTailscaleExitNode(endpointTag: endpointTag, stableID: stableID)
         }
         if let index = library.lines.firstIndex(where: {
@@ -840,18 +869,8 @@ public final class AppStore {
             nextLib.lines[index].tailscale = ts
             try saveLibrary(nextLib)
 
-            if connectionPhase.isConnected && appliedScenarioID == activeScenarioID {
-                if let fp = try? coreBridge.computeRuntimeFingerprint(
-                    library,
-                    credentials: credentials,
-                    scenarioID: activeScenarioID,
-                    workingDir: "",
-                    ruleSetCacheDir: ruleSetCachePath,
-                    includeLocalPort: BuildIdentity.platform == .macOS
-                ), !fp.isEmpty {
-                    appliedRuntimeFingerprint = fp
-                    hasPendingRuntimeChanges = false
-                }
+            if wasConnected && !hadPendingBefore && appliedScenarioID == activeScenarioID {
+                syncAppliedRuntimeFingerprintIfCurrent()
             }
         }
     }
@@ -863,6 +882,9 @@ public final class AppStore {
     // MARK: - Private Runtime & Recovery Helpers
 
     private func performConnect(scenarioID: String?, isAutomaticRetry: Bool) async throws {
+        guard !isPerformingConnectOrDisconnect else {
+            return
+        }
         let targetID = scenarioID ?? activeScenarioID
 
         isBusy = true
@@ -1052,6 +1074,23 @@ public final class AppStore {
             || (currentFP != nil && appliedRuntimeFingerprint != nil && !(currentFP ?? "").isEmpty && currentFP != appliedRuntimeFingerprint)
     }
 
+    private func syncAppliedRuntimeFingerprintIfCurrent() {
+        guard connectionPhase.isConnected, appliedScenarioID == activeScenarioID else {
+            return
+        }
+        if let fp = try? coreBridge.computeRuntimeFingerprint(
+            library,
+            credentials: credentials,
+            scenarioID: activeScenarioID,
+            workingDir: "",
+            ruleSetCacheDir: ruleSetCachePath,
+            includeLocalPort: BuildIdentity.platform == .macOS
+        ), !fp.isEmpty {
+            appliedRuntimeFingerprint = fp
+            hasPendingRuntimeChanges = false
+        }
+    }
+
     private func handleWakeOrForegroundResume() async {
         await tunnelController.notifyWake()
 
@@ -1066,6 +1105,8 @@ public final class AppStore {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard let self, !Task.isCancelled else { return }
             guard self.connectionPhase.isConnected,
+                  !self.isPerformingConnectOrDisconnect,
+                  !self.recoveryCoordinator.explicitDisconnect,
                   self.activeOpenConnectChallenge == nil else {
                 return
             }
@@ -1077,17 +1118,23 @@ public final class AppStore {
                 return lowerState.contains("fail") || lowerState.contains("error")
             }
             if hasBrokenOpenConnect {
-                try? await self.applyPendingChanges()
+                try? await self.performConnect(scenarioID: self.activeScenarioID, isAutomaticRetry: false)
             }
         }
     }
 
-    private func removeCredentials(for line: XDialLine, from creds: inout [String: String]) {
-        if let ref = line.credentialRef { creds.removeValue(forKey: ref) }
-        if let ref = line.obfsPasswordRef { creds.removeValue(forKey: ref) }
-        if let ref = line.openconnect?.totpCredentialRef { creds.removeValue(forKey: ref) }
-        if let ref = line.openconnect?.cookieRef { creds.removeValue(forKey: ref) }
-        if let ref = line.tailscale?.authKeyRef { creds.removeValue(forKey: ref) }
-        if let ref = line.wireguard?.privateKeyRef { creds.removeValue(forKey: ref) }
+    private func pruneUnreferencedCredentials(
+        removedLines: [XDialLine],
+        remainingLibrary: XDialLibrary,
+        from creds: inout [String: String]
+    ) {
+        let stillReferenced = remainingLibrary.lines.reduce(into: Set<String>()) { acc, line in
+            acc.formUnion(line.credentialRefs)
+        }
+        for line in removedLines {
+            for ref in line.credentialRefs where !stillReferenced.contains(ref) {
+                creds.removeValue(forKey: ref)
+            }
+        }
     }
 }

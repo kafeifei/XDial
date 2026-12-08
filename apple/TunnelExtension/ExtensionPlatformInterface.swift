@@ -33,6 +33,10 @@ public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
         super.init()
     }
 
+    deinit {
+        stopMonitoring()
+    }
+
     public func stopMonitoring() {
         stateLock.lock()
         let monitor = pathMonitor
@@ -522,7 +526,9 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             isExpensive: path.isExpensive,
             isConstrained: path.isConstrained
         )
-        listener.updateNetworkPath("\(primary.name):\(path.isExpensive ? "expensive" : "normal")")
+        listener.updateNetworkPath(
+            "\(primary.name):\(path.isExpensive ? "expensive" : "normal"):\(path.isConstrained ? "constrained" : "unconstrained")"
+        )
     }
 
     private func drainStrings(_ iterator: (any LibboxStringIteratorProtocol)?) -> [String] {
@@ -589,13 +595,13 @@ private final class NetworkInterfaceIteratorAdapter: NSObject, LibboxNetworkInte
 }
 
 private func queryUtunInterfaceName(fd: Int32) -> String? {
-    var buffer = [CChar](repeating: 0, count: Int(IFNAMSIZ) + 1)
+    var buffer = [UInt8](repeating: 0, count: Int(IFNAMSIZ) + 1)
     var length = socklen_t(IFNAMSIZ)
     // SYSPROTO_CONTROL = 2, UTUN_OPT_IFNAME = 2 on Darwin
     guard getsockopt(fd, 2, 2, &buffer, &length) == 0, length > 0 else {
         return nil
     }
-    let name = String(cString: buffer)
+    let name = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
     return name.isEmpty ? nil : name
 }
 

@@ -13,6 +13,75 @@ import WebKit
 
 // MARK: - Design Tokens & Formatters
 
+private final class ThemeRenderCache: @unchecked Sendable {
+    static let shared = ThemeRenderCache()
+
+    private let lock = NSLock()
+    private let byteFormatter: ByteCountFormatter
+    private let logTimeFormatter: DateFormatter
+    private let ciContext = CIContext()
+    private var qrCache: [String: CGImage] = [:]
+    private var qrKeys: [String] = []
+    private let maxQRCacheEntries = 16
+
+    private init() {
+        let bf = ByteCountFormatter()
+        bf.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+        bf.countStyle = .binary
+        self.byteFormatter = bf
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "HH:mm:ss"
+        self.logTimeFormatter = df
+    }
+
+    func formatBytes(_ bytes: Int64) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return byteFormatter.string(fromByteCount: max(0, bytes))
+    }
+
+    func formatLogTime(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return logTimeFormatter.string(from: date)
+    }
+
+    func qrCGImage(for string: String) -> (cgImage: CGImage, extent: CGRect)? {
+        guard !string.isEmpty else { return nil }
+        lock.lock()
+        if let cached = qrCache[string] {
+            let size = CGRect(x: 0, y: 0, width: cached.width, height: cached.height)
+            lock.unlock()
+            return (cached, size)
+        }
+        lock.unlock()
+
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = qrCache[string] {
+            return (cached, CGRect(x: 0, y: 0, width: cached.width, height: cached.height))
+        }
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else {
+            return nil
+        }
+        if qrKeys.count >= maxQRCacheEntries, let oldest = qrKeys.first {
+            qrKeys.removeFirst()
+            qrCache.removeValue(forKey: oldest)
+        }
+        qrKeys.append(string)
+        qrCache[string] = cgImage
+        return (cgImage, scaled.extent)
+    }
+}
+
 public enum XDialTheme {
     public static let accent = Color(red: 0.14, green: 0.45, blue: 0.88)
     public static let connected = Color(red: 0.14, green: 0.67, blue: 0.44)
@@ -38,25 +107,25 @@ public enum XDialTheme {
     }
 
     public static func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
-        formatter.countStyle = .binary
-        return formatter.string(fromByteCount: max(0, bytes))
+        ThemeRenderCache.shared.formatBytes(bytes)
+    }
+
+    public static func formatLogTime(_ date: Date) -> String {
+        ThemeRenderCache.shared.formatLogTime(date)
     }
 
     public static func makeQRCodeImage(from string: String) -> Image? {
-        let context = CIContext()
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(string.utf8)
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage else { return nil }
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let rendered = ThemeRenderCache.shared.qrCGImage(for: string) else {
+            return nil
+        }
         #if os(macOS)
-        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+        let nsImage = NSImage(
+            cgImage: rendered.cgImage,
+            size: NSSize(width: rendered.extent.width, height: rendered.extent.height)
+        )
         return Image(nsImage: nsImage)
         #else
-        let uiImage = UIImage(cgImage: cgImage)
+        let uiImage = UIImage(cgImage: rendered.cgImage)
         return Image(uiImage: uiImage)
         #endif
     }
@@ -251,6 +320,42 @@ public struct TrafficRateBadge: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
+    }
+}
+
+/// Isolates 1 Hz `@Observable` `store.traffic` tracking into a leaf view so parent windows,
+/// tabs, lists, and form editors do not re-evaluate their `body` on every traffic tick.
+public struct LiveTrafficRateBadge: View {
+    public let store: AppStore
+    public let compact: Bool
+    public let fillsLeadingWidth: Bool
+    public let emptyHint: String?
+
+    public init(
+        store: AppStore,
+        compact: Bool = false,
+        fillsLeadingWidth: Bool = false,
+        emptyHint: String? = nil
+    ) {
+        self.store = store
+        self.compact = compact
+        self.fillsLeadingWidth = fillsLeadingWidth
+        self.emptyHint = emptyHint
+    }
+
+    public var body: some View {
+        if store.connectionPhase.isConnected || store.traffic.trafficAvailable {
+            if fillsLeadingWidth {
+                TrafficRateBadge(traffic: store.traffic, compact: compact)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                TrafficRateBadge(traffic: store.traffic, compact: compact)
+            }
+        } else if let emptyHint {
+            Text(emptyHint)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -477,22 +582,10 @@ public struct OpenConnectAuthSheet: View {
                 }
             }
             .onAppear {
-                for field in challenge.formFields {
-                    let key = field.submissionKey.isEmpty ? field.name : field.submissionKey
-                    if fieldValues[key] == nil {
-                        fieldValues[key] = field.value
-                    }
-                }
-                #if canImport(WebKit) && !os(tvOS)
-                if !didAutoPresentWebAuth,
-                   isBrowserOnlyChallenge,
-                   let browser = challenge.browserRequest,
-                   URL(string: browser.url) != nil
-                {
-                    didAutoPresentWebAuth = true
-                    showEmbeddedWebAuth = true
-                }
-                #endif
+                syncChallengeState(resetExisting: false)
+            }
+            .onChange(of: challenge.id) { _, _ in
+                syncChallengeState(resetExisting: true)
             }
             #if canImport(WebKit) && !os(tvOS)
             .sheet(isPresented: $showEmbeddedWebAuth) {
@@ -542,6 +635,33 @@ public struct OpenConnectAuthSheet: View {
         }
     }
 
+    private func syncChallengeState(resetExisting: Bool) {
+        if resetExisting {
+            fieldValues = [:]
+            browserCallbackURL = ""
+            errorMessage = nil
+            #if canImport(WebKit) && !os(tvOS)
+            didAutoPresentWebAuth = false
+            #endif
+        }
+        for field in challenge.formFields {
+            let key = field.submissionKey.isEmpty ? field.name : field.submissionKey
+            if fieldValues[key] == nil {
+                fieldValues[key] = field.value
+            }
+        }
+        #if canImport(WebKit) && !os(tvOS)
+        if !didAutoPresentWebAuth,
+           isBrowserOnlyChallenge,
+           let browser = challenge.browserRequest,
+           URL(string: browser.url) != nil
+        {
+            didAutoPresentWebAuth = true
+            showEmbeddedWebAuth = true
+        }
+        #endif
+    }
+
     private func submit() async {
         isSubmitting = true
         defer { isSubmitting = false }
@@ -586,6 +706,8 @@ private struct OpenConnectEmbeddedWebAuthSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isLoading = true
     @State private var currentURLText: String = ""
+    @State private var navigationError: String?
+    @State private var reloadToken = UUID()
 
     var body: some View {
         NavigationStack {
@@ -609,11 +731,34 @@ private struct OpenConnectEmbeddedWebAuthSheet: View {
                     Divider()
                 }
 
+                if let navigationError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(XDialTheme.failed)
+                        Text(navigationError)
+                            .font(.caption)
+                            .foregroundStyle(XDialTheme.failed)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("重试") {
+                            self.navigationError = nil
+                            self.reloadToken = UUID()
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(XDialTheme.failed.opacity(0.1))
+                    Divider()
+                }
+
                 OpenConnectWebView(
                     authURL: authURL,
                     browserRequest: browserRequest,
+                    reloadToken: reloadToken,
                     onLoadingChanged: { isLoading = $0 },
                     onURLChanged: { currentURLText = $0 },
+                    onNavigationError: { navigationError = $0 },
                     onCaptured: onCaptured
                 )
             }
@@ -639,8 +784,10 @@ private struct OpenConnectEmbeddedWebAuthSheet: View {
 private struct OpenConnectWebView: NSViewRepresentable {
     let authURL: URL
     let browserRequest: OpenConnectBrowserRequestSnapshot
+    let reloadToken: UUID
     let onLoadingChanged: (Bool) -> Void
     let onURLChanged: (String) -> Void
+    let onNavigationError: (String?) -> Void
     let onCaptured: (String, [(String, String)]) -> Void
 
     func makeCoordinator() -> OpenConnectWebViewCoordinator {
@@ -649,17 +796,20 @@ private struct OpenConnectWebView: NSViewRepresentable {
             browserRequest: browserRequest,
             onLoadingChanged: onLoadingChanged,
             onURLChanged: onURLChanged,
+            onNavigationError: onNavigationError,
             onCaptured: onCaptured
         )
     }
 
     func makeNSView(context: Context) -> WKWebView {
         let webView = context.coordinator.makeWebView()
-        webView.load(URLRequest(url: authURL))
+        context.coordinator.loadInitialURL(reloadToken: reloadToken)
         return webView
     }
 
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+    func updateNSView(_ nsView: WKWebView, context: Context) {
+        context.coordinator.reloadIfNeeded(reloadToken: reloadToken)
+    }
 
     static func dismantleNSView(_ nsView: WKWebView, coordinator: OpenConnectWebViewCoordinator) {
         coordinator.teardown()
@@ -669,8 +819,10 @@ private struct OpenConnectWebView: NSViewRepresentable {
 private struct OpenConnectWebView: UIViewRepresentable {
     let authURL: URL
     let browserRequest: OpenConnectBrowserRequestSnapshot
+    let reloadToken: UUID
     let onLoadingChanged: (Bool) -> Void
     let onURLChanged: (String) -> Void
+    let onNavigationError: (String?) -> Void
     let onCaptured: (String, [(String, String)]) -> Void
 
     func makeCoordinator() -> OpenConnectWebViewCoordinator {
@@ -679,17 +831,20 @@ private struct OpenConnectWebView: UIViewRepresentable {
             browserRequest: browserRequest,
             onLoadingChanged: onLoadingChanged,
             onURLChanged: onURLChanged,
+            onNavigationError: onNavigationError,
             onCaptured: onCaptured
         )
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let webView = context.coordinator.makeWebView()
-        webView.load(URLRequest(url: authURL))
+        context.coordinator.loadInitialURL(reloadToken: reloadToken)
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.reloadIfNeeded(reloadToken: reloadToken)
+    }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: OpenConnectWebViewCoordinator) {
         coordinator.teardown()
@@ -703,10 +858,12 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
     private let browserRequest: OpenConnectBrowserRequestSnapshot
     private let onLoadingChanged: (Bool) -> Void
     private let onURLChanged: (String) -> Void
+    private let onNavigationError: (String?) -> Void
     private let onCaptured: (String, [(String, String)]) -> Void
 
     private weak var webView: WKWebView?
     private weak var cookieStore: WKHTTPCookieStore?
+    private var lastReloadToken: UUID?
     private var hasCompleted = false
 
     init(
@@ -714,12 +871,14 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
         browserRequest: OpenConnectBrowserRequestSnapshot,
         onLoadingChanged: @escaping (Bool) -> Void,
         onURLChanged: @escaping (String) -> Void,
+        onNavigationError: @escaping (String?) -> Void,
         onCaptured: @escaping (String, [(String, String)]) -> Void
     ) {
         self.authURL = authURL
         self.browserRequest = browserRequest
         self.onLoadingChanged = onLoadingChanged
         self.onURLChanged = onURLChanged
+        self.onNavigationError = onNavigationError
         self.onCaptured = onCaptured
         super.init()
     }
@@ -738,14 +897,27 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
         return webView
     }
 
+    func loadInitialURL(reloadToken: UUID) {
+        lastReloadToken = reloadToken
+        webView?.load(URLRequest(url: authURL))
+    }
+
+    func reloadIfNeeded(reloadToken: UUID) {
+        guard lastReloadToken != reloadToken else { return }
+        lastReloadToken = reloadToken
+        webView?.load(URLRequest(url: authURL))
+    }
+
     func teardown() {
         cookieStore?.remove(self)
+        webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView = nil
         cookieStore = nil
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        onNavigationError(nil)
         onLoadingChanged(true)
         if let urlString = webView.url?.absoluteString {
             onURLChanged(urlString)
@@ -762,6 +934,7 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         onLoadingChanged(false)
+        onNavigationError(nil)
         let urlString = webView.url?.absoluteString ?? ""
         if !urlString.isEmpty {
             onURLChanged(urlString)
@@ -775,10 +948,25 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         onLoadingChanged(false)
+        reportNavigationErrorIfActionable(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         onLoadingChanged(false)
+        reportNavigationErrorIfActionable(error)
+    }
+
+    private func reportNavigationErrorIfActionable(_ error: Error) {
+        guard !hasCompleted else { return }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        // WebKit frame load interrupted by policy change (code 102) occurs when intercepting callback URLs.
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return
+        }
+        onNavigationError(error.localizedDescription)
     }
 
     func webView(

@@ -155,6 +155,32 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 		}
 	}
 
+	// Post-Layer 2: Split-tunnel endpoint private subnet capture (aligned with compile.go)
+	if parsedAddr.IsValid() {
+		if tsLine != nil && finalLineID != tsLine.ID && isTailscaleSubnetAddr(parsedAddr) {
+			return buildResult(
+				-1,
+				"",
+				fmt.Sprintf("命中 Tailscale 内网网段自动捕获（%s）", parsedAddr.String()),
+				tsLine.ID,
+				false,
+				false,
+				candidates,
+			), nil
+		}
+		if ocLine != nil && finalLineID != ocLine.ID && isOpenConnectPrivateAddr(parsedAddr) {
+			return buildResult(
+				-1,
+				"",
+				fmt.Sprintf("命中 OpenConnect 企业内网网段候选捕获（%s，以网关实际下发路由为准）", parsedAddr.String()),
+				ocLine.ID,
+				false,
+				false,
+				candidates,
+			), nil
+		}
+	}
+
 	// Layer 3: Final fallback
 	return buildResult(-1, "", "未命中前置规则，回落到场景默认出口 final", finalLineID, false, false, candidates), nil
 }
@@ -334,25 +360,45 @@ func matchDomainSuffix(host string, suffix string) bool {
 	return host == suffix || strings.HasSuffix(host, "."+suffix)
 }
 
+var (
+	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
+	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	ocPrivate10Prefix   = netip.MustParsePrefix("10.0.0.0/8")
+	ocPrivate172Prefix  = netip.MustParsePrefix("172.16.0.0/12")
+)
+
+func isTailscaleSubnetAddr(addr netip.Addr) bool {
+	return tailscaleIPv4Prefix.Contains(addr) || tailscaleIPv6Prefix.Contains(addr)
+}
+
+func isOpenConnectPrivateAddr(addr netip.Addr) bool {
+	return ocPrivate10Prefix.Contains(addr) || ocPrivate172Prefix.Contains(addr)
+}
+
 func matchPortRange(port uint16, portRange string) bool {
 	parts := strings.SplitN(portRange, ":", 2)
 	if len(parts) != 2 {
 		return false
 	}
-	start := uint64(0)
+	left := strings.TrimSpace(parts[0])
+	right := strings.TrimSpace(parts[1])
+	if left == "" && right == "" {
+		return false
+	}
+	start := uint64(1)
 	end := uint64(65535)
 	var err error
-	if parts[0] != "" {
-		start, err = strconv.ParseUint(parts[0], 10, 16)
-		if err != nil {
+	if left != "" {
+		start, err = strconv.ParseUint(left, 10, 16)
+		if err != nil || start == 0 {
 			return false
 		}
 	}
-	if parts[1] != "" {
-		end, err = strconv.ParseUint(parts[1], 10, 16)
-		if err != nil {
+	if right != "" {
+		end, err = strconv.ParseUint(right, 10, 16)
+		if err != nil || end == 0 {
 			return false
 		}
 	}
-	return uint64(port) >= start && uint64(port) <= end
+	return start <= end && uint64(port) >= start && uint64(port) <= end
 }

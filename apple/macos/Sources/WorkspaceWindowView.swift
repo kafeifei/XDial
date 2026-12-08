@@ -73,8 +73,6 @@ public struct WorkspaceWindowView: View {
     @State private var ruleSetSourceFilter = ""
     @State private var addRuleSetSearchText = ""
     @State private var addRuleTargetSearchText = ""
-    @State private var logSearchText = ""
-    @State private var minLogLevel: Int32 = 0
     @State private var mixedPortText = ""
     @State private var mixedPortEnabled = false
     @State private var remoteDNSServer = "1.1.1.1"
@@ -176,9 +174,7 @@ public struct WorkspaceWindowView: View {
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if store.connectionPhase.isConnected || store.traffic.trafficAvailable {
-                        TrafficRateBadge(traffic: store.traffic, compact: true)
-                    }
+                    LiveTrafficRateBadge(store: store, compact: true)
                     Button {
                         Task { await toggleConnection() }
                     } label: {
@@ -205,6 +201,19 @@ public struct WorkspaceWindowView: View {
         }
         .onChange(of: store.library.settings) { _, _ in
             syncSettingsFields(force: false)
+        }
+        .onChange(of: store.library.scenarios) { _, scenarios in
+            if let sel = selectedScenarioID, !scenarios.contains(where: { $0.id == sel }) {
+                selectedScenarioID = store.activeScenarioID
+            }
+        }
+        .onChange(of: store.library.ruleSets) { _, ruleSets in
+            if newRuleSetID.isEmpty || !ruleSets.contains(where: { $0.id == newRuleSetID }) {
+                newRuleSetID = ruleSets.first?.id ?? ""
+            }
+        }
+        .onChange(of: selectedSection) { _, _ in
+            actionError = nil
         }
         .onChange(of: currentEditingScenario?.id) { _, _ in
             scenarioNameDraft = currentEditingScenario?.name ?? ""
@@ -363,6 +372,10 @@ public struct WorkspaceWindowView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            Text("版本：\(BuildIdentity.versionDisplayString)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text("身份：\(BuildIdentity.isDevelopmentIdentity ? "Debug" : "正式版")")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -389,7 +402,9 @@ public struct WorkspaceWindowView: View {
     // MARK: - 1. Scenarios
 
     private var scenariosTab: some View {
-        HSplitView {
+        let targetNames = store.library.targetDisplayNameMap()
+        let ruleSetNames = store.library.ruleSetNameMap()
+        return HSplitView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Text("场景列表")
@@ -430,7 +445,7 @@ public struct WorkspaceWindowView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scenario.name)
                                 .font(.body.weight(scenario.id == store.activeScenarioID ? .semibold : .regular))
-                            Text("兜底：\(store.library.displayName(forTargetID: scenario.finalLineID))")
+                            Text("兜底：\(targetNames[scenario.finalLineID] ?? scenario.finalLineID)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -447,7 +462,7 @@ public struct WorkspaceWindowView: View {
             .frame(minWidth: 240, maxWidth: 300)
 
             if let scenario = currentEditingScenario {
-                scenarioDetailEditor(scenario)
+                scenarioDetailEditor(scenario, ruleSetNames: ruleSetNames)
             } else {
                 ContentUnavailableView("请选择一个场景", systemImage: "dial.medium")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -463,8 +478,9 @@ public struct WorkspaceWindowView: View {
         return store.activeScenario
     }
 
-    private func scenarioDetailEditor(_ scenario: XDialScenario) -> some View {
-        ScrollView {
+    private func scenarioDetailEditor(_ scenario: XDialScenario, ruleSetNames: [String: String]) -> some View {
+        let ruleIndexByID = Dictionary(uniqueKeysWithValues: scenario.rules.enumerated().map { ($0.element.id, $0.offset) })
+        return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -569,8 +585,17 @@ public struct WorkspaceWindowView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 6)
                         } else {
-                            ForEach(Array(scenario.rules.enumerated()), id: \.offset) { index, rule in
-                                scenarioRuleRow(scenario: scenario, index: index, rule: rule)
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(scenario.rules) { rule in
+                                    if let index = ruleIndexByID[rule.id] {
+                                        scenarioRuleRow(
+                                            scenario: scenario,
+                                            index: index,
+                                            rule: rule,
+                                            ruleSetNames: ruleSetNames
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -630,7 +655,12 @@ public struct WorkspaceWindowView: View {
         }
     }
 
-    private func scenarioRuleRow(scenario: XDialScenario, index: Int, rule: XDialScenarioRule) -> some View {
+    private func scenarioRuleRow(
+        scenario: XDialScenario,
+        index: Int,
+        rule: XDialScenarioRule,
+        ruleSetNames: [String: String]
+    ) -> some View {
         HStack(spacing: 10) {
             Text("#\(index + 1)")
                 .font(.caption.monospacedDigit())
@@ -647,7 +677,7 @@ public struct WorkspaceWindowView: View {
             ))
             .labelsHidden()
 
-            let rsName = store.library.ruleSets.first(where: { $0.id == rule.ruleSetID })?.name ?? rule.ruleSetID
+            let rsName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
             Text(rule.invert == true ? "非 \(rsName)" : rsName)
                 .font(.body.weight(.medium))
 
@@ -918,42 +948,44 @@ public struct WorkspaceWindowView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 6)
                         } else {
-                            ForEach(visibleLines) { line in
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(line.name)
-                                                .font(.body.weight(.medium))
-                                            Text(line.type)
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.secondary.opacity(0.12), in: Capsule())
-                                            if !line.isEnabled {
-                                                Text("已停用")
-                                                    .font(.caption2)
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(visibleLines) { line in
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(line.name)
+                                                    .font(.body.weight(.medium))
+                                                Text(line.type)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                                                if !line.isEnabled {
+                                                    Text("已停用")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            if let server = line.server {
+                                                Text(line.serverPort.map { "\(server):\($0)" } ?? server)
+                                                    .font(.caption.monospaced())
                                                     .foregroundStyle(.secondary)
                                             }
                                         }
-                                        if let server = line.server {
-                                            Text(line.serverPort.map { "\(server):\($0)" } ?? server)
-                                                .font(.caption.monospaced())
-                                                .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button("编辑") {
+                                            editingLine = .edit(line)
                                         }
+                                        Button(role: .destructive) {
+                                            deleteLine(line.id)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                        }
+                                        .buttonStyle(.borderless)
                                     }
-                                    Spacer()
-                                    Button("编辑") {
-                                        editingLine = .edit(line)
-                                    }
-                                    Button(role: .destructive) {
-                                        deleteLine(line.id)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                    }
-                                    .buttonStyle(.borderless)
+                                    .padding(.vertical, 6)
+                                    Divider()
                                 }
-                                .padding(.vertical, 4)
-                                Divider()
                             }
                         }
                     }
@@ -967,7 +999,8 @@ public struct WorkspaceWindowView: View {
     // MARK: - 3. Groups
 
     private var groupsTab: some View {
-        ScrollView {
+        let targetNames = store.library.targetDisplayNameMap()
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("线路组 (\(store.library.groups.count))")
@@ -1043,7 +1076,7 @@ public struct WorkspaceWindowView: View {
                                                 HStack {
                                                     Image(systemName: runtime.selected == member.tag ? "checkmark.circle.fill" : "circle")
                                                         .foregroundStyle(runtime.selected == member.tag ? XDialTheme.accent : .secondary)
-                                                    Text(store.library.displayName(forTargetID: member.tag))
+                                                    Text(targetNames[member.tag] ?? member.tag)
                                                         .lineLimit(1)
                                                     Spacer()
                                                     LineLatencyBadge(delayMS: member.urlTestDelayMS)
@@ -1080,7 +1113,7 @@ public struct WorkspaceWindowView: View {
                                                     HStack {
                                                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                                             .foregroundStyle(isSelected ? XDialTheme.accent : .secondary)
-                                                        Text(store.library.displayName(forTargetID: memberID))
+                                                        Text(targetNames[memberID] ?? memberID)
                                                             .lineLimit(1)
                                                         Spacer()
                                                     }
@@ -1152,49 +1185,51 @@ public struct WorkspaceWindowView: View {
                 } else if visibleRuleSets.isEmpty {
                     ContentUnavailableView("没有匹配的规则集", systemImage: "magnifyingglass")
                 } else {
-                    ForEach(visibleRuleSets) { rs in
-                        GroupBox {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(rs.name)
-                                            .font(.headline)
-                                        Text(rs.kind)
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(visibleRuleSets) { rs in
+                            GroupBox {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(rs.name)
+                                                .font(.headline)
+                                            Text(rs.kind)
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                                        }
+                                        if rs.kind == XDialConstants.ruleSetRemote, let url = rs.url {
+                                            Text(url)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        } else {
+                                            let summary = [
+                                                rs.domains.map { "域名 \($0.count)" },
+                                                rs.domainSuffixes.map { "后缀 \($0.count)" },
+                                                rs.domainKeywords.map { "关键词 \($0.count)" },
+                                                rs.ipCIDRs.map { "CIDR \($0.count)" },
+                                                rs.portRanges.map { "端口范围 \($0.count)" }
+                                            ].compactMap { $0 }.joined(separator: " · ")
+                                            Text(summary.isEmpty ? "无条件" : summary)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
-                                    if rs.kind == XDialConstants.ruleSetRemote, let url = rs.url {
-                                        Text(url)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    } else {
-                                        let summary = [
-                                            rs.domains.map { "域名 \($0.count)" },
-                                            rs.domainSuffixes.map { "后缀 \($0.count)" },
-                                            rs.domainKeywords.map { "关键词 \($0.count)" },
-                                            rs.ipCIDRs.map { "CIDR \($0.count)" },
-                                            rs.portRanges.map { "端口范围 \($0.count)" }
-                                        ].compactMap { $0 }.joined(separator: " · ")
-                                        Text(summary.isEmpty ? "无条件" : summary)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("编辑") {
+                                        editingRuleSet = .edit(rs)
                                     }
+                                    Button(role: .destructive) {
+                                        requestDeleteRuleSet(rs)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
-                                Spacer()
-                                Button("编辑") {
-                                    editingRuleSet = .edit(rs)
-                                }
-                                Button(role: .destructive) {
-                                    requestDeleteRuleSet(rs)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
+                                .padding(4)
                             }
-                            .padding(4)
                         }
                     }
                 }
@@ -1337,7 +1372,7 @@ public struct WorkspaceWindowView: View {
                                 .frame(maxWidth: 240)
                             }
 
-                            Text("当前版本：\(updateManager.currentVersion) · 身份：\(BuildIdentity.appBundleID)")
+                            Text("当前版本：\(BuildIdentity.versionDisplayString) · 身份：\(BuildIdentity.appBundleID)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
 
@@ -1370,50 +1405,7 @@ public struct WorkspaceWindowView: View {
                     }
                 }
 
-                GroupBox("实时结构化运行日志") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            TextField("搜索日志…", text: $logSearchText)
-                                .textFieldStyle(.roundedBorder)
-                            Picker("级别", selection: $minLogLevel) {
-                                Text("全部").tag(Int32(0))
-                                Text("Info+").tag(Int32(2))
-                                Text("Warn+").tag(Int32(3))
-                                Text("Error+").tag(Int32(4))
-                            }
-                            .frame(width: 110)
-                            Button("清空") {
-                                store.commandStreams.clearLogs()
-                            }
-                        }
-
-                        let filteredLogs = store.logs.filter { entry in
-                            entry.level >= minLogLevel &&
-                            (logSearchText.isEmpty || entry.message.localizedCaseInsensitiveContains(logSearchText))
-                        }
-
-                        if filteredLogs.isEmpty {
-                            Text("暂无匹配日志（连接隧道后将通过 Libbox 实时推送）。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 8)
-                        } else {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(filteredLogs.suffix(120).reversed()) { entry in
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Text(entry.timestamp.formatted(date: .omitted, time: .standard))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Text(entry.message)
-                                            .font(.caption.monospaced())
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(6)
-                }
+                WorkspaceLiveLogsCard(store: store)
             }
             .padding(20)
         }
@@ -1751,6 +1743,70 @@ public struct WorkspaceWindowView: View {
             }
         case .failure(let error):
             actionError = error.localizedDescription
+        }
+    }
+}
+
+private struct WorkspaceLiveLogsCard: View {
+    let store: AppStore
+
+    @State private var logSearchText = ""
+    @State private var minLogLevel: Int32 = 0
+
+    var body: some View {
+        GroupBox("实时结构化运行日志") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    TextField("搜索日志…", text: $logSearchText)
+                        .textFieldStyle(.roundedBorder)
+                    Picker("级别", selection: $minLogLevel) {
+                        Text("全部").tag(Int32(0))
+                        Text("Info+").tag(Int32(2))
+                        Text("Warn+").tag(Int32(3))
+                        Text("Error+").tag(Int32(4))
+                    }
+                    .frame(width: 110)
+                    Button("清空") {
+                        store.commandStreams.clearLogs()
+                    }
+                }
+
+                let query = logSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let visibleLogs = Array(
+                    store.logs
+                        .filter { entry in
+                            entry.level >= minLogLevel
+                                && (query.isEmpty || entry.message.localizedCaseInsensitiveContains(query))
+                        }
+                        .suffix(120)
+                        .reversed()
+                )
+
+                if visibleLogs.isEmpty {
+                    Text("暂无匹配日志（连接隧道后将通过 Libbox 实时推送）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(visibleLogs) { entry in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(XDialTheme.formatLogTime(entry.timestamp))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Text(entry.message)
+                                        .font(.caption.monospaced())
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 320)
+                }
+            }
+            .padding(6)
         }
     }
 }

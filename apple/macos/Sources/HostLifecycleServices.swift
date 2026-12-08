@@ -144,8 +144,16 @@ public enum AppInstallLocationError: LocalizedError, Sendable {
 
 /// Detects App Translocation and non-`/Applications` launches, and relocates the verified bundle when requested by the user.
 public enum AppInstallLocationHelper: Sendable {
+    private static let cachedMainBundleURL: URL = Bundle.main.bundleURL
+    private static let cachedCanonicalMainBundleURL: URL = Bundle.main.bundleURL
+        .standardizedFileURL
+        .resolvingSymlinksInPath()
+
     public static func canonicalBundleURL(_ url: URL = Bundle.main.bundleURL) -> URL {
-        url.standardizedFileURL.resolvingSymlinksInPath()
+        if url == cachedMainBundleURL {
+            return cachedCanonicalMainBundleURL
+        }
+        return url.standardizedFileURL.resolvingSymlinksInPath()
     }
 
     public static func isTranslocated(_ url: URL = Bundle.main.bundleURL) -> Bool {

@@ -480,3 +480,68 @@ func TestMigrateRuleSetGroupOrderAndOversizeVault(t *testing.T) {
 	}
 }
 
+func TestMigrateGracefullyHandlesDisabledLinesAndAllDisabledGroups(t *testing.T) {
+	legacyJSON := `{
+  "schemaVersion": 3,
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "P1",
+      "profile": {
+        "lines": [
+          {
+            "id": "l-off",
+            "name": "Off Line",
+            "type": "shadowsocks",
+            "enabled": false,
+            "ss_server": "1.2.3.4",
+            "ss_port": 8388,
+            "ss_method": "aes-256-gcm",
+            "ss_password": "pw"
+          }
+        ],
+        "rule_sets": [
+          {
+            "id": "r1",
+            "name": "Corp",
+            "type": "manual",
+            "domains": ["corp.example.com"]
+          }
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "id": "g-off",
+      "name": "Off Group",
+      "type": "selector",
+      "group_members": ["l-off"]
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "s1",
+      "name": "Disabled Refs",
+      "default_line_id": "g-off",
+      "bindings": [
+        { "rule_set_id": "r1", "line_id": "l-off" }
+      ]
+    }
+  ]
+}`
+	res, err := MigratePlaintext([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("MigratePlaintext failed on disabled targets: %v", err)
+	}
+	if err := res.Library.Validate(); err != nil {
+		t.Fatalf("migrated library failed Validate(): %v", err)
+	}
+	if res.Library.Scenarios[0].FinalLineID != model.LineDirect {
+		t.Fatalf("expected fallback to direct, got %q", res.Library.Scenarios[0].FinalLineID)
+	}
+	if len(res.Library.Scenarios[0].Rules) != 0 {
+		t.Fatalf("expected rule targeting disabled line to be skipped, got %+v", res.Library.Scenarios[0].Rules)
+	}
+}
+

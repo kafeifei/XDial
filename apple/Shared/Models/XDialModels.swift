@@ -189,6 +189,32 @@ public struct XDialLibrary: Codable, Sendable, Hashable {
         }
     }
 
+    /// Precomputes an O(1) target ID -> display name lookup table for large list/grid views.
+    public func targetDisplayNameMap() -> [String: String] {
+        var map: [String: String] = [
+            XDialConstants.lineDirect: "直连",
+            XDialConstants.lineBlock: "阻断"
+        ]
+        map.reserveCapacity(lines.count + groups.count + 2)
+        for group in groups {
+            map[group.id] = group.name
+        }
+        for line in lines {
+            map[line.id] = line.name
+        }
+        return map
+    }
+
+    /// Precomputes an O(1) rule-set ID -> display name lookup table.
+    public func ruleSetNameMap() -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(ruleSets.count)
+        for rs in ruleSets {
+            map[rs.id] = rs.name
+        }
+        return map
+    }
+
     public func effectiveGroupMembers(_ group: XDialLineGroup) -> [String] {
         var out: [String] = []
         var seen: Set<String> = []
@@ -228,6 +254,9 @@ public struct XDialLibrary: Codable, Sendable, Hashable {
         }
         for group in groups where (group.members ?? []).contains(targetID) {
             refs.append("线路组「\(group.name)」成员")
+        }
+        for line in lines where line.detourTargetID == targetID {
+            refs.append("线路「\(line.name)」前置代理")
         }
         for ruleSet in ruleSets where ruleSet.downloadDetour == targetID {
             refs.append("规则集「\(ruleSet.name)」下载经由")
@@ -431,6 +460,32 @@ public struct XDialLine: Codable, Sendable, Hashable, Identifiable {
         type == XDialConstants.lineTypeOpenConnect
             || type == XDialConstants.lineTypeTailscale
             || type == XDialConstants.lineTypeWireGuard
+    }
+
+    public var detourTargetID: String? {
+        guard case .string(let raw) = extra?["detour"] else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public var credentialRefs: Set<String> {
+        var refs: Set<String> = []
+        let candidates: [String?] = [
+            credentialRef,
+            obfsPasswordRef,
+            openconnect?.totpCredentialRef,
+            openconnect?.cookieRef,
+            tailscale?.authKeyRef,
+            wireguard?.privateKeyRef
+        ] + (wireguard?.peers.map(\.preSharedKeyRef) ?? [])
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                refs.insert(trimmed)
+            }
+        }
+        return refs
     }
 }
 

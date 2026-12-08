@@ -16,8 +16,18 @@ import (
 
 const (
 	defaultControlTimeout = 10 * time.Second
+	connectControlTimeout = 25 * time.Second
 	maxControlRespBytes   = 16 << 20 // 16 MiB
 )
+
+func controlMethodTimeout(method string) time.Duration {
+	switch method {
+	case "connect", "switch", "urltest":
+		return connectControlTimeout
+	default:
+		return defaultControlTimeout
+	}
+}
 
 type controlRequest struct {
 	Method string         `json:"method"`
@@ -93,7 +103,8 @@ func callControlSocket(sockPath string, method string, params map[string]any) (j
 	}
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(defaultControlTimeout))
+	timeout := controlMethodTimeout(method)
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	reqBytes, mErr := json.Marshal(controlRequest{
 		Method: method,
@@ -123,7 +134,7 @@ func callControlSocket(sockPath string, method string, params map[string]any) (j
 			ExitCode: ExitHostUnavail,
 			Code:     "ERR_SOCKET_READ",
 			Message:  fmt.Sprintf("读取宿主响应失败: %v", rErr),
-			Hint:     "宿主可能正在关闭或超时未响应（超时 10s）",
+			Hint:     fmt.Sprintf("宿主可能正在关闭或超时未响应（超时 %s）", timeout),
 		}
 	}
 

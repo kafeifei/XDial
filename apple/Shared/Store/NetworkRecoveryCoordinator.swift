@@ -190,8 +190,10 @@ public final class NetworkRecoveryCoordinator {
         cancelPendingRetry()
         pathDebounceTask?.cancel()
         pathDebounceTask = nil
+        observationBag.setTask(nil, forKey: "debounce")
         wakeTask?.cancel()
         wakeTask = nil
+        observationBag.setTask(nil, forKey: "wake")
     }
 
     public func recordTunnelConnected() {
@@ -220,6 +222,7 @@ public final class NetworkRecoveryCoordinator {
             "不存在",
             "已禁用",
             "成员为空",
+            "循环引用",
             "系统扩展",
             "审批",
             "重启 Mac",
@@ -364,8 +367,10 @@ public final class NetworkRecoveryCoordinator {
         cancelPendingRetry()
         pathDebounceTask?.cancel()
         pathDebounceTask = nil
+        observationBag.setTask(nil, forKey: "debounce")
         wakeTask?.cancel()
         wakeTask = nil
+        observationBag.setTask(nil, forKey: "wake")
     }
 
     // MARK: - Deterministic Simulation Triggers (Unit Tests)
@@ -381,8 +386,10 @@ public final class NetworkRecoveryCoordinator {
         cancelPendingRetry()
         pathDebounceTask?.cancel()
         pathDebounceTask = nil
+        observationBag.setTask(nil, forKey: "debounce")
         wakeTask?.cancel()
         wakeTask = nil
+        observationBag.setTask(nil, forKey: "wake")
     }
 
     public func handleSimulatedDidWake() {

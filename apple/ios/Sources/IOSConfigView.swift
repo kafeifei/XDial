@@ -67,6 +67,9 @@ struct IOSConfigView: View {
     private var visibleLines: [XDialLine] {
         guard showsLineFilterBar else { return store.library.lines }
         let query = lineSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceNamesByID = query.isEmpty
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: store.library.sources.map { ($0.id, $0.name) })
         return store.library.lines.filter { line in
             if !lineTypeFilter.isEmpty && line.type != lineTypeFilter {
                 return false
@@ -77,9 +80,7 @@ struct IOSConfigView: View {
             if query.isEmpty {
                 return true
             }
-            let sourceName = line.sourceID.flatMap { sid in
-                store.library.sources.first(where: { $0.id == sid })?.name
-            } ?? ""
+            let sourceName = line.sourceID.flatMap { sourceNamesByID[$0] } ?? ""
             return line.name.localizedCaseInsensitiveContains(query)
                 || line.type.localizedCaseInsensitiveContains(query)
                 || (line.server?.localizedCaseInsensitiveContains(query) ?? false)
@@ -563,6 +564,9 @@ struct IOSConfigView: View {
         for source in targets {
             do {
                 try store.deleteSource(id: source.id, forceCascade: false)
+                if lineSourceFilter == source.id {
+                    lineSourceFilter = ""
+                }
             } catch {
                 store.clearError()
                 pendingCascadeDeleteSource = source
@@ -576,6 +580,9 @@ struct IOSConfigView: View {
         errorMessage = nil
         do {
             try store.deleteSource(id: source.id, forceCascade: true)
+            if lineSourceFilter == source.id {
+                lineSourceFilter = ""
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -669,7 +676,9 @@ private struct IOSScenarioEditorView: View {
     ]
 
     var body: some View {
-        Form {
+        let ruleSetNames = store.library.ruleSetNameMap()
+        let ruleIndexByID = Dictionary(uniqueKeysWithValues: scenario.rules.enumerated().map { ($0.element.id, $0.offset) })
+        return Form {
             Section("基本信息") {
                 TextField("名称", text: $scenario.name)
 
@@ -694,8 +703,8 @@ private struct IOSScenarioEditorView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(scenario.rules) { rule in
-                        if let index = scenario.rules.firstIndex(where: { $0.id == rule.id }) {
-                            ruleRow(index: index, rule: rule)
+                        if let index = ruleIndexByID[rule.id] {
+                            ruleRow(index: index, rule: rule, ruleSetNames: ruleSetNames)
                         }
                     }
                     .onMove { offsets, destination in
@@ -761,6 +770,11 @@ private struct IOSScenarioEditorView: View {
                 newRuleSetID = store.library.ruleSets.first?.id ?? ""
             }
         }
+        .onChange(of: store.library.ruleSets) { _, ruleSets in
+            if newRuleSetID.isEmpty || !ruleSets.contains(where: { $0.id == newRuleSetID }) {
+                newRuleSetID = ruleSets.first?.id ?? ""
+            }
+        }
         .alert("删除场景", isPresented: $showDeleteConfirm) {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
@@ -777,8 +791,8 @@ private struct IOSScenarioEditorView: View {
     }
 
     @ViewBuilder
-    private func ruleRow(index: Int, rule: XDialScenarioRule) -> some View {
-        let rsName = store.library.ruleSets.first(where: { $0.id == rule.ruleSetID })?.name ?? rule.ruleSetID
+    private func ruleRow(index: Int, rule: XDialScenarioRule, ruleSetNames: [String: String]) -> some View {
+        let rsName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("#\(index + 1)")

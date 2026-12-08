@@ -56,6 +56,9 @@ public final class CommandStreamManager {
 
     public func connect(handshake: TunnelHandshakeResponse) {
         disconnect()
+        guard handshake.commandPort > 0, !handshake.commandSecret.isEmpty else {
+            return
+        }
         isManuallyDisconnecting = false
         let connID = UUID()
         activeConnectionID = connID
@@ -108,9 +111,10 @@ public final class CommandStreamManager {
                 try clientBox.value.connect()
                 await MainActor.run { [weak self] in
                     guard let self, self.activeConnectionID == connID, !self.isManuallyDisconnecting else {
+                        try? clientBox.value.disconnect()
                         return
                     }
-                    self.subscribeEndpointStreams(using: clientBox.value)
+                    self.subscribeEndpointStreams(using: clientBox.value, connectionID: connID)
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -321,43 +325,46 @@ public final class CommandStreamManager {
     }
 
     fileprivate func updateTraffic(_ snapshot: RuntimeTrafficSnapshot, connectionID: UUID) {
-        guard connectionID == activeConnectionID else { return }
+        guard connectionID == activeConnectionID, traffic != snapshot else { return }
         traffic = snapshot
     }
 
     fileprivate func updateGroups(_ newGroups: [RuntimeGroupSnapshot], connectionID: UUID) {
-        guard connectionID == activeConnectionID else { return }
+        guard connectionID == activeConnectionID, groups != newGroups else { return }
         groups = newGroups
     }
 
     fileprivate func clearLogs(connectionID: UUID) {
-        guard connectionID == activeConnectionID else { return }
+        guard connectionID == activeConnectionID, !logs.isEmpty else { return }
         logs = []
     }
 
-    fileprivate func updateTailscale(_ snapshots: [TailscaleRuntimeSnapshot]) {
+    fileprivate func updateTailscale(_ snapshots: [TailscaleRuntimeSnapshot], connectionID: UUID) {
+        guard connectionID == activeConnectionID, !isManuallyDisconnecting, tailscaleEndpoints != snapshots else { return }
         tailscaleEndpoints = snapshots
     }
 
-    fileprivate func updateOpenConnect(_ snapshots: [OpenConnectRuntimeSnapshot]) {
+    fileprivate func updateOpenConnect(_ snapshots: [OpenConnectRuntimeSnapshot], connectionID: UUID) {
+        guard connectionID == activeConnectionID, !isManuallyDisconnecting, openConnectEndpoints != snapshots else { return }
         openConnectEndpoints = snapshots
     }
 
-    fileprivate func recordStreamError(_ message: String) {
+    fileprivate func recordStreamError(_ message: String, connectionID: UUID) {
+        guard connectionID == activeConnectionID, !isManuallyDisconnecting else { return }
         if !message.isEmpty {
             lastError = message
         }
     }
 
     #if canImport(Libbox)
-    private func subscribeEndpointStreams(using client: LibboxCommandClient) {
-        let tsAdapter = TailscaleHandlerAdapter(owner: self)
+    private func subscribeEndpointStreams(using client: LibboxCommandClient, connectionID: UUID) {
+        let tsAdapter = TailscaleHandlerAdapter(owner: self, connectionID: connectionID)
         self.tailscaleAdapter = tsAdapter
         if let tsSub = try? client.subscribeTailscaleStatus(tsAdapter) {
             self.tailscaleSubscription = tsSub
         }
 
-        let ocAdapter = OpenConnectHandlerAdapter(owner: self)
+        let ocAdapter = OpenConnectHandlerAdapter(owner: self, connectionID: connectionID)
         self.openConnectAdapter = ocAdapter
         if let ocSub = try? client.subscribeOpenConnectStatus(ocAdapter) {
             self.openConnectSubscription = ocSub
@@ -515,9 +522,11 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
 
 private final class TailscaleHandlerAdapter: NSObject, LibboxTailscaleStatusHandlerProtocol, @unchecked Sendable {
     private weak var owner: CommandStreamManager?
+    private let connectionID: UUID
 
-    init(owner: CommandStreamManager) {
+    init(owner: CommandStreamManager, connectionID: UUID) {
         self.owner = owner
+        self.connectionID = connectionID
     }
 
     func onStatusUpdate(_ status: LibboxTailscaleStatusUpdate?) {
@@ -550,25 +559,29 @@ private final class TailscaleHandlerAdapter: NSObject, LibboxTailscaleStatusHand
                 )
             )
         }
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.updateTailscale(snapshots)
+            owner?.updateTailscale(snapshots, connectionID: connID)
         }
     }
 
     func onError(_ message: String?) {
         let msg = message ?? ""
         guard !msg.isEmpty else { return }
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.recordStreamError(msg)
+            owner?.recordStreamError(msg, connectionID: connID)
         }
     }
 }
 
 private final class OpenConnectHandlerAdapter: NSObject, LibboxOpenConnectStatusHandlerProtocol, @unchecked Sendable {
     private weak var owner: CommandStreamManager?
+    private let connectionID: UUID
 
-    init(owner: CommandStreamManager) {
+    init(owner: CommandStreamManager, connectionID: UUID) {
         self.owner = owner
+        self.connectionID = connectionID
     }
 
     func onStatusUpdate(_ status: LibboxOpenConnectStatusUpdate?) {
@@ -639,16 +652,18 @@ private final class OpenConnectHandlerAdapter: NSObject, LibboxOpenConnectStatus
                 )
             )
         }
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.updateOpenConnect(snapshots)
+            owner?.updateOpenConnect(snapshots, connectionID: connID)
         }
     }
 
     func onError(_ message: String?) {
         let msg = message ?? ""
         guard !msg.isEmpty else { return }
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.recordStreamError(msg)
+            owner?.recordStreamError(msg, connectionID: connID)
         }
     }
 }

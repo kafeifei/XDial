@@ -604,6 +604,104 @@ final class XDialSharedTests: XCTestCase {
         XCTAssertNil(store.appliedRuntimeFingerprint)
         XCTAssertNil(store.appliedScenarioID)
     }
+
+    @MainActor
+    func testConvergenceLiveSelectOutboundSharedCredentialsDetourRefAndPortZeroHandshake() async throws {
+        // 1. CommandStreamManager must ignore port-0 handshakes without failing or firing onUnexpectedDisconnect.
+        let streamManager = CommandStreamManager()
+        var unexpectedDisconnectCount = 0
+        streamManager.onUnexpectedDisconnect = {
+            unexpectedDisconnectCount += 1
+        }
+        streamManager.connect(handshake: TunnelHandshakeResponse(
+            commandPort: 0,
+            commandSecret: "",
+            scenarioID: "default",
+            lastError: nil
+        ))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(streamManager.isConnected)
+        XCTAssertNil(streamManager.lastError)
+        XCTAssertEqual(unexpectedDisconnectCount, 0)
+
+        // 2. AppStore live selectOutbound fingerprint sync, shared credential safety, detour reference protection, and last-scenario guard.
+        let vaultURL = tempDirectory.appendingPathComponent("appstore-convergence.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: MockCoreBridge(),
+            tunnelController: TunnelController(backend: SimulatedTunnelBackend())
+        )
+        await store.bootstrap()
+
+        // Sole remaining scenario cannot be deleted.
+        XCTAssertThrowsError(try store.deleteScenario(id: "default"))
+
+        let lineA = XDialLine(
+            id: "node-a",
+            name: "Node A",
+            type: XDialConstants.lineTypeTrojan,
+            server: "a.example.com",
+            serverPort: 443,
+            credentialRef: "shared:cred"
+        )
+        let lineB = XDialLine(
+            id: "node-b",
+            name: "Node B",
+            type: XDialConstants.lineTypeTrojan,
+            server: "b.example.com",
+            serverPort: 443,
+            credentialRef: "shared:cred",
+            extra: ["detour": .string("node-a")]
+        )
+        try store.upsertLine(lineA, secret: "shared-pw")
+        try store.upsertLine(lineB)
+        try store.upsertGroup(XDialLineGroup(
+            id: "grp-ab",
+            name: "AB Group",
+            mode: XDialConstants.groupModeSelector,
+            members: ["node-a", "node-b"],
+            selected: "node-a"
+        ))
+        try store.upsertScenario(XDialScenario(
+            id: "pro",
+            name: "Pro",
+            finalLineID: "grp-ab"
+        ))
+
+        // Deleting node-a must fail because node-b references it via extra["detour"].
+        XCTAssertThrowsError(try store.deleteLine(id: "node-a")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("前置代理"))
+        }
+
+        try await store.connect(scenarioID: "pro")
+        XCTAssertFalse(store.hasPendingRuntimeChanges)
+
+        // Live selectOutbound updates group.selected on disk AND keeps hasPendingRuntimeChanges == false.
+        try await store.selectOutbound(groupTag: "grp-ab", outboundTag: "node-b")
+        XCTAssertEqual(store.library.groups.first(where: { $0.id == "grp-ab" })?.selected, "node-b")
+        XCTAssertFalse(store.hasPendingRuntimeChanges)
+
+        // Removing node-b from group and deleting node-b must preserve shared:cred because node-a still uses it.
+        try store.upsertGroup(XDialLineGroup(
+            id: "grp-ab",
+            name: "AB Group",
+            mode: XDialConstants.groupModeSelector,
+            members: ["node-a"],
+            selected: "node-a"
+        ))
+        try store.deleteLine(id: "node-b")
+        XCTAssertEqual(store.credentials["shared:cred"], "shared-pw")
+
+        await store.disconnect()
+    }
 }
 
 private final class MockCoreBridge: CoreDriving, Sendable {
@@ -625,9 +723,12 @@ private final class MockCoreBridge: CoreDriving, Sendable {
             .map { "\($0.ruleSetID)->\($0.lineID):\($0.isEnabled):\($0.invert ?? false)" }
             .joined(separator: "|")
         let finalLineID = scenario?.finalLineID ?? ""
+        let groupsPart = library.groups
+            .map { "\($0.id)=\($0.selected ?? "")" }
+            .joined(separator: ",")
         let dns = library.settings.remoteDNSServer ?? ""
         let port = includeLocalPort ? (library.settings.localMixedPort.map(String.init) ?? "") : "noport"
-        let fingerprint = "fp:\(scenarioID):\(finalLineID):\(rulesPart):\(dns):\(port)"
+        let fingerprint = "fp:\(scenarioID):\(finalLineID):\(groupsPart):\(rulesPart):\(dns):\(port)"
         return CompiledScenarioPayload(
             scenarioID: scenarioID,
             scenarioName: name,

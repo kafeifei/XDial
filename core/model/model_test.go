@@ -151,3 +151,110 @@ func TestValidateRejectsTwoTailscaleEndpointsViaExtraDetour(t *testing.T) {
 		t.Fatalf("expected validation error for 2 Tailscale endpoints reachable via extra.detour, got: %v", err)
 	}
 }
+
+func TestValidateDisabledLineDetourCyclePortRangeAndWireGuard(t *testing.T) {
+	lib := &Library{
+		SchemaVersion: CurrentSchemaVersion,
+		Lines: []Line{
+			{
+				ID:         "disabled-ss",
+				Name:       "Disabled SS",
+				Type:       LineTypeShadowsocks,
+				Enabled:    BoolPtr(false),
+				Server:     "1.2.3.4",
+				ServerPort: 8388,
+			},
+			{
+				ID:         "hop-a",
+				Name:       "Hop A",
+				Type:       LineTypeSOCKS,
+				Server:     "10.0.0.1",
+				ServerPort: 1080,
+				Extra:      map[string]any{"detour": "hop-b"},
+			},
+			{
+				ID:         "hop-b",
+				Name:       "Hop B",
+				Type:       LineTypeSOCKS,
+				Server:     "10.0.0.2",
+				ServerPort: 1080,
+				Extra:      map[string]any{"detour": "hop-a"},
+			},
+			{
+				ID:   "tun-in",
+				Name: "Reserved Collision",
+				Type: LineTypeTailscale,
+			},
+			{
+				ID:   "bad-wg",
+				Name: "Bad WG",
+				Type: LineTypeWireGuard,
+				WireGuard: &WireGuardOptions{
+					LocalAddress:  []string{"not-a-cidr"},
+					PrivateKeyRef: "wg-priv",
+					Peers: []WireGuardPeer{
+						{Server: "", ServerPort: 0, PublicKey: "", AllowedIPs: []string{"invalid-ip"}},
+					},
+				},
+			},
+		},
+		RuleSets: []RuleSet{
+			{
+				ID:         "rs-bad-port",
+				Name:       "Bad Port Range",
+				Kind:       RuleSetInline,
+				Ports:      []uint16{0},
+				PortRanges: []string{"5000:1000"},
+			},
+		},
+		Scenarios: []Scenario{
+			{
+				ID:          "sc-bad",
+				Name:        "Bad Scenario",
+				Rules:       []ScenarioRule{{RuleSetID: "rs-bad-port", LineID: "disabled-ss"}},
+				FinalLineID: "disabled-ss",
+			},
+		},
+		Settings: Settings{
+			ActiveScenarioID: "sc-bad",
+			IPv6Mode:         "bogus_ipv6",
+			UpdateChannel:    "nightly",
+		},
+	}
+
+	err := lib.Validate()
+	if err == nil {
+		t.Fatal("expected validation errors, got nil")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		`"tun-in" 是系统保留 ID`,
+		"循环引用：hop-a -> hop-b -> hop-a",
+		"无效的本机地址",
+		"WireGuard Peer 服务器地址不能为空",
+		"WireGuard Peer 端口不能为 0",
+		"WireGuard Peer 公钥不能为空",
+		"无效的 allowed_ips",
+		"端口号不能为 0",
+		"无效的端口范围",
+		`默认出口线路 "disabled-ss" 已停用`,
+		`启用规则引用的出口线路 "disabled-ss" 已停用`,
+		"不支持的 IPv6 策略",
+		"不支持的更新通道",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected validation error containing %q, got:\n%s", want, msg)
+		}
+	}
+
+	for _, validPR := range []string{"80:443", "1000-2000", ":1024", "8080:"} {
+		if !IsValidPortRange(validPR) {
+			t.Errorf("expected IsValidPortRange(%q) == true", validPR)
+		}
+	}
+	for _, invalidPR := range []string{"", ":", "0:80", "443:80", "abc:def", "1:70000", "1:2:3"} {
+		if IsValidPortRange(invalidPR) {
+			t.Errorf("expected IsValidPortRange(%q) == false", invalidPR)
+		}
+	}
+}

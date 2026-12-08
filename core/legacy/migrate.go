@@ -264,6 +264,7 @@ func MigratePlaintext(plainJSON []byte) (*MigrationResult, error) {
 
 	m.migrateSourcesAndLines()
 	m.migrateGroups()
+	m.sanitizeLineDetours()
 	m.migrateRuleSets()
 	m.migrateScenarios()
 
@@ -334,7 +335,7 @@ func makeUniqueID(kind, name string, used map[string]bool) string {
 	if strings.IndexFunc(base, func(r rune) bool { return r >= 'a' && r <= 'z' }) < 0 {
 		base = strings.Trim(kind+"-"+base, "-")
 	}
-	if base == "" || base == model.LineDirect || base == model.LineBlock {
+	if base == "" || model.IsReservedTargetID(base) {
 		base = kind + "-1"
 	}
 	id := base
@@ -1119,10 +1120,10 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 			Format:   detectLegacyRemoteFormat(r),
 		}
 		if r.FetchLineID != "" && r.FetchLineID != model.LineDirect {
-			if target, ok := m.resolveTarget(r.FetchLineID); ok && target != "" && target != model.LineBlock {
+			if target, ok := m.resolveTarget(r.FetchLineID); ok && target != "" && target != model.LineBlock && m.isTargetActiveForRouting(target) {
 				rs.DownloadDetour = target
 			} else {
-				m.addSkipped("规则 "+label+" 的下载代理", "原下载线路不可用，已改为直连下载")
+				m.addSkipped("规则 "+label+" 的下载代理", "原下载线路不可用或已停用，已改为直连下载")
 			}
 		}
 		cond.newID = rs.ID
@@ -1217,7 +1218,9 @@ func parseNativeRuleSet(name, sourceID string, raw json.RawMessage) (model.RuleS
 			rs.Ports = append(rs.Ports, p)
 		}
 		for _, pr := range asStringSlice(rm["port_range"]) {
-			rs.PortRanges = append(rs.PortRanges, pr)
+			if model.IsValidPortRange(pr) {
+				rs.PortRanges = append(rs.PortRanges, pr)
+			}
 		}
 	}
 	return rs, procRemoved, nil
@@ -1305,10 +1308,10 @@ func (m *migrator) migrateScenarios() {
 		if s.DefaultSubscriptionID != "" {
 			m.addSkipped("场景 "+scenName+" 默认出口订阅", "不再支持默认出口直接指向订阅，已回退为直连")
 		} else if s.DefaultLineID != "" {
-			if target, ok := m.resolveTarget(s.DefaultLineID); ok && target != "" {
+			if target, ok := m.resolveTarget(s.DefaultLineID); ok && target != "" && m.isTargetActiveForRouting(target) {
 				finalID = target
 			} else {
-				m.addSkipped("场景 "+scenName+" 默认线路", "原默认线路不可用或已跳过，已回退为直连")
+				m.addSkipped("场景 "+scenName+" 默认线路", "原默认线路不可用或已停用，已回退为直连")
 			}
 		}
 
@@ -1321,8 +1324,8 @@ func (m *migrator) migrateScenarios() {
 				continue
 			}
 			lineID, ok := m.resolveTarget(b.LineID)
-			if !ok || lineID == "" {
-				m.addSkipped("场景 "+scenName+" 规则绑定 "+cond.oldRule.Name, "绑定的目标线路不可用或已跳过，已跳过该规则")
+			if !ok || lineID == "" || !m.isTargetActiveForRouting(lineID) {
+				m.addSkipped("场景 "+scenName+" 规则绑定 "+cond.oldRule.Name, "绑定的目标线路不可用或已停用，已跳过该规则")
 				continue
 			}
 			rules = append(rules, model.ScenarioRule{
@@ -1386,6 +1389,118 @@ func (m *migrator) enforceEndpointLimit(sc *model.Scenario) {
 		kept = append(kept, r)
 	}
 	sc.Rules = kept
+}
+
+func (m *migrator) sanitizeLineDetours() {
+	lineIdx := make(map[string]int, len(m.lib.Lines))
+	for i, ln := range m.lib.Lines {
+		lineIdx[ln.ID] = i
+	}
+	groupMap := make(map[string]model.LineGroup, len(m.lib.Groups))
+	for _, grp := range m.lib.Groups {
+		groupMap[grp.ID] = grp
+	}
+
+	for i := range m.lib.Lines {
+		if m.lib.Lines[i].Extra == nil {
+			continue
+		}
+		rawDetour, has := m.lib.Lines[i].Extra["detour"]
+		if !has || rawDetour == nil {
+			continue
+		}
+		detourStr, ok := rawDetour.(string)
+		if !ok {
+			delete(m.lib.Lines[i].Extra, "detour")
+			continue
+		}
+		detourStr = strings.TrimSpace(detourStr)
+		if detourStr == "" {
+			delete(m.lib.Lines[i].Extra, "detour")
+			continue
+		}
+		if mapped, ok := m.resolveTarget(detourStr); ok {
+			detourStr = mapped
+		}
+		_, isLine := lineIdx[detourStr]
+		_, isGrp := groupMap[detourStr]
+		if detourStr == model.LineBlock || detourStr == m.lib.Lines[i].ID || (detourStr != model.LineDirect && !isLine && !isGrp) {
+			m.addSkipped("线路 "+m.lib.Lines[i].Name+" detour", "原前置代理不可用，已自动剥离 detour")
+			delete(m.lib.Lines[i].Extra, "detour")
+			continue
+		}
+		m.lib.Lines[i].Extra["detour"] = detourStr
+	}
+
+	// Break any cycle involving line extra.detour
+	visiting := map[string]int{}
+	var dfs func(id string)
+	dfs = func(id string) {
+		if id == "" || id == model.LineDirect || id == model.LineBlock || visiting[id] == 2 {
+			return
+		}
+		visiting[id] = 1
+		if idx, isLine := lineIdx[id]; isLine && m.lib.Lines[idx].Extra != nil {
+			if detour, ok := m.lib.Lines[idx].Extra["detour"].(string); ok && detour != "" {
+				if visiting[detour] == 1 {
+					m.addSkipped("线路 "+m.lib.Lines[idx].Name+" detour 循环", "检测到前置代理循环引用，已自动剥离 detour")
+					delete(m.lib.Lines[idx].Extra, "detour")
+				} else if visiting[detour] == 0 {
+					dfs(detour)
+				}
+			}
+		} else if grp, isGrp := groupMap[id]; isGrp {
+			for _, mem := range m.lib.EffectiveGroupMembers(grp) {
+				if visiting[mem] == 0 {
+					dfs(mem)
+				}
+			}
+		}
+		visiting[id] = 2
+	}
+	for _, ln := range m.lib.Lines {
+		if visiting[ln.ID] == 0 {
+			dfs(ln.ID)
+		}
+	}
+}
+
+func (m *migrator) isTargetActiveForRouting(targetID string) bool {
+	return m.isTargetActiveVisited(targetID, map[string]bool{})
+}
+
+func (m *migrator) isTargetActiveVisited(targetID string, visiting map[string]bool) bool {
+	if targetID == model.LineDirect || targetID == model.LineBlock {
+		return true
+	}
+	if targetID == "" || visiting[targetID] {
+		return false
+	}
+	visiting[targetID] = true
+	defer delete(visiting, targetID)
+
+	for _, ln := range m.lib.Lines {
+		if ln.ID == targetID {
+			if !ln.IsEnabled() {
+				return false
+			}
+			if detour, ok := ln.Extra["detour"].(string); ok && strings.TrimSpace(detour) != "" {
+				return m.isTargetActiveVisited(strings.TrimSpace(detour), visiting)
+			}
+			return true
+		}
+	}
+	for _, grp := range m.lib.Groups {
+		if grp.ID == targetID {
+			for _, mem := range m.lib.EffectiveGroupMembers(grp) {
+				if m.isTargetActiveVisited(mem, visiting) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
 }
 
 func (m *migrator) resolveTarget(oldID string) (string, bool) {

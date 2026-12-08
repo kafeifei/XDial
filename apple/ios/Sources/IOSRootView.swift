@@ -37,7 +37,7 @@ public struct IOSRootView: View {
                 }
                 .tag(IOSTab.config)
 
-            diagnosticsTab
+            IOSDiagnosticsTabView(store: store)
                 .tabItem {
                     Label("诊断", systemImage: "stethoscope")
                 }
@@ -48,6 +48,10 @@ public struct IOSRootView: View {
                     Label("设置", systemImage: "gearshape")
                 }
                 .tag(IOSTab.settings)
+        }
+        .onChange(of: selectedTab) { _, _ in
+            actionError = nil
+            settingsNotice = nil
         }
         .sheet(isPresented: $showOpenConnectSheet) {
             if let challenge = store.activeOpenConnectChallenge {
@@ -98,7 +102,8 @@ public struct IOSRootView: View {
     // MARK: - 1. Home Tab
 
     private var homeTab: some View {
-        NavigationStack {
+        let targetNames = store.library.targetDisplayNameMap()
+        return NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
                     heroConnectionCard
@@ -153,7 +158,7 @@ public struct IOSRootView: View {
                                     Image(systemName: "network.badge.shield.half.filled")
                                         .foregroundStyle(ts.authURL != nil ? XDialTheme.connecting : XDialTheme.connected)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("Tailscale · \(store.library.displayName(forTargetID: ts.endpointTag))")
+                                        Text("Tailscale · \(targetNames[ts.endpointTag] ?? ts.endpointTag)")
                                             .font(.subheadline.weight(.semibold))
                                         Text(ts.authURL != nil ? "需要登录授权（点击查看链接或二维码）" : (ts.stateText.isEmpty ? ts.backendState : ts.stateText))
                                             .font(.caption)
@@ -180,7 +185,7 @@ public struct IOSRootView: View {
                                 let isSelected = scenario.id == store.activeScenarioID
                                 ScenarioOrbCard(
                                     scenario: scenario,
-                                    finalLineName: store.library.displayName(forTargetID: scenario.finalLineID),
+                                    finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
                                     isSelected: isSelected,
                                     phase: store.connectionPhase
                                 ) {
@@ -191,7 +196,7 @@ public struct IOSRootView: View {
                     }
 
                     if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
-                        quickGroupsSection
+                        quickGroupsSection(targetNames: targetNames)
                     }
                 }
                 .padding()
@@ -230,10 +235,7 @@ public struct IOSRootView: View {
                 .disabled(store.isBusy)
             }
 
-            if store.connectionPhase.isConnected || store.traffic.trafficAvailable {
-                TrafficRateBadge(traffic: store.traffic, compact: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            LiveTrafficRateBadge(store: store, compact: false, fillsLeadingWidth: true)
         }
         .padding(16)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -243,7 +245,7 @@ public struct IOSRootView: View {
         )
     }
 
-    private var quickGroupsSection: some View {
+    private func quickGroupsSection(targetNames: [String: String]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("线路组")
                 .font(.headline)
@@ -253,7 +255,7 @@ public struct IOSRootView: View {
                 ForEach(store.runtimeGroups) { group in
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(store.library.displayName(forTargetID: group.tag))
+                            Text("\(targetNames[group.tag] ?? group.tag) (\(group.members.count))")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             if store.connectionPhase.isConnected {
@@ -268,22 +270,33 @@ public struct IOSRootView: View {
                             }
                         }
 
-                        ForEach(group.members) { member in
-                            Button {
-                                Task { await selectOutbound(groupTag: group.tag, outboundTag: member.tag) }
-                            } label: {
-                                HStack {
-                                    Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                                    Text(store.library.displayName(forTargetID: member.tag))
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    LineLatencyBadge(delayMS: member.urlTestDelayMS)
+                        let memberList = LazyVStack(spacing: 0) {
+                            ForEach(group.members) { member in
+                                Button {
+                                    Task { await selectOutbound(groupTag: group.tag, outboundTag: member.tag) }
+                                } label: {
+                                    HStack {
+                                        Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
+                                        Text(targetNames[member.tag] ?? member.tag)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        LineLatencyBadge(delayMS: member.urlTestDelayMS)
+                                    }
+                                    .padding(.vertical, 6)
                                 }
-                                .padding(.vertical, 6)
+                                .buttonStyle(.plain)
+                                .disabled(!group.selectable)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(!group.selectable)
+                        }
+                        if group.members.count > 8 {
+                            ScrollView {
+                                memberList
+                            }
+                            .frame(maxHeight: 240)
+                        } else {
+                            memberList
                         }
                     }
                     .padding(14)
@@ -295,7 +308,7 @@ public struct IOSRootView: View {
                     let isSelector = group.mode == XDialConstants.groupModeSelector
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(group.name)
+                            Text("\(group.name) (\(members.count))")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             Text(isSelector ? "手动选择 · 未连接可预设" : "自动测速 · 连接后可用")
@@ -309,26 +322,37 @@ public struct IOSRootView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
-                                ForEach(members, id: \.self) { memberID in
-                                    let isPicked = (group.selected ?? members.first) == memberID
-                                    Button {
-                                        Task { await selectOutbound(groupTag: group.id, outboundTag: memberID) }
-                                    } label: {
-                                        HStack {
-                                            Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
-                                                .foregroundStyle(isPicked ? XDialTheme.accent : .secondary)
-                                            Text(store.library.displayName(forTargetID: memberID))
-                                                .foregroundStyle(.primary)
-                                            Spacer()
-                                            if group.selected == nil && memberID == members.first {
-                                                Text("默认")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
+                                let offlineList = LazyVStack(spacing: 0) {
+                                    ForEach(members, id: \.self) { memberID in
+                                        let isPicked = (group.selected ?? members.first) == memberID
+                                        Button {
+                                            Task { await selectOutbound(groupTag: group.id, outboundTag: memberID) }
+                                        } label: {
+                                            HStack {
+                                                Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                                    .foregroundStyle(isPicked ? XDialTheme.accent : .secondary)
+                                                Text(targetNames[memberID] ?? memberID)
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                if group.selected == nil && memberID == members.first {
+                                                    Text("默认")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
                                             }
+                                            .padding(.vertical, 6)
                                         }
-                                        .padding(.vertical, 6)
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
+                                }
+                                if members.count > 8 {
+                                    ScrollView {
+                                        offlineList
+                                    }
+                                    .frame(maxHeight: 240)
+                                } else {
+                                    offlineList
                                 }
                             }
                         } else {
@@ -341,46 +365,6 @@ public struct IOSRootView: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
             }
-        }
-    }
-
-    // MARK: - 3. Diagnostics Tab
-
-    private var diagnosticsTab: some View {
-        NavigationStack {
-            List {
-                Section("路由与 DNS 归因分析 (Explain)") {
-                    ExplainInspectorView(scenarioName: store.activeScenario?.name ?? "默认") { target in
-                        try store.explain(target: target)
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Section {
-                    if store.logs.isEmpty {
-                        Text("暂无运行日志，连接隧道后自动接收实时日志。")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.logs.suffix(120).reversed()) { entry in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.timestamp.formatted(date: .omitted, time: .standard))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Text(entry.message)
-                                    .font(.caption.monospaced())
-                            }
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text("运行日志")
-                        Spacer()
-                        Button("清空") { store.commandStreams.clearLogs() }
-                            .font(.caption)
-                    }
-                }
-            }
-            .navigationTitle("诊断")
         }
     }
 
@@ -437,6 +421,7 @@ public struct IOSRootView: View {
                 }
 
                 Section("应用与扩展信息") {
+                    LabeledContent("应用版本", value: BuildIdentity.versionDisplayString)
                     LabeledContent("Bundle ID", value: BuildIdentity.appBundleID)
                     LabeledContent("Tunnel ID", value: BuildIdentity.tunnelBundleID)
                     if let groupID = BuildIdentity.appGroupID {
@@ -538,6 +523,48 @@ public struct IOSRootView: View {
             settingsNotice = "DNS 设置已保存"
         } catch {
             settingsError = error.localizedDescription
+        }
+    }
+}
+
+private struct IOSDiagnosticsTabView: View {
+    let store: AppStore
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("路由与 DNS 归因分析 (Explain)") {
+                    ExplainInspectorView(scenarioName: store.activeScenario?.name ?? "默认") { target in
+                        try store.explain(target: target)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section {
+                    if store.logs.isEmpty {
+                        Text("暂无运行日志，连接隧道后自动接收实时日志。")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(store.logs.suffix(120).reversed())) { entry in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(XDialTheme.formatLogTime(entry.timestamp))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Text(entry.message)
+                                    .font(.caption.monospaced())
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("运行日志")
+                        Spacer()
+                        Button("清空") { store.commandStreams.clearLogs() }
+                            .font(.caption)
+                    }
+                }
+            }
+            .navigationTitle("诊断")
         }
     }
 }

@@ -710,8 +710,8 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			creds[obfsRef] = obfsPw
 			ln.ObfsPasswordRef = obfsRef
 		}
-		if ports := mapStr(pm, "ports"); ports != "" {
-			ln.Extra = map[string]any{"server_ports": strings.Split(ports, ",")}
+		if ports := normalizeHysteria2ServerPorts(mapStr(pm, "ports")); len(ports) > 0 {
+			ln.Extra = map[string]any{"server_ports": ports}
 		}
 		return ln, true, ""
 
@@ -838,14 +838,18 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		lineID := tracker.lineID(name, model.LineTypeWireGuard)
 		var localAddrs []string
 		if ip4 := strings.TrimSpace(mapStr(pm, "ip")); ip4 != "" {
-			localAddrs = append(localAddrs, ensureCIDRMask(ip4, false))
+			if c := ensureCIDRMask(ip4, false); isValidIPOrPrefix(c) {
+				localAddrs = append(localAddrs, c)
+			}
 		}
 		if ip6 := strings.TrimSpace(mapStr(pm, "ipv6")); ip6 != "" {
-			localAddrs = append(localAddrs, ensureCIDRMask(ip6, true))
+			if c := ensureCIDRMask(ip6, true); isValidIPOrPrefix(c) {
+				localAddrs = append(localAddrs, c)
+			}
 		}
 		privKey := strings.TrimSpace(mapStr(pm, "private-key"))
 		if len(localAddrs) == 0 || privKey == "" {
-			return model.Line{}, false, fmt.Sprintf("WireGuard 节点 %q 缺少 ip 或 private-key，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("WireGuard 节点 %q 缺少有效 ip 或 private-key，已跳过", name)
 		}
 		privRef := "cred:" + lineID
 		creds[privRef] = privKey
@@ -867,7 +871,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 					Server:     pServer,
 					ServerPort: pPort,
 					PublicKey:  pub,
-					AllowedIPs: mapStrSlice(pMap, "allowed-ips"),
+					AllowedIPs: filterValidIPOrPrefixes(mapStrSlice(pMap, "allowed-ips")),
 					Reserved:   mapUint8Slice(pMap, "reserved"),
 				}
 				if psk := strings.TrimSpace(mapStr(pMap, "pre-shared-key")); psk != "" {
@@ -883,7 +887,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 					Server:     server,
 					ServerPort: port,
 					PublicKey:  pub,
-					AllowedIPs: mapStrSlice(pm, "allowed-ips"),
+					AllowedIPs: filterValidIPOrPrefixes(mapStrSlice(pm, "allowed-ips")),
 					Reserved:   mapUint8Slice(pm, "reserved"),
 				}
 				if len(peer.AllowedIPs) == 0 {
@@ -1087,6 +1091,52 @@ func extractClashSSPlugin(pm map[string]any) (string, string) {
 		}
 	}
 	return plugin, strings.Join(parts, ";")
+}
+
+func normalizeHysteria2ServerPorts(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, token := range strings.Split(raw, ",") {
+		t := strings.TrimSpace(token)
+		if t == "" {
+			continue
+		}
+		if strings.Contains(t, "-") && !strings.Contains(t, ":") {
+			t = strings.Replace(t, "-", ":", 1)
+		}
+		if p, err := strconv.Atoi(t); err == nil && p > 0 && p <= 65535 {
+			t = fmt.Sprintf("%d:%d", p, p)
+		}
+		if model.IsValidPortRange(t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func isValidIPOrPrefix(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return true
+	}
+	_, err := netip.ParseAddr(s)
+	return err == nil
+}
+
+func filterValidIPOrPrefixes(items []string) []string {
+	var out []string
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if isValidIPOrPrefix(trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func ensureCIDRMask(addr string, isV6 bool) string {

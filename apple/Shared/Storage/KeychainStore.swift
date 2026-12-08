@@ -1,5 +1,8 @@
 import Foundation
 import Security
+#if canImport(LocalAuthentication) && !os(tvOS)
+import LocalAuthentication
+#endif
 
 public enum SecretStoreError: Error, LocalizedError, Sendable {
     case unexpectedStatus(OSStatus, operation: String)
@@ -165,7 +168,11 @@ public final class KeychainStore: SecretStoring, Sendable {
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         if !allowAuthenticationUI {
-            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+            #if canImport(LocalAuthentication) && !os(tvOS)
+            let authContext = LAContext()
+            authContext.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = authContext
+            #endif
         }
 
         var result: AnyObject?

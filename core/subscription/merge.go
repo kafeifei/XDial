@@ -81,9 +81,11 @@ func ApplyToLibraryWithWarnings(lib *model.Library, creds model.Credentials, res
 
 	// Replace lines belonging to src.ID
 	oldRefs := map[string]bool{}
+	oldSourceLineIDs := map[string]bool{}
 	var keptLines []model.Line
 	for _, ln := range outLib.Lines {
 		if ln.SourceID == src.ID {
+			oldSourceLineIDs[ln.ID] = true
 			collectLineCredRefs(ln, oldRefs)
 			continue
 		}
@@ -134,7 +136,7 @@ func ApplyToLibraryWithWarnings(lib *model.Library, creds model.Credentials, res
 		}
 	}
 
-	pruneWarnings := pruneStaleReferences(outLib, src.ID)
+	pruneWarnings := pruneStaleReferences(outLib, src.ID, oldSourceLineIDs)
 	pruneAndMergeCredentials(outLib, outCreds, oldRefs, res.Credentials)
 
 	if err := outLib.Validate(); err != nil {
@@ -202,10 +204,12 @@ func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID s
 	}
 
 	oldRefs := map[string]bool{}
+	oldSourceLineIDs := map[string]bool{}
 	var updatedLines []model.Line
 	inserted := false
 	for _, ln := range outLib.Lines {
 		if ln.SourceID == sourceID {
+			oldSourceLineIDs[ln.ID] = true
 			collectLineCredRefs(ln, oldRefs)
 			if !inserted {
 				updatedLines = append(updatedLines, res.Lines...)
@@ -221,7 +225,7 @@ func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID s
 	outLib.Lines = updatedLines
 
 	// Prune stale member/selected references across all groups and scenarios.
-	pruneWarnings := pruneStaleReferences(outLib, sourceID)
+	pruneWarnings := pruneStaleReferences(outLib, sourceID, oldSourceLineIDs)
 
 	// Prune stale credentials from removed nodes and merge new credentials.
 	pruneAndMergeCredentials(outLib, outCreds, oldRefs, res.Credentials)
@@ -233,31 +237,61 @@ func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID s
 	return outLib, outCreds, warnings, nil
 }
 
-func pruneStaleReferences(lib *model.Library, sourceID string) []string {
+func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs map[string]bool) []string {
+	var warnings []string
+
 	validTargets := map[string]bool{
 		model.LineDirect: true,
 		model.LineBlock:  true,
 	}
-	lineTypes := map[string]string{}
+	lineByID := map[string]model.Line{}
+	var newSourceEnabledLines []model.Line
 	for _, ln := range lib.Lines {
 		validTargets[ln.ID] = true
-		lineTypes[ln.ID] = ln.Type
+		lineByID[ln.ID] = ln
+		if ln.SourceID == sourceID && ln.IsEnabled() {
+			newSourceEnabledLines = append(newSourceEnabledLines, ln)
+		}
 	}
 	for _, g := range lib.Groups {
 		validTargets[g.ID] = true
 	}
 
-	// Clean groups
+	// Clean any line extra.detour pointing to removed nodes
+	for i := range lib.Lines {
+		if lib.Lines[i].Extra == nil {
+			continue
+		}
+		if detour, ok := lib.Lines[i].Extra["detour"].(string); ok {
+			d := strings.TrimSpace(detour)
+			if d != "" && (!validTargets[d] || d == model.LineBlock || d == lib.Lines[i].ID) {
+				delete(lib.Lines[i].Extra, "detour")
+			}
+		}
+	}
+
+	srcSlug := sanitizeSlug(sourceID, 20)
+	if srcSlug == "" {
+		srcSlug = "sub"
+	}
+	ownedGroupPrefix := srcSlug + "-grp-"
+
+	// Clean groups and repopulate subscription-owned static groups whose members from sourceID were all renamed/replaced.
 	for i := range lib.Groups {
 		grp := &lib.Groups[i]
+		hadOldSourceMember := false
 		var cleanMembers []string
 		seen := map[string]bool{}
 		for _, m := range grp.Members {
+			if oldSourceLineIDs[m] {
+				hadOldSourceMember = true
+			}
 			if !validTargets[m] || m == grp.ID || seen[m] {
 				continue
 			}
 			if grp.Mode == model.GroupModeURLTest {
-				if m == model.LineDirect || lineTypes[m] == model.LineTypeOpenConnect || lineTypes[m] == model.LineTypeTailscale {
+				lt := lineByID[m].Type
+				if m == model.LineDirect || lt == model.LineTypeOpenConnect || lt == model.LineTypeTailscale {
 					continue
 				}
 			}
@@ -267,6 +301,34 @@ func pruneStaleReferences(lib *model.Library, sourceID string) []string {
 		grp.Members = cleanMembers
 
 		effective := lib.EffectiveGroupMembers(*grp)
+		hasEnabled := false
+		for _, m := range effective {
+			if m == model.LineDirect {
+				hasEnabled = true
+				break
+			}
+			if ln, isLine := lineByID[m]; !isLine || ln.IsEnabled() {
+				hasEnabled = true
+				break
+			}
+		}
+
+		if !hasEnabled && hadOldSourceMember && strings.HasPrefix(grp.ID, ownedGroupPrefix) && len(newSourceEnabledLines) > 0 {
+			for _, ln := range newSourceEnabledLines {
+				if grp.Mode == model.GroupModeURLTest && (ln.Type == model.LineTypeOpenConnect || ln.Type == model.LineTypeTailscale) {
+					continue
+				}
+				if !seen[ln.ID] {
+					seen[ln.ID] = true
+					grp.Members = append(grp.Members, ln.ID)
+				}
+			}
+			if len(grp.Members) > 0 {
+				warnings = append(warnings, fmt.Sprintf("线路组「%s」原订阅节点已全部变更，已自动切换为该来源最新节点", grp.Name))
+			}
+			effective = lib.EffectiveGroupMembers(*grp)
+		}
+
 		if grp.Selected != "" {
 			stillValid := false
 			for _, m := range effective {
@@ -285,40 +347,93 @@ func pruneStaleReferences(lib *model.Library, sourceID string) []string {
 		}
 	}
 
-	// Find a fallback target for sourceID if a scenario directly targeted a removed line.
+	groupByID := map[string]model.LineGroup{}
+	for _, g := range lib.Groups {
+		groupByID[g.ID] = g
+	}
+	var isTargetUsable func(id string, visiting map[string]bool) bool
+	isTargetUsable = func(id string, visiting map[string]bool) bool {
+		if id == model.LineDirect || id == model.LineBlock {
+			return true
+		}
+		if id == "" || visiting[id] {
+			return false
+		}
+		visiting[id] = true
+		defer delete(visiting, id)
+		if ln, ok := lineByID[id]; ok {
+			return ln.IsEnabled()
+		}
+		if grp, ok := groupByID[id]; ok {
+			for _, m := range lib.EffectiveGroupMembers(grp) {
+				if isTargetUsable(m, visiting) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// Second pass: drop any group member pointing to an empty sub-group so nested groups stay valid.
+	for i := range lib.Groups {
+		grp := &lib.Groups[i]
+		var kept []string
+		for _, m := range grp.Members {
+			if _, isGrp := groupByID[m]; isGrp && !isTargetUsable(m, map[string]bool{}) {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		grp.Members = kept
+		groupByID[grp.ID] = *grp
+		effective := lib.EffectiveGroupMembers(*grp)
+		if grp.Selected != "" {
+			found := false
+			for _, m := range effective {
+				if m == grp.Selected {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if len(effective) > 0 {
+					grp.Selected = effective[0]
+				} else {
+					grp.Selected = ""
+				}
+				groupByID[grp.ID] = *grp
+			}
+		}
+	}
+
+	// Find a usable fallback target for sourceID if a scenario directly targeted a removed line or empty group.
 	sourceFallback := ""
 	for _, g := range lib.Groups {
-		if g.FollowSourceID == sourceID {
+		if g.FollowSourceID == sourceID && isTargetUsable(g.ID, map[string]bool{}) {
 			sourceFallback = g.ID
 			break
 		}
 	}
-	if sourceFallback == "" {
-		for _, ln := range lib.Lines {
-			if ln.SourceID == sourceID && ln.IsEnabled() {
-				sourceFallback = ln.ID
-				break
-			}
-		}
+	if sourceFallback == "" && len(newSourceEnabledLines) > 0 {
+		sourceFallback = newSourceEnabledLines[0].ID
 	}
 
 	// Clean remote rule-set download detours
 	for i := range lib.RuleSets {
 		rs := &lib.RuleSets[i]
-		if rs.DownloadDetour != "" && (!validTargets[rs.DownloadDetour] || rs.DownloadDetour == model.LineBlock) {
+		if rs.DownloadDetour != "" && (rs.DownloadDetour == model.LineBlock || !isTargetUsable(rs.DownloadDetour, map[string]bool{})) {
 			rs.DownloadDetour = ""
 		}
 	}
 
 	// Clean scenario rules and final_line_id
-	var warnings []string
 	validRuleSets := map[string]bool{}
 	for _, rs := range lib.RuleSets {
 		validRuleSets[rs.ID] = true
 	}
 	for i := range lib.Scenarios {
 		sc := &lib.Scenarios[i]
-		if sc.FinalLineID != "" && !validTargets[sc.FinalLineID] {
+		if sc.FinalLineID != "" && !isTargetUsable(sc.FinalLineID, map[string]bool{}) {
 			oldFinal := sc.FinalLineID
 			if sourceFallback != "" {
 				sc.FinalLineID = sourceFallback
@@ -334,7 +449,7 @@ func pruneStaleReferences(lib *model.Library, sourceID string) []string {
 				warnings = append(warnings, fmt.Sprintf("场景「%s」引用的规则集 %q 已下线，已清理对应规则", sc.Name, r.RuleSetID))
 				continue
 			}
-			if !validTargets[r.LineID] {
+			if !isTargetUsable(r.LineID, map[string]bool{}) {
 				oldLine := r.LineID
 				if sourceFallback != "" {
 					r.LineID = sourceFallback

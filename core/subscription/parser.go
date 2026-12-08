@@ -119,14 +119,14 @@ func sanitizeSlug(s string, maxLen int) string {
 var validIDChar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 func sanitizeID(raw, fallbackPrefix string, maxLen int) string {
-	if validIDChar.MatchString(raw) && raw != model.LineDirect && raw != model.LineBlock {
+	if validIDChar.MatchString(raw) && !model.IsReservedTargetID(raw) {
 		if maxLen > 0 && len(raw) > maxLen {
 			return raw[:maxLen]
 		}
 		return raw
 	}
 	slug := sanitizeSlug(raw, maxLen)
-	if slug == "" || slug == model.LineDirect || slug == model.LineBlock {
+	if slug == "" || model.IsReservedTargetID(slug) {
 		return fallbackPrefix + "-" + shortHash(raw, 6)
 	}
 	return slug
@@ -153,6 +153,10 @@ func newStableIDTracker(sourceID string) *stableIDTracker {
 		used: map[string]bool{
 			model.LineDirect: true,
 			model.LineBlock:  true,
+			"tun-in":         true,
+			"mixed-in":       true,
+			"dns-direct":     true,
+			"dns-bootstrap":  true,
 		},
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -34,8 +35,49 @@ func (e *ValidationError) Error() string {
 
 var validIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
-func isReservedLineID(id string) bool {
+func isBuiltInTargetID(id string) bool {
 	return id == LineDirect || id == LineBlock
+}
+
+// IsReservedTargetID reports whether id is a built-in routing target or internal sing-box tag.
+func IsReservedTargetID(id string) bool {
+	switch id {
+	case LineDirect, LineBlock, "tun-in", "mixed-in", "dns-direct", "dns-bootstrap":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidPortRange reports whether raw is a valid sing-box port range ("start:end", ":end", "start:", or "start-end").
+func IsValidPortRange(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if !strings.Contains(s, ":") && strings.Contains(s, "-") {
+		s = strings.Replace(s, "-", ":", 1)
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) != 2 || (parts[0] == "" && parts[1] == "") {
+		return false
+	}
+	start := uint64(1)
+	end := uint64(65535)
+	var err error
+	if parts[0] != "" {
+		start, err = strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 16)
+		if err != nil || start == 0 {
+			return false
+		}
+	}
+	if parts[1] != "" {
+		end, err = strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
+		if err != nil || end == 0 {
+			return false
+		}
+	}
+	return start <= end
 }
 
 // Validate checks schema version, identifier uniqueness, group cycles, rule-set validity,
@@ -81,7 +123,7 @@ func (lib *Library) Validate() error {
 
 	for i, ln := range lib.Lines {
 		p := fmt.Sprintf("lines[%d]", i)
-		if isReservedLineID(ln.ID) {
+		if IsReservedTargetID(ln.ID) {
 			add(p+".id", fmt.Sprintf("%q 是系统保留 ID", ln.ID))
 			continue
 		}
@@ -107,7 +149,7 @@ func (lib *Library) Validate() error {
 	groupByID := map[string]LineGroup{}
 	for i, grp := range lib.Groups {
 		p := fmt.Sprintf("groups[%d]", i)
-		if isReservedLineID(grp.ID) {
+		if IsReservedTargetID(grp.ID) {
 			add(p+".id", fmt.Sprintf("%q 是系统保留 ID", grp.ID))
 			continue
 		}
@@ -132,6 +174,27 @@ func (lib *Library) Validate() error {
 		}
 		targetIDs[grp.ID] = "group"
 		groupByID[grp.ID] = grp
+	}
+
+	// Validate line extra.detour targets now that all line and group IDs are registered.
+	for i, ln := range lib.Lines {
+		if rawDetour, hasDetour := ln.Extra["detour"]; hasDetour && rawDetour != nil {
+			p := fmt.Sprintf("lines[%d].extra.detour", i)
+			detour, ok := rawDetour.(string)
+			if !ok {
+				add(p, "detour 必须为字符串目标 ID")
+				continue
+			}
+			detour = strings.TrimSpace(detour)
+			if detour == "" {
+				continue
+			}
+			if detour == LineBlock {
+				add(p, "线路 detour 不能指向 block")
+			} else if _, exists := targetIDs[detour]; !exists {
+				add(p, fmt.Sprintf("引用了不存在的 detour 目标 %q", detour))
+			}
+		}
 	}
 
 	// Validate group members and check cycles
@@ -176,23 +239,33 @@ func (lib *Library) Validate() error {
 		}
 	}
 
-	// Cycle detection on groups
+	// Unified cycle detection across groups and line extra.detour chains.
 	visiting := map[string]int{} // 0=unvisited, 1=visiting, 2=done
-	var dfsGroup func(id string, stack []string) bool
-	dfsGroup = func(id string, stack []string) bool {
+	var dfsTarget func(id string, stack []string) bool
+	dfsTarget = func(id string, stack []string) bool {
+		if id == "" || isBuiltInTargetID(id) {
+			return false
+		}
 		if visiting[id] == 1 {
-			add("groups", fmt.Sprintf("线路组存在循环引用：%s -> %s", strings.Join(stack, " -> "), id))
+			add("groups", fmt.Sprintf("线路或线路组存在循环引用：%s -> %s", strings.Join(stack, " -> "), id))
 			return true
 		}
 		if visiting[id] == 2 {
 			return false
 		}
 		visiting[id] = 1
-		grp := groupByID[id]
-		for _, m := range lib.EffectiveGroupMembers(grp) {
-			if _, isGrp := groupByID[m]; isGrp {
-				if dfsGroup(m, append(stack, id)) {
+		if grp, isGrp := groupByID[id]; isGrp {
+			for _, m := range lib.EffectiveGroupMembers(grp) {
+				if dfsTarget(m, append(stack, id)) {
 					return true
+				}
+			}
+		} else if ln, isLine := lineByID[id]; isLine {
+			if detour, ok := ln.Extra["detour"].(string); ok {
+				if d := strings.TrimSpace(detour); d != "" {
+					if dfsTarget(d, append(stack, id)) {
+						return true
+					}
 				}
 			}
 		}
@@ -201,7 +274,12 @@ func (lib *Library) Validate() error {
 	}
 	for _, grp := range lib.Groups {
 		if visiting[grp.ID] == 0 {
-			dfsGroup(grp.ID, nil)
+			dfsTarget(grp.ID, nil)
+		}
+	}
+	for _, ln := range lib.Lines {
+		if visiting[ln.ID] == 0 {
+			dfsTarget(ln.ID, nil)
 		}
 	}
 
@@ -237,6 +315,16 @@ func (lib *Library) Validate() error {
 			for j, re := range rs.DomainRegexes {
 				if _, err := regexp.Compile(re); err != nil {
 					add(fmt.Sprintf("%s.domain_regexes[%d]", p, j), fmt.Sprintf("无效的正则表达式 %q: %v", re, err))
+				}
+			}
+			for j, port := range rs.Ports {
+				if port == 0 {
+					add(fmt.Sprintf("%s.ports[%d]", p, j), "端口号不能为 0")
+				}
+			}
+			for j, pr := range rs.PortRanges {
+				if !IsValidPortRange(pr) {
+					add(fmt.Sprintf("%s.port_ranges[%d]", p, j), fmt.Sprintf("无效的端口范围 %q（格式应为 start:end）", pr))
 				}
 			}
 		case RuleSetRemote:
@@ -321,6 +409,8 @@ func (lib *Library) Validate() error {
 		}
 		if _, ok := targetIDs[finalID]; !ok {
 			add(p+".final_line_id", fmt.Sprintf("默认出口 %q 不存在", finalID))
+		} else if ln, isLine := lineByID[finalID]; isLine && !ln.IsEnabled() {
+			add(p+".final_line_id", fmt.Sprintf("默认出口线路 %q 已停用", finalID))
 		}
 
 		for j, r := range sc.Rules {
@@ -330,6 +420,10 @@ func (lib *Library) Validate() error {
 			}
 			if _, ok := targetIDs[r.LineID]; !ok {
 				add(rp+".line_id", fmt.Sprintf("出口 %q 不存在", r.LineID))
+			} else if r.IsEnabled() {
+				if ln, isLine := lineByID[r.LineID]; isLine && !ln.IsEnabled() {
+					add(rp+".line_id", fmt.Sprintf("启用规则引用的出口线路 %q 已停用", r.LineID))
+				}
 			}
 		}
 
@@ -351,19 +445,25 @@ func (lib *Library) Validate() error {
 			add(p, fmt.Sprintf("单个场景最多只能使用 1 条 Tailscale 线路（当前引用了 %d 条）", tsCount))
 		}
 
-		// Verify every LineGroup reachable from this scenario has at least 1 enabled effective member
+		// Verify every LineGroup and extra/download detour reachable from this scenario is enabled & non-empty
 		visitedTargets := map[string]bool{}
 		var reachableGroupIDs []string
-		var visitForGroups func(id string)
-		visitForGroups = func(id string) {
-			if id == "" || isReservedLineID(id) || visitedTargets[id] {
+		var visitForGroups func(id string, contextPath string)
+		visitForGroups = func(id string, contextPath string) {
+			if id == "" || isBuiltInTargetID(id) || visitedTargets[id] {
 				return
 			}
 			visitedTargets[id] = true
 			if ln, ok := lineByID[id]; ok {
-				if ln.IsEnabled() {
-					if detour, ok := ln.Extra["detour"].(string); ok && detour != "" {
-						visitForGroups(detour)
+				if !ln.IsEnabled() {
+					if contextPath != "" {
+						add(contextPath, fmt.Sprintf("引用的前置或下载出口线路 %q 已停用", id))
+					}
+					return
+				}
+				if detour, ok := ln.Extra["detour"].(string); ok {
+					if d := strings.TrimSpace(detour); d != "" {
+						visitForGroups(d, p)
 					}
 				}
 				return
@@ -371,20 +471,23 @@ func (lib *Library) Validate() error {
 			if grp, ok := groupByID[id]; ok {
 				reachableGroupIDs = append(reachableGroupIDs, id)
 				for _, m := range lib.EffectiveGroupMembers(grp) {
-					visitForGroups(m)
+					if ln, isLine := lineByID[m]; isLine && !ln.IsEnabled() {
+						continue
+					}
+					visitForGroups(m, "")
 				}
 			}
 		}
-		for _, r := range sc.Rules {
+		for j, r := range sc.Rules {
 			if !r.IsEnabled() {
 				continue
 			}
-			visitForGroups(r.LineID)
+			visitForGroups(r.LineID, "")
 			if rs, ok := ruleSetIDs[r.RuleSetID]; ok && rs.Kind == RuleSetRemote && rs.DownloadDetour != "" {
-				visitForGroups(rs.DownloadDetour)
+				visitForGroups(rs.DownloadDetour, fmt.Sprintf("%s.rules[%d].download_detour", p, j))
 			}
 		}
-		visitForGroups(finalID)
+		visitForGroups(finalID, "")
 		for _, grpID := range reachableGroupIDs {
 			if !groupHasEnabledMember(grpID, map[string]bool{}) {
 				add(p, fmt.Sprintf("场景 %q 引用的线路组 %q 没有可用启用成员", sc.ID, grpID))
@@ -394,6 +497,16 @@ func (lib *Library) Validate() error {
 
 	if lib.Settings.ActiveScenarioID != "" && len(scenarioIDs) > 0 && !scenarioIDs[lib.Settings.ActiveScenarioID] {
 		add("settings.active_scenario_id", fmt.Sprintf("当前活动场景 %q 不存在", lib.Settings.ActiveScenarioID))
+	}
+	switch strings.TrimSpace(lib.Settings.IPv6Mode) {
+	case "", "auto", "prefer_ipv4", "ipv4_only":
+	default:
+		add("settings.ipv6_mode", fmt.Sprintf("不支持的 IPv6 策略 %q（仅支持 auto / prefer_ipv4 / ipv4_only）", lib.Settings.IPv6Mode))
+	}
+	switch strings.TrimSpace(lib.Settings.UpdateChannel) {
+	case "", "stable", "beta":
+	default:
+		add("settings.update_channel", fmt.Sprintf("不支持的更新通道 %q（仅支持 stable / beta）", lib.Settings.UpdateChannel))
 	}
 
 	if len(issues) > 0 {
@@ -429,6 +542,33 @@ func validateLineFields(ln Line, path string, add func(string, string)) {
 	case LineTypeWireGuard:
 		if ln.WireGuard == nil || len(ln.WireGuard.LocalAddress) == 0 || len(ln.WireGuard.Peers) == 0 {
 			add(path+".wireguard", "WireGuard 线路需要配置 local_address 与至少一个 peer")
+			break
+		}
+		for j, addr := range ln.WireGuard.LocalAddress {
+			if _, err := netip.ParsePrefix(strings.TrimSpace(addr)); err != nil {
+				if _, ipErr := netip.ParseAddr(strings.TrimSpace(addr)); ipErr != nil {
+					add(fmt.Sprintf("%s.wireguard.local_address[%d]", path, j), fmt.Sprintf("无效的本机地址 %q", addr))
+				}
+			}
+		}
+		for j, peer := range ln.WireGuard.Peers {
+			pp := fmt.Sprintf("%s.wireguard.peers[%d]", path, j)
+			if strings.TrimSpace(peer.Server) == "" {
+				add(pp+".server", "WireGuard Peer 服务器地址不能为空")
+			}
+			if peer.ServerPort == 0 {
+				add(pp+".server_port", "WireGuard Peer 端口不能为 0")
+			}
+			if strings.TrimSpace(peer.PublicKey) == "" {
+				add(pp+".public_key", "WireGuard Peer 公钥不能为空")
+			}
+			for k, allowed := range peer.AllowedIPs {
+				if _, err := netip.ParsePrefix(strings.TrimSpace(allowed)); err != nil {
+					if _, ipErr := netip.ParseAddr(strings.TrimSpace(allowed)); ipErr != nil {
+						add(fmt.Sprintf("%s.allowed_ips[%d]", pp, k), fmt.Sprintf("无效的 allowed_ips 条目 %q", allowed))
+					}
+				}
+			}
 		}
 	default:
 		add(path+".type", fmt.Sprintf("不支持的线路类型 %q", ln.Type))
@@ -483,7 +623,7 @@ func (lib *Library) ScenarioReachableLines(sc *Scenario) []Line {
 
 	var visitTarget func(id string)
 	visitTarget = func(id string) {
-		if id == "" || isReservedLineID(id) || visitedTargets[id] {
+		if id == "" || isBuiltInTargetID(id) || visitedTargets[id] {
 			return
 		}
 		visitedTargets[id] = true

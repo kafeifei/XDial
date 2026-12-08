@@ -768,14 +768,10 @@ func (c *compilerState) compileEndpoint(ln model.Line) (map[string]any, error) {
 }
 
 func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, error) {
-	remoteServer := strings.TrimSpace(c.lib.Settings.RemoteDNSServer)
-	if remoteServer == "" {
-		remoteServer = "1.1.1.1"
-	}
-	remotePath := strings.TrimSpace(c.lib.Settings.RemoteDNSPath)
-	if remotePath == "" {
-		remotePath = "/dns-query"
-	}
+	remoteServer, remotePort, remotePath := normalizeRemoteDoHEndpoint(
+		c.lib.Settings.RemoteDNSServer,
+		c.lib.Settings.RemoteDNSPath,
+	)
 	_, addrErr := netip.ParseAddr(remoteServer)
 	remoteIsDomain := addrErr != nil
 
@@ -802,7 +798,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			"type":        "https",
 			"tag":         tag,
 			"server":      remoteServer,
-			"server_port": 443,
+			"server_port": int(remotePort),
 			"path":        remotePath,
 			"detour":      lineID,
 		}
@@ -1349,6 +1345,44 @@ func stripInvisibleRunes(s string) string {
 	}, s)
 }
 
+func normalizeRemoteDoHEndpoint(rawServer, rawPath string) (server string, port uint16, path string) {
+	server = strings.TrimSpace(stripInvisibleRunes(rawServer))
+	path = strings.TrimSpace(stripInvisibleRunes(rawPath))
+	port = 443
+
+	if strings.Contains(server, "://") {
+		if u, err := url.Parse(server); err == nil && u.Hostname() != "" {
+			server = u.Hostname()
+			if pStr := u.Port(); pStr != "" {
+				if p64, pErr := strconv.ParseUint(pStr, 10, 16); pErr == nil && p64 > 0 {
+					port = uint16(p64)
+				}
+			}
+			if (path == "" || path == "/dns-query") && u.Path != "" && u.Path != "/" {
+				path = u.Path
+			}
+		}
+	} else if h, pStr, err := net.SplitHostPort(server); err == nil && h != "" {
+		server = strings.Trim(h, "[]")
+		if p64, pErr := strconv.ParseUint(pStr, 10, 16); pErr == nil && p64 > 0 {
+			port = uint16(p64)
+		}
+	} else {
+		server = strings.Trim(server, "[]")
+	}
+
+	server = strings.TrimSuffix(server, ".")
+	if server == "" {
+		server = "1.1.1.1"
+	}
+	if path == "" {
+		path = "/dns-query"
+	} else if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return server, port, path
+}
+
 func normalizePortRanges(in []string) []string {
 	out := make([]string, 0, len(in))
 	for _, s := range in {
@@ -1358,6 +1392,9 @@ func normalizePortRanges(in []string) []string {
 		}
 		if !strings.Contains(s, ":") && strings.Contains(s, "-") {
 			s = strings.Replace(s, "-", ":", 1)
+		}
+		if parts := strings.SplitN(s, ":", 2); len(parts) == 2 {
+			s = strings.TrimSpace(parts[0]) + ":" + strings.TrimSpace(parts[1])
 		}
 		out = append(out, s)
 	}

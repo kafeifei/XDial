@@ -114,6 +114,7 @@ struct LineEditorSheet: View {
     @State private var secretInput: String
     @State private var uuid: String
     @State private var method: String
+    @State private var flow: String
 
     // TLS & Transport
     @State private var tlsEnabled: Bool
@@ -193,8 +194,15 @@ struct LineEditorSheet: View {
         _secretInput = State(initialValue: isPureUUIDType ? "" : (line?.credentialRef.flatMap { store.credentials[$0] } ?? ""))
         _uuid = State(initialValue: resolvedUUID)
         _method = State(initialValue: line?.method ?? "aes-256-gcm")
+        _flow = State(initialValue: line?.flow ?? "")
 
-        _tlsEnabled = State(initialValue: line?.tls?.enabled ?? true)
+        let defaultTLS: Bool
+        if let line {
+            defaultTLS = line.tls?.enabled ?? (line.tls != nil)
+        } else {
+            defaultTLS = Self.defaultTLSEnabled(for: lineType)
+        }
+        _tlsEnabled = State(initialValue: defaultTLS)
         _tlsServerName = State(initialValue: line?.tls?.serverName ?? "")
         _tlsInsecure = State(initialValue: line?.tls?.insecure ?? false)
         _utlsFingerprint = State(initialValue: line?.tls?.utlsFingerprint ?? "")
@@ -235,6 +243,11 @@ struct LineEditorSheet: View {
                     Picker("协议类型", selection: $type) {
                         ForEach(Self.supportedLineTypes, id: \.id) { item in
                             Text(item.title).tag(item.id)
+                        }
+                    }
+                    .onChange(of: type) { _, nextType in
+                        if existingLine == nil {
+                            tlsEnabled = Self.defaultTLSEnabled(for: nextType)
                         }
                     }
                     Toggle("启用该线路", isOn: $enabled)
@@ -278,6 +291,9 @@ struct LineEditorSheet: View {
             TextField("端口", text: $serverPortText)
             if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS || type == XDialConstants.lineTypeTUIC {
                 TextField("UUID", text: $uuid)
+            }
+            if type == XDialConstants.lineTypeVLESS {
+                TextField("Flow（可选，如 xtls-rprx-vision）", text: $flow)
             }
             if type == XDialConstants.lineTypeShadowsocks {
                 TextField("加密方式 (method)", text: $method)
@@ -354,6 +370,19 @@ struct LineEditorSheet: View {
         }
     }
 
+    private static func defaultTLSEnabled(for lineType: String) -> Bool {
+        switch lineType {
+        case XDialConstants.lineTypeVLESS,
+             XDialConstants.lineTypeTrojan,
+             XDialConstants.lineTypeHysteria2,
+             XDialConstants.lineTypeTUIC,
+             XDialConstants.lineTypeAnyTLS:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func save() {
         errorMessage = nil
         let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -373,6 +402,7 @@ struct LineEditorSheet: View {
         line.username = username.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         line.uuid = cleanUUID.nilIfEmpty
         line.method = type == XDialConstants.lineTypeShadowsocks ? method.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
+        line.flow = type == XDialConstants.lineTypeVLESS ? flow.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
 
         if line.isEndpoint {
             line.tls = nil
@@ -395,8 +425,16 @@ struct LineEditorSheet: View {
                 var tr = (existingLine?.transport?.type == transportType ? existingLine?.transport : nil)
                     ?? XDialTransportOptions(type: transportType)
                 tr.type = transportType
-                tr.path = transportPath.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                tr.serviceName = transportServiceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                if transportType == "ws" || transportType == "http" || transportType == "httpupgrade" {
+                    tr.path = transportPath.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    tr.serviceName = nil
+                } else if transportType == "grpc" {
+                    tr.serviceName = transportServiceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    tr.path = nil
+                } else {
+                    tr.path = nil
+                    tr.serviceName = nil
+                }
                 line.transport = tr
             }
         }
@@ -409,6 +447,12 @@ struct LineEditorSheet: View {
         if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
             extraSecretForKeychain = nil
             if let oldRef = existingLine?.credentialRef, !cleanUUID.isEmpty {
+                line.credentialRef = nil
+                unusedCredentialRefToRemove = oldRef
+            }
+        } else if type == XDialConstants.lineTypeTailscale || type == XDialConstants.lineTypeWireGuard {
+            line.uuid = nil
+            if let oldRef = existingLine?.credentialRef {
                 line.credentialRef = nil
                 unusedCredentialRefToRemove = oldRef
             }
@@ -500,15 +544,7 @@ struct LineEditorSheet: View {
     }
 
     private func isCredentialRefInUse(_ ref: String) -> Bool {
-        store.library.lines.contains { line in
-            line.credentialRef == ref
-                || line.obfsPasswordRef == ref
-                || line.openconnect?.totpCredentialRef == ref
-                || line.openconnect?.cookieRef == ref
-                || line.tailscale?.authKeyRef == ref
-                || line.wireguard?.privateKeyRef == ref
-                || (line.wireguard?.peers.contains(where: { $0.preSharedKeyRef == ref }) ?? false)
-        }
+        store.library.lines.contains { $0.credentialRefs.contains(ref) }
     }
 }
 
@@ -668,7 +704,12 @@ struct GroupEditorSheet: View {
     }
 
     private func reconcileDefaultSelected() {
-        if mode == XDialConstants.groupModeURLTest && defaultSelected == XDialConstants.lineDirect {
+        if mode == XDialConstants.groupModeURLTest {
+            selectedMembers.remove(XDialConstants.lineDirect)
+            for line in store.library.lines where
+                line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale {
+                selectedMembers.remove(line.id)
+            }
             defaultSelected = ""
             return
         }
@@ -691,10 +732,11 @@ struct GroupEditorSheet: View {
         reconcileDefaultSelected()
         let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lineByID = Dictionary(uniqueKeysWithValues: store.library.lines.map { ($0.id, $0) })
         let orderedMembers = orderedSelectedMembers.filter { memberID in
             if mode == XDialConstants.groupModeURLTest {
                 if memberID == XDialConstants.lineDirect { return false }
-                if let line = store.library.lines.first(where: { $0.id == memberID }),
+                if let line = lineByID[memberID],
                    line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale {
                     return false
                 }
@@ -843,7 +885,16 @@ struct RuleSetEditorSheet: View {
 
     private func save() {
         errorMessage = nil
-        let ports = parseMultiList(portsText)?.compactMap { UInt16($0) }
+        var parsedPorts: [UInt16] = []
+        if kind == XDialConstants.ruleSetInline, let tokens = parseMultiList(portsText) {
+            for token in tokens {
+                guard let port = UInt16(token), port > 0 else {
+                    errorMessage = "无效端口号：\(token)"
+                    return
+                }
+                parsedPorts.append(port)
+            }
+        }
         let rs = XDialRuleSet(
             id: id.trimmingCharacters(in: .whitespacesAndNewlines),
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -854,8 +905,8 @@ struct RuleSetEditorSheet: View {
             domainKeywords: kind == XDialConstants.ruleSetInline ? parseMultiList(keywordsText) : nil,
             domainRegexes: kind == XDialConstants.ruleSetInline ? parseMultiList(regexesText) : nil,
             ipCIDRs: kind == XDialConstants.ruleSetInline ? parseMultiList(ipCIDRsText) : nil,
-            ports: kind == XDialConstants.ruleSetInline ? (ports?.isEmpty == false ? ports : nil) : nil,
-            portRanges: kind == XDialConstants.ruleSetInline ? parseCommaList(portRangesText) : nil,
+            ports: kind == XDialConstants.ruleSetInline ? (parsedPorts.isEmpty ? nil : parsedPorts) : nil,
+            portRanges: kind == XDialConstants.ruleSetInline ? parseMultiList(portRangesText) : nil,
             url: kind == XDialConstants.ruleSetRemote ? remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
             format: kind == XDialConstants.ruleSetRemote ? remoteFormat : nil,
             downloadDetour: kind == XDialConstants.ruleSetRemote ? downloadDetour.nilIfEmpty : nil,
