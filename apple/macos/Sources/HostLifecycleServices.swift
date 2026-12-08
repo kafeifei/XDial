@@ -260,6 +260,7 @@ public enum AppInstallLocationHelper: Sendable {
 public final class MacHostAppDelegate: NSObject, NSApplicationDelegate {
     public var onBeforeTerminate: (@MainActor () async -> Void)?
     private var isDrainingTermination = false
+    private var didReplyToTermination = false
 
     public override init() {
         super.init()
@@ -279,19 +280,21 @@ public final class MacHostAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         isDrainingTermination = true
-        Task { @MainActor in
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { @MainActor in
-                    await drain()
-                }
-                group.addTask {
-                    try? await Task.sleep(for: .seconds(3))
-                }
-                await group.next()
-                group.cancelAll()
-            }
-            sender.terminate(nil)
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            self?.finishTerminationDrain()
         }
-        return .terminateCancel
+        Task { @MainActor [weak self] in
+            await drain()
+            timeoutTask.cancel()
+            self?.finishTerminationDrain()
+        }
+        return .terminateLater
+    }
+
+    private func finishTerminationDrain() {
+        guard !didReplyToTermination else { return }
+        didReplyToTermination = true
+        NSApplication.shared.reply(toApplicationShouldTerminate: true)
     }
 }

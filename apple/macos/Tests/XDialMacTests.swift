@@ -388,6 +388,181 @@ final class UpdateReleaseModelTests: XCTestCase {
             return XCTFail("Expected identityIsolated for bundle mismatch, got \(mismatchIsolated)")
         }
     }
+
+    func testBetaChannelSelectsNewerStableRelease() throws {
+        let json = """
+        {
+          "schema_version": 1,
+          "bundle_id": "com.kafeifei.xdial.app",
+          "channels": {
+            "stable": {
+              "latest_version": "3.3.0",
+              "build_number": 330,
+              "download_url": "https://updates.xdial.app/v3/XDial-3.3.0.dmg",
+              "sha256": "stable330"
+            },
+            "beta": {
+              "latest_version": "3.2.0-beta.1",
+              "build_number": 320,
+              "download_url": "https://updates.xdial.app/v3/XDial-3.2.0-beta.1.dmg",
+              "sha256": "beta320"
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: json)
+        let decision = manifest.evaluate(
+            currentVersion: "3.1.0",
+            channel: .beta,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false
+        )
+        guard case .updateAvailable(_, let target, let downloadURL, let sha, _, let channel) = decision else {
+            return XCTFail("Expected beta to select newer stable updateAvailable, got \(decision)")
+        }
+        XCTAssertEqual(target, "3.3.0")
+        XCTAssertEqual(downloadURL?.absoluteString, "https://updates.xdial.app/v3/XDial-3.3.0.dmg")
+        XCTAssertEqual(sha, "stable330")
+        XCTAssertEqual(channel, .beta)
+    }
+
+    func testBuildNumberDowngradeRejectedAndSameSemVerHigherBuildOffered() throws {
+        let json = """
+        {
+          "schema_version": 1,
+          "bundle_id": "com.kafeifei.xdial.app",
+          "channels": {
+            "stable": {
+              "latest_version": "3.1.0",
+              "build_number": 200,
+              "download_url": "https://updates.xdial.app/v3/XDial-3.1.0.dmg",
+              "sha256": "abc200"
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: json)
+
+        let downgraded = manifest.evaluate(
+            currentVersion: "3.0.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false,
+            currentBuildNumber: 250
+        )
+        XCTAssertEqual(downgraded, .upToDate(currentVersion: "3.0.0", channel: .stable))
+
+        let sameSemVerNewerBuild = manifest.evaluate(
+            currentVersion: "3.1.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false,
+            currentBuildNumber: 150
+        )
+        guard case .updateAvailable(let cur, let target, _, _, _, let ch) = sameSemVerNewerBuild else {
+            return XCTFail("Expected updateAvailable for higher build_number, got \(sameSemVerNewerBuild)")
+        }
+        XCTAssertEqual(cur, "3.1.0")
+        XCTAssertEqual(target, "3.1.0")
+        XCTAssertEqual(ch, .stable)
+
+        let sameBuild = manifest.evaluate(
+            currentVersion: "3.1.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false,
+            currentBuildNumber: 200
+        )
+        XCTAssertEqual(sameBuild, .upToDate(currentVersion: "3.1.0", channel: .stable))
+    }
+
+    func testMalformedManifestMissingRequiredFieldsThrows() {
+        let missingSchema = """
+        {
+          "bundle_id": "com.kafeifei.xdial.app",
+          "channels": {}
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try JSONDecoder().decode(UpdateReleaseManifest.self, from: missingSchema))
+
+        let missingBundleID = """
+        {
+          "schema_version": 1,
+          "channels": {}
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try JSONDecoder().decode(UpdateReleaseManifest.self, from: missingBundleID))
+
+        let emptyBundleID = """
+        {
+          "schema_version": 1,
+          "bundle_id": "   ",
+          "channels": {}
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try JSONDecoder().decode(UpdateReleaseManifest.self, from: emptyBundleID))
+
+        let unsupportedSchema = """
+        {
+          "schema_version": 2,
+          "bundle_id": "com.kafeifei.xdial.app",
+          "channels": {}
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try JSONDecoder().decode(UpdateReleaseManifest.self, from: unsupportedSchema))
+    }
+
+    @MainActor
+    func testVerifySHA256ValidatesDigests() {
+        let payload = Data("hello".utf8)
+        let validLower = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        let validUpper = "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824"
+        let wrongDigest = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        XCTAssertTrue(UpdateReleaseManager.verifySHA256(of: payload, expectedHex: validLower))
+        XCTAssertTrue(UpdateReleaseManager.verifySHA256(of: payload, expectedHex: " \(validUpper)\n"))
+        XCTAssertFalse(UpdateReleaseManager.verifySHA256(of: payload, expectedHex: wrongDigest))
+        XCTAssertFalse(UpdateReleaseManager.verifySHA256(of: payload, expectedHex: "not-a-sha256"))
+    }
+}
+
+final class HostSingleInstanceLockTests: XCTestCase {
+    private var tempDirectory: URL!
+
+    override func setUp() {
+        super.setUp()
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xdial-lock-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        if let tempDirectory {
+            try? FileManager.default.removeItem(at: tempDirectory)
+        }
+        super.tearDown()
+    }
+
+    func testSecondInstanceLockFailsUntilFirstReleases() {
+        let lockURL = tempDirectory
+            .appendingPathComponent("run", isDirectory: true)
+            .appendingPathComponent("host.lock", isDirectory: false)
+
+        let first = HostSingleInstanceLock()
+        let second = HostSingleInstanceLock()
+        defer {
+            second.release()
+            first.release()
+        }
+
+        XCTAssertTrue(first.tryAcquire(lockURL: lockURL))
+        XCTAssertFalse(second.tryAcquire(lockURL: lockURL))
+
+        first.release()
+        XCTAssertTrue(second.tryAcquire(lockURL: lockURL))
+    }
 }
 
 private final class MockMacCoreBridge: CoreDriving, Sendable {

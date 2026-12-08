@@ -300,8 +300,8 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         return nil
     }
 
-    fileprivate func handleNeedsUserApproval(for request: OSSystemExtensionRequest) {
-        guard request === activeRequest else {
+    fileprivate func handleNeedsUserApproval(for requestID: ObjectIdentifier) {
+        guard activeRequest.map(ObjectIdentifier.init) == requestID else {
             return
         }
         needsApprovalHint = true
@@ -314,8 +314,8 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         ))
     }
 
-    fileprivate func handleFoundProperties(_ properties: [ExtensionPropertySnapshot], for request: OSSystemExtensionRequest) {
-        guard request === activePropertiesRequest else {
+    fileprivate func handleFoundProperties(_ properties: [ExtensionPropertySnapshot], for requestID: ObjectIdentifier) {
+        guard activePropertiesRequest.map(ObjectIdentifier.init) == requestID else {
             return
         }
         activePropertiesRequest = nil
@@ -326,8 +326,8 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         }
     }
 
-    fileprivate func handleFinished(result: OSSystemExtensionRequest.Result, for request: OSSystemExtensionRequest) {
-        guard request === activeRequest else {
+    fileprivate func handleFinished(result: OSSystemExtensionRequest.Result, for requestID: ObjectIdentifier) {
+        guard activeRequest.map(ObjectIdentifier.init) == requestID else {
             return
         }
         let op = pendingOperation
@@ -368,8 +368,8 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         }
     }
 
-    fileprivate func handleFailed(error: Error, for request: OSSystemExtensionRequest) {
-        if request === activePropertiesRequest {
+    fileprivate func handleFailed(error: Error, for requestID: ObjectIdentifier) {
+        if activePropertiesRequest.map(ObjectIdentifier.init) == requestID {
             activePropertiesRequest = nil
             let waiters = propertiesContinuations
             propertiesContinuations.removeAll()
@@ -379,7 +379,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             return
         }
 
-        guard request === activeRequest else {
+        guard activeRequest.map(ObjectIdentifier.init) == requestID else {
             return
         }
 
@@ -438,8 +438,9 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
     }
 
     nonisolated public func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
+        let requestID = ObjectIdentifier(request)
         Task { @MainActor [weak self] in
-            self?.handleNeedsUserApproval(for: request)
+            self?.handleNeedsUserApproval(for: requestID)
         }
     }
 
@@ -447,6 +448,7 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
         _ request: OSSystemExtensionRequest,
         foundProperties properties: [OSSystemExtensionProperties]
     ) {
+        let requestID = ObjectIdentifier(request)
         let snapshots = properties.map {
             ExtensionPropertySnapshot(
                 bundleIdentifier: $0.bundleIdentifier,
@@ -458,7 +460,7 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
             )
         }
         Task { @MainActor [weak self] in
-            self?.handleFoundProperties(snapshots, for: request)
+            self?.handleFoundProperties(snapshots, for: requestID)
         }
     }
 
@@ -466,8 +468,9 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
         _ request: OSSystemExtensionRequest,
         didFinishWithResult result: OSSystemExtensionRequest.Result
     ) {
+        let requestID = ObjectIdentifier(request)
         Task { @MainActor [weak self] in
-            self?.handleFinished(result: result, for: request)
+            self?.handleFinished(result: result, for: requestID)
         }
     }
 
@@ -475,8 +478,9 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
         _ request: OSSystemExtensionRequest,
         didFailWithError error: Error
     ) {
+        let requestID = ObjectIdentifier(request)
         Task { @MainActor [weak self] in
-            self?.handleFailed(error: error, for: request)
+            self?.handleFailed(error: error, for: requestID)
         }
     }
 }

@@ -5,6 +5,8 @@ public struct MenuBarView: View {
     @Bindable var store: AppStore
     @Bindable var extensionInstaller: SystemExtensionInstaller
     let onOpenWorkspace: () -> Void
+    var onOpenOpenConnectAuth: (() -> Void)? = nil
+    var onOpenTailscaleAuth: ((String) -> Void)? = nil
 
     @State private var groupsExpanded = true
     @State private var isTestingGroup: String?
@@ -13,11 +15,15 @@ public struct MenuBarView: View {
     public init(
         store: AppStore,
         extensionInstaller: SystemExtensionInstaller,
-        onOpenWorkspace: @escaping () -> Void
+        onOpenWorkspace: @escaping () -> Void,
+        onOpenOpenConnectAuth: (() -> Void)? = nil,
+        onOpenTailscaleAuth: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.extensionInstaller = extensionInstaller
         self.onOpenWorkspace = onOpenWorkspace
+        self.onOpenOpenConnectAuth = onOpenOpenConnectAuth
+        self.onOpenTailscaleAuth = onOpenTailscaleAuth
     }
 
     public var body: some View {
@@ -34,12 +40,33 @@ public struct MenuBarView: View {
                     title: "OpenConnect 需要认证：\(challenge.challenge.message.isEmpty ? challenge.endpointTag : challenge.challenge.message)",
                     systemImage: "key.fill",
                     tint: XDialTheme.connecting,
-                    action: onOpenWorkspace
+                    action: onOpenOpenConnectAuth ?? onOpenWorkspace
                 )
             } else if let tsAuth = store.activeTailscaleAuthURL {
                 interactivePromptButton(
                     title: "Tailscale 需要登录授权（\(tsAuth.endpointTag)）",
                     systemImage: "person.badge.key.fill",
+                    tint: XDialTheme.connecting,
+                    action: {
+                        if let onOpenTailscaleAuth {
+                            onOpenTailscaleAuth(tsAuth.endpointTag)
+                        } else {
+                            onOpenWorkspace()
+                        }
+                    }
+                )
+            }
+
+            if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
+                PendingRuntimeChangesBanner(compact: true, isApplying: store.isBusy) {
+                    Task { await applyPendingChanges() }
+                }
+            }
+
+            if !AppInstallLocationHelper.isInApplicationsFolder() {
+                interactivePromptButton(
+                    title: "未在 /Applications 运行（点击迁移并激活扩展）",
+                    systemImage: "exclamationmark.triangle",
                     tint: XDialTheme.connecting,
                     action: onOpenWorkspace
                 )
@@ -170,73 +197,110 @@ public struct MenuBarView: View {
     private func runtimeGroupRow(_ group: RuntimeGroupSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(store.library.displayName(forTargetID: group.tag))
+                Text("\(store.library.displayName(forTargetID: group.tag)) (\(group.members.count))")
                     .font(.caption.weight(.semibold))
                 Text(group.type)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button {
-                    Task { await runURLTest(groupTag: group.tag) }
-                } label: {
-                    if isTestingGroup == group.tag {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Label("测速", systemImage: "bolt.horizontal")
-                            .font(.caption2)
+                if store.connectionPhase.isConnected {
+                    Button {
+                        Task { await runURLTest(groupTag: group.tag) }
+                    } label: {
+                        if isTestingGroup == group.tag {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Label("测速", systemImage: "bolt.horizontal")
+                                .font(.caption2)
+                        }
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(isTestingGroup == group.tag)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(isTestingGroup == group.tag)
             }
 
-            VStack(spacing: 4) {
-                ForEach(group.members.prefix(6)) { member in
-                    Button {
-                        Task { await selectMember(groupTag: group.tag, outboundTag: member.tag) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
-                                .font(.caption)
-                                .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                            Text(store.library.displayName(forTargetID: member.tag))
-                                .font(.caption)
-                                .lineLimit(1)
-                            Spacer()
-                            LineLatencyBadge(delayMS: member.urlTestDelayMS)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(group.selected == member.tag ? XDialTheme.accent.opacity(0.1) : Color.clear)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!group.selectable)
+            if group.members.count > 6 {
+                ScrollView {
+                    runtimeMemberRows(group)
                 }
+                .frame(maxHeight: 190)
+            } else {
+                runtimeMemberRows(group)
             }
         }
         .padding(8)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
+    private func runtimeMemberRows(_ group: RuntimeGroupSnapshot) -> some View {
+        VStack(spacing: 4) {
+            ForEach(group.members) { member in
+                Button {
+                    Task { await selectMember(groupTag: group.tag, outboundTag: member.tag) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
+                            .font(.caption)
+                            .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
+                        Text(store.library.displayName(forTargetID: member.tag))
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        LineLatencyBadge(delayMS: member.urlTestDelayMS)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(group.selected == member.tag ? XDialTheme.accent.opacity(0.1) : Color.clear)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!group.selectable)
+            }
+        }
+    }
+
     private func configuredGroupRow(_ group: XDialLineGroup) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(group.name)
-                    .font(.caption.weight(.medium))
-                Text("模式：\(group.mode) · 当前：\(store.library.displayName(forTargetID: group.selected ?? ""))")
+        let members = store.library.effectiveGroupMembers(group)
+        let currentTarget = group.selected.flatMap { members.contains($0) ? $0 : nil }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(group.name) (\(members.count))")
+                        .font(.caption.weight(.medium))
+                    Text("模式：\(group.mode) · 当前：\(currentTarget.map { store.library.displayName(forTargetID: $0) } ?? "自动")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text("未连接")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
-            Spacer()
-            Text("未连接")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+
+            if group.mode == XDialConstants.groupModeSelector && !members.isEmpty {
+                Picker("预选节点", selection: Binding(
+                    get: { currentTarget ?? "" },
+                    set: { newMember in
+                        guard !newMember.isEmpty else { return }
+                        Task { await selectMember(groupTag: group.id, outboundTag: newMember) }
+                    }
+                )) {
+                    if currentTarget == nil {
+                        Text("自动（首个成员）").tag("")
+                    }
+                    ForEach(members, id: \.self) { memberID in
+                        Text(store.library.displayName(forTargetID: memberID)).tag(memberID)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -323,15 +387,23 @@ public struct MenuBarView: View {
         }
     }
 
-    private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
+    private func applyPendingChanges() async {
         localActionError = nil
         do {
-            if isSelected && store.connectionPhase.isActive {
-                await store.disconnect()
-            } else if store.connectionPhase.isActive {
+            try await store.applyPendingChanges()
+        } catch {
+            localActionError = error.localizedDescription
+        }
+    }
+
+    private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
+        localActionError = nil
+        guard !isSelected else { return }
+        do {
+            if store.connectionPhase.isActive {
                 try await store.switchScenario(scenario.id)
             } else {
-                try await store.connect(scenarioID: scenario.id)
+                try store.selectScenario(scenario.id)
             }
         } catch {
             localActionError = error.localizedDescription

@@ -171,15 +171,27 @@ struct LineEditorSheet: View {
         self.existingLine = existingLine
         let line = existingLine
 
+        let lineType = line?.type ?? XDialConstants.lineTypeVLESS
+        let isUUIDAuthType = lineType == XDialConstants.lineTypeVMess
+            || lineType == XDialConstants.lineTypeVLESS
+            || lineType == XDialConstants.lineTypeTUIC
+        let resolvedUUID: String
+        if isUUIDAuthType, (line?.uuid ?? "").isEmpty {
+            resolvedUUID = line?.credentialRef.flatMap { store.credentials[$0] } ?? ""
+        } else {
+            resolvedUUID = line?.uuid ?? ""
+        }
+        let isPureUUIDType = lineType == XDialConstants.lineTypeVMess || lineType == XDialConstants.lineTypeVLESS
+
         _id = State(initialValue: line?.id ?? "line-\(UUID().uuidString.prefix(6).lowercased())")
         _name = State(initialValue: line?.name ?? "")
-        _type = State(initialValue: line?.type ?? XDialConstants.lineTypeVLESS)
+        _type = State(initialValue: lineType)
         _enabled = State(initialValue: line?.enabled ?? true)
         _server = State(initialValue: line?.server ?? "")
         _serverPortText = State(initialValue: line?.serverPort.map(String.init) ?? "443")
         _username = State(initialValue: line?.username ?? "")
-        _secretInput = State(initialValue: line?.credentialRef.flatMap { store.credentials[$0] } ?? "")
-        _uuid = State(initialValue: line?.uuid ?? "")
+        _secretInput = State(initialValue: isPureUUIDType ? "" : (line?.credentialRef.flatMap { store.credentials[$0] } ?? ""))
+        _uuid = State(initialValue: resolvedUUID)
         _method = State(initialValue: line?.method ?? "aes-256-gcm")
 
         _tlsEnabled = State(initialValue: line?.tls?.enabled ?? true)
@@ -273,7 +285,9 @@ struct LineEditorSheet: View {
             if type == XDialConstants.lineTypeSOCKS || type == XDialConstants.lineTypeHTTP || type == XDialConstants.lineTypeSSH {
                 TextField("用户名（可选）", text: $username)
             }
-            SecureField("密码 / 密钥（存于钥匙串）", text: $secretInput)
+            if type != XDialConstants.lineTypeVMess && type != XDialConstants.lineTypeVLESS {
+                SecureField("密码 / 密钥（存于钥匙串）", text: $secretInput)
+            }
         }
 
         Section("TLS 与传输层") {
@@ -347,6 +361,8 @@ struct LineEditorSheet: View {
         let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = UInt16(serverPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
 
+        let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+
         var line = existingLine ?? XDialLine(id: cleanID, name: cleanName, type: type)
         line.id = cleanID
         line.name = cleanName
@@ -355,82 +371,114 @@ struct LineEditorSheet: View {
         line.server = cleanServer.isEmpty ? nil : cleanServer
         line.serverPort = port > 0 ? port : nil
         line.username = username.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        line.uuid = uuid.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        line.uuid = cleanUUID.nilIfEmpty
         line.method = type == XDialConstants.lineTypeShadowsocks ? method.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
 
         if line.isEndpoint {
             line.tls = nil
             line.transport = nil
         } else {
-            line.tls = tlsEnabled ? XDialTLSOptions(
-                enabled: true,
-                serverName: tlsServerName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                insecure: tlsInsecure ? true : nil,
-                utlsFingerprint: utlsFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ) : nil
+            if tlsEnabled {
+                var tls = existingLine?.tls ?? XDialTLSOptions(enabled: true)
+                tls.enabled = true
+                tls.serverName = tlsServerName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                tls.insecure = tlsInsecure ? true : nil
+                tls.utlsFingerprint = utlsFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                line.tls = tls
+            } else {
+                line.tls = nil
+            }
 
-            line.transport = transportType.isEmpty ? nil : XDialTransportOptions(
-                type: transportType,
-                path: transportPath.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                serviceName: transportServiceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            )
+            if transportType.isEmpty {
+                line.transport = nil
+            } else {
+                var tr = (existingLine?.transport?.type == transportType ? existingLine?.transport : nil)
+                    ?? XDialTransportOptions(type: transportType)
+                tr.type = transportType
+                tr.path = transportPath.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                tr.serviceName = transportServiceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                line.transport = tr
+            }
         }
 
         var extraSecretForKeychain: String? = secretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         var extraTOTP: String?
+        var postSaveCredential: (ref: String, secret: String)?
+        var unusedCredentialRefToRemove: String?
+
+        if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
+            extraSecretForKeychain = nil
+            if let oldRef = existingLine?.credentialRef, !cleanUUID.isEmpty {
+                line.credentialRef = nil
+                unusedCredentialRefToRemove = oldRef
+            }
+        }
 
         if type == XDialConstants.lineTypeOpenConnect {
-            line.openconnect = XDialOpenConnectOptions(
-                flavor: ocFlavor.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "anyconnect",
-                authGroup: ocAuthGroup.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                noUDP: ocNoUDP ? true : nil,
-                totpCredentialRef: line.openconnect?.totpCredentialRef,
-                tokenMode: ocTokenMode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                domains: parseCommaList(ocDomainsText)
-            )
+            var oc = existingLine?.openconnect ?? XDialOpenConnectOptions()
+            oc.flavor = ocFlavor.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "anyconnect"
+            oc.authGroup = ocAuthGroup.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            oc.noUDP = ocNoUDP ? true : nil
+            oc.tokenMode = ocTokenMode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            oc.domains = parseCommaList(ocDomainsText)
+            line.openconnect = oc
             extraTOTP = totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         } else {
             line.openconnect = nil
         }
 
         if type == XDialConstants.lineTypeTailscale {
-            var authKeyRef = line.tailscale?.authKeyRef
+            var ts = existingLine?.tailscale ?? XDialTailscaleOptions()
+            var authKeyRef = ts.authKeyRef
             if let authSecret = extraSecretForKeychain {
-                authKeyRef = authKeyRef ?? "line:\(cleanID):ts-auth"
-                try? store.setCredential(authSecret, forRef: authKeyRef!)
+                let targetRef = authKeyRef ?? "line:\(cleanID):ts-auth"
+                authKeyRef = targetRef
+                postSaveCredential = (targetRef, authSecret)
                 extraSecretForKeychain = nil
             }
-            line.tailscale = XDialTailscaleOptions(
-                controlURL: tsControlURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                hostname: tsHostname.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                acceptRoutes: tsAcceptRoutes,
-                exitNode: tsExitNode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                exitNodeAllowLAN: tsExitNodeAllowLAN,
-                authKeyRef: authKeyRef,
-                ephemeral: tsEphemeral,
-                domains: parseCommaList(tsDomainsText)
-            )
+            ts.controlURL = tsControlURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ts.hostname = tsHostname.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ts.acceptRoutes = tsAcceptRoutes
+            ts.exitNode = tsExitNode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ts.exitNodeAllowLAN = tsExitNodeAllowLAN
+            ts.authKeyRef = authKeyRef
+            ts.ephemeral = tsEphemeral
+            ts.domains = parseCommaList(tsDomainsText)
+            line.tailscale = ts
         } else {
             line.tailscale = nil
         }
 
         if type == XDialConstants.lineTypeWireGuard {
-            let privRef = line.wireguard?.privateKeyRef ?? "line:\(cleanID):wg-priv"
+            let privRef = existingLine?.wireguard?.privateKeyRef ?? "line:\(cleanID):wg-priv"
             if let priv = wgPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-                try? store.setCredential(priv, forRef: privRef)
+                postSaveCredential = (privRef, priv)
             }
             let peerPort = UInt16(wgPeerPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 51820
+            let existingPeer = existingLine?.wireguard?.peers.first
+            var peer = existingPeer ?? XDialWireGuardPeer(
+                server: "",
+                serverPort: 51820,
+                publicKey: "",
+                allowedIPs: ["0.0.0.0/0", "::/0"]
+            )
+            peer.server = wgPeerServer.trimmingCharacters(in: .whitespacesAndNewlines)
+            peer.serverPort = peerPort
+            peer.publicKey = wgPeerPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if peer.allowedIPs == nil || peer.allowedIPs?.isEmpty == true {
+                peer.allowedIPs = ["0.0.0.0/0", "::/0"]
+            }
+            var peers = existingLine?.wireguard?.peers ?? []
+            if peers.isEmpty {
+                peers = [peer]
+            } else {
+                peers[0] = peer
+            }
             line.wireguard = XDialWireGuardOptions(
                 localAddress: parseCommaList(wgLocalAddressText) ?? ["10.0.0.2/32"],
                 privateKeyRef: privRef,
-                peers: [
-                    XDialWireGuardPeer(
-                        server: wgPeerServer.trimmingCharacters(in: .whitespacesAndNewlines),
-                        serverPort: peerPort,
-                        publicKey: wgPeerPublicKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                        allowedIPs: ["0.0.0.0/0", "::/0"]
-                    )
-                ]
+                mtu: existingLine?.wireguard?.mtu,
+                peers: peers
             )
             extraSecretForKeychain = nil
         } else {
@@ -439,9 +487,27 @@ struct LineEditorSheet: View {
 
         do {
             try store.upsertLine(line, secret: extraSecretForKeychain, totpSecret: extraTOTP)
+            if let postSaveCredential {
+                try store.setCredential(postSaveCredential.secret, forRef: postSaveCredential.ref)
+            }
+            if let unusedCredentialRefToRemove, !isCredentialRefInUse(unusedCredentialRefToRemove) {
+                try store.setCredential(nil, forRef: unusedCredentialRefToRemove)
+            }
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func isCredentialRefInUse(_ ref: String) -> Bool {
+        store.library.lines.contains { line in
+            line.credentialRef == ref
+                || line.obfsPasswordRef == ref
+                || line.openconnect?.totpCredentialRef == ref
+                || line.openconnect?.cookieRef == ref
+                || line.tailscale?.authKeyRef == ref
+                || line.wireguard?.privateKeyRef == ref
+                || (line.wireguard?.peers.contains(where: { $0.preSharedKeyRef == ref }) ?? false)
         }
     }
 }
@@ -458,6 +524,8 @@ struct GroupEditorSheet: View {
     @State private var mode: String
     @State private var selectedMembers: Set<String>
     @State private var followSourceID: String
+    @State private var defaultSelected: String
+    @State private var memberSearchText = ""
     @State private var testURL: String
     @State private var interval: String
     @State private var toleranceText: String
@@ -471,9 +539,56 @@ struct GroupEditorSheet: View {
         _mode = State(initialValue: existingGroup?.mode ?? XDialConstants.groupModeSelector)
         _selectedMembers = State(initialValue: Set(existingGroup?.members ?? []))
         _followSourceID = State(initialValue: existingGroup?.followSourceID ?? "")
+        _defaultSelected = State(initialValue: existingGroup?.selected ?? "")
         _testURL = State(initialValue: existingGroup?.testURL ?? "https://www.gstatic.com/generate_204")
         _interval = State(initialValue: existingGroup?.interval ?? "5m")
         _toleranceText = State(initialValue: existingGroup?.toleranceMS.map(String.init) ?? "50")
+    }
+
+    private var orderedSelectedMembers: [String] {
+        ([XDialConstants.lineDirect] + store.library.lines.map(\.id))
+            .filter { selectedMembers.contains($0) }
+    }
+
+    private var candidateMemberIDs: [String] {
+        var out: [String] = []
+        var seen: Set<String> = []
+        for memberID in orderedSelectedMembers {
+            if mode == XDialConstants.groupModeURLTest && memberID == XDialConstants.lineDirect {
+                continue
+            }
+            if seen.insert(memberID).inserted {
+                out.append(memberID)
+            }
+        }
+        if !followSourceID.isEmpty {
+            for line in store.library.lines where line.sourceID == followSourceID && line.isEnabled {
+                if mode == XDialConstants.groupModeURLTest &&
+                    (line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale) {
+                    continue
+                }
+                if seen.insert(line.id).inserted {
+                    out.append(line.id)
+                }
+            }
+        }
+        return out
+    }
+
+    private var filteredMemberLines: [XDialLine] {
+        let query = memberSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.library.lines.filter { line in
+            if mode == XDialConstants.groupModeURLTest &&
+                (line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale) {
+                return false
+            }
+            if selectedMembers.contains(line.id) || query.isEmpty {
+                return true
+            }
+            return line.name.localizedCaseInsensitiveContains(query)
+                || line.type.localizedCaseInsensitiveContains(query)
+                || (line.server ?? "").localizedCaseInsensitiveContains(query)
+        }
     }
 
     var body: some View {
@@ -493,6 +608,14 @@ struct GroupEditorSheet: View {
                             Text(source.name).tag(source.id)
                         }
                     }
+                    if mode == XDialConstants.groupModeSelector {
+                        Picker("默认选中项", selection: $defaultSelected) {
+                            Text("自动 / 第一个成员").tag("")
+                            ForEach(candidateMemberIDs, id: \.self) { memberID in
+                                Text(store.library.displayName(forTargetID: memberID)).tag(memberID)
+                            }
+                        }
+                    }
                 }
 
                 if mode == XDialConstants.groupModeURLTest {
@@ -504,16 +627,13 @@ struct GroupEditorSheet: View {
                 }
 
                 Section("固定成员") {
+                    TextField("搜索线路（名称、协议、服务器）", text: $memberSearchText)
+                        .textFieldStyle(.roundedBorder)
                     if mode == XDialConstants.groupModeSelector {
                         memberToggleRow(id: XDialConstants.lineDirect, title: "直连 (direct)")
                     }
-                    ForEach(store.library.lines) { line in
-                        if mode == XDialConstants.groupModeURLTest &&
-                           (line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale) {
-                            EmptyView()
-                        } else {
-                            memberToggleRow(id: line.id, title: "\(line.name) (\(line.type))")
-                        }
+                    ForEach(filteredMemberLines) { line in
+                        memberToggleRow(id: line.id, title: "\(line.name) (\(line.type))")
                     }
                 }
 
@@ -526,6 +646,15 @@ struct GroupEditorSheet: View {
             }
             .formStyle(.grouped)
             .navigationTitle(existingGroup == nil ? "新建线路组" : "编辑线路组")
+            .onChange(of: mode) { _, _ in
+                reconcileDefaultSelected()
+            }
+            .onChange(of: selectedMembers) { _, _ in
+                reconcileDefaultSelected()
+            }
+            .onChange(of: followSourceID) { _, _ in
+                reconcileDefaultSelected()
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -536,6 +665,16 @@ struct GroupEditorSheet: View {
             }
         }
         .frame(minWidth: 460, minHeight: 460)
+    }
+
+    private func reconcileDefaultSelected() {
+        if mode == XDialConstants.groupModeURLTest && defaultSelected == XDialConstants.lineDirect {
+            defaultSelected = ""
+            return
+        }
+        if !defaultSelected.isEmpty && !candidateMemberIDs.contains(defaultSelected) {
+            defaultSelected = ""
+        }
     }
 
     private func memberToggleRow(id: String, title: String) -> some View {
@@ -549,10 +688,19 @@ struct GroupEditorSheet: View {
 
     private func save() {
         errorMessage = nil
+        reconcileDefaultSelected()
         let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let orderedMembers = ([XDialConstants.lineDirect] + store.library.lines.map(\.id))
-            .filter { selectedMembers.contains($0) }
+        let orderedMembers = orderedSelectedMembers.filter { memberID in
+            if mode == XDialConstants.groupModeURLTest {
+                if memberID == XDialConstants.lineDirect { return false }
+                if let line = store.library.lines.first(where: { $0.id == memberID }),
+                   line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale {
+                    return false
+                }
+            }
+            return true
+        }
 
         let group = XDialLineGroup(
             id: cleanID,
@@ -560,7 +708,7 @@ struct GroupEditorSheet: View {
             mode: mode,
             members: orderedMembers.isEmpty ? nil : orderedMembers,
             followSourceID: followSourceID.nilIfEmpty,
-            selected: existingGroup?.selected,
+            selected: mode == XDialConstants.groupModeSelector ? defaultSelected.nilIfEmpty : nil,
             testURL: mode == XDialConstants.groupModeURLTest ? testURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
             interval: mode == XDialConstants.groupModeURLTest ? interval.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
             toleranceMS: mode == XDialConstants.groupModeURLTest ? UInt16(toleranceText) : nil
@@ -590,6 +738,7 @@ struct RuleSetEditorSheet: View {
     @State private var regexesText: String
     @State private var ipCIDRsText: String
     @State private var portsText: String
+    @State private var portRangesText: String
     @State private var remoteURL: String
     @State private var remoteFormat: String
     @State private var downloadDetour: String
@@ -608,6 +757,7 @@ struct RuleSetEditorSheet: View {
         _regexesText = State(initialValue: (existingRuleSet?.domainRegexes ?? []).joined(separator: "\n"))
         _ipCIDRsText = State(initialValue: (existingRuleSet?.ipCIDRs ?? []).joined(separator: "\n"))
         _portsText = State(initialValue: (existingRuleSet?.ports ?? []).map(String.init).joined(separator: ", "))
+        _portRangesText = State(initialValue: (existingRuleSet?.portRanges ?? []).joined(separator: ", "))
         _remoteURL = State(initialValue: existingRuleSet?.url ?? "")
         _remoteFormat = State(initialValue: existingRuleSet?.format ?? "binary")
         _downloadDetour = State(initialValue: existingRuleSet?.downloadDetour ?? "")
@@ -636,6 +786,7 @@ struct RuleSetEditorSheet: View {
                         multilineField("域名正则 (domain_regexes)", text: $regexesText)
                         multilineField("IP / CIDR (ip_cidrs)", text: $ipCIDRsText)
                         TextField("端口（逗号分隔，例如 80, 443）", text: $portsText)
+                        TextField("端口范围（逗号分隔，例如 1000:2000）", text: $portRangesText)
                     }
                 } else {
                     Section("远程规则集") {
@@ -704,6 +855,7 @@ struct RuleSetEditorSheet: View {
             domainRegexes: kind == XDialConstants.ruleSetInline ? parseMultiList(regexesText) : nil,
             ipCIDRs: kind == XDialConstants.ruleSetInline ? parseMultiList(ipCIDRsText) : nil,
             ports: kind == XDialConstants.ruleSetInline ? (ports?.isEmpty == false ? ports : nil) : nil,
+            portRanges: kind == XDialConstants.ruleSetInline ? parseCommaList(portRangesText) : nil,
             url: kind == XDialConstants.ruleSetRemote ? remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
             format: kind == XDialConstants.ruleSetRemote ? remoteFormat : nil,
             downloadDetour: kind == XDialConstants.ruleSetRemote ? downloadDetour.nilIfEmpty : nil,
@@ -711,6 +863,102 @@ struct RuleSetEditorSheet: View {
         )
         do {
             try store.upsertRuleSet(rs)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Source Editor Sheet
+
+struct SourceEditorSheet: View {
+    @Bindable var store: AppStore
+    let existingSource: XDialSource
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var urlString: String
+    @State private var autoUpdateMinutesText: String
+    @State private var errorMessage: String?
+
+    init(store: AppStore, existingSource: XDialSource) {
+        self.store = store
+        self.existingSource = existingSource
+        _name = State(initialValue: existingSource.name)
+        _urlString = State(initialValue: existingSource.url ?? "")
+        _autoUpdateMinutesText = State(
+            initialValue: existingSource.autoUpdateIntervalMinutes.map(String.init) ?? ""
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("来源配置") {
+                    LabeledContent("来源 ID", value: existingSource.id)
+                    TextField("显示名称", text: $name)
+                    TextField("订阅 URL（可选，https://...）", text: $urlString)
+                        .autocorrectionDisabled()
+                    TextField("自动更新间隔（分钟，留空则不自动更新）", text: $autoUpdateMinutesText)
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .foregroundStyle(XDialTheme.failed)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("编辑订阅来源")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                }
+            }
+        }
+        .frame(minWidth: 460, minHeight: 300)
+    }
+
+    private func save() {
+        errorMessage = nil
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            errorMessage = "来源名称不能为空"
+            return
+        }
+
+        let cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInterval = autoUpdateMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let intervalMinutes: Int?
+        if trimmedInterval.isEmpty {
+            intervalMinutes = nil
+        } else if let parsed = Int(trimmedInterval), parsed > 0 {
+            intervalMinutes = parsed
+        } else {
+            errorMessage = "自动更新间隔需为正整数（分钟）"
+            return
+        }
+
+        var nextKind = existingSource.kind
+        if !cleanURL.isEmpty && existingSource.kind == XDialConstants.sourceImported {
+            nextKind = XDialConstants.sourceSubscription
+        } else if cleanURL.isEmpty && existingSource.kind == XDialConstants.sourceSubscription {
+            nextKind = XDialConstants.sourceImported
+        }
+
+        var updated = existingSource
+        updated.name = cleanName
+        updated.kind = nextKind
+        updated.url = cleanURL.nilIfEmpty
+        updated.autoUpdateIntervalMinutes = intervalMinutes
+
+        do {
+            try store.upsertSource(updated)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

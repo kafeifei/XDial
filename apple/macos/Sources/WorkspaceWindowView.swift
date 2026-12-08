@@ -42,15 +42,23 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable {
     }
 }
 
+public enum WorkspaceDeepLink: Equatable, Sendable {
+    case openConnectAuth
+    case tailscale(String)
+}
+
 public struct WorkspaceWindowView: View {
     @Bindable var store: AppStore
     @Bindable var extensionInstaller: SystemExtensionInstaller
     @Bindable var updateManager: UpdateReleaseManager
+    @Binding private var deepLink: WorkspaceDeepLink?
 
     @State private var selectedSection: WorkspaceSection = .scenarios
     @State private var selectedScenarioID: String?
+    @State private var scenarioNameDraft = ""
     @State private var showSubscriptionImport = false
     @State private var showFileImporter = false
+    @State private var editingSource: XDialSource?
     @State private var editingLine: LineSheetTarget?
     @State private var editingGroup: GroupSheetTarget?
     @State private var editingRuleSet: RuleSetSheetTarget?
@@ -58,17 +66,30 @@ public struct WorkspaceWindowView: View {
     @State private var showOpenConnectSheet = false
     @State private var showManifestTester = false
     @State private var manifestTestJSON = ""
+    @State private var lineSearchText = ""
+    @State private var lineSourceFilter = ""
+    @State private var ruleSetSearchText = ""
+    @State private var ruleSetKindFilter = ""
+    @State private var ruleSetSourceFilter = ""
+    @State private var addRuleSetSearchText = ""
+    @State private var addRuleTargetSearchText = ""
     @State private var logSearchText = ""
     @State private var minLogLevel: Int32 = 0
     @State private var mixedPortText = ""
     @State private var mixedPortEnabled = false
     @State private var remoteDNSServer = "1.1.1.1"
     @State private var remoteDNSPath = "/dns-query"
+    @State private var lastSyncedMixedPort: UInt16?
+    @State private var lastSyncedRemoteDNSServer: String?
+    @State private var lastSyncedRemoteDNSPath: String?
+    @State private var didInitialSettingsSync = false
     @State private var newRuleSetID = ""
     @State private var newRuleTargetID = XDialConstants.lineDirect
     @State private var newRuleInvert = false
     @State private var newScenarioName = ""
     @State private var showNewScenarioPopover = false
+    @State private var pendingCascadeDeleteSource: (source: XDialSource, message: String)?
+    @State private var pendingCascadeDeleteRuleSet: (ruleSet: XDialRuleSet, refs: [String])?
     @State private var actionError: String?
 
     enum LineSheetTarget: Identifiable {
@@ -107,11 +128,13 @@ public struct WorkspaceWindowView: View {
     public init(
         store: AppStore,
         extensionInstaller: SystemExtensionInstaller,
-        updateManager: UpdateReleaseManager
+        updateManager: UpdateReleaseManager,
+        deepLink: Binding<WorkspaceDeepLink?> = .constant(nil)
     ) {
         self.store = store
         self.extensionInstaller = extensionInstaller
         self.updateManager = updateManager
+        self._deepLink = deepLink
     }
 
     public var body: some View {
@@ -126,6 +149,18 @@ public struct WorkspaceWindowView: View {
             }
         } detail: {
             VStack(spacing: 0) {
+                if !AppInstallLocationHelper.isInApplicationsFolder() {
+                    installLocationWarningBar
+                }
+
+                if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
+                    PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
+                        Task { await applyPendingChanges() }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+
                 if let err = actionError ?? store.lastError {
                     alertBar(message: err, tint: XDialTheme.failed) {
                         actionError = nil
@@ -158,19 +193,30 @@ public struct WorkspaceWindowView: View {
         }
         .frame(minWidth: 860, minHeight: 580)
         .onAppear {
-            syncSettingsFields()
+            syncSettingsFields(force: true)
             if selectedScenarioID == nil {
                 selectedScenarioID = store.activeScenarioID
             }
+            scenarioNameDraft = currentEditingScenario?.name ?? ""
             if newRuleSetID.isEmpty {
                 newRuleSetID = store.library.ruleSets.first?.id ?? ""
             }
+            consumeDeepLinkIfNeeded()
         }
         .onChange(of: store.library.settings) { _, _ in
-            syncSettingsFields()
+            syncSettingsFields(force: false)
+        }
+        .onChange(of: currentEditingScenario?.id) { _, _ in
+            scenarioNameDraft = currentEditingScenario?.name ?? ""
+        }
+        .onChange(of: deepLink) { _, _ in
+            consumeDeepLinkIfNeeded()
         }
         .sheet(isPresented: $showSubscriptionImport) {
             SubscriptionImportSheet(store: store)
+        }
+        .sheet(item: $editingSource) { source in
+            SourceEditorSheet(store: store, existingSource: source)
         }
         .sheet(item: $editingLine) { target in
             switch target {
@@ -198,7 +244,10 @@ public struct WorkspaceWindowView: View {
         }
         .sheet(item: $inspectingTailscale) { snapshot in
             TailscaleStatusSheet(
-                snapshot: snapshot,
+                initialSnapshot: snapshot,
+                liveSnapshot: {
+                    store.tailscaleEndpoints.first(where: { $0.endpointTag == snapshot.endpointTag })
+                },
                 onSelectExitNode: { stableID in
                     try await store.setTailscaleExitNode(endpointTag: snapshot.endpointTag, stableID: stableID)
                 },
@@ -219,11 +268,13 @@ public struct WorkspaceWindowView: View {
                             values: values
                         )
                     },
-                    onSubmitBrowserFinalURL: { finalURL in
+                    onSubmitBrowserAuth: { finalURL, cookies, headers in
                         try await store.submitOpenConnectBrowserResult(
                             endpointTag: challenge.endpointTag,
                             challengeID: challenge.challenge.id,
-                            finalURL: finalURL
+                            finalURL: finalURL,
+                            cookies: cookies,
+                            headers: headers
                         )
                     },
                     onCancel: {
@@ -234,6 +285,54 @@ public struct WorkspaceWindowView: View {
                     }
                 )
             }
+        }
+        .alert(
+            "确认级联删除订阅来源",
+            isPresented: Binding(
+                get: { pendingCascadeDeleteSource != nil },
+                set: { if !$0 { pendingCascadeDeleteSource = nil } }
+            ),
+            presenting: pendingCascadeDeleteSource
+        ) { item in
+            Button("取消", role: .cancel) {
+                pendingCascadeDeleteSource = nil
+            }
+            Button("强制删除并清理引用", role: .destructive) {
+                let source = item.source
+                pendingCascadeDeleteSource = nil
+                do {
+                    try store.deleteSource(id: source.id, forceCascade: true)
+                    if lineSourceFilter == source.id { lineSourceFilter = "" }
+                    if ruleSetSourceFilter == source.id { ruleSetSourceFilter = "" }
+                } catch {
+                    actionError = error.localizedDescription
+                }
+            }
+        } message: { item in
+            Text(item.message)
+        }
+        .alert(
+            "确认删除规则集",
+            isPresented: Binding(
+                get: { pendingCascadeDeleteRuleSet != nil },
+                set: { if !$0 { pendingCascadeDeleteRuleSet = nil } }
+            ),
+            presenting: pendingCascadeDeleteRuleSet
+        ) { item in
+            Button("取消", role: .cancel) {
+                pendingCascadeDeleteRuleSet = nil
+            }
+            Button("移除规则并删除", role: .destructive) {
+                let rs = item.ruleSet
+                pendingCascadeDeleteRuleSet = nil
+                do {
+                    try store.deleteRuleSet(id: rs.id, removeReferencingRules: true)
+                } catch {
+                    actionError = error.localizedDescription
+                }
+            }
+        } message: { item in
+            Text("规则集「\(item.ruleSet.name)」正被 \(item.refs.joined(separator: "、")) 引用，是否同时移除这些场景中的对应规则并删除该规则集？")
         }
         .sheet(isPresented: $showManifestTester) {
             manifestTesterSheet
@@ -385,30 +484,45 @@ public struct WorkspaceWindowView: View {
                         }
                     }
 
+                    let isCurrentConnected = scenario.id == store.activeScenarioID && store.connectionPhase.isConnected
                     Button {
-                        Task { await activateAndSwitchScenario(scenario.id) }
+                        Task {
+                            if isCurrentConnected && store.hasPendingRuntimeChanges {
+                                await applyPendingChanges()
+                            } else {
+                                await activateAndSwitchScenario(scenario.id)
+                            }
+                        }
                     } label: {
                         Label(
-                            scenario.id == store.activeScenarioID && store.connectionPhase.isConnected ? "已连接此场景" : "切换并应用",
-                            systemImage: "bolt.fill"
+                            isCurrentConnected
+                                ? (store.hasPendingRuntimeChanges ? "重载并应用变更" : "已连接此场景")
+                                : "切换并应用",
+                            systemImage: isCurrentConnected && store.hasPendingRuntimeChanges
+                                ? "arrow.triangle.2.circlepath"
+                                : "bolt.fill"
                         )
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(store.isBusy || (isCurrentConnected && !store.hasPendingRuntimeChanges))
                 }
 
                 GroupBox("场景配置") {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                         GridRow {
                             Text("名称").foregroundStyle(.secondary)
-                            TextField("场景名称", text: Binding(
-                                get: { scenario.name },
-                                set: { updatedName in
-                                    var copy = scenario
-                                    copy.name = updatedName
-                                    saveScenarioQuietly(copy)
+                            HStack(spacing: 8) {
+                                TextField("场景名称", text: $scenarioNameDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { commitScenarioName(scenario) }
+                                if scenarioNameDraft != scenario.name {
+                                    Button("保存名称") {
+                                        commitScenarioName(scenario)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(scenarioNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 }
-                            ))
-                            .textFieldStyle(.roundedBorder)
+                            }
                         }
                         GridRow {
                             Text("图标").foregroundStyle(.secondary)
@@ -462,12 +576,28 @@ public struct WorkspaceWindowView: View {
 
                         Divider()
 
+                        if store.library.ruleSets.count > 15 || store.library.lines.count + store.library.groups.count > 15 {
+                            HStack(spacing: 10) {
+                                if store.library.ruleSets.count > 15 {
+                                    TextField("筛选规则集…", text: $addRuleSetSearchText)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(maxWidth: 200)
+                                }
+                                if store.library.lines.count + store.library.groups.count > 15 {
+                                    TextField("筛选出口…", text: $addRuleTargetSearchText)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(maxWidth: 200)
+                                }
+                                Spacer()
+                            }
+                        }
+
                         HStack(spacing: 10) {
                             Picker("规则集", selection: $newRuleSetID) {
-                                if store.library.ruleSets.isEmpty {
-                                    Text("暂无可用规则集").tag("")
+                                if filteredRuleSetsForScenarioPicker.isEmpty {
+                                    Text("无匹配规则集").tag("")
                                 }
-                                ForEach(store.library.ruleSets) { rs in
+                                ForEach(filteredRuleSetsForScenarioPicker) { rs in
                                     Text(rs.name).tag(rs.id)
                                 }
                             }
@@ -477,7 +607,7 @@ public struct WorkspaceWindowView: View {
                                 .foregroundStyle(.secondary)
 
                             Picker("出口", selection: $newRuleTargetID) {
-                                targetOptions()
+                                filteredTargetOptions(query: addRuleTargetSearchText, preserving: newRuleTargetID)
                             }
                             .frame(maxWidth: 200)
 
@@ -577,6 +707,47 @@ public struct WorkspaceWindowView: View {
         }
         ForEach(store.library.lines) { line in
             Text("线：\(line.name)").tag(line.id)
+        }
+    }
+
+    @ViewBuilder
+    private func filteredTargetOptions(query rawQuery: String, preserving selectedID: String) -> some View {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchesDirect = query.isEmpty
+            || "直连 direct".localizedCaseInsensitiveContains(query)
+            || selectedID == XDialConstants.lineDirect
+        let matchesBlock = query.isEmpty
+            || "阻断 block".localizedCaseInsensitiveContains(query)
+            || selectedID == XDialConstants.lineBlock
+        if matchesDirect {
+            Text("直连 (direct)").tag(XDialConstants.lineDirect)
+        }
+        if matchesBlock {
+            Text("阻断 (block)").tag(XDialConstants.lineBlock)
+        }
+        ForEach(store.library.groups.filter {
+            query.isEmpty || $0.id == selectedID || $0.name.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
+        }) { group in
+            Text("组：\(group.name)").tag(group.id)
+        }
+        ForEach(store.library.lines.filter {
+            query.isEmpty
+                || $0.id == selectedID
+                || $0.name.localizedCaseInsensitiveContains(query)
+                || $0.type.localizedCaseInsensitiveContains(query)
+                || ($0.server ?? "").localizedCaseInsensitiveContains(query)
+        }) { line in
+            Text("线：\(line.name)").tag(line.id)
+        }
+    }
+
+    private var filteredRuleSetsForScenarioPicker: [XDialRuleSet] {
+        let query = addRuleSetSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return store.library.ruleSets }
+        return store.library.ruleSets.filter { rs in
+            rs.id == newRuleSetID
+                || rs.name.localizedCaseInsensitiveContains(query)
+                || rs.id.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -686,6 +857,15 @@ public struct WorkspaceWindowView: View {
                                         }
                                         .disabled(store.isBusy)
                                     }
+                                    Button("编辑") {
+                                        editingSource = source
+                                    }
+                                    Button(role: .destructive) {
+                                        deleteSource(source)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
                                 .padding(.vertical, 4)
                                 Divider()
@@ -696,10 +876,12 @@ public struct WorkspaceWindowView: View {
                 }
 
                 // Lines
+                let visibleLines = filteredLines
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("线路列表 (\(store.library.lines.count))")
+                            let isFiltered = !lineSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !lineSourceFilter.isEmpty
+                            Text(isFiltered ? "线路列表 (\(visibleLines.count)/\(store.library.lines.count))" : "线路列表 (\(store.library.lines.count))")
                                 .font(.headline)
                             Spacer()
                             Button {
@@ -710,13 +892,33 @@ public struct WorkspaceWindowView: View {
                             .buttonStyle(.borderedProminent)
                         }
 
+                        if !store.library.lines.isEmpty {
+                            HStack(spacing: 10) {
+                                TextField("搜索线路（名称、协议、服务器）", text: $lineSearchText)
+                                    .textFieldStyle(.roundedBorder)
+                                Picker("来源", selection: $lineSourceFilter) {
+                                    Text("全部来源").tag("")
+                                    Text("手动创建").tag("__manual__")
+                                    ForEach(store.library.sources) { source in
+                                        Text(source.name).tag(source.id)
+                                    }
+                                }
+                                .frame(maxWidth: 200)
+                            }
+                        }
+
                         if store.library.lines.isEmpty {
                             Text("暂无代理或 VPN 线路，可新建 Shadowsocks / VLESS / OpenConnect / Tailscale 或导入订阅。")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 6)
+                        } else if visibleLines.isEmpty {
+                            Text("没有匹配的线路，请调整搜索关键词或来源筛选。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 6)
                         } else {
-                            ForEach(store.library.lines) { line in
+                            ForEach(visibleLines) { line in
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
@@ -806,7 +1008,11 @@ public struct WorkspaceWindowView: View {
                                     if runtime != nil {
                                         Button("测速") {
                                             Task {
-                                                try? await store.triggerURLTest(groupTag: group.id)
+                                                do {
+                                                    try await store.triggerURLTest(groupTag: group.id)
+                                                } catch {
+                                                    actionError = error.localizedDescription
+                                                }
                                             }
                                         }
                                     }
@@ -814,7 +1020,7 @@ public struct WorkspaceWindowView: View {
                                         editingGroup = .edit(group)
                                     }
                                     Button(role: .destructive) {
-                                        try? store.deleteGroup(id: group.id)
+                                        deleteGroup(group.id)
                                     } label: {
                                         Image(systemName: "trash")
                                     }
@@ -827,7 +1033,11 @@ public struct WorkspaceWindowView: View {
                                         ForEach(runtime.members) { member in
                                             Button {
                                                 Task {
-                                                    try? await store.selectOutbound(groupTag: group.id, outboundTag: member.tag)
+                                                    do {
+                                                        try await store.selectOutbound(groupTag: group.id, outboundTag: member.tag)
+                                                    } catch {
+                                                        actionError = error.localizedDescription
+                                                    }
                                                 }
                                             } label: {
                                                 HStack {
@@ -848,10 +1058,42 @@ public struct WorkspaceWindowView: View {
                                         }
                                     }
                                 } else {
-                                    let count = group.members?.count ?? 0
-                                    Text("成员数：\(count)\(group.followSourceID != nil ? "（另自动收录来源节点）" : "")")
+                                    let effectiveMembers = store.library.effectiveGroupMembers(group)
+                                    Text("成员数：\(effectiveMembers.count)\(group.followSourceID != nil ? "（含自动收录来源节点）" : "")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+
+                                    if group.mode == XDialConstants.groupModeSelector && !effectiveMembers.isEmpty {
+                                        Divider()
+                                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 8)], spacing: 8) {
+                                            ForEach(effectiveMembers, id: \.self) { memberID in
+                                                let isSelected = group.selected == memberID
+                                                Button {
+                                                    Task {
+                                                        do {
+                                                            try await store.selectOutbound(groupTag: group.id, outboundTag: memberID)
+                                                        } catch {
+                                                            actionError = error.localizedDescription
+                                                        }
+                                                    }
+                                                } label: {
+                                                    HStack {
+                                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                            .foregroundStyle(isSelected ? XDialTheme.accent : .secondary)
+                                                        Text(store.library.displayName(forTargetID: memberID))
+                                                            .lineLimit(1)
+                                                        Spacer()
+                                                    }
+                                                    .padding(8)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 8)
+                                                            .fill(isSelected ? XDialTheme.accent.opacity(0.12) : Color.secondary.opacity(0.08))
+                                                    )
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             .padding(6)
@@ -866,10 +1108,14 @@ public struct WorkspaceWindowView: View {
     // MARK: - 4. RuleSets
 
     private var ruleSetsTab: some View {
-        ScrollView {
+        let visibleRuleSets = filteredRuleSets
+        let isFiltered = !ruleSetSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !ruleSetKindFilter.isEmpty
+            || !ruleSetSourceFilter.isEmpty
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Text("规则集 (\(store.library.ruleSets.count))")
+                    Text(isFiltered ? "规则集 (\(visibleRuleSets.count)/\(store.library.ruleSets.count))" : "规则集 (\(store.library.ruleSets.count))")
                         .font(.title2.bold())
                     Spacer()
                     Button {
@@ -880,10 +1126,33 @@ public struct WorkspaceWindowView: View {
                     .buttonStyle(.borderedProminent)
                 }
 
+                if !store.library.ruleSets.isEmpty {
+                    HStack(spacing: 10) {
+                        TextField("搜索规则集（名称、ID、URL）", text: $ruleSetSearchText)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("类型", selection: $ruleSetKindFilter) {
+                            Text("全部类型").tag("")
+                            Text("内联 (inline)").tag(XDialConstants.ruleSetInline)
+                            Text("远程 (remote)").tag(XDialConstants.ruleSetRemote)
+                        }
+                        .frame(maxWidth: 160)
+                        Picker("来源", selection: $ruleSetSourceFilter) {
+                            Text("全部来源").tag("")
+                            Text("手动创建").tag("__manual__")
+                            ForEach(store.library.sources) { source in
+                                Text(source.name).tag(source.id)
+                            }
+                        }
+                        .frame(maxWidth: 180)
+                    }
+                }
+
                 if store.library.ruleSets.isEmpty {
                     ContentUnavailableView("暂无规则集", systemImage: "checklist")
+                } else if visibleRuleSets.isEmpty {
+                    ContentUnavailableView("没有匹配的规则集", systemImage: "magnifyingglass")
                 } else {
-                    ForEach(store.library.ruleSets) { rs in
+                    ForEach(visibleRuleSets) { rs in
                         GroupBox {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -906,7 +1175,8 @@ public struct WorkspaceWindowView: View {
                                             rs.domains.map { "域名 \($0.count)" },
                                             rs.domainSuffixes.map { "后缀 \($0.count)" },
                                             rs.domainKeywords.map { "关键词 \($0.count)" },
-                                            rs.ipCIDRs.map { "CIDR \($0.count)" }
+                                            rs.ipCIDRs.map { "CIDR \($0.count)" },
+                                            rs.portRanges.map { "端口范围 \($0.count)" }
                                         ].compactMap { $0 }.joined(separator: " · ")
                                         Text(summary.isEmpty ? "无条件" : summary)
                                             .font(.caption)
@@ -918,7 +1188,7 @@ public struct WorkspaceWindowView: View {
                                     editingRuleSet = .edit(rs)
                                 }
                                 Button(role: .destructive) {
-                                    try? store.deleteRuleSet(id: rs.id)
+                                    requestDeleteRuleSet(rs)
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -951,7 +1221,11 @@ public struct WorkspaceWindowView: View {
                             Text("本地 HTTP / SOCKS5 混合端口").foregroundStyle(.secondary)
                             HStack(spacing: 10) {
                                 Toggle("启用", isOn: $mixedPortEnabled)
-                                    .onChange(of: mixedPortEnabled) { _, _ in applyGeneralSettings() }
+                                    .onChange(of: mixedPortEnabled) { _, newValue in
+                                        let currentlyEnabled = (store.library.settings.localMixedPort ?? 0) > 0
+                                        guard didInitialSettingsSync, newValue != currentlyEnabled else { return }
+                                        applyGeneralSettings()
+                                    }
                                 TextField("7890", text: $mixedPortText)
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 90)
@@ -966,7 +1240,12 @@ public struct WorkspaceWindowView: View {
                             Picker("IPv6 策略", selection: Binding(
                                 get: { store.library.settings.ipv6Mode ?? "auto" },
                                 set: { next in
-                                    try? store.updateSettings { $0.ipv6Mode = next }
+                                    actionError = nil
+                                    do {
+                                        try store.updateSettings { $0.ipv6Mode = next }
+                                    } catch {
+                                        actionError = error.localizedDescription
+                                    }
                                 }
                             )) {
                                 Text("自动 (auto)").tag("auto")
@@ -994,7 +1273,13 @@ public struct WorkspaceWindowView: View {
                             Toggle("开机自启", isOn: Binding(
                                 get: { store.library.settings.launchAtLogin ?? false },
                                 set: { next in
-                                    try? store.updateSettings { $0.launchAtLogin = next }
+                                    actionError = nil
+                                    do {
+                                        try LaunchAtLoginController.setEnabled(next)
+                                        try store.updateSettings { $0.launchAtLogin = next }
+                                    } catch {
+                                        actionError = error.localizedDescription
+                                    }
                                 }
                             ))
                             .labelsHidden()
@@ -1113,7 +1398,7 @@ public struct WorkspaceWindowView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 8)
                         } else {
-                            LazyVStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 ForEach(filteredLogs.suffix(120).reversed()) { entry in
                                     HStack(alignment: .top, spacing: 8) {
                                         Text(entry.timestamp.formatted(date: .omitted, time: .standard))
@@ -1167,6 +1452,106 @@ public struct WorkspaceWindowView: View {
 
     // MARK: - Helpers & Actions
 
+    private var installLocationWarningBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(XDialTheme.connecting)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(AppInstallLocationHelper.isTranslocated()
+                    ? "当前正处于 macOS App Translocation 隔离路径运行"
+                    : "当前未在 /Applications 应用程序目录运行")
+                    .font(.callout.weight(.semibold))
+                Text("macOS 要求应用位于 /Applications 才能激活和加载网络系统扩展。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("移至应用程序文件夹并重启") {
+                actionError = nil
+                do {
+                    try AppInstallLocationHelper.relocateToApplicationsAndRelaunch()
+                } catch {
+                    actionError = error.localizedDescription
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(XDialTheme.connecting)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(XDialTheme.connecting.opacity(0.12))
+    }
+
+    private var filteredLines: [XDialLine] {
+        let query = lineSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.library.lines.filter { line in
+            let matchesSource: Bool
+            if lineSourceFilter.isEmpty {
+                matchesSource = true
+            } else if lineSourceFilter == "__manual__" {
+                matchesSource = (line.sourceID ?? "").isEmpty
+            } else {
+                matchesSource = line.sourceID == lineSourceFilter
+            }
+            guard matchesSource else { return false }
+            guard !query.isEmpty else { return true }
+            return line.name.localizedCaseInsensitiveContains(query)
+                || line.type.localizedCaseInsensitiveContains(query)
+                || (line.server ?? "").localizedCaseInsensitiveContains(query)
+                || line.id.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var filteredRuleSets: [XDialRuleSet] {
+        let query = ruleSetSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.library.ruleSets.filter { rs in
+            if !ruleSetKindFilter.isEmpty && rs.kind != ruleSetKindFilter {
+                return false
+            }
+            if !ruleSetSourceFilter.isEmpty {
+                if ruleSetSourceFilter == "__manual__" {
+                    if !(rs.sourceID ?? "").isEmpty { return false }
+                } else if rs.sourceID != ruleSetSourceFilter {
+                    return false
+                }
+            }
+            guard !query.isEmpty else { return true }
+            return rs.name.localizedCaseInsensitiveContains(query)
+                || rs.id.localizedCaseInsensitiveContains(query)
+                || (rs.url ?? "").localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private func consumeDeepLinkIfNeeded() {
+        guard let link = deepLink else { return }
+        deepLink = nil
+        selectedSection = .linesAndSources
+        switch link {
+        case .openConnectAuth:
+            showOpenConnectSheet = true
+        case .tailscale(let endpointTag):
+            if let matched = store.tailscaleEndpoints.first(where: { $0.endpointTag == endpointTag })
+                ?? store.tailscaleEndpoints.first {
+                inspectingTailscale = matched
+            } else if let auth = store.activeTailscaleAuthURL {
+                inspectingTailscale = TailscaleRuntimeSnapshot(
+                    endpointTag: auth.endpointTag,
+                    backendState: "NeedsLogin",
+                    authURL: auth.url.absoluteString
+                )
+            }
+        }
+    }
+
+    private func applyPendingChanges() async {
+        actionError = nil
+        do {
+            try await store.applyPendingChanges()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
     private func alertBar(message: String, tint: Color, onDismiss: @escaping () -> Void) -> some View {
         HStack {
             Text(message)
@@ -1181,12 +1566,66 @@ public struct WorkspaceWindowView: View {
         .background(tint.opacity(0.12))
     }
 
-    private func syncSettingsFields() {
-        let port = store.library.settings.localMixedPort ?? 0
-        mixedPortEnabled = port > 0
-        mixedPortText = port > 0 ? String(port) : "7890"
-        remoteDNSServer = store.library.settings.remoteDNSServer ?? "1.1.1.1"
-        remoteDNSPath = store.library.settings.remoteDNSPath ?? "/dns-query"
+    private func syncSettingsFields(force: Bool = false) {
+        let settings = store.library.settings
+        if force || !didInitialSettingsSync || settings.localMixedPort != lastSyncedMixedPort {
+            let port = settings.localMixedPort ?? 0
+            mixedPortEnabled = port > 0
+            mixedPortText = port > 0 ? String(port) : "7890"
+            lastSyncedMixedPort = settings.localMixedPort
+        }
+        if force || !didInitialSettingsSync || settings.remoteDNSServer != lastSyncedRemoteDNSServer {
+            remoteDNSServer = settings.remoteDNSServer ?? "1.1.1.1"
+            lastSyncedRemoteDNSServer = settings.remoteDNSServer
+        }
+        if force || !didInitialSettingsSync || settings.remoteDNSPath != lastSyncedRemoteDNSPath {
+            remoteDNSPath = settings.remoteDNSPath ?? "/dns-query"
+            lastSyncedRemoteDNSPath = settings.remoteDNSPath
+        }
+        didInitialSettingsSync = true
+    }
+
+    private func commitScenarioName(_ scenario: XDialScenario) {
+        let trimmed = scenarioNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != scenario.name else { return }
+        var copy = scenario
+        copy.name = trimmed
+        saveScenarioQuietly(copy)
+    }
+
+    private func deleteSource(_ source: XDialSource) {
+        actionError = nil
+        do {
+            try store.deleteSource(id: source.id, forceCascade: false)
+            if lineSourceFilter == source.id { lineSourceFilter = "" }
+            if ruleSetSourceFilter == source.id { ruleSetSourceFilter = "" }
+        } catch {
+            store.clearError()
+            pendingCascadeDeleteSource = (source, error.localizedDescription)
+        }
+    }
+
+    private func deleteGroup(_ id: String) {
+        actionError = nil
+        do {
+            try store.deleteGroup(id: id)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func requestDeleteRuleSet(_ rs: XDialRuleSet) {
+        actionError = nil
+        let refs = store.library.referencesToRuleSet(rs.id)
+        if !refs.isEmpty {
+            pendingCascadeDeleteRuleSet = (rs, refs)
+            return
+        }
+        do {
+            try store.deleteRuleSet(id: rs.id)
+        } catch {
+            actionError = error.localizedDescription
+        }
     }
 
     private func applyGeneralSettings() {

@@ -140,6 +140,7 @@ targets:
     sources:
       - path: Tests
       - path: Sources/ControlSocketServer.swift
+      - path: Sources/HostLifecycleServices.swift
       - path: Sources/UpdateReleaseModel.swift
       - path: ../TunnelExtension/ExtensionPlatformInterface.swift
       - path: ../Shared
@@ -153,6 +154,7 @@ targets:
       - framework: ../../build/frameworks/macos/Libbox.xcframework
         embed: false
       - sdk: NetworkExtension.framework
+      - sdk: ServiceManagement.framework
       - sdk: Security.framework
       - sdk: WebKit.framework
       - sdk: libresolv.tbd

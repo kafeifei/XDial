@@ -7,6 +7,10 @@ public struct IOSRootView: View {
     @State private var showOpenConnectSheet = false
     @State private var inspectingTailscale: TailscaleRuntimeSnapshot?
     @State private var actionError: String?
+    @State private var remoteDNSServerDraft = ""
+    @State private var remoteDNSPathDraft = ""
+    @State private var settingsError: String?
+    @State private var settingsNotice: String?
 
     enum IOSTab: Hashable {
         case home
@@ -57,11 +61,13 @@ public struct IOSRootView: View {
                             values: values
                         )
                     },
-                    onSubmitBrowserFinalURL: { finalURL in
+                    onSubmitBrowserAuth: { finalURL, cookies, headers in
                         try await store.submitOpenConnectBrowserResult(
                             endpointTag: challenge.endpointTag,
                             challengeID: challenge.challenge.id,
-                            finalURL: finalURL
+                            finalURL: finalURL,
+                            cookies: cookies,
+                            headers: headers
                         )
                     },
                     onCancel: {
@@ -75,7 +81,10 @@ public struct IOSRootView: View {
         }
         .sheet(item: $inspectingTailscale) { snapshot in
             TailscaleStatusSheet(
-                snapshot: snapshot,
+                initialSnapshot: snapshot,
+                liveSnapshot: {
+                    store.tailscaleEndpoints.first(where: { $0.endpointTag == snapshot.endpointTag })
+                },
                 onSelectExitNode: { stableID in
                     try await store.setTailscaleExitNode(endpointTag: snapshot.endpointTag, stableID: stableID)
                 },
@@ -94,10 +103,20 @@ public struct IOSRootView: View {
                 VStack(spacing: 18) {
                     heroConnectionCard
 
+                    if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
+                        PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
+                            Task { await applyPendingChanges() }
+                        }
+                    }
+
                     if let err = actionError ?? store.lastError {
                         statusBanner(err, tint: XDialTheme.failed) {
                             actionError = nil
                             store.clearError()
+                        }
+                    } else if let notice = store.lastNotice {
+                        statusBanner(notice, tint: XDialTheme.connected) {
+                            store.clearNotice()
                         }
                     }
 
@@ -237,21 +256,21 @@ public struct IOSRootView: View {
                             Text(store.library.displayName(forTargetID: group.tag))
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Button {
-                                Task { try? await store.triggerURLTest(groupTag: group.tag) }
-                            } label: {
-                                Label("测速", systemImage: "bolt.horizontal")
-                                    .font(.caption)
+                            if store.connectionPhase.isConnected {
+                                Button {
+                                    Task { await triggerURLTest(groupTag: group.tag) }
+                                } label: {
+                                    Label("测速", systemImage: "bolt.horizontal")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
 
                         ForEach(group.members) { member in
                             Button {
-                                Task {
-                                    try? await store.selectOutbound(groupTag: group.tag, outboundTag: member.tag)
-                                }
+                                Task { await selectOutbound(groupTag: group.tag, outboundTag: member.tag) }
                             } label: {
                                 HStack {
                                     Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
@@ -272,18 +291,51 @@ public struct IOSRootView: View {
                 }
             } else {
                 ForEach(store.library.groups) { group in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
+                    let members = store.library.effectiveGroupMembers(group)
+                    let isSelector = group.mode == XDialConstants.groupModeSelector
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
                             Text(group.name)
                                 .font(.subheadline.weight(.semibold))
-                            Text("\(group.mode) · \(group.members?.count ?? 0) 个成员")
+                            Spacer()
+                            Text(isSelector ? "手动选择 · 未连接可预设" : "自动测速 · 连接后可用")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if isSelector {
+                            if members.isEmpty {
+                                Text("暂无可用成员")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(members, id: \.self) { memberID in
+                                    let isPicked = (group.selected ?? members.first) == memberID
+                                    Button {
+                                        Task { await selectOutbound(groupTag: group.id, outboundTag: memberID) }
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(isPicked ? XDialTheme.accent : .secondary)
+                                            Text(store.library.displayName(forTargetID: memberID))
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                            if group.selected == nil && memberID == members.first {
+                                                Text("默认")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .padding(.vertical, 6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        } else {
+                            Text("\(group.mode) · \(members.count) 个成员")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Text("连接后可实时选线")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
                     .padding(14)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -340,26 +392,48 @@ public struct IOSRootView: View {
                 Section("网络与 DNS") {
                     Picker("IPv6 策略", selection: Binding(
                         get: { store.library.settings.ipv6Mode ?? "auto" },
-                        set: { next in try? store.updateSettings { $0.ipv6Mode = next } }
+                        set: { next in
+                            settingsError = nil
+                            settingsNotice = nil
+                            do {
+                                try store.updateSettings { $0.ipv6Mode = next }
+                            } catch {
+                                settingsError = error.localizedDescription
+                            }
+                        }
                     )) {
                         Text("自动 (auto)").tag("auto")
                         Text("优先 IPv4 (prefer_ipv4)").tag("prefer_ipv4")
                         Text("仅 IPv4 (ipv4_only)").tag("ipv4_only")
                     }
 
-                    TextField("远端 DoH 服务器", text: Binding(
-                        get: { store.library.settings.remoteDNSServer ?? "1.1.1.1" },
-                        set: { next in try? store.updateSettings { $0.remoteDNSServer = next } }
-                    ))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    TextField("远端 DoH 服务器", text: $remoteDNSServerDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { saveDNSSettings() }
 
-                    TextField("DoH 路径", text: Binding(
-                        get: { store.library.settings.remoteDNSPath ?? "/dns-query" },
-                        set: { next in try? store.updateSettings { $0.remoteDNSPath = next } }
-                    ))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    TextField("DoH 路径", text: $remoteDNSPathDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { saveDNSSettings() }
+
+                    Button("保存 DNS 设置") {
+                        saveDNSSettings()
+                    }
+                }
+
+                if let settingsError {
+                    Section {
+                        Text(settingsError)
+                            .foregroundStyle(XDialTheme.failed)
+                            .font(.callout)
+                    }
+                } else if let settingsNotice {
+                    Section {
+                        Text(settingsNotice)
+                            .foregroundStyle(XDialTheme.connected)
+                            .font(.callout)
+                    }
                 }
 
                 Section("应用与扩展信息") {
@@ -373,6 +447,12 @@ public struct IOSRootView: View {
                 }
             }
             .navigationTitle("设置")
+            .onAppear {
+                syncDNSDrafts()
+            }
+            .onChange(of: store.library.settings) { _, _ in
+                syncDNSDrafts()
+            }
         }
     }
 
@@ -399,18 +479,65 @@ public struct IOSRootView: View {
         }
     }
 
-    private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
+    private func applyPendingChanges() async {
         actionError = nil
         do {
-            if isSelected && store.connectionPhase.isActive {
-                await store.disconnect()
-            } else if store.connectionPhase.isActive {
+            try await store.applyPendingChanges()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
+        guard !isSelected else { return }
+        actionError = nil
+        do {
+            if store.connectionPhase.isActive {
                 try await store.switchScenario(scenario.id)
             } else {
-                try await store.connect(scenarioID: scenario.id)
+                try store.selectScenario(scenario.id)
             }
         } catch {
             actionError = error.localizedDescription
+        }
+    }
+
+    private func selectOutbound(groupTag: String, outboundTag: String) async {
+        actionError = nil
+        do {
+            try await store.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func triggerURLTest(groupTag: String) async {
+        actionError = nil
+        do {
+            try await store.triggerURLTest(groupTag: groupTag)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func syncDNSDrafts() {
+        remoteDNSServerDraft = store.library.settings.remoteDNSServer ?? "1.1.1.1"
+        remoteDNSPathDraft = store.library.settings.remoteDNSPath ?? "/dns-query"
+    }
+
+    private func saveDNSSettings() {
+        settingsError = nil
+        settingsNotice = nil
+        let server = remoteDNSServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = remoteDNSPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try store.updateSettings { settings in
+                settings.remoteDNSServer = server.isEmpty ? nil : server
+                settings.remoteDNSPath = path.isEmpty ? nil : path
+            }
+            settingsNotice = "DNS 设置已保存"
+        } catch {
+            settingsError = error.localizedDescription
         }
     }
 }
