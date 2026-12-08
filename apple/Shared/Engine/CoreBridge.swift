@@ -56,6 +56,207 @@ public protocol CoreDriving: Sendable {
         encryptedData: Data,
         keyData: Data
     ) throws -> MigrationSummary
+
+    func compileScenarioWithCache(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool
+    ) throws -> CompiledScenarioPayload
+
+    func computeRuntimeFingerprint(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool
+    ) throws -> String
+
+    func cacheRemoteRuleSet(
+        cacheDir: String,
+        url: String,
+        formatHint: String,
+        content: Data,
+        maxBytes: Int
+    ) throws -> CachedRuleSetMeta
+
+    func importSubscriptionToLibrary(
+        library: XDialLibrary,
+        credentials: [String: String],
+        content: Data,
+        sourceName: String,
+        sourceURL: String,
+        linesOnly: Bool
+    ) throws -> SubscriptionImportApplyResult
+}
+
+public extension CoreDriving {
+    func compileScenarioWithCache(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool
+    ) throws -> CompiledScenarioPayload {
+        _ = ruleSetCacheDir
+        return try compileScenario(
+            library,
+            credentials: credentials,
+            scenarioID: scenarioID,
+            workingDir: workingDir,
+            includeLocalPort: includeLocalPort
+        )
+    }
+
+    func computeRuntimeFingerprint(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool
+    ) throws -> String {
+        try compileScenarioWithCache(
+            library,
+            credentials: credentials,
+            scenarioID: scenarioID,
+            workingDir: workingDir,
+            ruleSetCacheDir: ruleSetCacheDir,
+            includeLocalPort: includeLocalPort
+        ).runtimeFingerprint
+    }
+
+    func cacheRemoteRuleSet(
+        cacheDir: String,
+        url: String,
+        formatHint: String,
+        content: Data,
+        maxBytes: Int
+    ) throws -> CachedRuleSetMeta {
+        _ = (cacheDir, maxBytes)
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else {
+            throw CoreBridgeError.coreFailure("远程规则集 URL 不能为空")
+        }
+        guard !content.isEmpty else {
+            throw CoreBridgeError.coreFailure("远程规则集内容为空")
+        }
+        let hint = formatHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let format: String
+        if !hint.isEmpty {
+            format = hint
+        } else if URL(string: trimmedURL)?.path.lowercased().hasSuffix(".json") == true ||
+                    trimmedURL.lowercased().hasSuffix(".json") {
+            format = "source"
+        } else {
+            format = "binary"
+        }
+        return CachedRuleSetMeta(
+            url: trimmedURL,
+            format: format,
+            filePath: "",
+            sizeBytes: content.count,
+            hasDomain: true,
+            hasIP: false,
+            hasOther: false,
+            updatedAt: Int64(Date().timeIntervalSince1970)
+        )
+    }
+
+    func importSubscriptionToLibrary(
+        library: XDialLibrary,
+        credentials: [String: String],
+        content: Data,
+        sourceName: String,
+        sourceURL: String,
+        linesOnly: Bool
+    ) throws -> SubscriptionImportApplyResult {
+        let trimmedURL = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var targetSourceID = "sub-\(UUID().uuidString.prefix(8).lowercased())"
+        var effectiveName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty,
+           let existing = library.sources.first(where: {
+               ($0.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == trimmedURL
+           }) {
+            targetSourceID = existing.id
+            if effectiveName.isEmpty {
+                effectiveName = existing.name
+            }
+        }
+        if effectiveName.isEmpty {
+            effectiveName = "订阅导入"
+        }
+
+        let parsed = try parseSubscription(
+            content: content,
+            sourceID: targetSourceID,
+            sourceName: effectiveName,
+            sourceURL: trimmedURL,
+            linesOnly: linesOnly
+        )
+
+        var nextLib = library
+        var source = parsed.source
+        if (source.updatedAt ?? 0) == 0 {
+            source.updatedAt = Int64(Date().timeIntervalSince1970)
+        }
+        if let existingIdx = nextLib.sources.firstIndex(where: { $0.id == source.id }) {
+            if let interval = nextLib.sources[existingIdx].autoUpdateIntervalMinutes,
+               interval > 0,
+               (source.autoUpdateIntervalMinutes ?? 0) == 0 {
+                source.autoUpdateIntervalMinutes = interval
+            }
+            nextLib.sources[existingIdx] = source
+        } else {
+            nextLib.sources.append(source)
+        }
+
+        nextLib.lines.removeAll { $0.sourceID == source.id }
+        nextLib.lines.append(contentsOf: parsed.lines)
+
+        for group in parsed.groups {
+            if let idx = nextLib.groups.firstIndex(where: { $0.id == group.id }) {
+                nextLib.groups[idx] = group
+            } else {
+                nextLib.groups.append(group)
+            }
+        }
+
+        nextLib.ruleSets.removeAll { $0.sourceID == source.id }
+        nextLib.ruleSets.append(contentsOf: parsed.ruleSets)
+
+        if let scenario = parsed.scenario {
+            if let idx = nextLib.scenarios.firstIndex(where: { $0.id == scenario.id }) {
+                nextLib.scenarios[idx] = scenario
+            } else {
+                nextLib.scenarios.append(scenario)
+            }
+            if (nextLib.settings.activeScenarioID ?? "").isEmpty {
+                nextLib.settings.activeScenarioID = scenario.id
+            }
+        }
+
+        var nextCreds = credentials
+        for (key, value) in parsed.credentials {
+            nextCreds[key] = value
+        }
+
+        let warnings = parsed.warnings.isEmpty ? (source.importWarnings ?? []) : parsed.warnings
+        return SubscriptionImportApplyResult(
+            library: nextLib,
+            credentials: nextCreds,
+            source: source,
+            importedLines: parsed.lines.count,
+            importedGroups: parsed.groups.count,
+            importedRuleSets: parsed.ruleSets.count,
+            scenarioID: parsed.scenario?.id,
+            warnings: warnings
+        )
+    }
 }
 
 /// Production `CoreDriving` backed by Go `Xdialbox*` functions exported from `Libbox.xcframework`.
@@ -101,6 +302,126 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
         return try decodeJSONString(CompiledScenarioPayload.self, from: resultJSON)
         #else
         _ = (library, credentials, scenarioID, workingDir, includeLocalPort)
+        throw CoreBridgeError.libboxUnavailable
+        #endif
+    }
+
+    public func compileScenarioWithCache(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool
+    ) throws -> CompiledScenarioPayload {
+        #if canImport(Libbox)
+        let libraryJSON = try encodeJSONString(library)
+        let credentialsJSON = try encodeJSONString(credentials)
+        var nsError: NSError?
+        let resultJSON = XdialboxCompileScenarioWithCache(
+            libraryJSON,
+            credentialsJSON,
+            scenarioID,
+            workingDir,
+            ruleSetCacheDir,
+            includeLocalPort,
+            &nsError
+        )
+        if let nsError {
+            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+        }
+        return try decodeJSONString(CompiledScenarioPayload.self, from: resultJSON)
+        #else
+        _ = (library, credentials, scenarioID, workingDir, ruleSetCacheDir, includeLocalPort)
+        throw CoreBridgeError.libboxUnavailable
+        #endif
+    }
+
+    public func computeRuntimeFingerprint(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool
+    ) throws -> String {
+        #if canImport(Libbox)
+        let libraryJSON = try encodeJSONString(library)
+        let credentialsJSON = try encodeJSONString(credentials)
+        var nsError: NSError?
+        let fingerprint = XdialboxComputeRuntimeFingerprint(
+            libraryJSON,
+            credentialsJSON,
+            scenarioID,
+            workingDir,
+            ruleSetCacheDir,
+            includeLocalPort,
+            &nsError
+        )
+        if let nsError {
+            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+        }
+        return fingerprint
+        #else
+        _ = (library, credentials, scenarioID, workingDir, ruleSetCacheDir, includeLocalPort)
+        throw CoreBridgeError.libboxUnavailable
+        #endif
+    }
+
+    public func cacheRemoteRuleSet(
+        cacheDir: String,
+        url: String,
+        formatHint: String,
+        content: Data,
+        maxBytes: Int
+    ) throws -> CachedRuleSetMeta {
+        #if canImport(Libbox)
+        var nsError: NSError?
+        let resultJSON = XdialboxCacheRemoteRuleSet(
+            cacheDir,
+            url,
+            formatHint,
+            content,
+            maxBytes,
+            &nsError
+        )
+        if let nsError {
+            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+        }
+        return try decodeJSONString(CachedRuleSetMeta.self, from: resultJSON)
+        #else
+        _ = (cacheDir, url, formatHint, content, maxBytes)
+        throw CoreBridgeError.libboxUnavailable
+        #endif
+    }
+
+    public func importSubscriptionToLibrary(
+        library: XDialLibrary,
+        credentials: [String: String],
+        content: Data,
+        sourceName: String,
+        sourceURL: String,
+        linesOnly: Bool
+    ) throws -> SubscriptionImportApplyResult {
+        #if canImport(Libbox)
+        let libraryJSON = try encodeJSONString(library)
+        let credentialsJSON = try encodeJSONString(credentials)
+        var nsError: NSError?
+        let resultJSON = XdialboxImportSubscriptionToLibrary(
+            libraryJSON,
+            credentialsJSON,
+            content,
+            sourceName,
+            sourceURL,
+            linesOnly,
+            &nsError
+        )
+        if let nsError {
+            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+        }
+        return try decodeJSONString(SubscriptionImportApplyResult.self, from: resultJSON)
+        #else
+        _ = (library, credentials, content, sourceName, sourceURL, linesOnly)
         throw CoreBridgeError.libboxUnavailable
         #endif
     }

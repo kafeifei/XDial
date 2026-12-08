@@ -1,3 +1,5 @@
+import CryptoKit
+import Foundation
 import XCTest
 
 final class XDialSharedTests: XCTestCase {
@@ -233,6 +235,375 @@ final class XDialSharedTests: XCTestCase {
         XCTAssertEqual(summary.importedScenarios, 10)
         XCTAssertEqual(summary.warnings, ["规则 Claude App：已跳过"])
     }
+
+    func testTunnelEnvelopeStoreEncryptsAndScrubsLegacyPlaintext() throws {
+        let sharedURL = tempDirectory.appendingPathComponent("shared/envelope.enc")
+        let key = SymmetricKey(size: .bits256)
+        let sampleJSON = "{\"log\":{\"level\":\"info\"}}"
+        try TunnelEnvelopeStore.saveSharedEnvelope(
+            singBoxJSON: sampleJSON,
+            scenarioID: "work",
+            fileURL: sharedURL,
+            keyProvider: { key }
+        )
+
+        let rawSharedData = try Data(contentsOf: sharedURL)
+        XCTAssertFalse(String(data: rawSharedData, encoding: .utf8)?.contains("level") ?? false)
+
+        let loadedShared = try TunnelEnvelopeStore.loadSharedEnvelope(
+            fileURL: sharedURL,
+            keyProvider: { key }
+        )
+        XCTAssertEqual(loadedShared?.scenarioID, "work")
+        XCTAssertEqual(loadedShared?.singBoxJSON, sampleJSON)
+
+        let wrongKey = SymmetricKey(size: .bits256)
+        XCTAssertThrowsError(
+            try TunnelEnvelopeStore.loadSharedEnvelope(fileURL: sharedURL, keyProvider: { wrongKey })
+        )
+
+        let workingDir = tempDirectory.appendingPathComponent("ext/working", isDirectory: true)
+        let localJSON = "{\"outbounds\":[{\"tag\":\"direct\"}]}"
+        try TunnelEnvelopeStore.saveExtensionLocalEnvelope(
+            singBoxJSON: localJSON,
+            scenarioID: "home",
+            in: workingDir
+        )
+        let envelopeFileURL = workingDir.appendingPathComponent("last_envelope.enc")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: envelopeFileURL.path))
+        let rawLocalData = try Data(contentsOf: envelopeFileURL)
+        XCTAssertFalse(String(data: rawLocalData, encoding: .utf8)?.contains("outbounds") ?? false)
+
+        let loadedLocal = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingDir)
+        XCTAssertEqual(loadedLocal?.scenarioID, "home")
+        XCTAssertEqual(loadedLocal?.singBoxJSON, localJSON)
+
+        let legacyWorkingDir = tempDirectory.appendingPathComponent("legacy/working", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyWorkingDir, withIntermediateDirectories: true)
+        let legacyJSONURL = legacyWorkingDir.appendingPathComponent("last_sing_box.json")
+        let legacyScenarioURL = legacyWorkingDir.appendingPathComponent("last_scenario_id.txt")
+        let legacyJSON = "{\"migrated\":true}"
+        try Data(legacyJSON.utf8).write(to: legacyJSONURL)
+        try Data("corp\n".utf8).write(to: legacyScenarioURL)
+
+        let migrated = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: legacyWorkingDir)
+        XCTAssertEqual(migrated?.scenarioID, "corp")
+        XCTAssertEqual(migrated?.singBoxJSON, legacyJSON)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyJSONURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyScenarioURL.path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: legacyWorkingDir.appendingPathComponent("last_envelope.enc").path
+            )
+        )
+    }
+
+    func testLibraryStoreCASDetectsExternalModificationAndReloadRecovers() throws {
+        let vaultURL = tempDirectory.appendingPathComponent("cas-library.enc")
+        let secretStore = InMemorySecretStore()
+        let storeA = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let storeB = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+
+        let lib1 = XDialLibrary.defaultLibrary()
+        try storeA.save(lib1)
+        let loadedB = try storeB.load()
+        XCTAssertEqual(loadedB, lib1)
+
+        var lib2 = lib1
+        lib2.settings.remoteDNSServer = "9.9.9.9"
+        try storeA.save(lib2)
+
+        var lib3 = loadedB
+        lib3.settings.remoteDNSServer = "8.8.8.8"
+        XCTAssertThrowsError(try storeB.save(lib3)) { error in
+            guard case LibraryStoreError.externalModificationDetected = error else {
+                return XCTFail("Expected externalModificationDetected, got \(error)")
+            }
+        }
+
+        let reloaded = try storeB.reload()
+        XCTAssertEqual(reloaded, lib2)
+
+        try storeB.save(lib3)
+        XCTAssertEqual(try storeA.reload(), lib3)
+    }
+
+    @MainActor
+    func testNetworkRecoveryCoordinatorBackoffTerminalAndEpochReset() async throws {
+        let suiteName = "xdial-recovery-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = NetworkRecoveryCoordinator(
+            userDefaults: defaults,
+            retryDelays: [0.01, 0.01, 0.01],
+            pathDebounceInterval: 0,
+            wakeSettleDelay: 0
+        )
+
+        var reconnectCount = 0
+        var parkedReasons: [String] = []
+        var wakeCount = 0
+        coordinator.onReconnectRequested = {
+            reconnectCount += 1
+        }
+        coordinator.onParked = { reason in
+            parkedReasons.append(reason)
+        }
+        coordinator.onSystemWake = {
+            wakeCount += 1
+        }
+
+        // explicitDisconnect suppresses unexpected drop retries.
+        XCTAssertTrue(coordinator.explicitDisconnect)
+        coordinator.handleUnexpectedTunnelDrop(lastError: "socket closed")
+        XCTAssertEqual(coordinator.attemptCount, 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(reconnectCount, 0)
+
+        // Establish baseline en0 underlay and user connect intent.
+        coordinator.handleSimulatedPathUpdate(
+            UnderlaySnapshot(isSatisfied: true, primaryInterface: "en0", hasGlobalIPv6: false)
+        )
+        coordinator.recordUserConnectIntent()
+        XCTAssertFalse(coordinator.explicitDisconnect)
+
+        // 3-step transient backoff -> parked on 4th drop.
+        for expectedAttempt in 1...3 {
+            let before = reconnectCount
+            coordinator.handleUnexpectedTunnelDrop(lastError: "transient network timeout")
+            XCTAssertEqual(coordinator.attemptCount, expectedAttempt)
+            XCTAssertFalse(coordinator.isParked)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            XCTAssertEqual(reconnectCount, before + 1)
+        }
+
+        coordinator.handleUnexpectedTunnelDrop(lastError: "still unreachable")
+        XCTAssertTrue(coordinator.isParked)
+        XCTAssertNil(coordinator.parkedTerminalReason)
+        XCTAssertEqual(parkedReasons.last, "still unreachable")
+
+        // Network epoch change (en0 -> en1) unparks, resets attemptCount, and triggers reconnect.
+        let reconnectsBeforeEpoch = reconnectCount
+        coordinator.handleSimulatedPathUpdate(
+            UnderlaySnapshot(isSatisfied: true, primaryInterface: "en1", hasGlobalIPv6: false)
+        )
+        XCTAssertFalse(coordinator.isParked)
+        XCTAssertEqual(coordinator.attemptCount, 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(reconnectCount, reconnectsBeforeEpoch + 1)
+
+        // Terminal error parks immediately without retrying.
+        coordinator.recordTunnelConnected()
+        let parkedBeforeTerminal = parkedReasons.count
+        coordinator.handleUnexpectedTunnelDrop(lastError: "authentication failed")
+        XCTAssertTrue(coordinator.isParked)
+        XCTAssertEqual(coordinator.parkedTerminalReason, "authentication failed")
+        XCTAssertEqual(coordinator.attemptCount, 0)
+        XCTAssertEqual(parkedReasons.count, parkedBeforeTerminal + 1)
+
+        // willSleep suppresses retries and didWake triggers wake callback + reconnect.
+        coordinator.recordUserConnectIntent()
+        let reconnectsBeforeSleep = reconnectCount
+        coordinator.handleSimulatedWillSleep()
+        XCTAssertTrue(coordinator.isSleeping)
+        coordinator.handleUnexpectedTunnelDrop(lastError: "sleep interface down")
+        XCTAssertEqual(coordinator.attemptCount, 0)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(reconnectCount, reconnectsBeforeSleep)
+
+        coordinator.handleSimulatedDidWake()
+        XCTAssertFalse(coordinator.isSleeping)
+        XCTAssertEqual(wakeCount, 1)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(reconnectCount, reconnectsBeforeSleep + 1)
+    }
+
+    @MainActor
+    func testAppStorePendingRuntimeChangesAndSafeReferenceDeletion() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("appstore-wave4b.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let simulatedBackend = SimulatedTunnelBackend()
+        let tunnelController = TunnelController(backend: simulatedBackend)
+        let mockCore = MockCoreBridge()
+
+        let suiteName = "xdial-appstore-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let coordinator = NetworkRecoveryCoordinator(
+            userDefaults: defaults,
+            retryDelays: [0.01],
+            pathDebounceInterval: 0,
+            wakeSettleDelay: 0
+        )
+
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: mockCore,
+            tunnelController: tunnelController,
+            recoveryCoordinator: coordinator
+        )
+
+        await store.bootstrap()
+        XCTAssertTrue(store.isBootstrapped)
+
+        let hkLine = XDialLine(
+            id: "hk-1",
+            name: "HK Node",
+            type: XDialConstants.lineTypeShadowsocks,
+            server: "hk.example.com",
+            serverPort: 8388
+        )
+        try store.upsertLine(hkLine, secret: "pw-hk")
+
+        let hkGroup = XDialLineGroup(
+            id: "group-hk",
+            name: "香港节点",
+            mode: XDialConstants.groupModeSelector,
+            members: ["hk-1"]
+        )
+        try store.upsertGroup(hkGroup)
+
+        let ruleSet = XDialRuleSet(
+            id: "rs-1",
+            name: "AI 规则集",
+            kind: XDialConstants.ruleSetInline,
+            domainSuffixes: ["openai.com"]
+        )
+        try store.upsertRuleSet(ruleSet)
+
+        var workScenario = XDialScenario(
+            id: "work",
+            name: "办公",
+            icon: "briefcase",
+            rules: [XDialScenarioRule(ruleSetID: "rs-1", lineID: "group-hk")],
+            finalLineID: XDialConstants.lineDirect
+        )
+        try store.upsertScenario(workScenario)
+
+        // selectScenario while disconnected updates activeScenarioID without starting tunnel.
+        try store.selectScenario("work")
+        XCTAssertEqual(store.activeScenarioID, "work")
+        XCTAssertFalse(store.connectionPhase.isConnected)
+
+        try await store.connect(scenarioID: "work")
+        XCTAssertTrue(store.connectionPhase.isConnected)
+        XCTAssertEqual(store.appliedScenarioID, "work")
+        XCTAssertFalse(store.hasPendingRuntimeChanges)
+        XCTAssertNotNil(store.appliedRuntimeFingerprint)
+
+        // Cosmetic edits (renaming active scenario) do NOT mark runtime dirty.
+        workScenario.name = "办公新名字"
+        try store.upsertScenario(workScenario)
+        XCTAssertFalse(store.hasPendingRuntimeChanges)
+
+        // Runtime-affecting edits mark hasPendingRuntimeChanges = true until applyPendingChanges().
+        workScenario.finalLineID = "hk-1"
+        try store.upsertScenario(workScenario)
+        XCTAssertTrue(store.hasPendingRuntimeChanges)
+
+        try await store.applyPendingChanges()
+        XCTAssertFalse(store.hasPendingRuntimeChanges)
+
+        try store.updateSettings { $0.remoteDNSServer = "8.8.8.8" }
+        XCTAssertTrue(store.hasPendingRuntimeChanges)
+
+        try await store.applyPendingChanges()
+        XCTAssertFalse(store.hasPendingRuntimeChanges)
+
+        // Safe reference deletion rejects referenced line, group, and rule-set with Chinese errors.
+        XCTAssertThrowsError(try store.deleteLine(id: "hk-1")) { error in
+            guard case CoreBridgeError.coreFailure(let message) = error else {
+                return XCTFail("Expected coreFailure, got \(error)")
+            }
+            XCTAssertTrue(message.contains("无法删除线路"))
+        }
+        XCTAssertNotNil(store.lastError)
+        XCTAssertTrue(store.library.lines.contains(where: { $0.id == "hk-1" }))
+
+        XCTAssertThrowsError(try store.deleteGroup(id: "group-hk")) { error in
+            guard case CoreBridgeError.coreFailure(let message) = error else {
+                return XCTFail("Expected coreFailure, got \(error)")
+            }
+            XCTAssertTrue(message.contains("无法删除线路组"))
+        }
+        XCTAssertNotNil(store.lastError)
+        XCTAssertTrue(store.library.groups.contains(where: { $0.id == "group-hk" }))
+
+        XCTAssertThrowsError(try store.deleteRuleSet(id: "rs-1")) { error in
+            guard case CoreBridgeError.coreFailure(let message) = error else {
+                return XCTFail("Expected coreFailure, got \(error)")
+            }
+            XCTAssertTrue(message.contains("无法删除规则集"))
+        }
+        XCTAssertNotNil(store.lastError)
+        XCTAssertTrue(store.library.ruleSets.contains(where: { $0.id == "rs-1" }))
+
+        // deleteSource removes an unreferenced subscription source and all its owned items & credentials.
+        let unusedSource = XDialSource(
+            id: "sub-unused",
+            name: "Unused Airport",
+            kind: XDialConstants.sourceSubscription,
+            url: "https://example.com/sub"
+        )
+        try store.upsertSource(unusedSource)
+        let subLine = XDialLine(
+            id: "sub-line-1",
+            name: "Sub Node",
+            sourceID: "sub-unused",
+            type: XDialConstants.lineTypeTrojan,
+            server: "sub.example.com",
+            serverPort: 443,
+            credentialRef: "cred:sub1"
+        )
+        try store.upsertLine(subLine, secret: "secret1")
+        try store.upsertGroup(
+            XDialLineGroup(
+                id: "sub-group-1",
+                name: "Sub Group",
+                mode: XDialConstants.groupModeSelector,
+                followSourceID: "sub-unused"
+            )
+        )
+        try store.upsertRuleSet(
+            XDialRuleSet(
+                id: "sub-rs-1",
+                name: "Sub RS",
+                sourceID: "sub-unused",
+                kind: XDialConstants.ruleSetInline,
+                domains: ["example.org"]
+            )
+        )
+
+        try store.deleteSource(id: "sub-unused")
+        XCTAssertFalse(store.library.sources.contains(where: { $0.id == "sub-unused" }))
+        XCTAssertFalse(store.library.lines.contains(where: { $0.id == "sub-line-1" }))
+        XCTAssertFalse(store.library.groups.contains(where: { $0.id == "sub-group-1" }))
+        XCTAssertFalse(store.library.ruleSets.contains(where: { $0.id == "sub-rs-1" }))
+        XCTAssertNil(store.credentials["cred:sub1"])
+
+        await store.disconnect()
+        XCTAssertFalse(store.hasPendingRuntimeChanges)
+        XCTAssertNil(store.appliedRuntimeFingerprint)
+        XCTAssertNil(store.appliedScenarioID)
+    }
 }
 
 private final class MockCoreBridge: CoreDriving, Sendable {
@@ -247,11 +618,20 @@ private final class MockCoreBridge: CoreDriving, Sendable {
         workingDir: String,
         includeLocalPort: Bool
     ) throws -> CompiledScenarioPayload {
-        _ = (credentials, workingDir, includeLocalPort)
-        let name = library.scenarios.first(where: { $0.id == scenarioID })?.name ?? scenarioID
+        _ = (credentials, workingDir)
+        let scenario = library.scenarios.first(where: { $0.id == scenarioID })
+        let name = scenario?.name ?? scenarioID
+        let rulesPart = (scenario?.rules ?? [])
+            .map { "\($0.ruleSetID)->\($0.lineID):\($0.isEnabled):\($0.invert ?? false)" }
+            .joined(separator: "|")
+        let finalLineID = scenario?.finalLineID ?? ""
+        let dns = library.settings.remoteDNSServer ?? ""
+        let port = includeLocalPort ? (library.settings.localMixedPort.map(String.init) ?? "") : "noport"
+        let fingerprint = "fp:\(scenarioID):\(finalLineID):\(rulesPart):\(dns):\(port)"
         return CompiledScenarioPayload(
             scenarioID: scenarioID,
             scenarioName: name,
+            runtimeFingerprint: fingerprint,
             singBoxJSON: "{\"scenario\":\"\(scenarioID)\"}"
         )
     }

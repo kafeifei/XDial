@@ -13,9 +13,13 @@ public final class AppStore {
     public private(set) var migrationSummary: MigrationSummary?
     public private(set) var lastCompiledPayload: CompiledScenarioPayload?
     public private(set) var lastExplainReport: ExplainReport?
+    public private(set) var appliedRuntimeFingerprint: String?
+    public private(set) var appliedScenarioID: String?
+    public private(set) var hasPendingRuntimeChanges = false
 
     public let tunnelController: TunnelController
     public let commandStreams: CommandStreamManager
+    public let recoveryCoordinator: NetworkRecoveryCoordinator
     public var preConnectHook: (@MainActor () async throws -> Void)?
 
     private let libraryStore: LibraryStore
@@ -23,12 +27,22 @@ public final class AppStore {
     private let coreBridge: any CoreDriving
     private let urlSession: URLSession
 
+    private var wasTunnelActive = false
+    private var isPerformingConnectOrDisconnect = false
+    private var streamReconnectTask: Task<Void, Never>?
+    private var wakeHealthCheckTask: Task<Void, Never>?
+
+    private var ruleSetCachePath: String {
+        BuildIdentity.ruleSetCacheDirectoryURL.path
+    }
+
     public init(
         libraryStore: LibraryStore = LibraryStore(),
         secretStore: any SecretStoring = KeychainStore(),
         coreBridge: any CoreDriving = LibboxCoreBridge(),
         tunnelController: TunnelController? = nil,
         commandStreams: CommandStreamManager? = nil,
+        recoveryCoordinator: NetworkRecoveryCoordinator? = nil,
         urlSession: URLSession = .shared
     ) {
         self.libraryStore = libraryStore
@@ -36,22 +50,107 @@ public final class AppStore {
         self.coreBridge = coreBridge
         self.tunnelController = tunnelController ?? TunnelController()
         self.commandStreams = commandStreams ?? CommandStreamManager()
+        self.recoveryCoordinator = recoveryCoordinator ?? NetworkRecoveryCoordinator()
         self.urlSession = urlSession
         self.library = XDialLibrary.defaultLibrary()
         self.credentials = [:]
 
+        bindLifecycleCallbacks()
+    }
+
+    private func bindLifecycleCallbacks() {
         self.tunnelController.onPhaseChanged = { [weak self] newPhase in
             guard let self else { return }
+            let wasActive = self.wasTunnelActive
             switch newPhase {
+            case .connecting, .reasserting:
+                self.wasTunnelActive = true
             case .connected:
+                self.wasTunnelActive = true
                 self.lastError = nil
-                Task { @MainActor [weak self] in
-                    await self?.attachCommandStreamsIfConnected()
+                self.recoveryCoordinator.recordTunnelConnected()
+                if !self.isPerformingConnectOrDisconnect {
+                    Task { @MainActor [weak self] in
+                        await self?.attachCommandStreamsIfConnected()
+                    }
                 }
-            case .disconnected, .failed:
+            case .disconnected:
+                self.wasTunnelActive = false
+                let hadChallenge = self.activeOpenConnectChallenge != nil
+                self.streamReconnectTask?.cancel()
+                self.streamReconnectTask = nil
                 self.commandStreams.disconnect()
-            default:
+                self.clearAppliedRuntimeState()
+                if wasActive, !self.isPerformingConnectOrDisconnect, !self.recoveryCoordinator.explicitDisconnect {
+                    self.recoveryCoordinator.handleUnexpectedTunnelDrop(
+                        lastError: self.lastError,
+                        hasInteractiveChallenge: hadChallenge
+                    )
+                }
+            case .failed(let message):
+                self.wasTunnelActive = false
+                let hadChallenge = self.activeOpenConnectChallenge != nil
+                self.streamReconnectTask?.cancel()
+                self.streamReconnectTask = nil
+                self.commandStreams.disconnect()
+                self.clearAppliedRuntimeState()
+                if !message.isEmpty {
+                    self.lastError = message
+                }
+                if wasActive, !self.isPerformingConnectOrDisconnect, !self.recoveryCoordinator.explicitDisconnect {
+                    let dropMessage = message.isEmpty ? self.lastError : message
+                    self.recoveryCoordinator.handleUnexpectedTunnelDrop(
+                        lastError: dropMessage,
+                        hasInteractiveChallenge: hadChallenge
+                    )
+                }
+            case .disconnecting:
                 break
+            }
+        }
+
+        self.recoveryCoordinator.onReconnectRequested = { [weak self] in
+            guard let self else { return }
+            try? await self.performConnect(scenarioID: self.activeScenarioID, isAutomaticRetry: true)
+        }
+
+        self.recoveryCoordinator.onPhysicalIPv6Changed = { [weak self] _ in
+            guard let self else { return }
+            if self.connectionPhase.isConnected && !self.isBusy {
+                Task { @MainActor [weak self] in
+                    try? await self?.applyPendingChanges()
+                }
+            }
+        }
+
+        self.recoveryCoordinator.onSystemWake = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handleWakeOrForegroundResume()
+            }
+        }
+
+        self.recoveryCoordinator.onForegroundResume = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handleWakeOrForegroundResume()
+            }
+        }
+
+        self.commandStreams.onUnexpectedDisconnect = { [weak self] in
+            guard let self else { return }
+            self.streamReconnectTask?.cancel()
+            self.streamReconnectTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                guard self.connectionPhase.isConnected,
+                      !self.tunnelController.usingSimulatedBackend,
+                      !self.commandStreams.isConnected else {
+                    return
+                }
+                if let handshake = try? await self.tunnelController.requestHandshake() {
+                    self.commandStreams.connect(handshake: handshake)
+                }
             }
         }
     }
@@ -137,7 +236,16 @@ public final class AppStore {
         }
 
         await tunnelController.prepare()
+        if tunnelController.phase.isConnected {
+            wasTunnelActive = true
+            reconcileConnectedBaselineState()
+        } else {
+            clearAppliedRuntimeState()
+        }
         await attachCommandStreamsIfConnected()
+        if !tunnelController.usingSimulatedBackend {
+            recoveryCoordinator.startMonitoring()
+        }
     }
 
     public func attachCommandStreamsIfConnected() async {
@@ -154,6 +262,16 @@ public final class AppStore {
 
     // MARK: - Persistence & CRUD
 
+    public func reloadFromDisk() throws {
+        let reloadedLibrary = try libraryStore.reload()
+        let reloadedCredentials = try secretStore.loadCredentials()
+        self.library = reloadedLibrary
+        self.credentials = reloadedCredentials
+        self.isBootstrapped = true
+        self.lastError = nil
+        refreshPendingRuntimeChangesState()
+    }
+
     public func saveLibrary(
         _ updated: XDialLibrary,
         credentials updatedCredentials: [String: String]? = nil
@@ -162,7 +280,14 @@ public final class AppStore {
             throw LibraryStoreError.corruptedVault("配置库尚未成功加载，已拒绝写入以保护现有数据")
         }
         try coreBridge.validateLibrary(updated)
-        try libraryStore.save(updated)
+        do {
+            try libraryStore.save(updated)
+        } catch let storeError as LibraryStoreError {
+            if case .externalModificationDetected = storeError {
+                self.lastError = storeError.localizedDescription
+            }
+            throw storeError
+        }
         let targetCredentials = updatedCredentials ?? self.credentials
         if updatedCredentials != nil {
             try secretStore.saveCredentials(targetCredentials)
@@ -170,6 +295,11 @@ public final class AppStore {
         self.library = updated
         self.credentials = targetCredentials
         self.lastError = nil
+        if connectionPhase.isConnected {
+            refreshPendingRuntimeChangesState()
+        } else {
+            hasPendingRuntimeChanges = false
+        }
     }
 
     public func setCredential(_ secret: String?, forRef ref: String) throws {
@@ -181,6 +311,121 @@ public final class AppStore {
         }
         try secretStore.saveCredentials(next)
         self.credentials = next
+        if connectionPhase.isConnected {
+            refreshPendingRuntimeChangesState()
+        }
+    }
+
+    public func upsertSource(_ source: XDialSource) throws {
+        var nextLib = library
+        if let index = nextLib.sources.firstIndex(where: { $0.id == source.id }) {
+            nextLib.sources[index] = source
+        } else {
+            nextLib.sources.append(source)
+        }
+        try saveLibrary(nextLib)
+    }
+
+    public func deleteSource(id: String, forceCascade: Bool = false) throws {
+        let ownedScenarioID = "\(id)-scenario"
+        let ownedLineIDs = Set(library.lines.filter { $0.sourceID == id }.map(\.id))
+        let ownedGroupIDs = Set(library.groups.filter { $0.followSourceID == id }.map(\.id))
+        let ownedRuleSetIDs = Set(library.ruleSets.filter { $0.sourceID == id }.map(\.id))
+
+        let remainingEnabledLineIDs = Set(
+            library.lines
+                .filter { $0.sourceID != id && $0.isEnabled }
+                .map(\.id)
+        )
+        var emptiedGroupIDs: Set<String> = []
+        for group in library.groups where group.followSourceID != id {
+            let hadOwnedMember = (group.members ?? []).contains { ownedLineIDs.contains($0) }
+            guard hadOwnedMember else { continue }
+            var candidateGroup = group
+            candidateGroup.members = (group.members ?? []).filter { !ownedLineIDs.contains($0) }
+            var candidateLib = library
+            candidateLib.lines.removeAll { $0.sourceID == id }
+            let remainingEnabled = candidateLib.effectiveGroupMembers(candidateGroup).filter { memberID in
+                memberID == XDialConstants.lineDirect
+                    || memberID == XDialConstants.lineBlock
+                    || remainingEnabledLineIDs.contains(memberID)
+            }
+            if remainingEnabled.isEmpty {
+                emptiedGroupIDs.insert(group.id)
+            }
+        }
+
+        let removedTargets = ownedLineIDs.union(ownedGroupIDs).union(emptiedGroupIDs)
+
+        if !forceCascade {
+            var blockingRefs: [String] = []
+            for scenario in library.scenarios where scenario.id != ownedScenarioID {
+                let referencesTarget = removedTargets.contains(scenario.finalLineID)
+                    || scenario.rules.contains { rule in
+                        removedTargets.contains(rule.lineID) || ownedRuleSetIDs.contains(rule.ruleSetID)
+                    }
+                if referencesTarget {
+                    blockingRefs.append("场景「\(scenario.name)」")
+                }
+            }
+            for ruleSet in library.ruleSets where ruleSet.sourceID != id {
+                if let detour = ruleSet.downloadDetour, removedTargets.contains(detour) {
+                    blockingRefs.append("规则集「\(ruleSet.name)」")
+                }
+            }
+            if !blockingRefs.isEmpty {
+                let message = "无法删除来源：仍被 \(blockingRefs.joined(separator: "、")) 引用，请先调整对应配置或使用强制删除"
+                self.lastError = message
+                throw CoreBridgeError.coreFailure(message)
+            }
+        }
+
+        var nextLib = library
+        var nextCreds = credentials
+        for line in nextLib.lines where line.sourceID == id {
+            removeCredentials(for: line, from: &nextCreds)
+        }
+
+        nextLib.sources.removeAll { $0.id == id }
+        nextLib.lines.removeAll { $0.sourceID == id }
+        nextLib.ruleSets.removeAll { $0.sourceID == id }
+
+        nextLib.groups.removeAll { group in
+            group.followSourceID == id || emptiedGroupIDs.contains(group.id)
+        }
+        for i in nextLib.groups.indices {
+            nextLib.groups[i].members?.removeAll { ownedLineIDs.contains($0) }
+            if let selected = nextLib.groups[i].selected, ownedLineIDs.contains(selected) {
+                nextLib.groups[i].selected = nil
+            }
+        }
+
+        nextLib.scenarios.removeAll { $0.id == ownedScenarioID }
+        if forceCascade {
+            for i in nextLib.ruleSets.indices {
+                if let detour = nextLib.ruleSets[i].downloadDetour, removedTargets.contains(detour) {
+                    nextLib.ruleSets[i].downloadDetour = nil
+                }
+            }
+            for i in nextLib.scenarios.indices {
+                nextLib.scenarios[i].rules.removeAll { rule in
+                    removedTargets.contains(rule.lineID) || ownedRuleSetIDs.contains(rule.ruleSetID)
+                }
+                if removedTargets.contains(nextLib.scenarios[i].finalLineID) {
+                    nextLib.scenarios[i].finalLineID = XDialConstants.lineDirect
+                }
+            }
+        }
+
+        if nextLib.scenarios.isEmpty {
+            nextLib.scenarios = XDialLibrary.defaultLibrary().scenarios
+        }
+        if nextLib.settings.activeScenarioID == nil
+            || !nextLib.scenarios.contains(where: { $0.id == nextLib.settings.activeScenarioID }) {
+            nextLib.settings.activeScenarioID = nextLib.scenarios.first?.id
+        }
+
+        try saveLibrary(nextLib, credentials: nextCreds)
     }
 
     public func upsertLine(
@@ -226,23 +471,66 @@ public final class AppStore {
     }
 
     public func deleteLine(id: String) throws {
+        var blockingRefs: [String] = []
+        let ruleSetNames = Dictionary(uniqueKeysWithValues: library.ruleSets.map { ($0.id, $0.name) })
+        for scenario in library.scenarios {
+            if scenario.finalLineID == id {
+                blockingRefs.append("场景「\(scenario.name)」默认出口")
+            }
+            for rule in scenario.rules where rule.lineID == id {
+                let rsName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
+                blockingRefs.append("场景「\(scenario.name)」规则（\(rsName)）")
+            }
+        }
+        for ruleSet in library.ruleSets where ruleSet.downloadDetour == id {
+            blockingRefs.append("规则集「\(ruleSet.name)」下载经由")
+        }
+        if !blockingRefs.isEmpty {
+            let message = "无法删除线路：仍被 \(blockingRefs.joined(separator: "、")) 引用，请先修改对应场景或规则集出口"
+            self.lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
+
         var nextLib = library
         let removedLine = nextLib.lines.first(where: { $0.id == id })
         nextLib.lines.removeAll { $0.id == id }
+        var modifiedGroupIDs: Set<String> = []
         for i in nextLib.groups.indices {
-            nextLib.groups[i].members?.removeAll { $0 == id }
+            let hadExplicitMember = (nextLib.groups[i].members ?? []).contains(id)
+            let followedSource = removedLine?.sourceID != nil && nextLib.groups[i].followSourceID == removedLine?.sourceID
+            if hadExplicitMember {
+                nextLib.groups[i].members?.removeAll { $0 == id }
+            }
             if nextLib.groups[i].selected == id {
                 nextLib.groups[i].selected = nil
+            }
+            if hadExplicitMember || followedSource {
+                modifiedGroupIDs.insert(nextLib.groups[i].id)
+            }
+        }
+
+        let enabledLineIDs = Set(nextLib.lines.filter(\.isEnabled).map(\.id))
+        for group in nextLib.groups where modifiedGroupIDs.contains(group.id) {
+            let isReferencedByScenario = nextLib.scenarios.contains { scenario in
+                scenario.finalLineID == group.id || scenario.rules.contains { $0.lineID == group.id }
+            }
+            guard isReferencedByScenario else { continue }
+            let remainingEnabled = nextLib.effectiveGroupMembers(group).filter { memberID in
+                memberID == XDialConstants.lineDirect
+                    || memberID == XDialConstants.lineBlock
+                    || enabledLineIDs.contains(memberID)
+            }
+            if remainingEnabled.isEmpty {
+                let message = "无法删除线路：移除后线路组「\(group.name)」将没有可用的有效成员"
+                self.lastError = message
+                throw CoreBridgeError.coreFailure(message)
             }
         }
 
         var nextCreds = credentials
-        if let ref = removedLine?.credentialRef { nextCreds.removeValue(forKey: ref) }
-        if let ref = removedLine?.obfsPasswordRef { nextCreds.removeValue(forKey: ref) }
-        if let ref = removedLine?.openconnect?.totpCredentialRef { nextCreds.removeValue(forKey: ref) }
-        if let ref = removedLine?.openconnect?.cookieRef { nextCreds.removeValue(forKey: ref) }
-        if let ref = removedLine?.tailscale?.authKeyRef { nextCreds.removeValue(forKey: ref) }
-        if let ref = removedLine?.wireguard?.privateKeyRef { nextCreds.removeValue(forKey: ref) }
+        if let removedLine {
+            removeCredentials(for: removedLine, from: &nextCreds)
+        }
 
         try saveLibrary(nextLib, credentials: nextCreds)
     }
@@ -258,6 +546,12 @@ public final class AppStore {
     }
 
     public func deleteGroup(id: String) throws {
+        let refs = library.referencesToTarget(id)
+        if !refs.isEmpty {
+            let message = "无法删除线路组：仍被 \(refs.joined(separator: "、")) 引用，请先修改对应配置"
+            self.lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
         var nextLib = library
         nextLib.groups.removeAll { $0.id == id }
         try saveLibrary(nextLib)
@@ -273,11 +567,19 @@ public final class AppStore {
         try saveLibrary(nextLib)
     }
 
-    public func deleteRuleSet(id: String) throws {
+    public func deleteRuleSet(id: String, removeReferencingRules: Bool = false) throws {
+        let refs = library.referencesToRuleSet(id)
+        if !refs.isEmpty && !removeReferencingRules {
+            let message = "无法删除规则集：仍被 \(refs.joined(separator: "、")) 引用"
+            self.lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
         var nextLib = library
         nextLib.ruleSets.removeAll { $0.id == id }
-        for i in nextLib.scenarios.indices {
-            nextLib.scenarios[i].rules.removeAll { $0.ruleSetID == id }
+        if removeReferencingRules {
+            for i in nextLib.scenarios.indices {
+                nextLib.scenarios[i].rules.removeAll { $0.ruleSetID == id }
+            }
         }
         try saveLibrary(nextLib)
     }
@@ -335,29 +637,38 @@ public final class AppStore {
         sourceURL: String = "",
         linesOnly: Bool = false
     ) throws -> SubscriptionImportResult {
-        let sourceID = "sub-\(UUID().uuidString.prefix(8).lowercased())"
-        let imported = try coreBridge.parseSubscription(
+        let applied = try coreBridge.importSubscriptionToLibrary(
+            library: library,
+            credentials: credentials,
             content: content,
-            sourceID: sourceID,
             sourceName: sourceName,
             sourceURL: sourceURL,
             linesOnly: linesOnly
         )
-
-        var nextLib = library
-        nextLib.sources.append(imported.source)
-        nextLib.lines.append(contentsOf: imported.lines)
-        nextLib.groups.append(contentsOf: imported.groups)
-        nextLib.ruleSets.append(contentsOf: imported.ruleSets)
-
-        var nextCreds = credentials
-        for (k, v) in imported.credentials {
-            nextCreds[k] = v
+        try saveLibrary(applied.library, credentials: applied.credentials)
+        if !applied.warnings.isEmpty {
+            let summary = applied.warnings.prefix(2).joined(separator: "；")
+            lastNotice = "已导入 \(applied.importedLines) 条线路（\(summary)）"
+        } else {
+            lastNotice = "已导入 \(applied.importedLines) 条线路"
         }
 
-        try saveLibrary(nextLib, credentials: nextCreds)
-        lastNotice = "已导入 \(imported.lines.count) 条线路"
-        return imported
+        let sourceID = applied.source.id
+        let importedLines = applied.library.lines.filter { $0.sourceID == sourceID }
+        let importedGroups = applied.library.groups.filter { $0.followSourceID == sourceID }
+        let importedRuleSets = applied.library.ruleSets.filter { $0.sourceID == sourceID }
+        let importedScenario = applied.scenarioID.flatMap { sid in
+            applied.library.scenarios.first(where: { $0.id == sid })
+        }
+        return SubscriptionImportResult(
+            source: applied.source,
+            lines: importedLines,
+            groups: importedGroups,
+            ruleSets: importedRuleSets,
+            scenario: importedScenario,
+            credentials: applied.credentials,
+            warnings: applied.warnings
+        )
     }
 
     @discardableResult
@@ -388,59 +699,64 @@ public final class AppStore {
             content: payloadData
         )
         try saveLibrary(refreshed.library, credentials: refreshed.credentials)
-        lastNotice = "已刷新订阅「\(source.name)」"
+        if !refreshed.warnings.isEmpty {
+            let summary = refreshed.warnings.prefix(2).joined(separator: "；")
+            lastNotice = "已刷新订阅「\(source.name)」（\(summary)）"
+        } else {
+            lastNotice = "已刷新订阅「\(source.name)」"
+        }
         return refreshed
     }
 
     // MARK: - Tunnel & Scenario Execution
 
-    public func connect(scenarioID: String? = nil) async throws {
-        let targetID = scenarioID ?? activeScenarioID
-        if library.settings.activeScenarioID != targetID {
-            try updateSettings { $0.activeScenarioID = targetID }
+    public func selectScenario(_ scenarioID: String) throws {
+        guard library.scenarios.contains(where: { $0.id == scenarioID }) else {
+            let message = "找不到场景 \(scenarioID)"
+            lastError = message
+            throw CoreBridgeError.coreFailure(message)
         }
-
-        isBusy = true
-        defer { isBusy = false }
-
-        do {
-            if !tunnelController.usingSimulatedBackend, let preConnectHook {
-                try await preConnectHook()
-            }
-            let compiled = try coreBridge.compileScenario(
-                library,
-                credentials: credentials,
-                scenarioID: targetID,
-                workingDir: "",
-                includeLocalPort: BuildIdentity.platform == .macOS
-            )
-            self.lastCompiledPayload = compiled
-            let handshake = try await tunnelController.connectOrReload(
-                singBoxJSON: compiled.singBoxJSON,
-                scenarioID: targetID
-            )
-            if let handshake, !tunnelController.usingSimulatedBackend {
-                commandStreams.connect(handshake: handshake)
-            }
-            self.lastError = nil
-        } catch {
-            self.lastError = error.localizedDescription
-            throw error
-        }
-    }
-
-    public func switchScenario(_ scenarioID: String) async throws {
         if library.settings.activeScenarioID != scenarioID {
             try updateSettings { $0.activeScenarioID = scenarioID }
         }
+    }
+
+    public func connect(scenarioID: String? = nil) async throws {
+        recoveryCoordinator.recordUserConnectIntent()
+        try await performConnect(scenarioID: scenarioID, isAutomaticRetry: false)
+    }
+
+    public func applyPendingChanges() async throws {
+        try await connect(scenarioID: activeScenarioID)
+    }
+
+    public func switchScenario(_ scenarioID: String) async throws {
+        guard library.scenarios.contains(where: { $0.id == scenarioID }) else {
+            let message = "找不到场景 \(scenarioID)"
+            lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
         if tunnelController.phase.isActive {
             try await connect(scenarioID: scenarioID)
+        } else {
+            try selectScenario(scenarioID)
         }
     }
 
     public func disconnect() async {
+        recoveryCoordinator.recordUserDisconnectIntent()
+        isPerformingConnectOrDisconnect = true
+        defer { isPerformingConnectOrDisconnect = false }
+
+        streamReconnectTask?.cancel()
+        streamReconnectTask = nil
+        wakeHealthCheckTask?.cancel()
+        wakeHealthCheckTask = nil
+
         commandStreams.disconnect()
         await tunnelController.disconnect()
+        wasTunnelActive = false
+        clearAppliedRuntimeState()
     }
 
     public func toggleConnection() async throws {
@@ -512,10 +828,266 @@ public final class AppStore {
     }
 
     public func setTailscaleExitNode(endpointTag: String, stableID: String) async throws {
-        try await commandStreams.setTailscaleExitNode(endpointTag: endpointTag, stableID: stableID)
+        if tunnelController.phase.isConnected && !tunnelController.usingSimulatedBackend {
+            try await commandStreams.setTailscaleExitNode(endpointTag: endpointTag, stableID: stableID)
+        }
+        if let index = library.lines.firstIndex(where: {
+            $0.id == endpointTag && $0.type == XDialConstants.lineTypeTailscale
+        }) {
+            var nextLib = library
+            var ts = nextLib.lines[index].tailscale ?? XDialTailscaleOptions()
+            ts.exitNode = stableID.isEmpty ? nil : stableID
+            nextLib.lines[index].tailscale = ts
+            try saveLibrary(nextLib)
+
+            if connectionPhase.isConnected && appliedScenarioID == activeScenarioID {
+                if let fp = try? coreBridge.computeRuntimeFingerprint(
+                    library,
+                    credentials: credentials,
+                    scenarioID: activeScenarioID,
+                    workingDir: "",
+                    ruleSetCacheDir: ruleSetCachePath,
+                    includeLocalPort: BuildIdentity.platform == .macOS
+                ), !fp.isEmpty {
+                    appliedRuntimeFingerprint = fp
+                    hasPendingRuntimeChanges = false
+                }
+            }
+        }
     }
 
     public func tailscaleLogout(endpointTag: String) async throws {
         try await commandStreams.tailscaleLogout(endpointTag: endpointTag)
+    }
+
+    // MARK: - Private Runtime & Recovery Helpers
+
+    private func performConnect(scenarioID: String?, isAutomaticRetry: Bool) async throws {
+        let targetID = scenarioID ?? activeScenarioID
+
+        isBusy = true
+        isPerformingConnectOrDisconnect = true
+        defer {
+            isPerformingConnectOrDisconnect = false
+            isBusy = false
+        }
+
+        do {
+            if !tunnelController.usingSimulatedBackend, let preConnectHook {
+                try await preConnectHook()
+            }
+
+            var candidateLib = library
+            candidateLib.settings.activeScenarioID = targetID
+
+            await prefetchRemoteRuleSets(for: targetID, in: candidateLib)
+
+            let compiled = try coreBridge.compileScenarioWithCache(
+                candidateLib,
+                credentials: credentials,
+                scenarioID: targetID,
+                workingDir: "",
+                ruleSetCacheDir: ruleSetCachePath,
+                includeLocalPort: BuildIdentity.platform == .macOS
+            )
+            self.lastCompiledPayload = compiled
+
+            let handshake = try await tunnelController.connectOrReload(
+                singBoxJSON: compiled.singBoxJSON,
+                scenarioID: targetID
+            )
+            if let handshake, !tunnelController.usingSimulatedBackend {
+                commandStreams.connect(handshake: handshake)
+            }
+
+            if library.settings.activeScenarioID != targetID {
+                var persistedLib = library
+                persistedLib.settings.activeScenarioID = targetID
+                try saveLibrary(persistedLib)
+            }
+
+            self.appliedScenarioID = targetID
+            self.appliedRuntimeFingerprint = compiled.runtimeFingerprint.isEmpty ? nil : compiled.runtimeFingerprint
+            self.hasPendingRuntimeChanges = false
+            self.wasTunnelActive = true
+            self.lastError = nil
+            self.recoveryCoordinator.recordTunnelConnected()
+        } catch {
+            self.lastError = error.localizedDescription
+            if isAutomaticRetry {
+                self.recoveryCoordinator.handleUnexpectedTunnelDrop(
+                    lastError: error.localizedDescription,
+                    hasInteractiveChallenge: activeOpenConnectChallenge != nil
+                )
+            }
+            throw error
+        }
+    }
+
+    private func prefetchRemoteRuleSets(for scenarioID: String, in candidateLib: XDialLibrary) async {
+        if tunnelController.usingSimulatedBackend && urlSession === URLSession.shared {
+            return
+        }
+        guard let scenario = candidateLib.scenarios.first(where: { $0.id == scenarioID }) else {
+            return
+        }
+        let activeRuleSetIDs = Set(scenario.rules.filter(\.isEnabled).map(\.ruleSetID))
+        guard !activeRuleSetIDs.isEmpty else {
+            return
+        }
+
+        var seenURLs: Set<String> = []
+        var targets: [(url: URL, urlString: String, formatHint: String)] = []
+        for rs in candidateLib.ruleSets where activeRuleSetIDs.contains(rs.id) {
+            guard rs.kind == XDialConstants.ruleSetRemote else { continue }
+            let detour = (rs.downloadDetour ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard detour.isEmpty || detour == XDialConstants.lineDirect else { continue }
+            let urlString = (rs.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !urlString.isEmpty,
+                  seenURLs.insert(urlString).inserted,
+                  let url = URL(string: urlString),
+                  url.scheme == "http" || url.scheme == "https" else {
+                continue
+            }
+            targets.append((url: url, urlString: urlString, formatHint: rs.format ?? ""))
+        }
+
+        guard !targets.isEmpty else {
+            return
+        }
+
+        #if os(macOS)
+        let maxBytes = 8 * 1024 * 1024
+        #else
+        let maxBytes = 2 * 1024 * 1024
+        #endif
+
+        let cacheDir = ruleSetCachePath
+        let session = urlSession
+        let bridge = coreBridge
+
+        await withTaskGroup(of: Void.self) { group in
+            for target in targets {
+                group.addTask {
+                    var request = URLRequest(url: target.url, timeoutInterval: 4.0)
+                    request.timeoutInterval = 4.0
+                    guard let (data, response) = try? await session.data(for: request) else {
+                        return
+                    }
+                    if let httpResponse = response as? HTTPURLResponse,
+                       !(200..<300).contains(httpResponse.statusCode) {
+                        return
+                    }
+                    guard !data.isEmpty, data.count <= maxBytes else {
+                        return
+                    }
+                    _ = try? bridge.cacheRemoteRuleSet(
+                        cacheDir: cacheDir,
+                        url: target.urlString,
+                        formatHint: target.formatHint,
+                        content: data,
+                        maxBytes: maxBytes
+                    )
+                }
+            }
+        }
+    }
+
+    private func reconcileConnectedBaselineState() {
+        let runningScenarioID = [
+            tunnelController.lastHandshake?.scenarioID,
+            tunnelController.activeScenarioID
+        ]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+
+        if let runningScenarioID,
+           library.scenarios.contains(where: { $0.id == runningScenarioID }),
+           library.settings.activeScenarioID != runningScenarioID {
+            var nextLib = library
+            nextLib.settings.activeScenarioID = runningScenarioID
+            try? saveLibrary(nextLib)
+        }
+
+        let baselineID = runningScenarioID.flatMap { id in
+            library.scenarios.contains(where: { $0.id == id }) ? id : nil
+        } ?? activeScenarioID
+
+        self.appliedScenarioID = baselineID
+        if let fp = try? coreBridge.computeRuntimeFingerprint(
+            library,
+            credentials: credentials,
+            scenarioID: baselineID,
+            workingDir: "",
+            ruleSetCacheDir: ruleSetCachePath,
+            includeLocalPort: BuildIdentity.platform == .macOS
+        ), !fp.isEmpty {
+            self.appliedRuntimeFingerprint = fp
+        } else {
+            self.appliedRuntimeFingerprint = nil
+        }
+        self.hasPendingRuntimeChanges = false
+    }
+
+    private func clearAppliedRuntimeState() {
+        hasPendingRuntimeChanges = false
+        appliedRuntimeFingerprint = nil
+        appliedScenarioID = nil
+    }
+
+    private func refreshPendingRuntimeChangesState() {
+        guard connectionPhase.isConnected else {
+            hasPendingRuntimeChanges = false
+            return
+        }
+        let currentFP = try? coreBridge.computeRuntimeFingerprint(
+            library,
+            credentials: credentials,
+            scenarioID: activeScenarioID,
+            workingDir: "",
+            ruleSetCacheDir: ruleSetCachePath,
+            includeLocalPort: BuildIdentity.platform == .macOS
+        )
+        hasPendingRuntimeChanges = (appliedScenarioID != nil && appliedScenarioID != activeScenarioID)
+            || (currentFP != nil && appliedRuntimeFingerprint != nil && !(currentFP ?? "").isEmpty && currentFP != appliedRuntimeFingerprint)
+    }
+
+    private func handleWakeOrForegroundResume() async {
+        await tunnelController.notifyWake()
+
+        if connectionPhase.isConnected && !tunnelController.usingSimulatedBackend && !commandStreams.isConnected {
+            if let handshake = try? await tunnelController.requestHandshake() {
+                commandStreams.connect(handshake: handshake)
+            }
+        }
+
+        wakeHealthCheckTask?.cancel()
+        wakeHealthCheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.connectionPhase.isConnected,
+                  self.activeOpenConnectChallenge == nil else {
+                return
+            }
+            let hasBrokenOpenConnect = self.openConnectEndpoints.contains { endpoint in
+                if endpoint.error != nil {
+                    return true
+                }
+                let lowerState = endpoint.state.lowercased()
+                return lowerState.contains("fail") || lowerState.contains("error")
+            }
+            if hasBrokenOpenConnect {
+                try? await self.applyPendingChanges()
+            }
+        }
+    }
+
+    private func removeCredentials(for line: XDialLine, from creds: inout [String: String]) {
+        if let ref = line.credentialRef { creds.removeValue(forKey: ref) }
+        if let ref = line.obfsPasswordRef { creds.removeValue(forKey: ref) }
+        if let ref = line.openconnect?.totpCredentialRef { creds.removeValue(forKey: ref) }
+        if let ref = line.openconnect?.cookieRef { creds.removeValue(forKey: ref) }
+        if let ref = line.tailscale?.authKeyRef { creds.removeValue(forKey: ref) }
+        if let ref = line.wireguard?.privateKeyRef { creds.removeValue(forKey: ref) }
     }
 }

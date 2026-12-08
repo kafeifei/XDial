@@ -11,6 +11,7 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
     case handshake
     case reloadConfig(singBoxJSON: String, scenarioID: String)
     case status
+    case wake
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -22,6 +23,7 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
         case handshake
         case reloadConfig = "reload_config"
         case status
+        case wake
     }
 
     public init(from decoder: Decoder) throws {
@@ -36,6 +38,8 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
             self = .reloadConfig(singBoxJSON: json, scenarioID: scenarioID)
         case .status:
             self = .status
+        case .wake:
+            self = .wake
         }
     }
 
@@ -50,6 +54,8 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
             try container.encode(scenarioID, forKey: .scenarioID)
         case .status:
             try container.encode(MessageType.status, forKey: .type)
+        case .wake:
+            try container.encode(MessageType.wake, forKey: .type)
         }
     }
 

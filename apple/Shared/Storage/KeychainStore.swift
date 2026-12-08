@@ -26,6 +26,7 @@ public protocol SecretStoring: Sendable {
 
     func loadCredentials() throws -> [String: String]
     func saveCredentials(_ credentials: [String: String]) throws
+    func setCredential(_ secret: String?, forRef ref: String) throws
 }
 
 public extension SecretStoring {
@@ -85,6 +86,8 @@ public final class KeychainStore: SecretStoring, Sendable {
         nil
     }
 
+    private static let mutationLock = NSLock()
+
     private let accessGroup: String?
 
     public init(accessGroup: String? = KeychainStore.defaultAccessGroup) {
@@ -92,9 +95,78 @@ public final class KeychainStore: SecretStoring, Sendable {
     }
 
     public func loadSecretData(service: String, account: String, accessGroup: String? = nil) throws -> Data? {
+        try loadSecretData(
+            service: service,
+            account: account,
+            accessGroup: accessGroup,
+            allowAuthenticationUI: true
+        )
+    }
+
+    public func loadSecretDataNonInteractive(service: String, account: String, accessGroup: String? = nil) throws -> Data? {
+        try loadSecretData(
+            service: service,
+            account: account,
+            accessGroup: accessGroup,
+            allowAuthenticationUI: false
+        )
+    }
+
+    public func saveCredentials(_ credentials: [String: String]) throws {
+        let data = try encodeCredentials(credentials)
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
+        try saveSecretDataUnlocked(
+            data,
+            service: BuildIdentity.credentialKeychainService,
+            account: BuildIdentity.credentialKeychainAccount,
+            accessGroup: KeychainStore.defaultAccessGroup
+        )
+    }
+
+    public func setCredential(_ secret: String?, forRef ref: String) throws {
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
+
+        var all = try loadCredentials()
+        if let secret, !secret.isEmpty {
+            all[ref] = secret
+        } else {
+            all.removeValue(forKey: ref)
+        }
+        let data = try encodeCredentials(all)
+        try saveSecretDataUnlocked(
+            data,
+            service: BuildIdentity.credentialKeychainService,
+            account: BuildIdentity.credentialKeychainAccount,
+            accessGroup: KeychainStore.defaultAccessGroup
+        )
+    }
+
+    public func saveSecretData(_ data: Data, service: String, account: String, accessGroup: String? = nil) throws {
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
+        try saveSecretDataUnlocked(data, service: service, account: account, accessGroup: accessGroup)
+    }
+
+    public func deleteSecret(service: String, account: String, accessGroup: String? = nil) throws {
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
+        try deleteSecretUnlocked(service: service, account: account, accessGroup: accessGroup)
+    }
+
+    private func loadSecretData(
+        service: String,
+        account: String,
+        accessGroup: String?,
+        allowAuthenticationUI: Bool
+    ) throws -> Data? {
         var query = baseQuery(service: service, account: account, accessGroup: accessGroup ?? self.accessGroup)
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecMatchLimit as String] = kSecMatchLimitOne
+        if !allowAuthenticationUI {
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+        }
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -115,7 +187,7 @@ public final class KeychainStore: SecretStoring, Sendable {
         return data
     }
 
-    public func saveSecretData(_ data: Data, service: String, account: String, accessGroup: String? = nil) throws {
+    private func saveSecretDataUnlocked(_ data: Data, service: String, account: String, accessGroup: String?) throws {
         let effectiveGroup = accessGroup ?? self.accessGroup
         let query = baseQuery(service: service, account: account, accessGroup: effectiveGroup)
 
@@ -133,13 +205,25 @@ public final class KeychainStore: SecretStoring, Sendable {
             return
         }
         #endif
-        if updateStatus != errSecItemNotFound {
-            throw SecretStoreError.unexpectedStatus(updateStatus, operation: "更新")
-        }
 
         var addQuery = query
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+        if updateStatus != errSecItemNotFound {
+            if updateStatus == errSecMissingEntitlement {
+                throw SecretStoreError.unexpectedStatus(updateStatus, operation: "更新")
+            }
+            let deleteStatus = SecItemDelete(query as CFDictionary)
+            if deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound {
+                let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+                if addStatus == errSecSuccess {
+                    return
+                }
+                throw SecretStoreError.unexpectedStatus(addStatus, operation: "写入")
+            }
+            throw SecretStoreError.unexpectedStatus(updateStatus, operation: "更新")
+        }
 
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         #if targetEnvironment(simulator)
@@ -153,7 +237,7 @@ public final class KeychainStore: SecretStoring, Sendable {
         }
     }
 
-    public func deleteSecret(service: String, account: String, accessGroup: String? = nil) throws {
+    private func deleteSecretUnlocked(service: String, account: String, accessGroup: String?) throws {
         let query = baseQuery(service: service, account: account, accessGroup: accessGroup ?? self.accessGroup)
         let status = SecItemDelete(query as CFDictionary)
         #if targetEnvironment(simulator)
@@ -166,6 +250,16 @@ public final class KeychainStore: SecretStoring, Sendable {
             return
         }
         throw SecretStoreError.unexpectedStatus(status, operation: "删除")
+    }
+
+    private func encodeCredentials(_ credentials: [String: String]) throws -> Data {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return try encoder.encode(credentials)
+        } catch {
+            throw SecretStoreError.encodingFailed
+        }
     }
 
     #if targetEnvironment(simulator)
@@ -233,14 +327,7 @@ public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
     public func loadSecretData(service: String, account: String, accessGroup: String?) throws -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        if let exact = storage[Key(service: service, account: account, accessGroup: accessGroup ?? "")] {
-            return exact
-        }
-        // Match fallback when caller does not specify accessGroup
-        if accessGroup == nil {
-            return storage.first(where: { $0.key.service == service && $0.key.account == account })?.value
-        }
-        return nil
+        return loadSecretDataUnlocked(service: service, account: account, accessGroup: accessGroup)
     }
 
     public func saveSecretData(_ data: Data, service: String, account: String, accessGroup: String?) throws {
@@ -253,5 +340,52 @@ public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         storage.removeValue(forKey: Key(service: service, account: account, accessGroup: accessGroup ?? ""))
+    }
+
+    public func setCredential(_ secret: String?, forRef ref: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var all: [String: String] = [:]
+        if let data = loadSecretDataUnlocked(
+            service: BuildIdentity.credentialKeychainService,
+            account: BuildIdentity.credentialKeychainAccount,
+            accessGroup: KeychainStore.defaultAccessGroup
+        ) {
+            do {
+                all = try JSONDecoder().decode([String: String].self, from: data)
+            } catch {
+                throw SecretStoreError.decodingFailed
+            }
+        }
+        if let secret, !secret.isEmpty {
+            all[ref] = secret
+        } else {
+            all.removeValue(forKey: ref)
+        }
+        let encoded: Data
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoded = try encoder.encode(all)
+        } catch {
+            throw SecretStoreError.encodingFailed
+        }
+        storage[Key(
+            service: BuildIdentity.credentialKeychainService,
+            account: BuildIdentity.credentialKeychainAccount,
+            accessGroup: KeychainStore.defaultAccessGroup ?? ""
+        )] = encoded
+    }
+
+    private func loadSecretDataUnlocked(service: String, account: String, accessGroup: String?) -> Data? {
+        if let exact = storage[Key(service: service, account: account, accessGroup: accessGroup ?? "")] {
+            return exact
+        }
+        // Match fallback when caller does not specify accessGroup
+        if accessGroup == nil {
+            return storage.first(where: { $0.key.service == service && $0.key.account == account })?.value
+        }
+        return nil
     }
 }

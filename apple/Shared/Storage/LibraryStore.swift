@@ -9,6 +9,7 @@ public enum LibraryStoreError: Error, LocalizedError, Sendable {
     case lockFailed(Int32)
     case legacyKeyMissing
     case legacyMigrationFailed(String)
+    case externalModificationDetected
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ public enum LibraryStoreError: Error, LocalizedError, Sendable {
             return "检测到旧版 profiles.enc，但钥匙串中未找到旧版密钥"
         case .legacyMigrationFailed(let detail):
             return "旧版配置库迁移失败：\(detail)"
+        case .externalModificationDetected:
+            return "配置库已被其他进程或命令行修改，请刷新配置后再保存"
         }
     }
 }
@@ -42,13 +45,15 @@ public struct LibraryLoadResult: Sendable {
 
 /// Encrypted local persistence for `XDialLibrary` using AES-256-GCM (AAD `"XDial Library v3"`),
 /// advisory `flock` locking, atomic writes, and optional one-shot read-only legacy vault migration.
-public final class LibraryStore: Sendable {
+public final class LibraryStore: @unchecked Sendable {
     public static let vaultAAD = Data("XDial Library v3".utf8)
 
     private let fileURL: URL
     private let legacyProfilesURL: URL?
     private let secretStore: any SecretStoring
     private let keychainAccessGroup: String?
+    private let digestLock = NSLock()
+    private var loadedDigest: Data?
 
     public init(
         fileURL: URL = BuildIdentity.libraryFileURL,
@@ -63,10 +68,13 @@ public final class LibraryStore: Sendable {
     }
 
     public func load() throws -> XDialLibrary {
-        let data = try withFileLock(shared: true) {
-            try Data(contentsOf: fileURL)
+        try withFileLock(shared: true) {
+            try loadUnlocked()
         }
-        return try decryptLibrary(from: data)
+    }
+
+    public func reload() throws -> XDialLibrary {
+        try load()
     }
 
     public func loadOrInitialize(using coreBridge: any CoreDriving) throws -> LibraryLoadResult {
@@ -93,33 +101,88 @@ public final class LibraryStore: Sendable {
                 throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
             }
 
-            var mergedCredentials = try secretStore.loadCredentials()
-            for (ref, value) in summary.credentials where !value.isEmpty {
-                mergedCredentials[ref] = value
+            return try withFileLock(shared: false) {
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    let library = try loadUnlocked()
+                    return LibraryLoadResult(library: library)
+                }
+                var mergedCredentials = try secretStore.loadCredentials()
+                for (ref, value) in summary.credentials where !value.isEmpty {
+                    mergedCredentials[ref] = value
+                }
+                try secretStore.saveCredentials(mergedCredentials)
+                try saveUnlocked(summary.library)
+                return LibraryLoadResult(library: summary.library, migrationSummary: summary, createdDefault: false)
             }
-            try secretStore.saveCredentials(mergedCredentials)
-            try save(summary.library)
-            return LibraryLoadResult(library: summary.library, migrationSummary: summary, createdDefault: false)
         }
 
-        let defaultLibrary = XDialLibrary.defaultLibrary()
-        try save(defaultLibrary)
-        return LibraryLoadResult(library: defaultLibrary, migrationSummary: nil, createdDefault: true)
+        return try withFileLock(shared: false) {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                let library = try loadUnlocked()
+                return LibraryLoadResult(library: library)
+            }
+            let defaultLibrary = XDialLibrary.defaultLibrary()
+            try saveUnlocked(defaultLibrary)
+            return LibraryLoadResult(library: defaultLibrary, migrationSummary: nil, createdDefault: true)
+        }
     }
 
     public func save(_ library: XDialLibrary) throws {
+        let plaintext = try encodeLibrary(library)
+        try withFileLock(shared: false) {
+            try saveUnlocked(plaintext: plaintext)
+        }
+    }
+
+    // MARK: - Unlocked Core & CAS Helpers
+
+    private func loadUnlocked() throws -> XDialLibrary {
+        let data = try Data(contentsOf: fileURL)
+        let library = try decryptLibrary(from: data)
+        setLoadedDigest(Data(SHA256.hash(data: data)))
+        return library
+    }
+
+    private func saveUnlocked(_ library: XDialLibrary) throws {
+        let plaintext = try encodeLibrary(library)
+        try saveUnlocked(plaintext: plaintext)
+    }
+
+    private func saveUnlocked(plaintext: Data) throws {
+        if let expectedDigest = currentLoadedDigest(),
+           FileManager.default.fileExists(atPath: fileURL.path) {
+            let diskData = try Data(contentsOf: fileURL)
+            let diskDigest = Data(SHA256.hash(data: diskData))
+            if diskDigest != expectedDigest {
+                throw LibraryStoreError.externalModificationDetected
+            }
+        }
+
+        let key = try loadOrCreateSymmetricKey()
+        let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: Self.vaultAAD)
+        guard let combined = sealed.combined else {
+            throw LibraryStoreError.corruptedVault("AES-GCM combined payload unavailable")
+        }
+        try writeAtomically(combined, to: fileURL)
+        setLoadedDigest(Data(SHA256.hash(data: combined)))
+    }
+
+    private func encodeLibrary(_ library: XDialLibrary) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let plaintext = try encoder.encode(library)
+        return try encoder.encode(library)
+    }
 
-        try withFileLock(shared: false) {
-            let key = try loadOrCreateSymmetricKey()
-            let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: Self.vaultAAD)
-            guard let combined = sealed.combined else {
-                throw LibraryStoreError.corruptedVault("AES-GCM combined payload unavailable")
-            }
-            try writeAtomically(combined, to: fileURL)
-        }
+    private func currentLoadedDigest() -> Data? {
+        digestLock.lock()
+        defer { digestLock.unlock() }
+        return loadedDigest
+    }
+
+    private func setLoadedDigest(_ digest: Data) {
+        digestLock.lock()
+        loadedDigest = digest
+        digestLock.unlock()
     }
 
     // MARK: - Encryption Helpers

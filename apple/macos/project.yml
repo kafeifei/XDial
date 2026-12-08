@@ -121,6 +121,7 @@ targets:
       - sdk: SystemExtensions.framework
       - sdk: ServiceManagement.framework
       - sdk: Security.framework
+      - sdk: WebKit.framework
       - sdk: libresolv.tbd
     postCompileScripts:
       - name: Embed System Extension
@@ -153,6 +154,7 @@ targets:
         embed: false
       - sdk: NetworkExtension.framework
       - sdk: Security.framework
+      - sdk: WebKit.framework
       - sdk: libresolv.tbd
 
 schemes:

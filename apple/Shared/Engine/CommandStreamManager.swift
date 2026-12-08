@@ -37,8 +37,11 @@ public final class CommandStreamManager {
     public private(set) var openConnectEndpoints: [OpenConnectRuntimeSnapshot] = []
     public private(set) var isConnected = false
     public private(set) var lastError: String?
+    public var onUnexpectedDisconnect: (@MainActor () -> Void)?
 
     private let maxLogEntries = 500
+    private var isManuallyDisconnecting = false
+    private var activeConnectionID = UUID()
 
     #if canImport(Libbox)
     private var commandClient: LibboxCommandClient?
@@ -53,6 +56,10 @@ public final class CommandStreamManager {
 
     public func connect(handshake: TunnelHandshakeResponse) {
         disconnect()
+        isManuallyDisconnecting = false
+        let connID = UUID()
+        activeConnectionID = connID
+
         #if canImport(Libbox)
         let hostClientWorkingDir = BuildIdentity.workingDirectoryURL
             .appendingPathComponent("host-client", isDirectory: true)
@@ -86,7 +93,7 @@ public final class CommandStreamManager {
         clientOptions.addCommand(LibboxCommandGroup)
         clientOptions.addCommand(LibboxCommandLog)
 
-        let adapter = ClientHandlerAdapter(owner: self)
+        let adapter = ClientHandlerAdapter(owner: self, connectionID: connID)
         guard let client = LibboxNewCommandClient(adapter, clientOptions) else {
             lastError = "无法初始化 LibboxCommandClient"
             return
@@ -100,12 +107,14 @@ public final class CommandStreamManager {
             do {
                 try clientBox.value.connect()
                 await MainActor.run { [weak self] in
-                    self?.subscribeEndpointStreams(using: clientBox.value)
+                    guard let self, self.activeConnectionID == connID, !self.isManuallyDisconnecting else {
+                        return
+                    }
+                    self.subscribeEndpointStreams(using: clientBox.value)
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isConnected = false
-                    self?.lastError = error.localizedDescription
+                    self?.handleDisconnected(connectionID: connID, message: error.localizedDescription)
                 }
             }
         }
@@ -115,6 +124,9 @@ public final class CommandStreamManager {
     }
 
     public func disconnect() {
+        isManuallyDisconnecting = true
+        activeConnectionID = UUID()
+
         #if canImport(Libbox)
         try? tailscaleSubscription?.close()
         tailscaleSubscription = nil
@@ -280,32 +292,47 @@ public final class CommandStreamManager {
 
     // MARK: - Internal State Mutators (MainActor)
 
-    fileprivate func handleConnected() {
+    fileprivate func handleConnected(connectionID: UUID) {
+        guard connectionID == activeConnectionID, !isManuallyDisconnecting else {
+            return
+        }
         isConnected = true
         lastError = nil
     }
 
-    fileprivate func handleDisconnected(_ message: String) {
+    fileprivate func handleDisconnected(connectionID: UUID, message: String) {
+        guard connectionID == activeConnectionID, !isManuallyDisconnecting else {
+            return
+        }
+        activeConnectionID = UUID()
         isConnected = false
         if !message.isEmpty {
             lastError = message
         }
+        onUnexpectedDisconnect?()
     }
 
-    fileprivate func appendLogs(_ entries: [RuntimeLogEntry]) {
-        guard !entries.isEmpty else { return }
+    fileprivate func appendLogs(_ entries: [RuntimeLogEntry], connectionID: UUID) {
+        guard connectionID == activeConnectionID, !entries.isEmpty else { return }
         logs.append(contentsOf: entries)
         if logs.count > maxLogEntries {
             logs.removeFirst(logs.count - maxLogEntries)
         }
     }
 
-    fileprivate func updateTraffic(_ snapshot: RuntimeTrafficSnapshot) {
+    fileprivate func updateTraffic(_ snapshot: RuntimeTrafficSnapshot, connectionID: UUID) {
+        guard connectionID == activeConnectionID else { return }
         traffic = snapshot
     }
 
-    fileprivate func updateGroups(_ newGroups: [RuntimeGroupSnapshot]) {
+    fileprivate func updateGroups(_ newGroups: [RuntimeGroupSnapshot], connectionID: UUID) {
+        guard connectionID == activeConnectionID else { return }
         groups = newGroups
+    }
+
+    fileprivate func clearLogs(connectionID: UUID) {
+        guard connectionID == activeConnectionID else { return }
+        logs = []
     }
 
     fileprivate func updateTailscale(_ snapshots: [TailscaleRuntimeSnapshot]) {
@@ -368,21 +395,25 @@ private func mapTailscalePeer(_ peer: LibboxTailscalePeer?) -> TailscalePeerSnap
 
 private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerProtocol, @unchecked Sendable {
     private weak var owner: CommandStreamManager?
+    private let connectionID: UUID
 
-    init(owner: CommandStreamManager) {
+    init(owner: CommandStreamManager, connectionID: UUID) {
         self.owner = owner
+        self.connectionID = connectionID
     }
 
     func connected() {
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.handleConnected()
+            owner?.handleConnected(connectionID: connID)
         }
     }
 
     func disconnected(_ message: String?) {
         let msg = message ?? ""
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.handleDisconnected(msg)
+            owner?.handleDisconnected(connectionID: connID, message: msg)
         }
     }
 
@@ -391,8 +422,9 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
     }
 
     func clearLogs() {
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.clearLogs()
+            owner?.clearLogs(connectionID: connID)
         }
     }
 
@@ -404,8 +436,9 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
                 parsed.append(RuntimeLogEntry(level: entry.level, message: entry.message))
             }
         }
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.appendLogs(parsed)
+            owner?.appendLogs(parsed, connectionID: connID)
         }
     }
 
@@ -421,8 +454,9 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
             connectionsOut: message.connectionsOut,
             trafficAvailable: message.trafficAvailable
         )
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.updateTraffic(snapshot)
+            owner?.updateTraffic(snapshot, connectionID: connID)
         }
     }
 
@@ -456,8 +490,9 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
                 )
             )
         }
+        let connID = connectionID
         Task { @MainActor [weak owner] in
-            owner?.updateGroups(parsedGroups)
+            owner?.updateGroups(parsedGroups, connectionID: connID)
         }
     }
 

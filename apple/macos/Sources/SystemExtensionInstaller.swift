@@ -38,6 +38,35 @@ public enum SystemExtensionState: Sendable, Equatable {
     }
 }
 
+/// Thread-safe box used to pass downgrade warnings synchronously from `nonisolated` delegate callbacks to `@MainActor` handlers.
+private final class LockedWarningBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var message: String?
+
+    func set(_ value: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        message = value
+    }
+
+    func take() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = message
+        message = nil
+        return value
+    }
+}
+
+private struct ExtensionPropertySnapshot: Sendable {
+    let bundleIdentifier: String
+    let bundleVersion: String
+    let bundleShortVersion: String
+    let isEnabled: Bool
+    let isAwaitingUserApproval: Bool
+    let isUninstalling: Bool
+}
+
 /// Manages macOS `OSSystemExtensionManager` activation & deactivation for `BuildIdentity.tunnelBundleID`.
 @MainActor
 @Observable
@@ -45,6 +74,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     public private(set) var state: SystemExtensionState = .unknown
     public private(set) var statusDetail: String = "点击“检查系统扩展”以注册或更新网络扩展"
     public private(set) var needsApprovalHint: Bool = false
+    public private(set) var downgradeWarning: String?
 
     public var statusSummaryForDoctor: String {
         state.summaryLabel
@@ -58,6 +88,11 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     private var activeRequest: OSSystemExtensionRequest?
     private var pendingOperation: PendingOperation?
     private var activationContinuations: [CheckedContinuation<Void, Error>] = []
+
+    private var activePropertiesRequest: OSSystemExtensionRequest?
+    private var propertiesContinuations: [CheckedContinuation<[ExtensionPropertySnapshot], Error>] = []
+
+    private let downgradeWarningBox = LockedWarningBox()
 
     public override init() {
         super.init()
@@ -83,7 +118,76 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         }
     }
 
+    /// Queries `OSSystemExtensionRequest.propertiesRequest` and reconciles installed extension state
+    /// against the bundled `.systemextension`'s `CFBundleVersion` without submitting an unnecessary activation request.
+    public func refreshStatus() async {
+        do {
+            let snapshots = try await queryProperties()
+            guard activeRequest == nil else {
+                return
+            }
+
+            let matching = snapshots.filter { $0.bundleIdentifier == BuildIdentity.tunnelBundleID }
+            if matching.contains(where: { $0.isAwaitingUserApproval }) {
+                needsApprovalHint = true
+                state = .needsUserApproval
+                statusDetail = "请在“系统设置 → 通用 → 登录项与扩展 / 隐私与安全性”中允许 \(BuildIdentity.tunnelDisplayName) 网络扩展。"
+                return
+            }
+
+            if let enabledEntry = matching.first(where: { $0.isEnabled && !$0.isAwaitingUserApproval && !$0.isUninstalling }) {
+                let installedBuild = Int64(enabledEntry.bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines))
+                let bundledBuild = Self.bundledExtensionBuildNumber()
+
+                if let installedBuild, let bundledBuild {
+                    if installedBuild >= bundledBuild {
+                        needsApprovalHint = false
+                        state = .activated
+                        if installedBuild > bundledBuild {
+                            statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)，已安装构建 \(installedBuild) ≥ 当前 \(bundledBuild)）"
+                        } else {
+                            statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)）"
+                        }
+                    } else {
+                        needsApprovalHint = false
+                        state = .unknown
+                        statusDetail = "检测到新版系统扩展（构建 \(installedBuild) → \(bundledBuild)），需激活更新"
+                    }
+                } else if bundledBuild == nil {
+                    needsApprovalHint = false
+                    state = .unknown
+                    statusDetail = "未能读取内置系统扩展构建号，等待激活校验"
+                } else {
+                    needsApprovalHint = false
+                    state = .unknown
+                    statusDetail = "无法解析已安装系统扩展构建号（\(enabledEntry.bundleVersion)），需重新激活"
+                }
+                return
+            }
+
+            needsApprovalHint = false
+            state = .unknown
+            if matching.contains(where: { $0.isUninstalling }) {
+                statusDetail = "系统扩展正在卸载中，请等待完成或重启 Mac"
+            } else {
+                statusDetail = "系统扩展尚未激活或已在系统设置中停用"
+            }
+        } catch {
+            guard activeRequest == nil else {
+                return
+            }
+            needsApprovalHint = false
+            if case .activated = state {
+                state = .unknown
+            }
+            statusDetail = "系统扩展状态查询失败：\(error.localizedDescription)"
+        }
+    }
+
     public func ensureActivated() async throws {
+        if activeRequest == nil {
+            await refreshStatus()
+        }
         if case .activated = state {
             return
         }
@@ -96,9 +200,12 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     }
 
     public func activateExtension() {
-        if activeRequest != nil, pendingOperation == .activation {
+        if activeRequest != nil {
             return
         }
+        downgradeWarning = nil
+        _ = downgradeWarningBox.take()
+
         let request = OSSystemExtensionRequest.activationRequest(
             forExtensionWithIdentifier: BuildIdentity.tunnelBundleID,
             queue: .main
@@ -113,6 +220,21 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     }
 
     public func deactivateExtension() {
+        if activeRequest != nil, pendingOperation == .deactivation {
+            return
+        }
+        if !activationContinuations.isEmpty {
+            let cancelError = NSError(
+                domain: "com.kafeifei.xdial.sysex",
+                code: Int(OSSystemExtensionError.requestCanceled.rawValue),
+                userInfo: [NSLocalizedDescriptionKey: "系统扩展激活请求已被停用操作取消"]
+            )
+            resumeActivationWaiters(throwing: cancelError)
+        }
+
+        downgradeWarning = nil
+        _ = downgradeWarningBox.take()
+
         let request = OSSystemExtensionRequest.deactivationRequest(
             forExtensionWithIdentifier: BuildIdentity.tunnelBundleID,
             queue: .main
@@ -138,7 +260,50 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         }
     }
 
-    fileprivate func handleNeedsUserApproval() {
+    private func queryProperties() async throws -> [ExtensionPropertySnapshot] {
+        try await withCheckedThrowingContinuation { continuation in
+            propertiesContinuations.append(continuation)
+            if activePropertiesRequest == nil {
+                let request = OSSystemExtensionRequest.propertiesRequest(
+                    forExtensionWithIdentifier: BuildIdentity.tunnelBundleID,
+                    queue: .main
+                )
+                request.delegate = self
+                activePropertiesRequest = request
+                OSSystemExtensionManager.shared.submitRequest(request)
+            }
+        }
+    }
+
+    private static func bundledExtensionBuildNumber() -> Int64? {
+        let candidateInfoURLs: [URL] = [
+            Bundle.main.bundleURL
+                .appendingPathComponent(
+                    "Contents/Library/SystemExtensions/\(BuildIdentity.tunnelBundleID).systemextension/Contents/Info.plist",
+                    isDirectory: false
+                ),
+            Bundle.main.builtInPlugInsURL?
+                .deletingLastPathComponent()
+                .appendingPathComponent(
+                    "Library/SystemExtensions/\(BuildIdentity.tunnelBundleID).systemextension/Contents/Info.plist",
+                    isDirectory: false
+                )
+        ].compactMap { $0 }
+
+        for infoURL in candidateInfoURLs {
+            if let dict = NSDictionary(contentsOf: infoURL),
+               let rawVersion = dict["CFBundleVersion"] as? String,
+               let parsed = Int64(rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    fileprivate func handleNeedsUserApproval(for request: OSSystemExtensionRequest) {
+        guard request === activeRequest else {
+            return
+        }
         needsApprovalHint = true
         state = .needsUserApproval
         statusDetail = "请在“系统设置 → 通用 → 登录项与扩展 / 隐私与安全性”中允许 \(BuildIdentity.tunnelDisplayName) 网络扩展。"
@@ -149,7 +314,22 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         ))
     }
 
-    fileprivate func handleFinished(result: OSSystemExtensionRequest.Result) {
+    fileprivate func handleFoundProperties(_ properties: [ExtensionPropertySnapshot], for request: OSSystemExtensionRequest) {
+        guard request === activePropertiesRequest else {
+            return
+        }
+        activePropertiesRequest = nil
+        let waiters = propertiesContinuations
+        propertiesContinuations.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: properties)
+        }
+    }
+
+    fileprivate func handleFinished(result: OSSystemExtensionRequest.Result, for request: OSSystemExtensionRequest) {
+        guard request === activeRequest else {
+            return
+        }
         let op = pendingOperation
         activeRequest = nil
         pendingOperation = nil
@@ -159,9 +339,15 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         case .deactivation:
             state = .unknown
             statusDetail = "系统扩展已停用"
+            resumeActivationWaiters(throwing: NSError(
+                domain: "com.kafeifei.xdial.sysex",
+                code: Int(OSSystemExtensionError.requestCanceled.rawValue),
+                userInfo: [NSLocalizedDescriptionKey: "系统扩展已停用"]
+            ))
         case .activation, .none:
             switch result {
             case .completed:
+                downgradeWarning = nil
                 state = .activated
                 statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)）"
                 resumeActivationWaiters(throwing: nil)
@@ -182,10 +368,37 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         }
     }
 
-    fileprivate func handleFailed(error: Error) {
+    fileprivate func handleFailed(error: Error, for request: OSSystemExtensionRequest) {
+        if request === activePropertiesRequest {
+            activePropertiesRequest = nil
+            let waiters = propertiesContinuations
+            propertiesContinuations.removeAll()
+            for waiter in waiters {
+                waiter.resume(throwing: error)
+            }
+            return
+        }
+
+        guard request === activeRequest else {
+            return
+        }
+
         activeRequest = nil
         pendingOperation = nil
         needsApprovalHint = false
+
+        if let warning = downgradeWarningBox.take() {
+            downgradeWarning = warning
+            state = .failed(warning)
+            statusDetail = warning
+            resumeActivationWaiters(throwing: NSError(
+                domain: "com.kafeifei.xdial.sysex",
+                code: Int(OSSystemExtensionError.requestCanceled.rawValue),
+                userInfo: [NSLocalizedDescriptionKey: warning]
+            ))
+            return
+        }
+
         state = .failed(error.localizedDescription)
         statusDetail = "系统扩展请求失败：\(error.localizedDescription)"
         resumeActivationWaiters(throwing: error)
@@ -210,14 +423,42 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
         actionForReplacingExtension existing: OSSystemExtensionProperties,
         withExtension ext: OSSystemExtensionProperties
     ) -> OSSystemExtensionRequest.ReplacementAction {
-        _ = (request, existing, ext)
+        _ = request
+        let existingVersion = existing.bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extVersion = ext.bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existingBuild = Int64(existingVersion),
+           let extBuild = Int64(extVersion),
+           extBuild < existingBuild {
+            let warning = "已安装的系统扩展构建号 (\(existing.bundleVersion)) 高于当前应用 (\(ext.bundleVersion))，已跳过降级覆盖"
+            downgradeWarningBox.set(warning)
+            return .cancel
+        }
+        downgradeWarningBox.set(nil)
         return .replace
     }
 
     nonisolated public func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-        _ = request
         Task { @MainActor [weak self] in
-            self?.handleNeedsUserApproval()
+            self?.handleNeedsUserApproval(for: request)
+        }
+    }
+
+    nonisolated public func request(
+        _ request: OSSystemExtensionRequest,
+        foundProperties properties: [OSSystemExtensionProperties]
+    ) {
+        let snapshots = properties.map {
+            ExtensionPropertySnapshot(
+                bundleIdentifier: $0.bundleIdentifier,
+                bundleVersion: $0.bundleVersion,
+                bundleShortVersion: $0.bundleShortVersion,
+                isEnabled: $0.isEnabled,
+                isAwaitingUserApproval: $0.isAwaitingUserApproval,
+                isUninstalling: $0.isUninstalling
+            )
+        }
+        Task { @MainActor [weak self] in
+            self?.handleFoundProperties(snapshots, for: request)
         }
     }
 
@@ -225,9 +466,8 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
         _ request: OSSystemExtensionRequest,
         didFinishWithResult result: OSSystemExtensionRequest.Result
     ) {
-        _ = request
         Task { @MainActor [weak self] in
-            self?.handleFinished(result: result)
+            self?.handleFinished(result: result, for: request)
         }
     }
 
@@ -235,9 +475,8 @@ extension SystemExtensionInstaller: OSSystemExtensionRequestDelegate {
         _ request: OSSystemExtensionRequest,
         didFailWithError error: Error
     ) {
-        _ = request
         Task { @MainActor [weak self] in
-            self?.handleFailed(error: error)
+            self?.handleFailed(error: error, for: request)
         }
     }
 }

@@ -133,6 +133,36 @@ public enum BuildIdentity: Sendable {
         return sharedRootDirectory.appendingPathComponent(fileName, isDirectory: false)
     }
 
+    public static var ruleSetCacheDirectoryURL: URL {
+        sharedRootDirectory.appendingPathComponent("rule-sets", isDirectory: true)
+    }
+
+    public static var tunnelEnvelopeKeychainService: String {
+        "com.kafeifei.xdial.v3.tunnel-envelope"
+    }
+
+    public static var tunnelEnvelopeKeychainAccount: String {
+        isDevelopmentIdentity ? "start-envelope-key-v3-debug" : "start-envelope-key-v3"
+    }
+
+    public static var sharedTunnelEnvelopeFileURL: URL {
+        sharedRootDirectory.appendingPathComponent(
+            isDevelopmentIdentity ? "tunnel-envelope-debug.enc" : "tunnel-envelope.enc",
+            isDirectory: false
+        )
+    }
+
+    public static var hostLockFileURL: URL {
+        #if os(macOS)
+        return sharedRootDirectory
+            .appendingPathComponent("run", isDirectory: true)
+            .appendingPathComponent(runtimeSubdirectoryName, isDirectory: true)
+            .appendingPathComponent("host.lock", isDirectory: false)
+        #else
+        return sharedRootDirectory.appendingPathComponent("host.lock", isDirectory: false)
+        #endif
+    }
+
     public static var runtimeSubdirectoryName: String {
         isDevelopmentIdentity ? "debug" : "release"
     }

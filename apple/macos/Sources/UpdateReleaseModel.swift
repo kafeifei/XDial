@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -132,21 +133,73 @@ public struct UpdateReleaseManifest: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
-        self.bundleID = try container.decodeIfPresent(String.self, forKey: .bundleID) ?? "com.kafeifei.xdial.app"
+        let schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        guard schemaVersion == 1 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schemaVersion,
+                in: container,
+                debugDescription: "Unsupported update manifest schema_version: \(schemaVersion)"
+            )
+        }
+
+        let rawBundleID = try container.decode(String.self, forKey: .bundleID)
+        let trimmedBundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBundleID.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .bundleID,
+                in: container,
+                debugDescription: "Update manifest bundle_id must not be empty"
+            )
+        }
+
+        let channels = try container.decode([String: UpdateChannelFeed].self, forKey: .channels)
+
+        self.schemaVersion = schemaVersion
+        self.bundleID = trimmedBundleID
         self.generatedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
-        self.channels = try container.decodeIfPresent([String: UpdateChannelFeed].self, forKey: .channels) ?? [:]
+        self.channels = channels
         self.withdrawnVersions = try container.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersions) ?? []
     }
 
     public func feed(for channel: UpdateChannel) -> UpdateChannelFeed? {
-        if let direct = channels[channel.rawValue] {
-            return direct
+        bestCandidateFeed(for: channel)
+    }
+
+    /// Resolves the best candidate feed for `channel`.
+    /// For `.beta`, compares both `"beta"` and `"stable"` feeds using `SemanticVersion` and `buildNumber`
+    /// so beta subscribers never fall behind a newer stable release.
+    public func bestCandidateFeed(for channel: UpdateChannel) -> UpdateChannelFeed? {
+        let stableFeed = channels[UpdateChannel.stable.rawValue]
+        guard channel == .beta else {
+            return channels[channel.rawValue]
         }
-        if channel == .beta {
-            return channels[UpdateChannel.stable.rawValue]
+        guard let betaFeed = channels[UpdateChannel.beta.rawValue] else {
+            return stableFeed
         }
-        return nil
+        guard let stableFeed else {
+            return betaFeed
+        }
+        return Self.isFeed(stableFeed, newerThan: betaFeed) ? stableFeed : betaFeed
+    }
+
+    private static func isFeed(_ candidate: UpdateChannelFeed, newerThan baseline: UpdateChannelFeed) -> Bool {
+        let candidateSemVer = SemanticVersion(parsing: candidate.latestVersion)
+        let baselineSemVer = SemanticVersion(parsing: baseline.latestVersion)
+
+        switch (candidateSemVer, baselineSemVer) {
+        case let (.some(lhs), .some(rhs)):
+            if lhs != rhs {
+                return lhs > rhs
+            }
+            if let lhsBuild = candidate.buildNumber, let rhsBuild = baseline.buildNumber {
+                return lhsBuild > rhsBuild
+            }
+            return false
+        case (.some, .none):
+            return true
+        case (.none, .some), (.none, .none):
+            return false
+        }
     }
 }
 
@@ -271,7 +324,8 @@ extension UpdateReleaseManifest {
         currentVersion: String,
         channel: UpdateChannel,
         appBundleID: String = BuildIdentity.appBundleID,
-        isDevelopmentIdentity: Bool = BuildIdentity.isDevelopmentIdentity
+        isDevelopmentIdentity: Bool = BuildIdentity.isDevelopmentIdentity,
+        currentBuildNumber: Int? = nil
     ) -> UpdateDecision {
         if isDevelopmentIdentity {
             return .identityIsolated(
@@ -289,16 +343,17 @@ extension UpdateReleaseManifest {
             )
         }
 
-        guard let feed = feed(for: channel) else {
+        guard let feed = bestCandidateFeed(for: channel) else {
             return .channelUnavailable(channel)
         }
 
         // Check channel-specific withdrawn_versions first, then manifest-wide withdrawn_versions.
         let normalizedCurrent = normalizeVersionTag(currentVersion)
-        let withdrawnPool = feed.withdrawnVersions + withdrawnVersions
+        let directWithdrawn = channels[channel.rawValue]?.withdrawnVersions ?? []
+        let withdrawnPool = feed.withdrawnVersions + directWithdrawn + withdrawnVersions
         if let withdrawn = withdrawnPool.first(where: { normalizeVersionTag($0.version) == normalizedCurrent }),
            !withdrawn.rollbackTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let rollbackURL = withdrawn.rollbackDownloadURL.flatMap { URL(string: $0) }
+            let rollbackURL = validatedHTTPSURL(withdrawn.rollbackDownloadURL)
             return .rollbackRequired(
                 currentVersion: currentVersion,
                 rollbackTarget: withdrawn.rollbackTarget,
@@ -311,24 +366,33 @@ extension UpdateReleaseManifest {
 
         guard let currentSemVer = SemanticVersion(parsing: currentVersion),
               let latestSemVer = SemanticVersion(parsing: feed.latestVersion) else {
-            if normalizeVersionTag(feed.latestVersion) != normalizedCurrent {
-                return .updateAvailable(
-                    currentVersion: currentVersion,
-                    targetVersion: feed.latestVersion,
-                    downloadURL: URL(string: feed.downloadURL),
-                    sha256: feed.sha256,
-                    releaseNotes: feed.releaseNotes,
-                    channel: channel
-                )
-            }
             return .upToDate(currentVersion: currentVersion, channel: channel)
         }
 
+        let validatedDownloadURL = validatedHTTPSURL(feed.downloadURL)
+
         if latestSemVer > currentSemVer {
+            if let feedBuild = feed.buildNumber, let curBuild = currentBuildNumber, feedBuild < curBuild {
+                return .upToDate(currentVersion: currentVersion, channel: channel)
+            }
             return .updateAvailable(
                 currentVersion: currentVersion,
                 targetVersion: feed.latestVersion,
-                downloadURL: URL(string: feed.downloadURL),
+                downloadURL: validatedDownloadURL,
+                sha256: feed.sha256,
+                releaseNotes: feed.releaseNotes,
+                channel: channel
+            )
+        }
+
+        if latestSemVer == currentSemVer,
+           let feedBuild = feed.buildNumber,
+           let curBuild = currentBuildNumber,
+           feedBuild > curBuild {
+            return .updateAvailable(
+                currentVersion: currentVersion,
+                targetVersion: feed.latestVersion,
+                downloadURL: validatedDownloadURL,
                 sha256: feed.sha256,
                 releaseNotes: feed.releaseNotes,
                 channel: channel
@@ -336,6 +400,18 @@ extension UpdateReleaseManifest {
         }
 
         return .upToDate(currentVersion: currentVersion, channel: channel)
+    }
+
+    private func validatedHTTPSURL(_ raw: String?) -> URL? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
     }
 
     private func normalizeVersionTag(_ raw: String) -> String {
@@ -347,10 +423,28 @@ extension UpdateReleaseManifest {
     }
 }
 
+public enum UpdateReleaseError: LocalizedError, Sendable {
+    case invalidHTTPResponse
+    case unexpectedHTTPStatus(Int)
+    case manifestTooLarge(Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidHTTPResponse:
+            return "更新源返回了无效的 HTTP 响应"
+        case .unexpectedHTTPStatus(let statusCode):
+            return "更新源返回异常 HTTP 状态码：\(statusCode)"
+        case .manifestTooLarge(let bytes):
+            return "更新清单体积超出 1 MiB 安全限制（\(bytes) 字节）"
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class UpdateReleaseManager {
     public static let defaultManifestURL = URL(string: "https://updates.xdial.app/v3/manifest.json")!
+    public static let maxManifestBytes = 1_048_576
 
     public private(set) var lastDecision: UpdateDecision?
     public private(set) var lastCheckedAt: Date?
@@ -358,19 +452,47 @@ public final class UpdateReleaseManager {
     public private(set) var checkError: String?
 
     public let currentVersion: String
+    public let currentBuildNumber: Int?
     private let urlSession: URLSession
 
     public init(
         currentVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0",
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        currentBuildNumber: Int? = nil
     ) {
         self.currentVersion = currentVersion
         self.urlSession = urlSession
+        self.currentBuildNumber = currentBuildNumber ?? Self.defaultAppBuildNumber()
+    }
+
+    private static func defaultAppBuildNumber() -> Int? {
+        guard Bundle.main.bundleIdentifier == BuildIdentity.appBundleID,
+              let raw = Bundle.main.infoDictionary?["CFBundleVersion"] as? String else {
+            return nil
+        }
+        return Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    public static func verifySHA256(of data: Data, expectedHex: String) -> Bool {
+        let normalizedExpected = expectedHex
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard normalizedExpected.count == 64,
+              normalizedExpected.allSatisfy({ $0.isHexDigit }) else {
+            return false
+        }
+        let digest = SHA256.hash(data: data)
+        let actualHex = digest.map { String(format: "%02x", $0) }.joined()
+        return actualHex == normalizedExpected
     }
 
     public func evaluateLocalManifestData(_ data: Data, channel: UpdateChannel) throws -> UpdateDecision {
         let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: data)
-        let decision = manifest.evaluate(currentVersion: currentVersion, channel: channel)
+        let decision = manifest.evaluate(
+            currentVersion: currentVersion,
+            channel: channel,
+            currentBuildNumber: currentBuildNumber
+        )
         self.lastDecision = decision
         self.lastCheckedAt = Date()
         self.checkError = nil
@@ -397,7 +519,19 @@ public final class UpdateReleaseManager {
         checkError = nil
 
         do {
-            let (data, _) = try await urlSession.data(from: manifestURL)
+            let (data, response) = try await urlSession.data(from: manifestURL)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw UpdateReleaseError.invalidHTTPResponse
+            }
+            guard httpResponse.statusCode == 200 else {
+                throw UpdateReleaseError.unexpectedHTTPStatus(httpResponse.statusCode)
+            }
+            if httpResponse.expectedContentLength > Int64(Self.maxManifestBytes) {
+                throw UpdateReleaseError.manifestTooLarge(Int(httpResponse.expectedContentLength))
+            }
+            guard data.count <= Self.maxManifestBytes else {
+                throw UpdateReleaseError.manifestTooLarge(data.count)
+            }
             _ = try evaluateLocalManifestData(data, channel: channel)
         } catch {
             checkError = error.localizedDescription

@@ -93,7 +93,34 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
                 lastError: nil
             )
             return try JSONEncoder().encode(response)
+        case .wake:
+            return Data("{\"ok\":true}".utf8)
         }
+    }
+}
+
+private final class IPCContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Data?, Error>?
+
+    init(_ continuation: CheckedContinuation<Data?, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning value: Data?) {
+        takeContinuation()?.resume(returning: value)
+    }
+
+    func resume(throwing error: Error) {
+        takeContinuation()?.resume(throwing: error)
+    }
+
+    private func takeContinuation() -> CheckedContinuation<Data?, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        let cont = continuation
+        continuation = nil
+        return cont
     }
 }
 
@@ -133,17 +160,19 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
     }
 
+    public static func sanitizedProviderConfiguration(scenarioID: String) -> [String: Any] {
+        [TunnelProviderOptionKey.scenarioID: scenarioID]
+    }
+
     public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
         registerStatusObserverIfNeeded()
         let manager = try await ensureManager()
         if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
-            proto.providerConfiguration = [
-                TunnelProviderOptionKey.singBoxJSON: singBoxJSON,
-                TunnelProviderOptionKey.scenarioID: scenarioID
-            ]
+            proto.providerConfiguration = Self.sanitizedProviderConfiguration(scenarioID: scenarioID)
         }
         manager.isEnabled = true
         try await saveAndReload(manager)
+        persistStartEnvelopeIfSupported(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
 
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw TunnelControllerError.invalidProviderSession
@@ -194,14 +223,20 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
 
     public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
         activeScenarioID = scenarioID
+        persistStartEnvelopeIfSupported(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
         guard let manager else { return }
         if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
-            proto.providerConfiguration = [
-                TunnelProviderOptionKey.singBoxJSON: singBoxJSON,
-                TunnelProviderOptionKey.scenarioID: scenarioID
-            ]
+            proto.providerConfiguration = Self.sanitizedProviderConfiguration(scenarioID: scenarioID)
             try? await saveAndReload(manager)
         }
+    }
+
+    private func persistStartEnvelopeIfSupported(singBoxJSON: String, scenarioID: String) {
+        #if !os(macOS)
+        try? TunnelEnvelopeStore.saveSharedEnvelope(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+        #else
+        _ = (singBoxJSON, scenarioID)
+        #endif
     }
 
     private func fetchDisconnectError(from session: NETunnelProviderSession) async -> Error? {
@@ -227,12 +262,16 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
         let payload = try message.encoded()
         return try await withCheckedThrowingContinuation { continuation in
+            let gate = IPCContinuationGate(continuation)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5.0) {
+                gate.resume(throwing: TunnelControllerError.invalidIPCResponse)
+            }
             do {
                 try session.sendProviderMessage(payload) { responseData in
-                    continuation.resume(returning: responseData)
+                    gate.resume(returning: responseData)
                 }
             } catch {
-                continuation.resume(throwing: error)
+                gate.resume(throwing: error)
             }
         }
     }
@@ -435,6 +474,12 @@ public final class TunnelController {
             return nil
         }
         return try JSONDecoder().decode(TunnelStatusResponse.self, from: data)
+    }
+
+    public func notifyWake() async {
+        if phase.isConnected {
+            _ = try? await backend.sendMessage(.wake)
+        }
     }
 
     private func bindBackendCallbacks() {

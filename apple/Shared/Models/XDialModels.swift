@@ -188,6 +188,61 @@ public struct XDialLibrary: Codable, Sendable, Hashable {
             return targetID
         }
     }
+
+    public func effectiveGroupMembers(_ group: XDialLineGroup) -> [String] {
+        var out: [String] = []
+        var seen: Set<String> = []
+        for member in group.members ?? [] where seen.insert(member).inserted {
+            out.append(member)
+        }
+        if let followSourceID = group.followSourceID, !followSourceID.isEmpty {
+            for line in lines {
+                guard line.sourceID == followSourceID,
+                      line.isEnabled,
+                      !seen.contains(line.id) else {
+                    continue
+                }
+                if group.mode == XDialConstants.groupModeURLTest,
+                   line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale {
+                    continue
+                }
+                seen.insert(line.id)
+                out.append(line.id)
+            }
+        }
+        return out
+    }
+
+    public func referencesToTarget(_ targetID: String) -> [String] {
+        var refs: [String] = []
+        let ruleSetNames = Dictionary(uniqueKeysWithValues: ruleSets.map { ($0.id, $0.name) })
+
+        for scenario in scenarios {
+            if scenario.finalLineID == targetID {
+                refs.append("场景「\(scenario.name)」默认出口")
+            }
+            for rule in scenario.rules where rule.lineID == targetID {
+                let rsName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
+                refs.append("场景「\(scenario.name)」规则（\(rsName)）")
+            }
+        }
+        for group in groups where (group.members ?? []).contains(targetID) {
+            refs.append("线路组「\(group.name)」成员")
+        }
+        for ruleSet in ruleSets where ruleSet.downloadDetour == targetID {
+            refs.append("规则集「\(ruleSet.name)」下载经由")
+        }
+        return refs
+    }
+
+    public func referencesToRuleSet(_ ruleSetID: String) -> [String] {
+        scenarios.compactMap { scenario in
+            guard scenario.rules.contains(where: { $0.ruleSetID == ruleSetID }) else {
+                return nil
+            }
+            return "场景「\(scenario.name)」规则"
+        }
+    }
 }
 
 public struct XDialSource: Codable, Sendable, Hashable, Identifiable {
@@ -820,9 +875,7 @@ public struct XDialScenarioRule: Codable, Sendable, Hashable, Identifiable {
     public var enabled: Bool?
     public var invert: Bool?
 
-    public var id: String {
-        "\(ruleSetID):\(lineID):\(invert ?? false)"
-    }
+    public let id: String
 
     public var isEnabled: Bool {
         enabled ?? true
@@ -845,6 +898,30 @@ public struct XDialScenarioRule: Codable, Sendable, Hashable, Identifiable {
         self.lineID = lineID
         self.enabled = enabled
         self.invert = invert
+        self.id = UUID().uuidString
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ruleSetID = try container.decode(String.self, forKey: .ruleSetID)
+        self.lineID = try container.decode(String.self, forKey: .lineID)
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+        self.invert = try container.decodeIfPresent(Bool.self, forKey: .invert)
+        self.id = UUID().uuidString
+    }
+
+    public static func == (lhs: XDialScenarioRule, rhs: XDialScenarioRule) -> Bool {
+        lhs.ruleSetID == rhs.ruleSetID
+            && lhs.lineID == rhs.lineID
+            && lhs.enabled == rhs.enabled
+            && lhs.invert == rhs.invert
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(ruleSetID)
+        hasher.combine(lineID)
+        hasher.combine(enabled)
+        hasher.combine(invert)
     }
 }
 
@@ -1239,29 +1316,42 @@ public struct RuntimeLogEntry: Sendable, Hashable, Identifiable {
 public struct CompiledScenarioPayload: Codable, Sendable, Hashable {
     public var scenarioID: String
     public var scenarioName: String
+    public var runtimeFingerprint: String
     public var singBoxJSON: String
     public var activeLineIDs: [String]
+    public var activeGroupIDs: [String]
+    public var ruleSetIDs: [String]
     public var warnings: [String]
 
     public enum CodingKeys: String, CodingKey {
         case scenarioID = "scenario_id"
         case scenarioName = "scenario_name"
+        case runtimeFingerprint = "runtime_fingerprint"
         case singBoxJSON = "sing_box_json"
+        case activeLines = "active_lines"
         case activeLineIDs = "active_line_ids"
+        case activeGroupIDs = "active_groups"
+        case ruleSetIDs = "rule_sets"
         case warnings
     }
 
     public init(
         scenarioID: String,
         scenarioName: String,
+        runtimeFingerprint: String = "",
         singBoxJSON: String,
         activeLineIDs: [String] = [],
+        activeGroupIDs: [String] = [],
+        ruleSetIDs: [String] = [],
         warnings: [String] = []
     ) {
         self.scenarioID = scenarioID
         self.scenarioName = scenarioName
+        self.runtimeFingerprint = runtimeFingerprint
         self.singBoxJSON = singBoxJSON
         self.activeLineIDs = activeLineIDs
+        self.activeGroupIDs = activeGroupIDs
+        self.ruleSetIDs = ruleSetIDs
         self.warnings = warnings
     }
 
@@ -1269,9 +1359,28 @@ public struct CompiledScenarioPayload: Codable, Sendable, Hashable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.scenarioID = try container.decodeIfPresent(String.self, forKey: .scenarioID) ?? ""
         self.scenarioName = try container.decodeIfPresent(String.self, forKey: .scenarioName) ?? ""
+        self.runtimeFingerprint = try container.decodeIfPresent(String.self, forKey: .runtimeFingerprint) ?? ""
         self.singBoxJSON = try container.decode(String.self, forKey: .singBoxJSON)
-        self.activeLineIDs = try container.decodeIfPresent([String].self, forKey: .activeLineIDs) ?? []
+        if let activeLines = try container.decodeIfPresent([String].self, forKey: .activeLines) {
+            self.activeLineIDs = activeLines
+        } else {
+            self.activeLineIDs = try container.decodeIfPresent([String].self, forKey: .activeLineIDs) ?? []
+        }
+        self.activeGroupIDs = try container.decodeIfPresent([String].self, forKey: .activeGroupIDs) ?? []
+        self.ruleSetIDs = try container.decodeIfPresent([String].self, forKey: .ruleSetIDs) ?? []
         self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(scenarioID, forKey: .scenarioID)
+        try container.encode(scenarioName, forKey: .scenarioName)
+        try container.encode(runtimeFingerprint, forKey: .runtimeFingerprint)
+        try container.encode(singBoxJSON, forKey: .singBoxJSON)
+        try container.encode(activeLineIDs, forKey: .activeLines)
+        try container.encode(activeGroupIDs, forKey: .activeGroupIDs)
+        try container.encode(ruleSetIDs, forKey: .ruleSetIDs)
+        try container.encode(warnings, forKey: .warnings)
     }
 }
 
@@ -1354,6 +1463,7 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
     public var lines: [XDialLine]
     public var groups: [XDialLineGroup]
     public var ruleSets: [XDialRuleSet]
+    public var scenario: XDialScenario?
     public var credentials: [String: String]
     public var warnings: [String]
 
@@ -1362,6 +1472,7 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         case lines
         case groups
         case ruleSets = "rule_sets"
+        case scenario
         case credentials
         case warnings
     }
@@ -1371,6 +1482,7 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         lines: [XDialLine] = [],
         groups: [XDialLineGroup] = [],
         ruleSets: [XDialRuleSet] = [],
+        scenario: XDialScenario? = nil,
         credentials: [String: String] = [:],
         warnings: [String] = []
     ) {
@@ -1378,6 +1490,7 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         self.lines = lines
         self.groups = groups
         self.ruleSets = ruleSets
+        self.scenario = scenario
         self.credentials = credentials
         self.warnings = warnings
     }
@@ -1388,8 +1501,118 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         self.lines = try container.decodeIfPresent([XDialLine].self, forKey: .lines) ?? []
         self.groups = try container.decodeIfPresent([XDialLineGroup].self, forKey: .groups) ?? []
         self.ruleSets = try container.decodeIfPresent([XDialRuleSet].self, forKey: .ruleSets) ?? []
+        self.scenario = try container.decodeIfPresent(XDialScenario.self, forKey: .scenario)
         self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
         self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+}
+
+public struct SubscriptionImportApplyResult: Codable, Sendable, Hashable {
+    public var library: XDialLibrary
+    public var credentials: [String: String]
+    public var source: XDialSource
+    public var importedLines: Int
+    public var importedGroups: Int
+    public var importedRuleSets: Int
+    public var scenarioID: String?
+    public var warnings: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case library
+        case credentials
+        case source
+        case importedLines = "imported_lines"
+        case importedGroups = "imported_groups"
+        case importedRuleSets = "imported_rule_sets"
+        case scenarioID = "scenario_id"
+        case warnings
+    }
+
+    public init(
+        library: XDialLibrary,
+        credentials: [String: String] = [:],
+        source: XDialSource,
+        importedLines: Int = 0,
+        importedGroups: Int = 0,
+        importedRuleSets: Int = 0,
+        scenarioID: String? = nil,
+        warnings: [String] = []
+    ) {
+        self.library = library
+        self.credentials = credentials
+        self.source = source
+        self.importedLines = importedLines
+        self.importedGroups = importedGroups
+        self.importedRuleSets = importedRuleSets
+        self.scenarioID = scenarioID
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.library = try container.decode(XDialLibrary.self, forKey: .library)
+        self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
+        self.source = try container.decode(XDialSource.self, forKey: .source)
+        self.importedLines = try container.decodeIfPresent(Int.self, forKey: .importedLines) ?? 0
+        self.importedGroups = try container.decodeIfPresent(Int.self, forKey: .importedGroups) ?? 0
+        self.importedRuleSets = try container.decodeIfPresent(Int.self, forKey: .importedRuleSets) ?? 0
+        let decodedScenarioID = try container.decodeIfPresent(String.self, forKey: .scenarioID)
+        self.scenarioID = (decodedScenarioID?.isEmpty == false) ? decodedScenarioID : nil
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+}
+
+public struct CachedRuleSetMeta: Codable, Sendable, Hashable {
+    public var url: String
+    public var format: String
+    public var filePath: String
+    public var sizeBytes: Int
+    public var hasDomain: Bool
+    public var hasIP: Bool
+    public var hasOther: Bool
+    public var updatedAt: Int64
+
+    public enum CodingKeys: String, CodingKey {
+        case url
+        case format
+        case filePath = "file_path"
+        case sizeBytes = "size_bytes"
+        case hasDomain = "has_domain"
+        case hasIP = "has_ip"
+        case hasOther = "has_other"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        url: String,
+        format: String,
+        filePath: String,
+        sizeBytes: Int,
+        hasDomain: Bool,
+        hasIP: Bool,
+        hasOther: Bool,
+        updatedAt: Int64
+    ) {
+        self.url = url
+        self.format = format
+        self.filePath = filePath
+        self.sizeBytes = sizeBytes
+        self.hasDomain = hasDomain
+        self.hasIP = hasIP
+        self.hasOther = hasOther
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
+        self.format = try container.decodeIfPresent(String.self, forKey: .format) ?? ""
+        self.filePath = try container.decodeIfPresent(String.self, forKey: .filePath) ?? ""
+        self.sizeBytes = try container.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+        self.hasDomain = try container.decodeIfPresent(Bool.self, forKey: .hasDomain) ?? false
+        self.hasIP = try container.decodeIfPresent(Bool.self, forKey: .hasIP) ?? false
+        self.hasOther = try container.decodeIfPresent(Bool.self, forKey: .hasOther) ?? false
+        self.updatedAt = try container.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
     }
 }
 

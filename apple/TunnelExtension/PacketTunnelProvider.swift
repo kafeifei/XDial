@@ -12,6 +12,7 @@ private struct UnsafeSendableBox<T>: @unchecked Sendable {
 /// iOS App Extension, and tvOS App Extension.
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let stateLock = NSLock()
+    private var tunnelGeneration: UInt64 = 0
     private var platformInterface: ExtensionPlatformInterface?
     private var currentScenarioID: String = ""
     private var commandPort: Int = 0
@@ -26,27 +27,27 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
+        stateLock.lock()
+        tunnelGeneration &+= 1
+        let generation = tunnelGeneration
+        stateLock.unlock()
+
         let workingRoot = resolveWorkingDirectory()
         let tempRoot = resolveTempDirectory()
         let baseRoot = resolveBaseDirectory(workingFallback: workingRoot)
         let providerCfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
 
-        // Prefer explicit start options first, then the latest in-tunnel reload snapshot,
-        // and finally NETunnelProviderProtocol.providerConfiguration so hot-reloaded scenarios
-        // never silently roll back on system reconnect or cold start.
-        let singBoxJSON = (options?[TunnelProviderOptionKey.singBoxJSON] as? String)
-            ?? loadFallbackConfig(in: workingRoot)
-            ?? (providerCfg?[TunnelProviderOptionKey.singBoxJSON] as? String)
-        let scenarioID = (options?[TunnelProviderOptionKey.scenarioID] as? String)
-            ?? loadFallbackScenarioID(in: workingRoot)
-            ?? (providerCfg?[TunnelProviderOptionKey.scenarioID] as? String)
-            ?? ""
+        let resolved = resolveStartConfiguration(
+            options: options,
+            providerConfiguration: providerCfg,
+            workingRoot: workingRoot
+        )
 
-        guard let singBoxJSON, !singBoxJSON.isEmpty else {
+        guard let singBoxJSON = resolved.singBoxJSON, !singBoxJSON.isEmpty else {
             let err = NSError(domain: "com.kafeifei.xdial.tunnel", code: 10, userInfo: [
                 NSLocalizedDescriptionKey: "缺少已编译的 sing-box 配置，无法启动隧道"
             ])
-            recordError(err.localizedDescription)
+            recordError(err.localizedDescription, ifGeneration: generation)
             completionHandler(err)
             return
         }
@@ -63,7 +64,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
             self.startTunnelOffQueue(
                 singBoxJSON: singBoxJSON,
-                scenarioID: scenarioID,
+                scenarioID: resolved.scenarioID,
+                generation: generation,
                 baseRoot: baseRoot,
                 workingRoot: workingRoot,
                 tempRoot: tempRoot,
@@ -75,28 +77,49 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private func startTunnelOffQueue(
         singBoxJSON: String,
         scenarioID: String,
+        generation: UInt64,
         baseRoot: URL,
         workingRoot: URL,
         tempRoot: URL,
         completionHandler: (Error?) -> Void
     ) {
         #if canImport(Libbox)
+        var platform: ExtensionPlatformInterface?
+        var server: LibboxCommandServer?
+
         do {
+            guard isCurrentGeneration(generation) else {
+                completionHandler(Self.cancelledStartError())
+                return
+            }
+
+            // Ensure any leftover runtime from an ungraceful restart is closed before starting a new instance.
+            cleanupRuntime()
+
+            guard isCurrentGeneration(generation) else {
+                completionHandler(Self.cancelledStartError())
+                return
+            }
+
             try FileManager.default.createDirectory(at: baseRoot, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: workingRoot, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
 
             var listenPort: Int32 = 0
-            var secret = ""
-            #if os(macOS)
             var portError: NSError?
-            guard LibboxAvailablePort(29100, &listenPort, &portError), portError == nil else {
+            let portAllocated = LibboxAvailablePort(29100, &listenPort, &portError) && portError == nil && listenPort > 0
+            #if os(macOS)
+            guard portAllocated else {
                 throw portError ?? NSError(domain: "com.kafeifei.xdial.tunnel", code: 11, userInfo: [
                     NSLocalizedDescriptionKey: "无法分配 CommandServer 本地端口"
                 ])
             }
-            secret = LibboxRandomHex(32)?.value ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            #else
+            if !portAllocated {
+                listenPort = 0
+            }
             #endif
+            let secret = LibboxRandomHex(32)?.value ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
             let setupOptions = LibboxSetupOptions()
             setupOptions.basePath = baseRoot.path
@@ -108,6 +131,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             setupOptions.logMaxLines = 500
             #if !os(macOS)
             setupOptions.oomKillerEnabled = true
+            setupOptions.oomMemoryLimit = 45 * 1024 * 1024
             #endif
 
             var setupError: NSError?
@@ -117,40 +141,67 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 ])
             }
 
-            let platform = ExtensionPlatformInterface(provider: self)
+            guard isCurrentGeneration(generation) else {
+                completionHandler(Self.cancelledStartError())
+                return
+            }
+
+            let createdPlatform = ExtensionPlatformInterface(provider: self)
             var serverError: NSError?
-            guard let server = LibboxNewCommandServer(self, platform, &serverError), serverError == nil else {
+            guard let createdServer = LibboxNewCommandServer(self, createdPlatform, &serverError), serverError == nil else {
+                createdPlatform.stopMonitoring()
                 throw serverError ?? NSError(domain: "com.kafeifei.xdial.tunnel", code: 13, userInfo: [
                     NSLocalizedDescriptionKey: "创建 LibboxCommandServer 失败"
                 ])
             }
+            platform = createdPlatform
+            server = createdServer
 
-            try server.start()
+            try createdServer.start()
+            guard isCurrentGeneration(generation) else {
+                Self.closeUnpublishedRuntime(platform: createdPlatform, server: createdServer)
+                completionHandler(Self.cancelledStartError())
+                return
+            }
+
             let overrideOptions = LibboxOverrideOptions()
-            try server.startOrReloadService(singBoxJSON, options: overrideOptions)
+            try createdServer.startOrReloadService(singBoxJSON, options: overrideOptions)
 
             stateLock.lock()
-            self.platformInterface = platform
-            self.commandServer = server
+            guard self.tunnelGeneration == generation else {
+                stateLock.unlock()
+                Self.closeUnpublishedRuntime(platform: createdPlatform, server: createdServer)
+                completionHandler(Self.cancelledStartError())
+                return
+            }
+            self.platformInterface = createdPlatform
+            self.commandServer = createdServer
             self.commandPort = Int(listenPort)
             self.commandSecret = secret
             self.currentScenarioID = scenarioID
             self.lastError = nil
             stateLock.unlock()
 
-            saveFallbackSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID, in: workingRoot)
+            try? TunnelEnvelopeStore.saveExtensionLocalEnvelope(
+                singBoxJSON: singBoxJSON,
+                scenarioID: scenarioID,
+                in: workingRoot
+            )
             completionHandler(nil)
         } catch {
-            recordError(error.localizedDescription)
-            cleanupRuntime()
+            Self.closeUnpublishedRuntime(platform: platform, server: server)
+            if isCurrentGeneration(generation) {
+                recordError(error.localizedDescription, ifGeneration: generation)
+                cleanupRuntime()
+            }
             completionHandler(error)
         }
         #else
-        _ = (baseRoot, tempRoot, singBoxJSON, scenarioID)
+        _ = (generation, baseRoot, workingRoot, tempRoot, singBoxJSON, scenarioID)
         let err = NSError(domain: "com.kafeifei.xdial.tunnel", code: 14, userInfo: [
             NSLocalizedDescriptionKey: "TunnelExtension 未链接 Libbox.xcframework"
         ])
-        recordError(err.localizedDescription)
+        recordError(err.localizedDescription, ifGeneration: generation)
         completionHandler(err)
         #endif
     }
@@ -160,6 +211,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         completionHandler: @escaping () -> Void
     ) {
         _ = reason
+        stateLock.lock()
+        tunnelGeneration &+= 1
+        stateLock.unlock()
         cleanupRuntime()
         completionHandler()
     }
@@ -228,7 +282,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     self.currentScenarioID = scenarioID
                     self.lastError = nil
                     self.stateLock.unlock()
-                    self.saveFallbackSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID, in: self.resolveWorkingDirectory())
+                    try? TunnelEnvelopeStore.saveExtensionLocalEnvelope(
+                        singBoxJSON: singBoxJSON,
+                        scenarioID: scenarioID,
+                        in: self.resolveWorkingDirectory()
+                    )
                     let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
                     completionBox.value?(try? JSONEncoder().encode(response))
                 } catch {
@@ -257,10 +315,43 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             )
             stateLock.unlock()
             completionHandler?(try? JSONEncoder().encode(response))
+
+        case .wake:
+            #if canImport(Libbox)
+            stateLock.lock()
+            let server = commandServer
+            stateLock.unlock()
+            server?.wakeNow()
+            #endif
+            completionHandler?(Data("{\"ok\":true}".utf8))
         }
     }
 
     // MARK: - Helpers
+
+    private func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        stateLock.lock()
+        let current = tunnelGeneration
+        stateLock.unlock()
+        return current == generation
+    }
+
+    private static func cancelledStartError() -> NSError {
+        NSError(domain: "com.kafeifei.xdial.tunnel", code: 15, userInfo: [
+            NSLocalizedDescriptionKey: "隧道启动已被取消"
+        ])
+    }
+
+    #if canImport(Libbox)
+    private static func closeUnpublishedRuntime(
+        platform: ExtensionPlatformInterface?,
+        server: LibboxCommandServer?
+    ) {
+        platform?.stopMonitoring()
+        try? server?.closeService()
+        server?.close()
+    }
+    #endif
 
     private func cleanupRuntime() {
         stateLock.lock()
@@ -281,10 +372,51 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         #endif
     }
 
-    private func recordError(_ message: String) {
+    private func recordError(_ message: String, ifGeneration generation: UInt64? = nil) {
         stateLock.lock()
+        if let generation, tunnelGeneration != generation {
+            stateLock.unlock()
+            return
+        }
         lastError = message
         stateLock.unlock()
+    }
+
+    private func resolveStartConfiguration(
+        options: [String: NSObject]?,
+        providerConfiguration: [String: Any]?,
+        workingRoot: URL
+    ) -> (singBoxJSON: String?, scenarioID: String) {
+        let explicitScenarioID = (options?[TunnelProviderOptionKey.scenarioID] as? String)
+        let providerScenarioID = (providerConfiguration?[TunnelProviderOptionKey.scenarioID] as? String)
+
+        if let explicitJSON = options?[TunnelProviderOptionKey.singBoxJSON] as? String,
+           !explicitJSON.isEmpty {
+            let scenarioID = explicitScenarioID ?? providerScenarioID ?? ""
+            return (explicitJSON, scenarioID)
+        }
+
+        #if !os(macOS)
+        if let sharedEnvelope = try? TunnelEnvelopeStore.loadSharedEnvelope(),
+           !sharedEnvelope.singBoxJSON.isEmpty {
+            let scenarioID = explicitScenarioID
+                ?? (sharedEnvelope.scenarioID.isEmpty ? nil : sharedEnvelope.scenarioID)
+                ?? providerScenarioID
+                ?? ""
+            return (sharedEnvelope.singBoxJSON, scenarioID)
+        }
+        #endif
+
+        if let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot),
+           !localEnvelope.singBoxJSON.isEmpty {
+            let scenarioID = explicitScenarioID
+                ?? (localEnvelope.scenarioID.isEmpty ? nil : localEnvelope.scenarioID)
+                ?? providerScenarioID
+                ?? ""
+            return (localEnvelope.singBoxJSON, scenarioID)
+        }
+
+        return (nil, explicitScenarioID ?? providerScenarioID ?? "")
     }
 
     private func resolveBaseDirectory(workingFallback: URL) -> URL {
@@ -316,26 +448,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         return BuildIdentity.tempDirectoryURL
         #endif
     }
-
-    private func saveFallbackSnapshot(singBoxJSON: String, scenarioID: String, in workingDir: URL) {
-        try? FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
-        let configURL = workingDir.appendingPathComponent("last_sing_box.json")
-        let scenarioURL = workingDir.appendingPathComponent("last_scenario_id.txt")
-        try? singBoxJSON.data(using: .utf8)?.write(to: configURL, options: .atomic)
-        try? scenarioID.data(using: .utf8)?.write(to: scenarioURL, options: .atomic)
-    }
-
-    private func loadFallbackConfig(in workingDir: URL) -> String? {
-        let configURL = workingDir.appendingPathComponent("last_sing_box.json")
-        guard let data = try? Data(contentsOf: configURL) else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    private func loadFallbackScenarioID(in workingDir: URL) -> String? {
-        let scenarioURL = workingDir.appendingPathComponent("last_scenario_id.txt")
-        guard let data = try? Data(contentsOf: scenarioURL) else { return nil }
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }
 
 #if canImport(Libbox)
@@ -347,7 +459,13 @@ extension PacketTunnelProvider: LibboxCommandServerHandlerProtocol {
 
     public func serviceReload() throws {
         let workingRoot = resolveWorkingDirectory()
-        guard let singBoxJSON = loadFallbackConfig(in: workingRoot), !singBoxJSON.isEmpty else {
+        #if !os(macOS)
+        let resolvedJSON = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)?.singBoxJSON
+            ?? (try? TunnelEnvelopeStore.loadSharedEnvelope())?.singBoxJSON
+        #else
+        let resolvedJSON = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)?.singBoxJSON
+        #endif
+        guard let singBoxJSON = resolvedJSON, !singBoxJSON.isEmpty else {
             throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 20, userInfo: [
                 NSLocalizedDescriptionKey: "没有可重载的配置快照"
             ])
