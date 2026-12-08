@@ -16,8 +16,8 @@ purity:
 	@bash scripts/check-purity.sh
 
 test-go: purity
-	go vet -tags '$(SINGBOX_TAGS)' ./...
-	go test -race -tags '$(SINGBOX_TAGS)' ./...
+	go vet -tags '$(SINGBOX_TAGS)' ./core/... ./cmd/...
+	go test -race -tags '$(SINGBOX_TAGS)' ./core/... ./cmd/...
 
 test: test-go test-macos
 
@@ -100,14 +100,14 @@ build-ios: xcframework-ios icons
 		-sdk iphonesimulator -configuration Debug \
 		-destination 'generic/platform=iOS Simulator' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/derived-ios \
-		CODE_SIGNING_ALLOWED=NO build
+		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) CODE_SIGNING_ALLOWED=NO build
 
 build-ios-signed: xcframework-ios icons
 	cd apple/ios && xcodegen generate
 	xcodebuild -project apple/ios/XDialIOS.xcodeproj -scheme XDialIOS \
 		-configuration Debug -destination 'generic/platform=iOS' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-ios-debug \
-		-allowProvisioningUpdates build
+		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) -allowProvisioningUpdates build
 
 build-tvos: xcframework-tvos icons
 	cd apple/tvos && xcodegen generate
@@ -115,7 +115,7 @@ build-tvos: xcframework-tvos icons
 		-sdk appletvsimulator -configuration Debug \
 		-destination 'generic/platform=tvOS Simulator' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/derived-tvos \
-		CODE_SIGNING_ALLOWED=NO build
+		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) CODE_SIGNING_ALLOWED=NO build
 
 clean:
 	rm -rf $(BUILD_DIR) apple/macos/*.xcodeproj apple/ios/*.xcodeproj apple/tvos/*.xcodeproj

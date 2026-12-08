@@ -32,42 +32,49 @@
 ## 3. 数据面与三层 DNS 铁律
 
 ### 3.1 统一虚拟网卡（Packet Tunnel）
-- 编译配置生成标准 `tun` 入站（`172.19.0.1/30` 与 `fdfe:dcba:9876::1/126`，`mtu: 9000`，`auto_route: true`，`strict_route: false`，`stack: "mixed"`，内置 DNS 地址 `172.19.0.2` / `fdfe:dcba:9876::2`）。
+- 编译配置生成标准 `tun` 入站：IPv4 使用 `198.18.0.1/30`（RFC 2544 基准测试网段，避免与企业 OpenConnect 常见的 `172.16.0.0/12` 内网路由冲突）；仅当宿主物理网卡存在全局公网 IPv6（`2000::/3`）且 `ipv6_mode != "ipv4_only"` 时附加 `fd00::1/126`；不硬编码 `mtu: 9000`，由 `sing-box` 在 Apple `NetworkExtension` 下自动选择适配 `utun` 的 MTU（`4064`）；启用 `auto_route: true`、`strict_route: false`、`stack: "mixed"`。
 - macOS 可选开启 `127.0.0.1:<port>` 的 `mixed`（HTTP + SOCKS5）本地入站。
-- `PacketTunnelProvider` 根据 `TunOptions` 设置 `NEPacketTunnelNetworkSettings` 与 `NEDNSSettings`（`matchDomains = [""]`），所有系统流量与 DNS 请求原样进入 `sing-box`；扩展停止或异常退出时，系统内核自动回收虚拟网卡、路由与 DNS 设置，零残留。
+- `ExtensionPlatformInterface.openTun` 根据 `TunOptions` 设置 `NEPacketTunnelNetworkSettings`（若物理网卡无公网 IPv6 则跳过下发 `ipv6Settings`）与 `NEDNSSettings`（`matchDomains = [""]`，DNS 地址未指定时回落为 `198.18.0.2`），所有系统流量与 DNS 请求原样进入 `sing-box`；扩展停止或异常退出时，系统内核自动回收虚拟网卡、路由与 DNS 设置，零残留。
 
 ### 3.2 同源三层 DNS 与路由裁决
-路由规则头固定为 `{"action": "sniff"}` 与 `{"protocol": "dns", "action": "hijack-dns"}`。DNS 规则与路由规则从同一场景按以下三层严格生成，彻底杜绝 DNS 泄漏与规则倒置：
+路由规则头固定为 `{"action": "sniff"}` 与 `{"protocol": "dns", "action": "hijack-dns"}`；`dns.servers` 固定包含 `dns-direct`（`type: "local"`）与 `dns-bootstrap`（`1.1.1.1:443/dns-query` DoH），且 `route.default_domain_resolver` 设为 `dns-bootstrap`。DNS 规则与路由规则从同一场景按以下三层严格生成，彻底杜绝 DNS 泄漏与规则倒置：
 
 1. **第一层（内网权威名字优先）**：
-   - 若场景启用了 `tailscale` 端点，生成 `type: "tailscale"` DNS 服务器（开启 `accept_search_domain: true`），将其专属后缀（如 `.ts.net` 及配置的后缀）优先路由至该服务器。
-   - 若场景启用了 `openconnect` 端点，生成 `type: "openconnect"` DNS 服务器（开启 `accept_search_domain: true`），将其专属内网后缀优先路由至该服务器。
+   - 若场景启用了 `tailscale` 端点，生成 `dns-ts-<id>`（`type: "tailscale"`，开启 `accept_search_domain: true`；当 `final_line_id` 指向该端点且配置了 `exit_node` 时开启 `accept_default_resolvers: true`）。DNS 规则通过 `domain_suffix`（`.ts.net` 及显式 `tailscale.domains`）和 `preferred_by: ["dns-ts-<id>"]` 路由至 `dns-ts-<id>`；显式后缀同时在第一层路由规则中直指该 `tailscale` 端点。
+   - 若场景启用了 `openconnect` 端点，生成 `dns-oc-<id>`（`type: "openconnect"`，开启 `accept_search_domain: true` 与 `accept_default_resolvers: true`）。服务端下发的 `SplitDNS` / `SearchDomains` 通过 `preferred_by: ["dns-oc-<id>"]` 路由至 `dns-oc-<id>`，显式 `openconnect.domains` 通过 `domain_suffix` 同步路由至 `dns-oc-<id>` 与该 `openconnect` 端点。
 2. **第二层（场景规则按序同源映射）**：
    - 遍历场景启用的每条绑定规则：
      - 目标为 `block`：DNS 规则与路由规则同步生成 `{"action": "reject"}`，绝不先发起上游解析。
      - 目标为 `direct`：DNS 走 `dns-direct`（`type: "local"`，经平台原生接口走物理网卡 DNS），路由走 `direct`。
-     - 目标为代理线路或线路组：若规则包含域名或规则集条件，DNS 走绑定了 `detour: "<line_id>"` 的加密 DoH 服务器（默认 `https://1.1.1.1/dns-query`，总超时 `5s` 快速失败），路由走 `<line_id>`；纯 IP CIDR 规则只生成路由规则，不生成无效 DNS 规则，也不截断后续域名规则。
-     - 目标为 `tailscale` / `openconnect`：DNS 走对应端点 DNS 服务器，路由走对应端点 tag。
+     - 目标为代理线路、线路组或端点（`openconnect` / `tailscale`）：若规则包含域名或规则集条件，DNS 走绑定了 `detour: "<line_id>"` 的加密 DoH 服务器 `dns-via-<line_id>`（默认 `https://1.1.1.1/dns-query`，总超时 `5s` 快速失败；若远端 DoH 服务器填为域名，则其 `domain_resolver` 使用 `dns-bootstrap`），路由走 `<line_id>`；纯 IP CIDR 规则只生成路由规则，不生成无效 DNS 规则，也不截断后续域名规则。
+   - 在显式场景规则之后附加端点内网 IP 捕获规则（`preferred_by` 指向 `tsLine` / `ocLine`，非全隧道时限定 `100.64.0.0/10`、`fd7a:115c:a1e0::/48` 与 `10.0.0.0/8`、`172.16.0.0/12`），确保用户显式规则优先于自动内网路由。
 3. **第三层（默认出口 `final` 严格对齐）**：
-   - `route.final` 设为场景的 `final_line_id`。
-   - `dns.final` 严格跟随 `final_line_id`：`direct` 对应 `dns-direct`；`block` 对应阻断；代理/组对应走 `final_line_id` 代理隧道的加密 DNS；`openconnect` / `tailscale`（全隧道或 Exit Node）对应开启了 `accept_default_resolvers: true` 的端点 DNS（若端点未推默认 DNS 则走经该端点的加密 DNS）。全隧道或全局代理下绝不向物理网卡泄漏明文 UDP/53。
-   - `route.default_domain_resolver` 设为 `dns-direct`，用于代理服务器自身域名的引导解析。
+   - `final_line_id` 为 `direct`：`route.final` 设为 `direct`，`dns.final` 设为 `dns-direct`。
+   - `final_line_id` 为 `block`：`route.rules` 末尾追加 `tcp/udp/icmp` `reject` 规则，`dns.rules` 末尾追加 `reject` 规则。
+   - `final_line_id` 为代理线路、线路组、`openconnect` 或 `tailscale`：`route.final` 设为 `final_line_id`，`dns.final` 统一走经默认出口隧道转发的加密 DoH（`dns-via-<final_line_id>`）；同时服务端下发的 `SplitDNS`/`SearchDomains` 与显式内网域名后缀仍由第一层的 `preferred_by` / `domain_suffix` 规则优先交由 `dns-oc-<id>` / `dns-ts-<id>` 解析。全隧道或全局代理下绝不向物理网卡泄漏明文 UDP/53。
 
 ---
 
 ## 4. 跨端进程与控制协议
 
-### 4.1 扩展与宿主通信
-- **iOS / tvOS（App Extension）**：宿主与扩展共享 App Group 容器（`BasePath`），扩展内 `LibboxCommandServer` 监听容器内 `command.sock`，宿主经 `LibboxCommandClient` 订阅实时流量、组状态、日志、Tailscale 状态与 OpenConnect 认证挑战。
-- **macOS（System Extension）**：扩展运行于独立的系统扩展沙盒，启动时在 `127.0.0.1` 绑定随机空闲端口并生成 32 字节一次性随机密钥 `CommandServerSecret`，通过内核鉴权的 `sendProviderMessage` 返回给宿主 App；宿主与 CLI 凭该密钥连接 `LibboxCommandClient`。
-- **切换语义**：组内切换节点直接调用 `LibboxCommandClient.selectOutbound`，连接不断流；切换场景直接编译新配置并调用 `StartOrReloadService`（或重发配置重载），简洁可靠。
+### 4.1 扩展与宿主通信及冷启动信封
+- **冷启动加密信封（`TunnelEnvelopeStore`）**：`PacketTunnelProvider` 与宿主 App 共享 `TunnelStartEnvelope`（AES-256-GCM 加密，AAD 为 `"XDial Tunnel Start Envelope v3"`）。iOS / tvOS 宿主在启动隧道前将配置写入 App Group 容器内的 `tunnel-envelope.enc`（密钥存于钥匙串 `com.kafeifei.xdial.v3.tunnel-envelope`）；三端扩展启动或重载成功后均在扩展私有工作目录保存一份本地密封快照 `last_envelope.enc`（密钥 `.tunnel-local.key`），从而支持按需拉起或系统触发 `serviceReload` 时的安全冷启动。
+- **统一环回控制通道（`LibboxCommandServer`）**：扩展启动时优先通过 `LibboxAvailablePort` 在 `127.0.0.1` 分配临时端口并生成 32 位随机密钥 `LibboxRandomHex(32)`（macOS 强制要求环回端口分配成功；iOS / tvOS 若端口分配不可用则回落监听 App Group `BasePath/command.sock`）。宿主 App 通过内核鉴权的 `sendProviderMessage(.handshake)` 获取端口与密钥后，由 `LibboxCommandClient` 订阅实时流量、组状态、日志、Tailscale 状态与 OpenConnect 认证挑战。
+- **切换语义**：组内切换节点直接调用 `LibboxCommandClient.selectOutbound`，连接不断流；切换场景直接编译新配置并经 `sendProviderMessage(.reloadConfig)` 调用 `StartOrReloadService` 重载，简洁可靠。
 
 ### 4.2 CLI 与 AI 契约（`cmd/xdial`）
-- 所有子命令均支持 `--json`，输出结构包含固定 `schema_version: 1`；失败时输出 `{"schema_version": 1, "ok": false, "error": {"code": "...", "message": "...", "hint": "..."}}` 并返回约定退出码。
-- `xdial schema --json` 输出完整命令树、参数说明与返回结构，供 AI 代理零文档自发现。
-- 离线命令（`config check`、`config compile`、`explain`、`sub preview`、`import-legacy`）在当前进程直接调用 `core/*`，无需启动应用或网络扩展。
-- 在线命令（`status`、`connect`、`disconnect`、`switch`、`select`、`urltest`、`logs`、`doctor`）在 macOS 上通过当前用户专属（权限 `0600` + UID 校验）的 `~/.xdial/v3/<identity>/control.sock` 调用宿主控制服务。
+- **子命令全集**：
+  - 离线命令：`version`、`schema`、`init`、`config check`、`config compile`、`explain`、`sub preview`、`sub import`、`import-legacy`
+  - 在线 / 混合命令：`status`、`connect`、`disconnect`、`switch`、`select`、`urltest`、`logs`、`doctor`（宿主未启动时 `doctor` 亦离线返回环境检查项与提示）
+- **结构化 JSON 契约**：所有子命令均支持 `--json`，输出包含固定 `schema_version: 1` 与 `"command"` 字段：
+  - 成功：`{"schema_version": 1, "ok": true, "command": "<cmd>", "data": ...}`
+  - 失败：`{"schema_version": 1, "ok": false, "command": "<cmd>", "error": {"code": "...", "message": "...", "hint": "...", "details": ...}}`（并按错误类型返回约定退出码）。
+- `xdial schema --json` 输出完整命令树、参数说明、返回字段与控制协议文档，供 AI 代理零文档自发现。
+- 在线命令通过当前用户专属（权限 `0600` + UID 校验）的 `~/.xdial/v3/run/<release|debug>/control.sock`（支持环境变量 `XDIAL_SOCKET` 与全局参数 `--identity`）调用宿主控制服务。
 
 ### 4.3 身份隔离与旧库迁移
-- 仅保留两个安装身份：**正式版**（`com.kafeifei.xdial.app`，stable 与 beta 共用，靠更新源清单区分，支持撤回版本指定回退目标）与 **Debug**（`com.kafeifei.xdial.debug`）。
-- 首次启动若新配置库不存在且检测到 `~/.xdial/configuration/profiles.enc`，从用户钥匙串读取 `com.kafeifei.xdial.configuration`（account `profile-library-key-v1`）以 AES-256-GCM（AAD `"XDial Profile Library v1"`）只读解密并转换为新配置库与凭据项；旧文件与旧钥匙串项保持原样不写回、不删除。
+- **三端 Bundle ID 身份**：
+  - **macOS**：正式版 `com.kafeifei.xdial.app`（隧道扩展 `com.kafeifei.xdial.app.transparent-proxy`）与 Debug `com.kafeifei.xdial.debug`（隧道扩展 `com.kafeifei.xdial.debug.transparent-proxy`），两者运行目录与钥匙串严格隔离；正式版由更新源清单区分 `stable` 与 `beta`。
+  - **iOS**：`com.kafeifei.xdial.ios`（隧道扩展 `com.kafeifei.xdial.ios.tunnel`，App Group `group.com.kafeifei.xdial.ios`）。
+  - **tvOS**：`com.kafeifei.xdialtv`（隧道扩展 `com.kafeifei.xdialtv.tunnel`，App Group `group.com.kafeifei.xdialtv`）。
+- **旧库只读迁移**：首次启动若新配置库不存在且检测到 `~/.xdial/configuration/profiles.enc`，从用户钥匙串读取 `com.kafeifei.xdial.configuration`（account `profile-library-key-v1`）以 AES-256-GCM（AAD `"XDial Profile Library v1"`）只读解密并转换为新配置库与凭据项；旧文件与旧钥匙串项保持原样不写回、不删除。

@@ -702,6 +702,264 @@ final class XDialSharedTests: XCTestCase {
 
         await store.disconnect()
     }
+
+    func testExplainReportDecodesRealGoExplainResultJSON() throws {
+        let goLayer2JSON = """
+        {
+          "target": "https://api.github.com/repos",
+          "parsed_host": "api.github.com",
+          "parsed_port": 443,
+          "scenario_id": "work",
+          "scenario_name": "办公",
+          "matched_rule_index": 0,
+          "matched_rule_set_id": "rs-dev",
+          "matched_reason": "命中第 1 条场景规则（规则集 rs-dev：匹配 domain_suffix github.com）",
+          "selected_line_id": "hk-proxy",
+          "selected_line_type": "vless",
+          "dns_server_tag": "dns-via-hk-proxy",
+          "dns_perspective": "经出口线路 hk-proxy 加密远端解析（DoH）",
+          "candidate_remote_rule_sets": ["rs-remote-ads"]
+        }
+        """.data(using: .utf8)!
+
+        let report = try JSONDecoder().decode(ExplainReport.self, from: goLayer2JSON)
+        XCTAssertEqual(report.scenarioID, "work")
+        XCTAssertEqual(report.targetKind, "domain")
+        XCTAssertEqual(report.routeTargetID, "hk-proxy")
+        XCTAssertEqual(report.matchedRuleSetID, "rs-dev")
+        XCTAssertEqual(report.matchedCondition, "命中第 1 条场景规则（规则集 rs-dev：匹配 domain_suffix github.com）")
+        XCTAssertEqual(report.dnsServerTag, "dns-via-hk-proxy")
+        XCTAssertEqual(report.dnsResolutionDescription, "经出口线路 hk-proxy 加密远端解析（DoH）")
+        XCTAssertFalse(report.isFallback)
+        XCTAssertTrue(report.notes.contains(where: { $0.contains("rs-remote-ads") }))
+
+        let goFallbackIPJSON = """
+        {
+          "target": "8.8.8.8",
+          "parsed_ip": "8.8.8.8",
+          "scenario_id": "work",
+          "scenario_name": "办公",
+          "matched_rule_index": -1,
+          "matched_reason": "未命中显式规则，使用场景默认出口 (final)",
+          "selected_line_id": "direct",
+          "selected_line_type": "direct",
+          "dns_server_tag": "none",
+          "dns_perspective": "目标为字面量 IP，无需 DNS 解析"
+        }
+        """.data(using: .utf8)!
+
+        let ipReport = try JSONDecoder().decode(ExplainReport.self, from: goFallbackIPJSON)
+        XCTAssertEqual(ipReport.targetKind, "ip")
+        XCTAssertEqual(ipReport.routeTargetID, "direct")
+        XCTAssertTrue(ipReport.isFallback)
+    }
+
+    func testLibraryStoreEnforces0600PermissionsAndBlocksUnloadedOverwrite() throws {
+        let vaultURL = tempDirectory.appendingPathComponent("perm-library.enc")
+        let secretStore = InMemorySecretStore()
+        let storeA = LibraryStore(fileURL: vaultURL, legacyProfilesURL: nil, secretStore: secretStore, keychainAccessGroup: nil)
+        try storeA.save(XDialLibrary.defaultLibrary())
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: vaultURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(mode & 0o777, 0o600)
+
+        // A brand-new LibraryStore instance that never called load() must refuse to overwrite an existing vault.
+        let unloadedStore = LibraryStore(fileURL: vaultURL, legacyProfilesURL: nil, secretStore: secretStore, keychainAccessGroup: nil)
+        XCTAssertThrowsError(try unloadedStore.save(XDialLibrary.defaultLibrary())) { error in
+            guard case LibraryStoreError.externalModificationDetected = error else {
+                return XCTFail("Expected externalModificationDetected on unloaded overwrite, got \(error)")
+            }
+        }
+    }
+
+    @MainActor
+    func testAppStoreConnectCancellationRapidSwitchAndScenePhase() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("concurrency-library.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(fileURL: vaultURL, legacyProfilesURL: nil, secretStore: secretStore, keychainAccessGroup: nil)
+        let gatedBackend = GatedTunnelBackend()
+        let tunnelController = TunnelController(backend: gatedBackend)
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: MockCoreBridge(),
+            tunnelController: tunnelController
+        )
+
+        await store.bootstrap()
+        try store.upsertScenario(XDialScenario(id: "alpha", name: "Alpha", finalLineID: "direct"))
+        try store.upsertScenario(XDialScenario(id: "beta", name: "Beta", finalLineID: "direct"))
+
+        // 1. Rapid connect("alpha") + connect("beta") while "alpha" is gated converges deterministically to "beta".
+        gatedBackend.shouldGateStart = true
+        let connectAlphaTask = Task { @MainActor in
+            try await store.connect(scenarioID: "alpha")
+        }
+        for _ in 0..<40 where gatedBackend.startGate == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(gatedBackend.startGate)
+
+        // Queue "beta" while "alpha" is still mid-flight.
+        try await store.connect(scenarioID: "beta")
+        gatedBackend.shouldGateStart = false
+        gatedBackend.releaseStartGate()
+        try await connectAlphaTask.value
+
+        XCTAssertEqual(store.appliedScenarioID, "beta")
+        XCTAssertEqual(gatedBackend.activeScenarioID, "beta")
+        XCTAssertTrue(store.connectionPhase.isConnected)
+
+        // 2. disconnect() while a new connect("alpha") is gated must prevent stale connect completion from overwriting disconnected state.
+        await store.disconnect()
+        XCTAssertEqual(store.connectionPhase, .disconnected)
+
+        gatedBackend.shouldGateStart = true
+        let cancelledConnectTask = Task { @MainActor in
+            try? await store.connect(scenarioID: "alpha")
+        }
+        for _ in 0..<40 where gatedBackend.startGate == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await store.disconnect()
+        gatedBackend.shouldGateStart = false
+        gatedBackend.releaseStartGate()
+        await cancelledConnectTask.value
+
+        XCTAssertEqual(store.connectionPhase, .disconnected)
+        XCTAssertNil(store.appliedScenarioID)
+
+        // 3. Background -> external tunnel drop -> foreground scenePhase resync clears stale connected state.
+        try await store.connect(scenarioID: "beta")
+        XCTAssertTrue(store.connectionPhase.isConnected)
+        await store.handleScenePhase(isActive: false)
+        await gatedBackend.stopTunnel()
+        await store.handleScenePhase(isActive: true)
+        XCTAssertEqual(store.connectionPhase, .disconnected)
+        XCTAssertNil(store.appliedScenarioID)
+    }
+
+    @MainActor
+    func testAppStoreQueuedConnectSurvivesInFlightFailure() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("queued-failure-library.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(fileURL: vaultURL, legacyProfilesURL: nil, secretStore: secretStore, keychainAccessGroup: nil)
+        let gatedBackend = GatedTunnelBackend()
+        let tunnelController = TunnelController(backend: gatedBackend)
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: MockCoreBridge(),
+            tunnelController: tunnelController
+        )
+
+        await store.bootstrap()
+        try store.upsertScenario(XDialScenario(id: "alpha", name: "Alpha", finalLineID: "direct"))
+        try store.upsertScenario(XDialScenario(id: "beta", name: "Beta", finalLineID: "direct"))
+
+        gatedBackend.shouldGateStart = true
+        gatedBackend.failNextStartError = TunnelControllerError.startFailed("simulated alpha start failure")
+        let connectAlphaTask = Task { @MainActor in
+            try await store.connect(scenarioID: "alpha")
+        }
+        for _ in 0..<40 where gatedBackend.startGate == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(gatedBackend.startGate)
+        XCTAssertTrue(store.isBusy)
+
+        // Queue "beta" while "alpha" is mid-flight; "alpha" will fail when released,
+        // and "beta" must still execute and connect cleanly.
+        try await store.connect(scenarioID: "beta")
+        gatedBackend.shouldGateStart = false
+        gatedBackend.releaseStartGate()
+        try await connectAlphaTask.value
+
+        XCTAssertEqual(store.appliedScenarioID, "beta")
+        XCTAssertEqual(gatedBackend.activeScenarioID, "beta")
+        XCTAssertTrue(store.connectionPhase.isConnected)
+        XCTAssertFalse(store.isBusy)
+        XCTAssertNil(store.lastError)
+    }
+}
+
+@MainActor
+private final class GatedTunnelBackend: TunnelBackendControlling {
+    private(set) var phase: TunnelConnectionPhase = .disconnected {
+        didSet { onPhaseChanged?(phase) }
+    }
+    private(set) var activeScenarioID: String?
+    var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
+    var shouldGateStart = false
+    var startGate: CheckedContinuation<Void, Never>?
+    var failNextStartError: Error?
+    private var wasStoppedDuringGate = false
+
+    func prepare() async {}
+
+    func releaseStartGate() {
+        let cont = startGate
+        startGate = nil
+        cont?.resume()
+    }
+
+    func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
+        _ = singBoxJSON
+        wasStoppedDuringGate = false
+        phase = .connecting
+        if shouldGateStart {
+            await withCheckedContinuation { cont in
+                startGate = cont
+            }
+        }
+        guard !wasStoppedDuringGate else {
+            phase = .disconnected
+            return
+        }
+        if let error = failNextStartError {
+            failNextStartError = nil
+            phase = .failed(error.localizedDescription)
+            throw error
+        }
+        activeScenarioID = scenarioID
+        phase = .connected
+    }
+
+    func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
+        _ = singBoxJSON
+        activeScenarioID = scenarioID
+    }
+
+    func stopTunnel() async {
+        wasStoppedDuringGate = true
+        activeScenarioID = nil
+        phase = .disconnecting
+        phase = .disconnected
+    }
+
+    func sendMessage(_ message: TunnelIPCMessage) async throws -> Data? {
+        switch message {
+        case .handshake:
+            return try JSONEncoder().encode(TunnelHandshakeResponse(
+                commandPort: 0,
+                commandSecret: "",
+                scenarioID: activeScenarioID ?? "",
+                lastError: nil
+            ))
+        case .reloadConfig(_, let scenarioID):
+            activeScenarioID = scenarioID
+            return try JSONEncoder().encode(TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil))
+        case .status:
+            return try JSONEncoder().encode(TunnelStatusResponse(
+                scenarioID: activeScenarioID ?? "",
+                running: phase.isConnected,
+                lastError: nil
+            ))
+        case .wake:
+            return Data("{\"ok\":true}".utf8)
+        }
+    }
 }
 
 private final class MockCoreBridge: CoreDriving, Sendable {

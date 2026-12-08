@@ -22,7 +22,7 @@ public struct TunnelStartEnvelope: Codable, Sendable, Equatable {
         schemaVersion: Int = Self.currentSchemaVersion,
         scenarioID: String,
         singBoxJSON: String,
-        updatedAt: Int64 = Int64(Date().timeIntervalSince1970)
+        updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
         self.schemaVersion = schemaVersion
         self.scenarioID = scenarioID
@@ -265,22 +265,75 @@ public enum TunnelEnvelopeStore {
     private static func writeAtomically(_ data: Data, to destination: URL) throws {
         let directory = destination.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        cleanupStaleTempFiles(in: directory, targetName: destination.lastPathComponent)
 
         let tempURL = directory.appendingPathComponent(".\(destination.lastPathComponent).tmp.\(UUID().uuidString)")
-        do {
-            try data.write(to: tempURL, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o600))],
-                ofItemAtPath: tempURL.path
-            )
-            if FileManager.default.fileExists(atPath: destination.path) {
-                _ = try FileManager.default.replaceItemAt(destination, withItemAt: tempURL)
-            } else {
-                try FileManager.default.moveItem(at: tempURL, to: destination)
+        var movedIntoPlace = false
+        defer {
+            if !movedIntoPlace {
+                try? FileManager.default.removeItem(at: tempURL)
             }
-        } catch {
-            try? FileManager.default.removeItem(at: tempURL)
-            throw error
+        }
+
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var fdClosed = false
+        defer {
+            if !fdClosed {
+                Darwin.close(fd)
+            }
+        }
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard let basePtr = rawBuffer.baseAddress, !rawBuffer.isEmpty else { return }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = Darwin.write(fd, basePtr.advanced(by: totalWritten), rawBuffer.count - totalWritten)
+                if written > 0 {
+                    totalWritten += written
+                } else if written == -1 && errno == EINTR {
+                    continue
+                } else {
+                    let code = written == 0 ? EIO : errno
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+                }
+            }
+        }
+
+        if Darwin.fsync(fd) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if Darwin.close(fd) != 0 {
+            fdClosed = true
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        fdClosed = true
+
+        if Darwin.rename(tempURL.path, destination.path) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        movedIntoPlace = true
+    }
+
+    private static func cleanupStaleTempFiles(in directory: URL, targetName: String) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsSubdirectoryDescendants]
+        ) else {
+            return
+        }
+        let prefix = ".\(targetName).tmp."
+        let cutoff = Date().addingTimeInterval(-60)
+        for entry in entries where entry.lastPathComponent.hasPrefix(prefix) {
+            if let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+               values.isRegularFile == true,
+               let modified = values.contentModificationDate,
+               modified < cutoff {
+                try? FileManager.default.removeItem(at: entry)
+            }
         }
     }
 
@@ -359,35 +412,32 @@ public enum TunnelEnvelopeStore {
         }
         #endif
 
+        guard updateStatus == errSecItemNotFound else {
+            throw TunnelEnvelopeError.keychainError(updateStatus, operation: "更新")
+        }
+
         var addQuery = query
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        if updateStatus != errSecItemNotFound {
-            if updateStatus == errSecMissingEntitlement {
-                throw TunnelEnvelopeError.keychainError(updateStatus, operation: "更新")
-            }
-            let deleteStatus = SecItemDelete(query as CFDictionary)
-            if deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound {
-                let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-                if addStatus == errSecSuccess {
-                    return
-                }
-                throw TunnelEnvelopeError.keychainError(addStatus, operation: "写入")
-            }
-            throw TunnelEnvelopeError.keychainError(updateStatus, operation: "更新")
-        }
-
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+            return
+        }
         #if targetEnvironment(simulator)
         if addStatus == errSecMissingEntitlement {
             try simulatorFallbackSaveKey(data, service: service, account: account)
             return
         }
         #endif
-        guard addStatus == errSecSuccess else {
-            throw TunnelEnvelopeError.keychainError(addStatus, operation: "写入")
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+            if retryStatus == errSecSuccess {
+                return
+            }
+            throw TunnelEnvelopeError.keychainError(retryStatus, operation: "更新")
         }
+        throw TunnelEnvelopeError.keychainError(addStatus, operation: "写入")
     }
 
     private static func keychainBaseQuery(service: String, account: String) -> [String: Any] {

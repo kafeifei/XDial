@@ -84,9 +84,13 @@ public final class ControlSocketServer: @unchecked Sendable {
         attributes: .concurrent
     )
 
+    private static let maxConcurrentClients = 16
+    private static let readLineDeadlineNanoseconds: UInt64 = 10_000_000_000
+
     private var listenFD: Int32 = -1
     private var readSource: DispatchSourceRead?
     private var isRunning = false
+    private var activeClientFDs: Set<Int32> = []
 
     public init(
         socketURL: URL = BuildIdentity.controlSocketURL,
@@ -193,13 +197,17 @@ public final class ControlSocketServer: @unchecked Sendable {
     }
 
     public func stop() {
-        stateQueue.sync {
-            guard isRunning else { return }
+        let fdsToShutdown: [Int32] = stateQueue.sync {
+            guard isRunning else { return [] }
             isRunning = false
             readSource?.cancel()
             readSource = nil
             listenFD = -1
             Darwin.unlink(socketURL.path)
+            return Array(activeClientFDs)
+        }
+        for fd in fdsToShutdown {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
         }
     }
 
@@ -234,8 +242,24 @@ public final class ControlSocketServer: @unchecked Sendable {
                 continue
             }
 
+            let admitted: Bool = stateQueue.sync {
+                guard isRunning, activeClientFDs.count < Self.maxConcurrentClients else {
+                    return false
+                }
+                activeClientFDs.insert(clientFD)
+                return true
+            }
+            guard admitted else {
+                Darwin.close(clientFD)
+                continue
+            }
+
             clientQueue.async { [weak self] in
-                self?.serveClient(clientFD: clientFD)
+                guard let self else {
+                    Darwin.close(clientFD)
+                    return
+                }
+                self.serveClient(clientFD: clientFD)
             }
         }
     }
@@ -251,7 +275,12 @@ public final class ControlSocketServer: @unchecked Sendable {
     }
 
     private func serveClient(clientFD: Int32) {
-        defer { Darwin.close(clientFD) }
+        defer {
+            stateQueue.sync {
+                _ = activeClientFDs.remove(clientFD)
+            }
+            Darwin.close(clientFD)
+        }
 
         var timeout = timeval(tv_sec: 10, tv_usec: 0)
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -260,11 +289,13 @@ public final class ControlSocketServer: @unchecked Sendable {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         let maxRequestBytes = 1024 * 1024
+        var lineDeadlineNS: UInt64?
 
         while true {
             if let newlineIndex = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer.subdata(in: 0..<newlineIndex)
                 buffer.removeSubrange(0...newlineIndex)
+                lineDeadlineNS = nil
                 if !lineData.isEmpty {
                     let responseData = processLineBlocking(lineData)
                     if !writeAll(responseData, to: clientFD) {
@@ -284,11 +315,50 @@ public final class ControlSocketServer: @unchecked Sendable {
                 return
             }
 
+            let nowNS = DispatchTime.now().uptimeNanoseconds
+            if lineDeadlineNS == nil {
+                lineDeadlineNS = nowNS &+ Self.readLineDeadlineNanoseconds
+            }
+            guard let deadlineNS = lineDeadlineNS else { return }
+            if nowNS >= deadlineNS {
+                if !buffer.isEmpty {
+                    let errData = encodeResponseLine(.failure(
+                        code: "request_timeout",
+                        message: "读取控制请求超时（10s）",
+                        hint: "请在 10 秒内发送完整的单行 JSON 请求"
+                    ))
+                    _ = writeAll(errData, to: clientFD)
+                }
+                return
+            }
+
+            let remainingNS = deadlineNS - nowNS
+            let pollTimeoutMS = Int32(max(1, min(10_000, (remainingNS + 999_999) / 1_000_000)))
+            var pfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+            let pollResult = Darwin.poll(&pfd, 1, pollTimeoutMS)
+            if pollResult < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return
+            }
+            if pollResult == 0 {
+                if !buffer.isEmpty {
+                    let errData = encodeResponseLine(.failure(
+                        code: "request_timeout",
+                        message: "读取控制请求超时（10s）",
+                        hint: "请在 10 秒内发送完整的单行 JSON 请求"
+                    ))
+                    _ = writeAll(errData, to: clientFD)
+                }
+                return
+            }
+
             let bytesRead = Darwin.recv(clientFD, &chunk, chunk.count, 0)
             if bytesRead > 0 {
                 buffer.append(contentsOf: chunk[0..<bytesRead])
             } else if bytesRead == 0 {
-                if !buffer.isEmpty {
+                if !buffer.isEmpty && running {
                     let responseData = processLineBlocking(buffer)
                     _ = writeAll(responseData, to: clientFD)
                 }

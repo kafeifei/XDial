@@ -127,9 +127,21 @@ func callControlSocket(sockPath string, method string, params map[string]any) (j
 		}
 	}
 
-	reader := bufio.NewReader(io.LimitReader(conn, maxControlRespBytes))
+	return parseControlResponse(conn, timeout)
+}
+
+func parseControlResponse(r io.Reader, timeout time.Duration) (json.RawMessage, *cliError) {
+	reader := bufio.NewReader(io.LimitReader(r, maxControlRespBytes+1))
 	line, rErr := reader.ReadBytes('\n')
-	if rErr != nil && len(line) == 0 {
+	if len(line) > maxControlRespBytes {
+		return nil, &cliError{
+			ExitCode: ExitHostUnavail,
+			Code:     "ERR_SOCKET_READ",
+			Message:  "控制端响应超过 16 MiB 上限",
+			Hint:     "请减少单次查询返回量（例如使用 logs --limit 限制条数）",
+		}
+	}
+	if rErr != nil && (rErr != io.EOF || len(line) == 0) {
 		return nil, &cliError{
 			ExitCode: ExitHostUnavail,
 			Code:     "ERR_SOCKET_READ",

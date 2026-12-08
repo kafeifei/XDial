@@ -123,7 +123,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     public func refreshStatus() async {
         do {
             let snapshots = try await queryProperties()
-            guard activeRequest == nil else {
+            if activeRequest != nil, state != .needsUserApproval {
                 return
             }
 
@@ -142,23 +142,32 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                 if let installedBuild, let bundledBuild {
                     if installedBuild >= bundledBuild {
                         needsApprovalHint = false
+                        activeRequest = nil
+                        pendingOperation = nil
                         state = .activated
                         if installedBuild > bundledBuild {
                             statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)，已安装构建 \(installedBuild) ≥ 当前 \(bundledBuild)）"
                         } else {
                             statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)）"
                         }
+                        resumeActivationWaiters(throwing: nil)
                     } else {
                         needsApprovalHint = false
+                        activeRequest = nil
+                        pendingOperation = nil
                         state = .unknown
                         statusDetail = "检测到新版系统扩展（构建 \(installedBuild) → \(bundledBuild)），需激活更新"
                     }
                 } else if bundledBuild == nil {
                     needsApprovalHint = false
+                    activeRequest = nil
+                    pendingOperation = nil
                     state = .unknown
                     statusDetail = "未能读取内置系统扩展构建号，等待激活校验"
                 } else {
                     needsApprovalHint = false
+                    activeRequest = nil
+                    pendingOperation = nil
                     state = .unknown
                     statusDetail = "无法解析已安装系统扩展构建号（\(enabledEntry.bundleVersion)），需重新激活"
                 }
@@ -166,6 +175,8 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             }
 
             needsApprovalHint = false
+            activeRequest = nil
+            pendingOperation = nil
             state = .unknown
             if matching.contains(where: { $0.isUninstalling }) {
                 statusDetail = "系统扩展正在卸载中，请等待完成或重启 Mac"
@@ -173,7 +184,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                 statusDetail = "系统扩展尚未激活或已在系统设置中停用"
             }
         } catch {
-            guard activeRequest == nil else {
+            if activeRequest != nil, state != .needsUserApproval {
                 return
             }
             needsApprovalHint = false
@@ -185,7 +196,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     }
 
     public func ensureActivated() async throws {
-        if activeRequest == nil {
+        if activeRequest == nil || state == .needsUserApproval {
             await refreshStatus()
         }
         if case .activated = state {
@@ -193,14 +204,14 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             activationContinuations.append(continuation)
-            if activeRequest == nil {
+            if activeRequest == nil || state == .needsUserApproval {
                 activateExtension()
             }
         }
     }
 
     public func activateExtension() {
-        if activeRequest != nil {
+        if activeRequest != nil, state != .needsUserApproval {
             return
         }
         downgradeWarning = nil

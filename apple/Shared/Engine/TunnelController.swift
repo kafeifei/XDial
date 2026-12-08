@@ -137,6 +137,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
 
     private var manager: NETunnelProviderManager?
+    private var startAttemptID: UInt64 = 0
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
 
     public init() {}
@@ -153,6 +154,10 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             if let existing = managers.first(where: { managerMatchesIdentity($0) }) {
                 self.manager = existing
+                if case .failed = phase,
+                   existing.connection.status == .disconnected || existing.connection.status == .invalid {
+                    phase = .disconnected
+                }
                 syncPhase(from: existing.connection.status)
             }
         } catch {
@@ -165,13 +170,20 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
+        startAttemptID &+= 1
+        let attemptID = startAttemptID
+        if case .failed = phase {
+            phase = .disconnected
+        }
         registerStatusObserverIfNeeded()
         let manager = try await ensureManager()
+        guard self.startAttemptID == attemptID else { return }
         if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
             proto.providerConfiguration = Self.sanitizedProviderConfiguration(scenarioID: scenarioID)
         }
         manager.isEnabled = true
         try await saveAndReload(manager)
+        guard self.startAttemptID == attemptID else { return }
         persistStartEnvelopeIfSupported(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
 
         guard let session = manager.connection as? NETunnelProviderSession else {
@@ -195,6 +207,9 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         // Wait up to 15s for the extension to finish opening utun and report .connected (or fail after entering .connecting).
         var sawNonDisconnected = false
         for tick in 0..<150 {
+            if self.startAttemptID != attemptID {
+                return
+            }
             let currentStatus = session.status
             syncPhase(from: currentStatus)
             if currentStatus == .connected {
@@ -204,16 +219,31 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 sawNonDisconnected = true
             }
             if (sawNonDisconnected || tick >= 20) && (currentStatus == .disconnected || currentStatus == .invalid) {
+                if self.startAttemptID != attemptID {
+                    return
+                }
                 if let disconnectError = await fetchDisconnectError(from: session) {
+                    if self.startAttemptID != attemptID {
+                        return
+                    }
                     let msg = disconnectError.localizedDescription
                     phase = .failed(msg)
                     throw TunnelControllerError.startFailed(msg)
+                }
+                if self.startAttemptID != attemptID {
+                    return
                 }
                 let fallbackMsg = "隧道启动后断开"
                 phase = .failed(fallbackMsg)
                 throw TunnelControllerError.startFailed(fallbackMsg)
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
+            if self.startAttemptID != attemptID {
+                return
+            }
+        }
+        if self.startAttemptID != attemptID {
+            return
         }
 
         let timeoutMsg = "等待隧道连接就绪超时（15 秒）"
@@ -248,11 +278,17 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func stopTunnel() async {
+        startAttemptID &+= 1
         guard let session = manager?.connection as? NETunnelProviderSession else {
             phase = .disconnected
             return
         }
         session.stopTunnel()
+        if case .failed = phase,
+           session.status == .disconnected || session.status == .invalid {
+            phase = .disconnected
+            return
+        }
         syncPhase(from: session.status)
     }
 
@@ -365,6 +401,9 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     private func syncPhase(from status: NEVPNStatus) {
         switch status {
         case .invalid, .disconnected:
+            if case .failed = phase {
+                return
+            }
             phase = .disconnected
         case .connecting:
             phase = .connecting
@@ -375,6 +414,9 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         case .disconnecting:
             phase = .disconnecting
         @unknown default:
+            if case .failed = phase {
+                return
+            }
             phase = .disconnected
         }
     }
@@ -416,22 +458,22 @@ public final class TunnelController {
     }
 
     public func connectOrReload(singBoxJSON: String, scenarioID: String) async throws -> TunnelHandshakeResponse? {
-        if phase.isConnected {
+        if backend.phase.isConnected {
             do {
-                let data = try await backend.sendMessage(.reloadConfig(singBoxJSON: singBoxJSON, scenarioID: scenarioID))
-                if let data {
-                    let response = try JSONDecoder().decode(TunnelReloadResponse.self, from: data)
+                if let data = try await backend.sendMessage(.reloadConfig(singBoxJSON: singBoxJSON, scenarioID: scenarioID)),
+                   let response = try? JSONDecoder().decode(TunnelReloadResponse.self, from: data) {
                     if !response.ok {
                         throw TunnelControllerError.reloadFailed(response.error ?? "未知错误")
                     }
-                    activeScenarioID = response.scenarioID
-                } else {
-                    activeScenarioID = scenarioID
+                    activeScenarioID = response.scenarioID.isEmpty ? scenarioID : response.scenarioID
+                    await backend.persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: activeScenarioID ?? scenarioID)
+                    return try await requestHandshake()
                 }
-                await backend.persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: activeScenarioID ?? scenarioID)
-                return try await requestHandshake()
             } catch let error as TunnelControllerError {
-                throw error
+                if case .reloadFailed = error {
+                    throw error
+                }
+                // Transport / IPC timeout (.invalidIPCResponse / .invalidProviderSession) -> fall through to startTunnel.
             } catch {
                 // If IPC failed because the extension stopped, fall through to fresh start.
             }

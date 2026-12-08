@@ -9,7 +9,7 @@ public enum BuildIdentity: Sendable {
         case tvOS
     }
 
-    #if XDIAL_DEVELOPMENT_IDENTITY
+    #if os(macOS) && XDIAL_DEVELOPMENT_IDENTITY
     public static let isDevelopmentIdentity = true
     #else
     public static let isDevelopmentIdentity = false

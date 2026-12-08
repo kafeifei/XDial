@@ -527,6 +527,34 @@ final class UpdateReleaseModelTests: XCTestCase {
         XCTAssertFalse(UpdateReleaseManager.verifySHA256(of: payload, expectedHex: wrongDigest))
         XCTAssertFalse(UpdateReleaseManager.verifySHA256(of: payload, expectedHex: "not-a-sha256"))
     }
+
+    func testNonHTTPSDownloadURLAndNegativeSemVerAreRejected() throws {
+        XCTAssertNil(SemanticVersion(parsing: "-1.0.0"))
+        XCTAssertNil(SemanticVersion(parsing: "+3.1.0"))
+        XCTAssertNil(SemanticVersion(parsing: "3.-1.0"))
+
+        let insecureFeedJSON = """
+        {
+          "schema_version": 1,
+          "bundle_id": "com.kafeifei.xdial.app",
+          "channels": {
+            "stable": {
+              "latest_version": "3.5.0",
+              "download_url": "http://insecure.example.com/XDial-3.5.0.dmg",
+              "sha256": "abc"
+            }
+          }
+        }
+        """.data(using: .utf8)!
+        let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: insecureFeedJSON)
+        let decision = manifest.evaluate(
+            currentVersion: "3.0.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false
+        )
+        XCTAssertEqual(decision, .upToDate(currentVersion: "3.0.0", channel: .stable))
+    }
 }
 
 final class HostSingleInstanceLockTests: XCTestCase {
@@ -920,6 +948,138 @@ final class LibboxCommandStreamE2ETests: XCTestCase {
             "hk-socks"
         )
         XCTAssertFalse(streamManager.logs.isEmpty, "Expected real sing-box logs over LibboxCommandClient stream")
+    }
+}
+
+final class RealLibboxCoreBridgeContractTests: XCTestCase {
+    @MainActor
+    func testRealGoCoreBridgeExplainCompileImportAndCacheContracts() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xdial-real-bridge-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bridge = LibboxCoreBridge()
+        let vaultURL = tempDir.appendingPathComponent("library.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: bridge,
+            tunnelController: TunnelController(backend: SimulatedTunnelBackend())
+        )
+        await store.bootstrap()
+
+        // 1. Real Go ImportSubscriptionToLibrary (uppercase VMESS:// + SS SIP002) -> Swift Codable decode
+        let vmessPayload = Data(#"{"v":"2","ps":"HK VMess","add":"hk.example.com","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","net":"ws","type":"none","host":"hk.example.com","path":"/ws","tls":"tls"}"#.utf8)
+            .base64EncodedString()
+        let uriSub = Data("VMESS://\(vmessPayload)\n".utf8)
+        let importedSource = try await store.importSubscriptionAsync(
+            content: uriSub,
+            name: "测试机场",
+            sourceURL: "https://sub.example.com/v1"
+        )
+        XCTAssertEqual(importedSource.name, "测试机场")
+        let hkLine = try XCTUnwrap(store.library.lines.first(where: { $0.name == "HK VMess" }))
+        XCTAssertEqual(hkLine.type, XDialConstants.lineTypeVMess)
+
+        // 2. Add Tailscale line, inline rule-sets (domain + pure-IP), and scenario with inverted rules
+        try store.upsertLine(XDialLine(
+            id: "ts-corp",
+            name: "公司 Tailnet",
+            type: XDialConstants.lineTypeTailscale,
+            tailscale: XDialTailscaleOptions(stateDirectory: tempDir.appendingPathComponent("ts").path, domains: ["corp.internal"])
+        ))
+        try store.upsertRuleSet(XDialRuleSet(
+            id: "rs-github",
+            name: "GitHub 域名",
+            kind: XDialConstants.ruleSetInline,
+            domainSuffixes: ["github.com"]
+        ))
+        try store.upsertRuleSet(XDialRuleSet(
+            id: "rs-cn",
+            name: "国内域名",
+            kind: XDialConstants.ruleSetInline,
+            domainSuffixes: ["cn"]
+        ))
+        try store.upsertRuleSet(XDialRuleSet(
+            id: "rs-corp-cidr",
+            name: "办公内网段",
+            kind: XDialConstants.ruleSetInline,
+            ipCIDRs: ["10.88.0.0/16"]
+        ))
+        try store.upsertScenario(XDialScenario(
+            id: "dev",
+            name: "开发分流",
+            rules: [
+                XDialScenarioRule(ruleSetID: "rs-github", lineID: hkLine.id),
+                XDialScenarioRule(ruleSetID: "rs-cn", lineID: hkLine.id, invert: true),
+                XDialScenarioRule(ruleSetID: "rs-corp-cidr", lineID: "ts-corp")
+            ],
+            finalLineID: XDialConstants.lineDirect
+        ))
+
+        // 3. Real Go CompileScenarioWithCache + CheckSingBoxConfig + ComputeRuntimeFingerprint
+        let cacheDir = tempDir.appendingPathComponent("rs-cache", isDirectory: true)
+        let remoteRuleJSON = Data(#"{"version":1,"rules":[{"domain_suffix":["openai.com"]}]}"#.utf8)
+        let cachedMeta = try bridge.cacheRemoteRuleSet(
+            cacheDir: cacheDir.path,
+            url: "https://rules.example.com/openai.json",
+            formatHint: "source",
+            content: remoteRuleJSON,
+            maxBytes: 1024 * 1024
+        )
+        XCTAssertTrue(cachedMeta.hasDomain)
+        XCTAssertFalse(cachedMeta.hasIP)
+
+        let compiled = try bridge.compileScenarioWithCache(
+            store.library,
+            credentials: store.credentials,
+            scenarioID: "dev",
+            workingDir: tempDir.path,
+            ruleSetCacheDir: cacheDir.path,
+            includeLocalPort: false
+        )
+        XCTAssertFalse(compiled.runtimeFingerprint.isEmpty)
+        XCTAssertTrue(compiled.singBoxJSON.contains(".ts.net"))
+        let fp = try bridge.computeRuntimeFingerprint(
+            store.library,
+            credentials: store.credentials,
+            scenarioID: "dev",
+            workingDir: tempDir.path,
+            ruleSetCacheDir: cacheDir.path,
+            includeLocalPort: false
+        )
+        XCTAssertEqual(fp, compiled.runtimeFingerprint)
+
+        // 4. Real Go ExplainTarget -> Swift ExplainReport + AppStore name enrichment
+        let tsReport = try await store.explainAsync(target: "nas.tailnet.ts.net", scenarioID: "dev")
+        XCTAssertEqual(tsReport.routeTargetID, "ts-corp")
+        XCTAssertEqual(tsReport.routeTargetName, "公司 Tailnet")
+        XCTAssertFalse(tsReport.isFallback)
+
+        let ghReport = try store.explain(target: "https://api.github.com/v1", scenarioID: "dev")
+        XCTAssertEqual(ghReport.routeTargetID, hkLine.id)
+        XCTAssertEqual(ghReport.routeTargetName, "HK VMess")
+        XCTAssertEqual(ghReport.matchedRuleSetID, "rs-github")
+        XCTAssertEqual(ghReport.matchedRuleSetName, "GitHub 域名")
+        XCTAssertFalse(ghReport.isFallback)
+
+        let cnFallbackReport = try store.explain(target: "baidu.cn", scenarioID: "dev")
+        XCTAssertEqual(cnFallbackReport.routeTargetID, XDialConstants.lineDirect)
+        XCTAssertTrue(cnFallbackReport.isFallback)
+
+        // Raw IP literal does NOT falsely trigger pure-domain `!cn` rule — falls through to final direct!
+        let ipFallbackReport = try store.explain(target: "223.5.5.5", scenarioID: "dev")
+        XCTAssertEqual(ipFallbackReport.targetKind, "ip")
+        XCTAssertEqual(ipFallbackReport.routeTargetID, XDialConstants.lineDirect)
+        XCTAssertTrue(ipFallbackReport.isFallback)
     }
 }
 #endif

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 #if canImport(LocalAuthentication) && !os(tvOS)
@@ -213,35 +214,32 @@ public final class KeychainStore: SecretStoring, Sendable {
         }
         #endif
 
+        guard updateStatus == errSecItemNotFound else {
+            throw SecretStoreError.unexpectedStatus(updateStatus, operation: "更新")
+        }
+
         var addQuery = query
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        if updateStatus != errSecItemNotFound {
-            if updateStatus == errSecMissingEntitlement {
-                throw SecretStoreError.unexpectedStatus(updateStatus, operation: "更新")
-            }
-            let deleteStatus = SecItemDelete(query as CFDictionary)
-            if deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound {
-                let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-                if addStatus == errSecSuccess {
-                    return
-                }
-                throw SecretStoreError.unexpectedStatus(addStatus, operation: "写入")
-            }
-            throw SecretStoreError.unexpectedStatus(updateStatus, operation: "更新")
-        }
-
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+            return
+        }
         #if targetEnvironment(simulator)
         if addStatus == errSecMissingEntitlement {
             try simulatorFallbackSave(data, service: service, account: account)
             return
         }
         #endif
-        guard addStatus == errSecSuccess else {
-            throw SecretStoreError.unexpectedStatus(addStatus, operation: "写入")
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+            if retryStatus == errSecSuccess {
+                return
+            }
+            throw SecretStoreError.unexpectedStatus(retryStatus, operation: "更新")
         }
+        throw SecretStoreError.unexpectedStatus(addStatus, operation: "写入")
     }
 
     private func deleteSecretUnlocked(service: String, account: String, accessGroup: String?) throws {
@@ -286,9 +284,79 @@ public final class KeychainStore: SecretStoring, Sendable {
     }
 
     private func simulatorFallbackSave(_ data: Data, service: String, account: String) throws {
-        let url = simulatorFallbackFileURL(service: service, account: account)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
+        let destination = simulatorFallbackFileURL(service: service, account: account)
+        let directory = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        Self.cleanupStaleTempFiles(in: directory, targetName: destination.lastPathComponent)
+
+        let tempURL = directory.appendingPathComponent(".\(destination.lastPathComponent).tmp.\(UUID().uuidString)")
+        var movedIntoPlace = false
+        defer {
+            if !movedIntoPlace {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var fdClosed = false
+        defer {
+            if !fdClosed {
+                Darwin.close(fd)
+            }
+        }
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard let basePtr = rawBuffer.baseAddress, !rawBuffer.isEmpty else { return }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = Darwin.write(fd, basePtr.advanced(by: totalWritten), rawBuffer.count - totalWritten)
+                if written > 0 {
+                    totalWritten += written
+                } else if written == -1 && errno == EINTR {
+                    continue
+                } else {
+                    let code = written == 0 ? EIO : errno
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+                }
+            }
+        }
+
+        if Darwin.fsync(fd) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if Darwin.close(fd) != 0 {
+            fdClosed = true
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        fdClosed = true
+
+        if Darwin.rename(tempURL.path, destination.path) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        movedIntoPlace = true
+    }
+
+    private static func cleanupStaleTempFiles(in directory: URL, targetName: String) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsSubdirectoryDescendants]
+        ) else {
+            return
+        }
+        let prefix = ".\(targetName).tmp."
+        let cutoff = Date().addingTimeInterval(-60)
+        for entry in entries where entry.lastPathComponent.hasPrefix(prefix) {
+            if let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+               values.isRegularFile == true,
+               let modified = values.contentModificationDate,
+               modified < cutoff {
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
     }
 
     private func simulatorFallbackDelete(service: String, account: String) {

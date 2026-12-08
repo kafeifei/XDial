@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kafeifei/xdial/core/compiler"
 	"github.com/kafeifei/xdial/core/legacy"
@@ -698,5 +701,214 @@ func TestOnlineControlCommandsAndOfflineDoctor(t *testing.T) {
 	defer mu.Unlock()
 	if len(recorded) != 12 {
 		t.Fatalf("expected 12 RPC calls recorded by mock server, got %d", len(recorded))
+	}
+}
+
+func TestHelpMultiSubcommandsAndUnknownCommand(t *testing.T) {
+	// 1. config --help lists both config check and config compile
+	code, out, errOut := runCLI(t, "config", "--help")
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("config --help failed: code=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "config check") || !strings.Contains(out, "config compile") {
+		t.Fatalf("expected config --help to list both config check and config compile, got:\n%s", out)
+	}
+
+	// 2. sub --help lists both sub preview and sub import
+	code, out, errOut = runCLI(t, "sub", "--help")
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("sub --help failed: code=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "sub preview") || !strings.Contains(out, "sub import") {
+		t.Fatalf("expected sub --help to list both sub preview and sub import, got:\n%s", out)
+	}
+
+	// 3. Unknown command with --help fails with ExitInvalidArg and ERR_UNKNOWN_COMMAND
+	for _, args := range [][]string{
+		{"nonexistent", "--help", "--json"},
+		{"config", "bogus", "--help", "--json"},
+	} {
+		code, out, _ := runCLI(t, args...)
+		if code != ExitInvalidArg {
+			t.Fatalf("args=%v: expected ExitInvalidArg (%d), got %d out=%s", args, ExitInvalidArg, code, out)
+		}
+		env := mustDecodeEnvelope(t, out)
+		if env.OK || env.Error == nil || env.Error.Code != "ERR_UNKNOWN_COMMAND" {
+			t.Fatalf("args=%v: expected ERR_UNKNOWN_COMMAND, got %+v", args, env)
+		}
+	}
+}
+
+func TestSubImportCredentialsWriteFailureDoesNotTouchLibrary(t *testing.T) {
+	tmp := t.TempDir()
+	libPath := filepath.Join(tmp, "library.json")
+	if code, _, errOut := runCLI(t, "init", "--output", libPath); code != ExitOK {
+		t.Fatalf("init failed: %s", errOut)
+	}
+	origLibBytes, err := os.ReadFile(libPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subPath := filepath.Join(tmp, "sub.txt")
+	if err := os.WriteFile(subPath, []byte("trojan://secretpw@example.com:443#Node1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a regular file as the parent path of --credentials-out so writing credentials fails
+	blockingFile := filepath.Join(tmp, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badCredsOut := filepath.Join(blockingFile, "creds.json")
+
+	code, out, _ := runCLI(t, "sub", "import", libPath, subPath, "--credentials-out", badCredsOut, "--json")
+	if code != ExitRuntime {
+		t.Fatalf("expected ExitRuntime (%d) when credentials write fails, got %d out=%s", ExitRuntime, code, out)
+	}
+	env := mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil || env.Error.Code != "ERR_IO" {
+		t.Fatalf("expected ERR_IO, got %+v", env)
+	}
+
+	afterLibBytes, err := os.ReadFile(libPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origLibBytes, afterLibBytes) {
+		t.Fatal("library file was modified even though --credentials-out failed")
+	}
+}
+
+func TestControlSocketOversizeAndPartialReadErrors(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "xd-sock-err-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "control.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix failed: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		// Conn 1: empty immediate close -> ERR_SOCKET_READ
+		c1, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = bufio.NewReader(c1).ReadBytes('\n')
+		_ = c1.Close()
+
+		// Conn 2: truncated JSON response without newline -> ERR_PROTOCOL_INVALID
+		c2, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = bufio.NewReader(c2).ReadBytes('\n')
+		_, _ = c2.Write([]byte(`{"ok":true`))
+		_ = c2.Close()
+	}()
+
+	t.Setenv("XDIAL_SOCKET", sockPath)
+
+	// 1. Empty close on Unix socket -> ERR_SOCKET_READ
+	code, out, _ := runCLI(t, "status", "--json")
+	if code != ExitHostUnavail {
+		t.Fatalf("expected ExitHostUnavail (%d) for empty response, got %d out=%s", ExitHostUnavail, code, out)
+	}
+	env := mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil || env.Error.Code != "ERR_SOCKET_READ" {
+		t.Fatalf("expected ERR_SOCKET_READ for empty close, got env=%+v err=%+v", env, env.Error)
+	}
+
+	// 2. Truncated response without newline -> ERR_PROTOCOL_INVALID (cannot parse incomplete JSON)
+	code, out, _ = runCLI(t, "status", "--json")
+	if code != ExitRuntime {
+		t.Fatalf("expected ExitRuntime (%d) for truncated JSON, got %d out=%s", ExitRuntime, code, out)
+	}
+	env = mustDecodeEnvelope(t, out)
+	if env.OK || env.Error == nil || env.Error.Code != "ERR_PROTOCOL_INVALID" {
+		t.Fatalf("expected ERR_PROTOCOL_INVALID, got %+v", env)
+	}
+
+	// 3. Oversize > 16 MiB response -> ERR_SOCKET_READ ("控制端响应超过 16 MiB 上限")
+	oversizeReader := io.MultiReader(
+		strings.NewReader(`{"ok":true,"data":"`),
+		&repeatByteReader{b: 'a', remaining: maxControlRespBytes + 64},
+		strings.NewReader("\"\n"),
+	)
+	if _, cliErr := parseControlResponse(oversizeReader, 10*time.Second); cliErr == nil || cliErr.Code != "ERR_SOCKET_READ" || !strings.Contains(cliErr.Message, "16 MiB") {
+		t.Fatalf("expected ERR_SOCKET_READ with 16 MiB message, got %+v", cliErr)
+	}
+
+	// 4. Partial bytes accompanied by a non-EOF read error -> ERR_SOCKET_READ
+	partialErrReader := &partialReadErrorReader{payload: []byte(`{"ok":true`), err: errors.New("i/o timeout")}
+	if _, cliErr := parseControlResponse(partialErrReader, 10*time.Second); cliErr == nil || cliErr.Code != "ERR_SOCKET_READ" {
+		t.Fatalf("expected ERR_SOCKET_READ on partial read + non-EOF error, got %+v", cliErr)
+	}
+}
+
+type repeatByteReader struct {
+	b         byte
+	remaining int
+}
+
+func (r *repeatByteReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if n > r.remaining {
+		n = r.remaining
+	}
+	for i := 0; i < n; i++ {
+		p[i] = r.b
+	}
+	r.remaining -= n
+	return n, nil
+}
+
+type partialReadErrorReader struct {
+	payload []byte
+	err     error
+	done    bool
+}
+
+func (r *partialReadErrorReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, r.err
+	}
+	r.done = true
+	n := copy(p, r.payload)
+	return n, r.err
+}
+
+func TestSchemaDocCompleteness(t *testing.T) {
+	doc := buildSchemaDoc()
+	if !strings.Contains(doc.JSONEnvelope.Failure, `"details"`) {
+		t.Errorf("expected failure envelope schema to document details, got %s", doc.JSONEnvelope.Failure)
+	}
+	if doc.ControlProtocol.LongOperationTimeoutSeconds != 25 {
+		t.Errorf("expected LongOperationTimeoutSeconds=25, got %d", doc.ControlProtocol.LongOperationTimeoutSeconds)
+	}
+	byName := map[string]commandSchema{}
+	for _, cmd := range doc.Commands {
+		byName[cmd.Name] = cmd
+		if len(cmd.ErrorCodes) == 0 {
+			t.Errorf("command %q is missing ErrorCodes in schema doc", cmd.Name)
+		}
+	}
+	if _, ok := byName["config compile"].DataFields["runtime_fingerprint"]; !ok {
+		t.Errorf("config compile missing runtime_fingerprint in DataFields")
+	}
+	if !strings.Contains(byName["config check"].DataFields["scenarios_checked"], "runtime_fingerprint") {
+		t.Errorf("config check scenarios_checked missing runtime_fingerprint")
+	}
+	if _, ok := byName["explain"].DataFields["scenario_name"]; !ok {
+		t.Errorf("explain missing scenario_name in DataFields")
 	}
 }

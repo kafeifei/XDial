@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -89,12 +90,17 @@ func Compile(lib *model.Library, opts CompileOptions) (*CompileResult, error) {
 		return nil, err
 	}
 
-	rawJSON, err := json.MarshalIndent(config, "", "  ")
+	compactJSON, err := json.Marshal(config)
 	if err != nil {
 		return nil, fmt.Errorf("marshal sing-box config: %w", err)
 	}
 
-	fingerprint, err := computeConfigFingerprint(config)
+	var prettyBuf bytes.Buffer
+	if err := json.Indent(&prettyBuf, compactJSON, "", "  "); err != nil {
+		return nil, fmt.Errorf("format sing-box config: %w", err)
+	}
+
+	fingerprint, err := computeFingerprintFromJSON(compactJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +109,7 @@ func Compile(lib *model.Library, opts CompileOptions) (*CompileResult, error) {
 		ScenarioID:         sc.ID,
 		ScenarioName:       sc.Name,
 		RuntimeFingerprint: fingerprint,
-		SingBoxJSON:        rawJSON,
+		SingBoxJSON:        prettyBuf.Bytes(),
 		Config:             config,
 		ActiveLines:        c.activeLineIDs,
 		ActiveGroups:       c.activeGroupIDs,
@@ -550,6 +556,9 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 		}
 
 	case model.LineTypeSOCKS:
+		if ln.TLS != nil && ln.TLS.Enabled {
+			c.warnings = append(c.warnings, fmt.Sprintf("线路 %s (socks) 配置了 TLS，但上游 sing-box socks 出站不支持 TLS，已按明文 SOCKS 编译", ln.ID))
+		}
 		if ln.Username != "" {
 			out["username"] = ln.Username
 		}
@@ -591,6 +600,7 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 	}
 
 	mergeExtra(out, ln.Extra)
+	stripDirectDetour(out)
 	if ln.Type == model.LineTypeAnyTLS {
 		delete(out, "tcp_fast_open")
 	}
@@ -764,6 +774,7 @@ func (c *compilerState) compileEndpoint(ln model.Line) (map[string]any, error) {
 	}
 
 	mergeExtra(ep, ln.Extra)
+	stripDirectDetour(ep)
 	return ep, nil
 }
 
@@ -866,12 +877,10 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 				"server":       tsDNSTag,
 			},
 		)
-		if len(explicitTS) > 0 {
-			routeRules = append(routeRules, map[string]any{
-				"domain_suffix": explicitTS,
-				"outbound":      c.tsLine.ID,
-			})
-		}
+		routeRules = append(routeRules, map[string]any{
+			"domain_suffix": tsSuffixes,
+			"outbound":      c.tsLine.ID,
+		})
 	}
 
 	if c.ocLine != nil {
@@ -903,30 +912,14 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		}
 		rs := c.ruleSetMap[r.RuleSetID]
 
-		if r.LineID == model.LineBlock {
-			routeRule := map[string]any{
-				"rule_set": []string{rs.ID},
-				"action":   "reject",
-			}
-			if r.Invert {
-				routeRule["invert"] = true
-			}
-			routeRules = append(routeRules, routeRule)
+		routeRules = append(routeRules, buildScenarioRouteRule(rs, r, c.opts.RuleSetCacheDir))
 
+		if r.LineID == model.LineBlock {
 			if dnsRule, ok := buildScenarioDNSRule(rs, r.Invert, map[string]any{"action": "reject"}, c.opts.RuleSetCacheDir); ok {
 				dnsRules = append(dnsRules, dnsRule)
 			}
 			continue
 		}
-
-		routeRule := map[string]any{
-			"rule_set": []string{rs.ID},
-			"outbound": r.LineID,
-		}
-		if r.Invert {
-			routeRule["invert"] = true
-		}
-		routeRules = append(routeRules, routeRule)
 
 		var targetDNS string
 		switch {
@@ -1262,6 +1255,17 @@ func mergeExtra(dst map[string]any, extra map[string]any) {
 	}
 }
 
+func stripDirectDetour(dst map[string]any) {
+	if detour, ok := dst["detour"].(string); ok {
+		trimmed := strings.TrimSpace(detour)
+		if trimmed == "" || trimmed == model.LineDirect {
+			delete(dst, "detour")
+		} else if trimmed != detour {
+			dst["detour"] = trimmed
+		}
+	}
+}
+
 func formatOpenConnectServer(server string, port uint16) string {
 	server = strings.TrimSpace(server)
 	if server == "" || port == 0 || port == 443 {
@@ -1410,6 +1414,65 @@ func cloneHeaders(h map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func classifySingleDimensionRuleSet(rs model.RuleSet, cacheDir string) (pureDomain bool, pureIP bool) {
+	switch rs.Kind {
+	case model.RuleSetInline:
+		hasDom := rs.HasDomainConditions()
+		hasIP := rs.HasIPConditions()
+		hasPort := len(rs.Ports) > 0 || len(rs.PortRanges) > 0
+		pureDomain = hasDom && !hasIP && !hasPort
+		pureIP = !hasDom && hasIP && !hasPort
+	case model.RuleSetRemote:
+		if meta, ok := LookupCachedRuleSet(cacheDir, rs.URL); ok {
+			pureDomain = meta.HasDomain && !meta.HasIP && !meta.HasOther
+			pureIP = !meta.HasDomain && meta.HasIP && !meta.HasOther
+		}
+	}
+	return pureDomain, pureIP
+}
+
+func buildScenarioRouteRule(rs model.RuleSet, r model.ScenarioRule, cacheDir string) map[string]any {
+	var routeRule map[string]any
+	if r.Invert {
+		pureDomain, pureIP := classifySingleDimensionRuleSet(rs, cacheDir)
+		switch {
+		case pureDomain:
+			routeRule = map[string]any{
+				"type": "logical",
+				"mode": "and",
+				"rules": []map[string]any{
+					{"domain_regex": []string{".+"}},
+					{"rule_set": []string{rs.ID}, "invert": true},
+				},
+			}
+		case pureIP:
+			routeRule = map[string]any{
+				"type": "logical",
+				"mode": "and",
+				"rules": []map[string]any{
+					{"domain_regex": []string{".+"}, "invert": true},
+					{"rule_set": []string{rs.ID}, "invert": true},
+				},
+			}
+		default:
+			routeRule = map[string]any{
+				"rule_set": []string{rs.ID},
+				"invert":   true,
+			}
+		}
+	} else {
+		routeRule = map[string]any{
+			"rule_set": []string{rs.ID},
+		}
+	}
+	if r.LineID == model.LineBlock {
+		routeRule["action"] = "reject"
+	} else {
+		routeRule["outbound"] = r.LineID
+	}
+	return routeRule
 }
 
 // buildScenarioDNSRule emits a domain-only DNS rule corresponding to rs without ever

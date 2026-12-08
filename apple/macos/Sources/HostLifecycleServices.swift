@@ -170,8 +170,8 @@ public enum AppInstallLocationHelper: Sendable {
     }
 
     /// Verifies the current bundle signature, stages a copy into `/Applications`, strips `com.apple.quarantine`,
-    /// atomically replaces `targetInstallURL`, opens the relocated bundle, and requests graceful host termination.
-    public static func relocateToApplicationsAndRelaunch() throws {
+    /// and atomically replaces `targetInstallURL`, returning the installed bundle URL.
+    public static func installBundleToApplications() throws -> URL {
         let sourceURL = canonicalBundleURL()
         let targetURL = targetInstallURL
         let canonicalTargetURL = canonicalBundleURL(targetURL)
@@ -225,12 +225,52 @@ public enum AppInstallLocationHelper: Sendable {
             }
         }
 
+        return targetURL
+    }
+
+    /// Runs optional pre-launch cleanup (such as stopping the control socket and releasing the single-instance lock),
+    /// launches the installed bundle at `targetURL`, awaits its launch completion, and terminates the current process.
+    @MainActor
+    public static func launchInstalledBundleAndTerminate(
+        at targetURL: URL,
+        beforeLaunchCleanup: (@MainActor () async -> Void)? = nil
+    ) async {
+        await beforeLaunchCleanup?()
+
         let openConfig = NSWorkspace.OpenConfiguration()
         openConfig.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: targetURL, configuration: openConfig) { _, _ in }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            NSWorkspace.shared.openApplication(at: targetURL, configuration: openConfig) { _, _ in
+                continuation.resume()
+            }
+        }
 
+        NSApp?.terminate(nil)
+    }
+
+    /// Verifies the current bundle signature, stages a copy into `/Applications`, strips `com.apple.quarantine`,
+    /// atomically replaces `targetInstallURL`, opens the relocated bundle, and requests graceful host termination.
+    public static func relocateToApplicationsAndRelaunch() throws {
+        let targetURL = try installBundleToApplications()
         Task { @MainActor in
-            NSApp?.terminate(nil)
+            await launchInstalledBundleAndTerminate(at: targetURL)
+        }
+    }
+
+    private final class LockedDataBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func set(_ next: Data) {
+            lock.lock()
+            data = next
+            lock.unlock()
+        }
+
+        func get() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
         }
     }
 
@@ -245,11 +285,29 @@ public enum AppInstallLocationHelper: Sendable {
         process.standardError = stderrPipe
 
         try process.run()
+
+        // Drain stdout and stderr concurrently before waiting on exit to avoid >64KB pipe buffer deadlocks.
+        let drainGroup = DispatchGroup()
+        let stdoutBox = LockedDataBox()
+        let stderrBox = LockedDataBox()
+
+        drainGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stdoutBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            drainGroup.leave()
+        }
+        drainGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stderrBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+            drainGroup.leave()
+        }
+
+        drainGroup.wait()
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {
-            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = stderrBox.get()
+            let outData = stdoutBox.get()
             let message = String(data: errData.isEmpty ? outData : errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             throw NSError(
@@ -281,7 +339,7 @@ public final class MacHostAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isDrainingTermination {
-            return .terminateNow
+            return didReplyToTermination ? .terminateNow : .terminateLater
         }
         guard let drain = onBeforeTerminate else {
             return .terminateNow

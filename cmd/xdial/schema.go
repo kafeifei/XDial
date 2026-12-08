@@ -41,13 +41,16 @@ type exitCodeSchema struct {
 }
 
 type controlProtoDoc struct {
-	DefaultSocketTemplate string `json:"default_socket_template"`
-	SocketEnvOverride     string `json:"socket_env_override"`
-	Framing               string `json:"framing"`
-	RequestFormat         string `json:"request_format"`
-	SuccessResponseFormat string `json:"success_response_format"`
-	FailureResponseFormat string `json:"failure_response_format"`
-	DefaultTimeoutSeconds int    `json:"default_timeout_seconds"`
+	DefaultSocketTemplate       string   `json:"default_socket_template"`
+	SocketEnvOverride           string   `json:"socket_env_override"`
+	Framing                     string   `json:"framing"`
+	RequestFormat               string   `json:"request_format"`
+	SuccessResponseFormat       string   `json:"success_response_format"`
+	FailureResponseFormat       string   `json:"failure_response_format"`
+	DefaultTimeoutSeconds       int      `json:"default_timeout_seconds"`
+	LongOperationTimeoutSeconds int      `json:"long_operation_timeout_seconds"`
+	LongOperationMethods        []string `json:"long_operation_methods"`
+	MaxResponseBytes            int      `json:"max_response_bytes"`
 }
 
 type commandSchema struct {
@@ -68,7 +71,7 @@ func buildSchemaDoc() schemaDoc {
 		SchemaVersion: SchemaVersion,
 		JSONEnvelope: envelopeSchema{
 			Success: `{"schema_version": 1, "ok": true, "command": "<cmd>", "data": ...}`,
-			Failure: `{"schema_version": 1, "ok": false, "command": "<cmd>", "error": {"code": "<ERR_CODE>", "message": "...", "hint": "..."}}`,
+			Failure: `{"schema_version": 1, "ok": false, "command": "<cmd>", "error": {"code": "<ERR_CODE>", "message": "...", "hint": "...", "details": ...}}`,
 		},
 		GlobalFlags: []flagSchema{
 			{
@@ -98,13 +101,16 @@ func buildSchemaDoc() schemaDoc {
 			{Code: ExitRuntime, Name: "EXIT_RUNTIME", Meaning: "运行时操作、IO、网络或迁移错误"},
 		},
 		ControlProtocol: controlProtoDoc{
-			DefaultSocketTemplate: "~/.xdial/v3/run/<release|debug>/control.sock",
-			SocketEnvOverride:     "XDIAL_SOCKET",
-			Framing:               "Single-line UTF-8 JSON delimited by \\n over Unix domain socket",
-			RequestFormat:         `{"method": "<method>", "params": {...}}`,
-			SuccessResponseFormat: `{"ok": true, "data": ...}`,
-			FailureResponseFormat: `{"ok": false, "error": {"code": "...", "message": "...", "hint": "..."}}`,
-			DefaultTimeoutSeconds: 10,
+			DefaultSocketTemplate:       "~/.xdial/v3/run/<release|debug>/control.sock",
+			SocketEnvOverride:           "XDIAL_SOCKET",
+			Framing:                     "Single-line UTF-8 JSON delimited by \\n over Unix domain socket",
+			RequestFormat:               `{"method": "<method>", "params": {...}}`,
+			SuccessResponseFormat:       `{"ok": true, "data": ...}`,
+			FailureResponseFormat:       `{"ok": false, "error": {"code": "...", "message": "...", "hint": "...", "details": ...}}`,
+			DefaultTimeoutSeconds:       10,
+			LongOperationTimeoutSeconds: 25,
+			LongOperationMethods:        []string{"connect", "switch", "urltest"},
+			MaxResponseBytes:            maxControlRespBytes,
 		},
 		Commands: []commandSchema{
 			{
@@ -119,6 +125,7 @@ func buildSchemaDoc() schemaDoc {
 					"os":               "操作系统",
 					"arch":             "CPU 架构",
 				},
+				ErrorCodes: []string{"ERR_INVALID_ARGS"},
 			},
 			{
 				Name:    "schema",
@@ -126,12 +133,15 @@ func buildSchemaDoc() schemaDoc {
 				Usage:   "schema [--json]",
 				Summary: "输出完整的自描述命令树、参数说明、返回字段、退出码表与控制协议文档",
 				DataFields: map[string]string{
+					"cli_version":      "XDial CLI 版本号",
 					"schema_version":   "Schema 版本号（固定为 1）",
+					"json_envelope":    "统一 JSON 响应信封格式",
 					"global_flags":     "全局选项列表",
 					"exit_codes":       "固定退出码表",
-					"control_protocol": "宿主控制 Unix socket 协议说明",
+					"control_protocol": "宿主控制 Unix socket 协议说明（常规超时 10s，connect/switch/urltest 长操作超时 25s）",
 					"commands":         "全部子命令定义列表",
 				},
+				ErrorCodes: []string{"ERR_INVALID_ARGS"},
 			},
 			{
 				Name:    "init",
@@ -146,7 +156,7 @@ func buildSchemaDoc() schemaDoc {
 					"path":    "写入路径（提供 --output 时）",
 					"library": "生成的 model.Library 文档",
 				},
-				ErrorCodes: []string{"ERR_IO", "ERR_INVALID_ARGS"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_JSON_ENCODE"},
 			},
 			{
 				Name:    "config check",
@@ -160,13 +170,13 @@ func buildSchemaDoc() schemaDoc {
 					{Name: "--credentials", Type: "string", Description: "凭据字典 JSON 文件路径（未传时注入结构校验占位凭据）"},
 				},
 				DataFields: map[string]string{
-					"valid":                       "是否全部校验通过",
-					"schema_version":              "配置 Schema 版本",
-					"scenarios_checked":           "各场景编译摘要（active_lines/active_groups/rule_sets/warnings）",
-					"required_credentials":        "配置中线路引用的全部 CredentialRef 键名",
+					"valid":                        "是否全部校验通过",
+					"schema_version":               "配置 Schema 版本",
+					"scenarios_checked":            "各场景编译摘要（scenario_id/scenario_name/runtime_fingerprint/active_lines/active_groups/rule_sets/warnings）",
+					"required_credentials":         "配置中线路引用的全部 CredentialRef 键名",
 					"used_placeholder_credentials": "是否使用了占位凭据进行结构校验",
 				},
-				ErrorCodes: []string{"ERR_CONFIG_INVALID", "ERR_VALIDATION", "ERR_COMPILE_FAILED", "ERR_IO"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_VALIDATION", "ERR_CREDENTIALS_INVALID", "ERR_COMPILE_FAILED", "ERR_SINGBOX_CHECK_FAILED"},
 			},
 			{
 				Name:    "config compile",
@@ -183,15 +193,16 @@ func buildSchemaDoc() schemaDoc {
 					{Name: "--working-dir", Type: "string", Description: "运行时工作目录（用于 Tailscale state_directory 等）"},
 				},
 				DataFields: map[string]string{
-					"scenario_id":     "编译的场景 ID",
-					"scenario_name":   "编译的场景名称",
-					"active_lines":    "有效依赖闭包中的线路 ID 列表",
-					"active_groups":   "有效依赖闭包中的线路组 ID 列表",
-					"rule_sets":       "启用的规则集 ID 列表",
-					"warnings":        "编译警告（例如未注入凭据提示）",
-					"sing_box_config": "标准 sing-box JSON 配置对象",
+					"scenario_id":         "编译的场景 ID",
+					"scenario_name":       "编译的场景名称",
+					"runtime_fingerprint": "编译产物确定性运行时指纹（runtime-v1:...）",
+					"active_lines":        "有效依赖闭包中的线路 ID 列表",
+					"active_groups":       "有效依赖闭包中的线路组 ID 列表",
+					"rule_sets":           "启用的规则集 ID 列表",
+					"warnings":            "编译警告（例如未注入凭据或 SOCKS TLS 提示）",
+					"sing_box_config":     "标准 sing-box JSON 配置对象",
 				},
-				ErrorCodes: []string{"ERR_CONFIG_INVALID", "ERR_VALIDATION", "ERR_COMPILE_FAILED", "ERR_IO"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_CREDENTIALS_INVALID", "ERR_COMPILE_FAILED", "ERR_SINGBOX_CHECK_FAILED"},
 			},
 			{
 				Name:    "explain",
@@ -206,21 +217,22 @@ func buildSchemaDoc() schemaDoc {
 					{Name: "--scenario", Type: "string", Description: "目标场景 ID（默认使用 active_scenario_id）"},
 				},
 				DataFields: map[string]string{
-					"target":                    "原始查询目标",
-					"parsed_host":               "解析出的主机名",
-					"parsed_ip":                 "解析出的 IP 地址",
-					"parsed_port":               "解析出的端口",
-					"scenario_id":               "评估的场景 ID",
-					"matched_rule_index":        "命中规则序号（-1 表示命中第一层内网后缀或回落 final）",
-					"matched_rule_set_id":       "命中的规则集 ID",
-					"matched_reason":            "命中原因说明",
-					"selected_line_id":          "最终选定的出口线路或组 ID",
-					"selected_line_type":        "出口类型",
-					"dns_server_tag":            "对应的 sing-box DNS 服务器 tag",
-					"dns_perspective":           "DNS 解析视角说明",
+					"target":                     "原始查询目标",
+					"parsed_host":                "解析出的主机名",
+					"parsed_ip":                  "解析出的 IP 地址",
+					"parsed_port":                "解析出的端口",
+					"scenario_id":                "评估的场景 ID",
+					"scenario_name":              "评估的场景名称",
+					"matched_rule_index":         "命中规则序号（-1 表示命中第一层内网后缀或回落 final）",
+					"matched_rule_set_id":        "命中的规则集 ID",
+					"matched_reason":             "命中原因说明",
+					"selected_line_id":           "最终选定的出口线路或组 ID",
+					"selected_line_type":         "出口类型",
+					"dns_server_tag":             "对应的 sing-box DNS 服务器 tag",
+					"dns_perspective":            "DNS 解析视角说明",
 					"candidate_remote_rule_sets": "此前经过的远程规则集 ID（需运行时 .srs 匹配）",
 				},
-				ErrorCodes: []string{"ERR_CONFIG_INVALID", "ERR_VALIDATION", "ERR_EXPLAIN_FAILED", "ERR_IO"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_EXPLAIN_FAILED"},
 			},
 			{
 				Name:    "sub preview",
@@ -247,7 +259,7 @@ func buildSchemaDoc() schemaDoc {
 					"scenario":        "生成的场景（若有）",
 					"warnings":        "导入警告列表",
 				},
-				ErrorCodes: []string{"ERR_SUBSCRIPTION_INVALID", "ERR_FETCH_FAILED", "ERR_IO"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_SUBSCRIPTION_INVALID", "ERR_FETCH_FAILED", "ERR_IO"},
 			},
 			{
 				Name:    "sub import",
@@ -277,7 +289,7 @@ func buildSchemaDoc() schemaDoc {
 					"credential_refs":  "本次相关凭据引用键名列表（不含明文）",
 					"warnings":         "导入/刷新警告",
 				},
-				ErrorCodes: []string{"ERR_SUBSCRIPTION_INVALID", "ERR_CONFIG_INVALID", "ERR_FETCH_FAILED", "ERR_IO"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_CREDENTIALS_INVALID", "ERR_FETCH_FAILED", "ERR_SUBSCRIPTION_INVALID", "ERR_JSON_ENCODE"},
 			},
 			{
 				Name:    "import-legacy",
@@ -292,52 +304,52 @@ func buildSchemaDoc() schemaDoc {
 					{Name: "--dry-run", Type: "bool", Default: "false", Description: "仅输出迁移统计报告，绝不写盘、绝不印出明文密码"},
 				},
 				DataFields: map[string]string{
-					"vault_path":       "读取的旧加密库路径",
-					"dry_run":          "是否为演练模式",
-					"report":           "迁移统计报告（sources/lines/groups/rule_sets/scenarios/secrets/skipped）",
-					"written_library":  "写出的配置库路径（非 dry-run 且提供 --output）",
-					"written_creds":    "写出的凭据文件路径（非 dry-run 且提供 --credentials-out）",
-					"credential_refs":  "迁移出的凭据引用键名列表（不含明文）",
+					"vault_path":      "读取的旧加密库路径",
+					"dry_run":         "是否为演练模式",
+					"report":          "迁移统计报告（sources/lines/groups/rule_sets/scenarios/secrets/skipped）",
+					"written_library": "写出的配置库路径（非 dry-run 且提供 --output）",
+					"written_creds":   "写出的凭据文件路径（非 dry-run 且提供 --credentials-out）",
+					"credential_refs": "迁移出的凭据引用键名列表（不含明文）",
 				},
-				ErrorCodes: []string{"ERR_LEGACY_KEYCHAIN", "ERR_LEGACY_MIGRATION", "ERR_IO"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_INVALID_KEY", "ERR_LEGACY_KEYCHAIN", "ERR_LEGACY_MIGRATION", "ERR_IO", "ERR_JSON_ENCODE"},
 			},
 			{
-				Name:      "status",
-				Mode:      "online",
-				Usage:     "status [--json]",
-				Summary:   "查询宿主运行状态、活动场景、隧道连接与分组选线摘要",
-				RPCMethod: "status",
-				ErrorCodes: []string{"ERR_HOST_UNAVAILABLE", "ERR_REMOTE_ERROR"},
+				Name:       "status",
+				Mode:       "online",
+				Usage:      "status [--json]",
+				Summary:    "查询宿主运行状态、活动场景、隧道连接与分组选线摘要",
+				RPCMethod:  "status",
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 			{
 				Name:      "connect",
 				Mode:      "online",
 				Usage:     "connect [scenario-id] [--json]",
-				Summary:   "启动宿主隧道连接（可选指定目标场景 ID）",
+				Summary:   "启动宿主隧道连接（可选指定目标场景 ID，长操作超时 25s）",
 				RPCMethod: "connect",
 				Args: []argSchema{
 					{Name: "scenario-id", Required: false, Description: "要连接的场景 ID"},
 				},
-				ErrorCodes: []string{"ERR_HOST_UNAVAILABLE", "ERR_REMOTE_ERROR"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 			{
-				Name:      "disconnect",
-				Mode:      "online",
-				Usage:     "disconnect [--json]",
-				Summary:   "断开宿主隧道连接",
-				RPCMethod: "disconnect",
-				ErrorCodes: []string{"ERR_HOST_UNAVAILABLE", "ERR_REMOTE_ERROR"},
+				Name:       "disconnect",
+				Mode:       "online",
+				Usage:      "disconnect [--json]",
+				Summary:    "断开宿主隧道连接",
+				RPCMethod:  "disconnect",
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 			{
 				Name:      "switch",
 				Mode:      "online",
 				Usage:     "switch <scenario-id> [--json]",
-				Summary:   "切换宿主当前活动场景并触发配置重载",
+				Summary:   "切换宿主当前活动场景并触发配置重载（长操作超时 25s）",
 				RPCMethod: "switch",
 				Args: []argSchema{
 					{Name: "scenario-id", Required: true, Description: "目标场景 ID"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_HOST_UNAVAILABLE", "ERR_REMOTE_ERROR"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 			{
 				Name:      "select",
@@ -349,18 +361,18 @@ func buildSchemaDoc() schemaDoc {
 					{Name: "group-id", Required: true, Description: "selector 线路组 ID"},
 					{Name: "outbound-id", Required: true, Description: "组内目标线路或子组 ID"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_HOST_UNAVAILABLE", "ERR_REMOTE_ERROR"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 			{
 				Name:      "urltest",
 				Mode:      "online",
 				Usage:     "urltest [group-id] [--json]",
-				Summary:   "触发线路组测速（可指定 group-id 或测速全部组）",
+				Summary:   "触发线路组测速（可指定 group-id 或测速全部组，长操作超时 25s）",
 				RPCMethod: "urltest",
 				Args: []argSchema{
 					{Name: "group-id", Required: false, Description: "要测速的线路组 ID"},
 				},
-				ErrorCodes: []string{"ERR_HOST_UNAVAILABLE", "ERR_REMOTE_ERROR"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 			{
 				Name:      "logs",
@@ -371,7 +383,7 @@ func buildSchemaDoc() schemaDoc {
 				Flags: []flagSchema{
 					{Name: "--limit", Type: "int", Default: "100", Description: "返回日志最大条数"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_HOST_UNAVAILABLE", "ERR_REMOTE_ERROR"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 			{
 				Name:      "doctor",
@@ -387,6 +399,7 @@ func buildSchemaDoc() schemaDoc {
 					"host":         "宿主在线返回的详细诊断数据",
 					"hints":        "建议操作提示",
 				},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 		},
 	}

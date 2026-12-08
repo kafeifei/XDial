@@ -414,32 +414,49 @@ func (c *execContext) printRootHelp() int {
 
 func (c *execContext) printSubHelp(name string) int {
 	doc := buildSchemaDoc()
+	var matched []commandSchema
 	for _, cmd := range doc.Commands {
 		if cmd.Name == name || strings.HasPrefix(cmd.Name, name+" ") {
-			if c.Global.JSON {
-				return c.success("help", cmd, nil)
-			}
-			fmt.Fprintf(c.Stdout, "命令: %s (%s)\n", cmd.Name, cmd.Mode)
-			fmt.Fprintf(c.Stdout, "用法: %s\n", cmd.Usage)
-			fmt.Fprintf(c.Stdout, "说明: %s\n", cmd.Summary)
-			if len(cmd.Args) > 0 {
-				fmt.Fprintln(c.Stdout, "位置参数:")
-				for _, a := range cmd.Args {
-					req := "可选"
-					if a.Required {
-						req = "必填"
-					}
-					fmt.Fprintf(c.Stdout, "  %-18s [%s] %s\n", a.Name, req, a.Description)
-				}
-			}
-			if len(cmd.Flags) > 0 {
-				fmt.Fprintln(c.Stdout, "选项:")
-				for _, f := range cmd.Flags {
-					fmt.Fprintf(c.Stdout, "  %-22s (%s) %s\n", f.Name, f.Type, f.Description)
-				}
-			}
-			return ExitOK
+			matched = append(matched, cmd)
 		}
 	}
-	return c.printRootHelp()
+	if len(matched) == 0 {
+		return c.fail("xdial", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_UNKNOWN_COMMAND",
+			Message:  fmt.Sprintf("未知子命令 %q", name),
+			Hint:     "运行 `xdial --help` 或 `xdial schema --json` 查看支持的子命令",
+		})
+	}
+	if c.Global.JSON {
+		if len(matched) == 1 {
+			return c.success("help", matched[0], nil)
+		}
+		return c.success("help", matched, nil)
+	}
+	for i, cmd := range matched {
+		if i > 0 {
+			fmt.Fprintln(c.Stdout)
+		}
+		fmt.Fprintf(c.Stdout, "命令: %s (%s)\n", cmd.Name, cmd.Mode)
+		fmt.Fprintf(c.Stdout, "用法: %s\n", cmd.Usage)
+		fmt.Fprintf(c.Stdout, "说明: %s\n", cmd.Summary)
+		if len(cmd.Args) > 0 {
+			fmt.Fprintln(c.Stdout, "位置参数:")
+			for _, a := range cmd.Args {
+				req := "可选"
+				if a.Required {
+					req = "必填"
+				}
+				fmt.Fprintf(c.Stdout, "  %-18s [%s] %s\n", a.Name, req, a.Description)
+			}
+		}
+		if len(cmd.Flags) > 0 {
+			fmt.Fprintln(c.Stdout, "选项:")
+			for _, f := range cmd.Flags {
+				fmt.Fprintf(c.Stdout, "  %-22s (%s) %s\n", f.Name, f.Type, f.Description)
+			}
+		}
+	}
+	return ExitOK
 }

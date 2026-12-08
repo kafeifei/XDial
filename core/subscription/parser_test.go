@@ -1082,4 +1082,231 @@ proxies:
 	}
 }
 
+func TestURIEdgeCasesSOCKSTLSWarningsAndPerfSafety(t *testing.T) {
+	// 1. Case-insensitive VMESS://, VLESS with /path & partial invalid query, HTTP/HTTPS default ports, SIP002 % password, SOCKS TLS warning
+	vmessJSON := `{"ps":"Upper VMess","add":"vm.example.com","port":"443","id":"11111111-1111-1111-1111-111111111111","net":"ws","path":"/ws","tls":"tls"}`
+	vmessUpper := "VMESS://" + base64.StdEncoding.EncodeToString([]byte(vmessJSON))
+	vlessPath := "vless://22222222-2222-2222-2222-222222222222@vl.example.com:443/ws?type=ws&bad=%ZZ&security=tls#VL%20Path"
+	httpDefault := "http://user:pw@http.example.com/pac#HTTP%2080"
+	httpsDefault := "https://https.example.com#HTTPS%20443"
+	ssB64Pct := "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:pw%25ok")) + "@ss.example.com:8388#SS%20Pct"
+	socksTLS := "socks5://u:p@socks.example.com:1080?tls=true#SOCKS%20TLS"
+
+	res, err := Parse([]byte(strings.Join([]string{vmessUpper, vlessPath, httpDefault, httpsDefault, ssB64Pct, socksTLS}, "\n")), ParseOptions{
+		SourceID:   "uri-edge",
+		SourceName: "URI Edge",
+	})
+	if err != nil {
+		t.Fatalf("Parse URI edge cases failed: %v", err)
+	}
+	if len(res.Lines) != 6 {
+		t.Fatalf("expected 6 lines, got %d (warnings: %v)", len(res.Lines), res.Source.ImportWarnings)
+	}
+	byName := map[string]model.Line{}
+	for _, ln := range res.Lines {
+		byName[ln.Name] = ln
+	}
+	if byName["VL Path"].Server != "vl.example.com" || byName["VL Path"].ServerPort != 443 || byName["VL Path"].Transport == nil || byName["VL Path"].Transport.Type != "ws" || byName["VL Path"].TLS == nil || !byName["VL Path"].TLS.Enabled {
+		t.Fatalf("unexpected VLESS path/partial query parse: %+v", byName["VL Path"])
+	}
+	if byName["HTTP 80"].ServerPort != 80 || byName["HTTPS 443"].ServerPort != 443 {
+		t.Fatalf("unexpected HTTP/HTTPS default ports: http=%d https=%d", byName["HTTP 80"].ServerPort, byName["HTTPS 443"].ServerPort)
+	}
+	if gotPW := res.Credentials[byName["SS Pct"].CredentialRef]; gotPW != "pw%25ok" {
+		t.Fatalf("expected SIP002 base64 %% password preserved verbatim as pw%%25ok, got %q", gotPW)
+	}
+	if !strings.Contains(strings.Join(res.Source.ImportWarnings, "\n"), "sing-box socks 出站不支持 TLS") {
+		t.Fatalf("expected SOCKS TLS warning in URI parse, got %v", res.Source.ImportWarnings)
+	}
+
+	// 2. Clash & Surge SOCKS TLS warnings
+	clashSocks := `
+proxies:
+  - name: "Clash SOCKS TLS"
+    type: socks5
+    server: 1.2.3.4
+    port: 1080
+    tls: true
+`
+	clashRes, err := Parse([]byte(clashSocks), ParseOptions{SourceID: "clash-socks", SourceName: "ClashSocks"})
+	if err != nil {
+		t.Fatalf("Parse Clash SOCKS TLS failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(clashRes.Source.ImportWarnings, "\n"), "sing-box socks 出站不支持 TLS") {
+		t.Fatalf("expected Clash SOCKS TLS warning, got %v", clashRes.Source.ImportWarnings)
+	}
+
+	surgeSocks := `
+[Proxy]
+Surge SOCKS TLS = socks5-tls, 1.2.3.4, 1080, username=u, password=p
+`
+	surgeRes, err := Parse([]byte(surgeSocks), ParseOptions{SourceID: "surge-socks", SourceName: "SurgeSocks"})
+	if err != nil {
+		t.Fatalf("Parse Surge SOCKS TLS failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(surgeRes.Source.ImportWarnings, "\n"), "sing-box socks 出站不支持 TLS") {
+		t.Fatalf("expected Surge SOCKS TLS warning, got %v", surgeRes.Source.ImportWarnings)
+	}
+
+	// 3. pruneStaleReferences strips direct/block/missing/disabled extra.detour
+	libDetour := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{ID: "l-direct", Name: "DirectDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.1", ServerPort: 1080, Extra: map[string]any{"detour": model.LineDirect}},
+			{ID: "l-block", Name: "BlockDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.2", ServerPort: 1080, Extra: map[string]any{"detour": model.LineBlock}},
+			{ID: "l-missing", Name: "MissingDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.3", ServerPort: 1080, Extra: map[string]any{"detour": "gone"}},
+			{ID: "l-disabled-target", Name: "DisabledTarget", Type: model.LineTypeSOCKS, Enabled: model.BoolPtr(false), Server: "1.1.1.4", ServerPort: 1080},
+			{ID: "l-disabled-detour", Name: "DisabledDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.5", ServerPort: 1080, Extra: map[string]any{"detour": "l-disabled-target"}},
+			{ID: "l-ok-target", Name: "OKTarget", Type: model.LineTypeSOCKS, Server: "1.1.1.6", ServerPort: 1080},
+			{ID: "l-ok-detour", Name: "OKDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.7", ServerPort: 1080, Extra: map[string]any{"detour": "l-ok-target"}},
+		},
+		Scenarios: []model.Scenario{{ID: "s1", Name: "S1", FinalLineID: model.LineDirect}},
+	}
+	pruneStaleReferences(libDetour, "sub-x", nil)
+	for _, ln := range libDetour.Lines {
+		_, hasDetour := ln.Extra["detour"]
+		if ln.ID == "l-ok-detour" {
+			if !hasDetour {
+				t.Errorf("expected valid detour preserved on %s", ln.ID)
+			}
+		} else if hasDetour {
+			t.Errorf("expected invalid/direct/disabled detour stripped on %s, got %#v", ln.ID, ln.Extra["detour"])
+		}
+	}
+
+	// 4. ruleAggregator O(1) dedup preserves domain vs domain-suffix while deduplicating repeats
+	agg := newRuleAggregator("sub-perf", newStableIDTracker("sub-perf"))
+	for i := 0; i < 2000; i++ {
+		agg.addInlineRule("DOMAIN", "dup.example.com", model.LineDirect, func(string) {})
+		agg.addInlineRule("DOMAIN-SUFFIX", "dup.example.com", model.LineDirect, func(string) {})
+		agg.addInlineRule("DST-PORT", "443", model.LineDirect, func(string) {})
+	}
+	rss, _ := agg.finish()
+	if len(rss) != 1 || len(rss[0].Domains) != 1 || len(rss[0].DomainSuffixes) != 1 || len(rss[0].Ports) != 1 {
+		t.Fatalf("unexpected ruleAggregator dedup result: %+v", rss)
+	}
+}
+
+func TestNoFalseSOCKSWarningsAndGroupCyclePruning(t *testing.T) {
+	// 1. Clash trojan + http(tls: true) emit ZERO false SOCKS TLS warnings
+	clashNoFalseWarn := `
+proxies:
+  - name: "Trojan TLS"
+    type: trojan
+    server: tr.example.com
+    port: 443
+    password: pw1
+  - name: "HTTPS Proxy"
+    type: http
+    server: https.example.com
+    port: 443
+    tls: true
+    username: u
+    password: p
+`
+	clashRes, err := Parse([]byte(clashNoFalseWarn), ParseOptions{
+		SourceID:   "clash-tls-ok",
+		SourceName: "ClashTLS",
+	})
+	if err != nil {
+		t.Fatalf("Parse Clash trojan+http failed: %v", err)
+	}
+	if warns := strings.Join(clashRes.Source.ImportWarnings, "\n"); strings.Contains(warns, "sing-box socks 出站不支持 TLS") {
+		t.Fatalf("expected ZERO false SOCKS TLS warnings for Clash trojan/http, got: %v", clashRes.Source.ImportWarnings)
+	}
+
+	// 2. Surge https emits ZERO false SOCKS TLS warnings, while socks5-tls still emits it
+	surgeMix := `
+[Proxy]
+Surge HTTPS = https, https.example.com, 443, username=u, password=p
+Surge SOCKS TLS = socks5-tls, socks.example.com, 1080, username=u, password=p
+`
+	surgeRes, err := Parse([]byte(surgeMix), ParseOptions{
+		SourceID:   "surge-tls-mix",
+		SourceName: "SurgeTLS",
+	})
+	if err != nil {
+		t.Fatalf("Parse Surge https+socks5-tls failed: %v", err)
+	}
+	if len(surgeRes.Source.ImportWarnings) != 1 || !strings.Contains(surgeRes.Source.ImportWarnings[0], "Surge SOCKS TLS") || !strings.Contains(surgeRes.Source.ImportWarnings[0], "sing-box socks 出站不支持 TLS") {
+		t.Fatalf("expected exactly 1 SOCKS TLS warning only for socks5-tls, got: %v", surgeRes.Source.ImportWarnings)
+	}
+
+	// 3. 2-group pure cycle G1 -> G2 -> G1 sanitizes cleanly (drops empty G2 & G1, falls back to valid default group)
+	clashPureCycle := `
+proxies:
+  - name: "Node 1"
+    type: ss
+    server: node1.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw1
+proxy-groups:
+  - name: "G1"
+    type: select
+    proxies:
+      - "G2"
+  - name: "G2"
+    type: select
+    proxies:
+      - "G1"
+rules:
+  - MATCH,G1
+`
+	pureRes, err := Parse([]byte(clashPureCycle), ParseOptions{
+		SourceID:   "clash-pure-cycle",
+		SourceName: "PureCycle",
+	})
+	if err != nil {
+		t.Fatalf("Parse Clash 2-group pure cycle failed: %v", err)
+	}
+	pureLib, _, err := ApplyToLibrary(nil, nil, pureRes)
+	if err != nil {
+		t.Fatalf("ApplyToLibrary pure cycle failed: %v", err)
+	}
+	if err := pureLib.Validate(); err != nil {
+		t.Fatalf("Library.Validate pure cycle failed: %v", err)
+	}
+
+	// 4. 2-group cycle G1 -> [G2, Node 1], G2 -> [G1] prunes G2 from G1 so G1 survives with [Node 1] and validates
+	clashPartialCycle := `
+proxies:
+  - name: "Node 1"
+    type: ss
+    server: node1.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw1
+proxy-groups:
+  - name: "G1"
+    type: select
+    proxies:
+      - "G2"
+      - "Node 1"
+  - name: "G2"
+    type: select
+    proxies:
+      - "G1"
+rules:
+  - MATCH,G1
+`
+	partRes, err := Parse([]byte(clashPartialCycle), ParseOptions{
+		SourceID:   "clash-partial-cycle",
+		SourceName: "PartialCycle",
+	})
+	if err != nil {
+		t.Fatalf("Parse Clash partial cycle failed: %v", err)
+	}
+	if len(partRes.Groups) != 1 || partRes.Groups[0].Name != "G1" || len(partRes.Groups[0].Members) != 1 || partRes.Groups[0].Selected != partRes.Lines[0].ID {
+		t.Fatalf("expected G1 to survive with [Node 1] and Selected=%q, got %+v", partRes.Lines[0].ID, partRes.Groups)
+	}
+	partLib, _, err := ApplyToLibrary(nil, nil, partRes)
+	if err != nil {
+		t.Fatalf("ApplyToLibrary partial cycle failed: %v", err)
+	}
+	if err := partLib.Validate(); err != nil {
+		t.Fatalf("Library.Validate partial cycle failed: %v", err)
+	}
+}
+
 

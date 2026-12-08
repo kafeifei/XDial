@@ -78,8 +78,8 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 		}
 	}
 
-	buildResult := func(ruleIdx int, ruleSetID, reason, lineID string, layer1TS, layer1OC bool, candidates []string) *ExplainResult {
-		dnsTag, dnsPerspective := explainDNS(lineID, ocLine, tsLine, layer1TS, layer1OC, parsedAddr.IsValid() && parsedHost == "")
+	buildResult := func(ruleIdx int, ruleSetID, reason, lineID string, candidates []string) *ExplainResult {
+		dnsTag, dnsPerspective := resolveExplainDNS(sc, ruleSetMap, parsedHost, parsedAddr, lineID, finalLineID, ocLine, tsLine)
 		res := &ExplainResult{
 			Target:                  target,
 			ParsedHost:              parsedHost,
@@ -105,12 +105,12 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 	if parsedHost != "" {
 		if tsLine != nil {
 			if matchDomainSuffix(parsedHost, ".ts.net") {
-				return buildResult(-1, "", "第一层内网权威域名优先（匹配 Tailscale .ts.net）", tsLine.ID, true, false, nil), nil
+				return buildResult(-1, "", "第一层内网权威域名优先（匹配 Tailscale .ts.net）", tsLine.ID, nil), nil
 			}
 			if tsLine.Tailscale != nil {
 				for _, suf := range normalizeDomains(tsLine.Tailscale.Domains) {
 					if matchDomainSuffix(parsedHost, suf) {
-						return buildResult(-1, "", fmt.Sprintf("第一层内网权威域名优先（匹配 Tailscale 后缀 %s）", suf), tsLine.ID, true, false, nil), nil
+						return buildResult(-1, "", fmt.Sprintf("第一层内网权威域名优先（匹配 Tailscale 后缀 %s）", suf), tsLine.ID, nil), nil
 					}
 				}
 			}
@@ -118,7 +118,7 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 		if ocLine != nil && ocLine.OpenConnect != nil {
 			for _, suf := range normalizeDomains(ocLine.OpenConnect.Domains) {
 				if matchDomainSuffix(parsedHost, suf) {
-					return buildResult(-1, "", fmt.Sprintf("第一层内网权威域名优先（匹配 OpenConnect 后缀 %s）", suf), ocLine.ID, false, true, nil), nil
+					return buildResult(-1, "", fmt.Sprintf("第一层内网权威域名优先（匹配 OpenConnect 后缀 %s）", suf), ocLine.ID, nil), nil
 				}
 			}
 		}
@@ -151,7 +151,7 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 			}
 		}
 		if matched {
-			return buildResult(idx, rs.ID, reason, r.LineID, false, false, candidates), nil
+			return buildResult(idx, rs.ID, reason, r.LineID, candidates), nil
 		}
 	}
 
@@ -163,8 +163,6 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 				"",
 				fmt.Sprintf("命中 Tailscale 内网网段自动捕获（%s）", parsedAddr.String()),
 				tsLine.ID,
-				false,
-				false,
 				candidates,
 			), nil
 		}
@@ -174,15 +172,74 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 				"",
 				fmt.Sprintf("命中 OpenConnect 企业内网网段候选捕获（%s，以网关实际下发路由为准）", parsedAddr.String()),
 				ocLine.ID,
-				false,
-				false,
 				candidates,
 			), nil
 		}
 	}
 
 	// Layer 3: Final fallback
-	return buildResult(-1, "", "未命中前置规则，回落到场景默认出口 final", finalLineID, false, false, candidates), nil
+	return buildResult(-1, "", "未命中前置规则，回落到场景默认出口 final", finalLineID, candidates), nil
+}
+
+func resolveExplainDNS(sc *model.Scenario, ruleSetMap map[string]model.RuleSet, parsedHost string, parsedAddr netip.Addr, routeLineID string, finalLineID string, ocLine, tsLine *model.Line) (string, string) {
+	if parsedHost == "" {
+		return explainDNS(routeLineID, ocLine, tsLine, false, false, parsedAddr.IsValid())
+	}
+
+	// Layer 1: Intranet authoritative names (Tailscale & OpenConnect)
+	if tsLine != nil {
+		if matchDomainSuffix(parsedHost, ".ts.net") {
+			return explainDNS(tsLine.ID, ocLine, tsLine, true, false, false)
+		}
+		if tsLine.Tailscale != nil {
+			for _, suf := range normalizeDomains(tsLine.Tailscale.Domains) {
+				if matchDomainSuffix(parsedHost, suf) {
+					return explainDNS(tsLine.ID, ocLine, tsLine, true, false, false)
+				}
+			}
+		}
+	}
+	if ocLine != nil && ocLine.OpenConnect != nil {
+		for _, suf := range normalizeDomains(ocLine.OpenConnect.Domains) {
+			if matchDomainSuffix(parsedHost, suf) {
+				return explainDNS(ocLine.ID, ocLine, tsLine, false, true, false)
+			}
+		}
+	}
+
+	// Layer 2: Scenario rules eligible for dns.rules (matching buildScenarioDNSRule)
+	for _, r := range sc.Rules {
+		if !r.IsEnabled() {
+			continue
+		}
+		rs, ok := ruleSetMap[r.RuleSetID]
+		if !ok || rs.Kind == model.RuleSetRemote {
+			continue
+		}
+		if !rs.HasDomainConditions() {
+			continue
+		}
+		hasNonDomain := rs.HasIPConditions() || len(rs.Ports) > 0 || len(rs.PortRanges) > 0
+		if r.Invert && hasNonDomain {
+			continue
+		}
+		_, domMatched, _ := matchInlineRuleSet(model.RuleSet{
+			ID:             rs.ID,
+			Domains:        rs.Domains,
+			DomainSuffixes: rs.DomainSuffixes,
+			DomainKeywords: rs.DomainKeywords,
+			DomainRegexes:  rs.DomainRegexes,
+		}, parsedHost, netip.Addr{}, 0)
+		if r.Invert {
+			domMatched = !domMatched
+		}
+		if domMatched {
+			return explainDNS(r.LineID, ocLine, tsLine, false, false, false)
+		}
+	}
+
+	// Layer 3: dns.final fallback
+	return explainDNS(finalLineID, ocLine, tsLine, false, false, false)
 }
 
 func explainDNS(lineID string, ocLine, tsLine *model.Line, layer1TS, layer1OC, isIPOnly bool) (string, string) {

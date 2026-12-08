@@ -132,7 +132,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             setupOptions.logMaxLines = 500
             #if !os(macOS)
             setupOptions.oomKillerEnabled = true
-            setupOptions.oomMemoryLimit = 45 * 1024 * 1024
+            setupOptions.oomMemoryLimit = 0
             #endif
 
             var setupError: NSError?
@@ -141,6 +141,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     NSLocalizedDescriptionKey: "LibboxSetup 失败"
                 ])
             }
+            LibboxReloadSetupOptions(setupOptions)
 
             guard isCurrentGeneration(generation) else {
                 completionHandler(Self.cancelledStartError())
@@ -211,12 +212,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        _ = reason
         stateLock.lock()
         tunnelGeneration &+= 1
         stateLock.unlock()
-        cleanupRuntime()
-        completionHandler()
+
+        let completionBox = UnsafeSendableBox(value: completionHandler)
+        lifecycleQueue.async { [weak self] in
+            self?.cleanupRuntime()
+            if reason == .userInitiated {
+                TunnelEnvelopeStore.clearSharedEnvelope()
+            }
+            completionBox.value()
+        }
     }
 
     public override func sleep(completionHandler: @escaping () -> Void) {
@@ -464,47 +471,57 @@ extension PacketTunnelProvider: LibboxCommandServerHandlerProtocol {
         stateLock.lock()
         tunnelGeneration &+= 1
         stateLock.unlock()
-        cleanupRuntime()
-        cancelTunnelWithError(nil)
+        lifecycleQueue.async { [weak self] in
+            guard let self else { return }
+            self.cleanupRuntime()
+            self.cancelTunnelWithError(nil)
+        }
     }
 
     public func serviceReload() throws {
-        let workingRoot = resolveWorkingDirectory()
-        let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)
-        #if !os(macOS)
-        let sharedEnvelope = try? TunnelEnvelopeStore.loadSharedEnvelope()
-        let resolvedEnvelope: TunnelStartEnvelope?
-        if let localEnvelope, let sharedEnvelope {
-            resolvedEnvelope = sharedEnvelope.updatedAt > localEnvelope.updatedAt ? sharedEnvelope : localEnvelope
-        } else {
-            resolvedEnvelope = localEnvelope ?? sharedEnvelope
-        }
-        #else
-        let resolvedEnvelope = localEnvelope
-        #endif
-        guard let envelope = resolvedEnvelope, !envelope.singBoxJSON.isEmpty else {
-            throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 20, userInfo: [
-                NSLocalizedDescriptionKey: "没有可重载的配置快照"
-            ])
-        }
-        stateLock.lock()
-        let generation = tunnelGeneration
-        let server = commandServer
-        stateLock.unlock()
-        guard let server else {
-            throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 22, userInfo: [
-                NSLocalizedDescriptionKey: "隧道服务未启动"
-            ])
-        }
-        try server.startOrReloadService(envelope.singBoxJSON, options: LibboxOverrideOptions())
-        stateLock.lock()
-        if tunnelGeneration == generation {
-            if !envelope.scenarioID.isEmpty {
-                currentScenarioID = envelope.scenarioID
+        lifecycleQueue.async { [weak self] in
+            guard let self else { return }
+            let workingRoot = self.resolveWorkingDirectory()
+            let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)
+            #if !os(macOS)
+            let sharedEnvelope = try? TunnelEnvelopeStore.loadSharedEnvelope()
+            let resolvedEnvelope: TunnelStartEnvelope?
+            if let localEnvelope, let sharedEnvelope {
+                resolvedEnvelope = sharedEnvelope.updatedAt >= localEnvelope.updatedAt ? sharedEnvelope : localEnvelope
+            } else {
+                resolvedEnvelope = localEnvelope ?? sharedEnvelope
             }
-            lastError = nil
+            #else
+            let resolvedEnvelope = localEnvelope
+            #endif
+
+            self.stateLock.lock()
+            let generation = self.tunnelGeneration
+            let server = self.commandServer
+            self.stateLock.unlock()
+
+            guard let envelope = resolvedEnvelope, !envelope.singBoxJSON.isEmpty else {
+                self.recordError("没有可重载的配置快照", ifGeneration: generation)
+                return
+            }
+            guard let server else {
+                self.recordError("隧道服务未启动", ifGeneration: generation)
+                return
+            }
+            do {
+                try server.startOrReloadService(envelope.singBoxJSON, options: LibboxOverrideOptions())
+                self.stateLock.lock()
+                if self.tunnelGeneration == generation {
+                    if !envelope.scenarioID.isEmpty {
+                        self.currentScenarioID = envelope.scenarioID
+                    }
+                    self.lastError = nil
+                }
+                self.stateLock.unlock()
+            } catch {
+                self.recordError(error.localizedDescription, ifGeneration: generation)
+            }
         }
-        stateLock.unlock()
     }
 
     public func getSystemProxyStatus() throws -> LibboxSystemProxyStatus {

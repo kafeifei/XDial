@@ -545,3 +545,139 @@ func TestMigrateGracefullyHandlesDisabledLinesAndAllDisabledGroups(t *testing.T)
 	}
 }
 
+func TestMigrateDetourCyclesEmptyCycleGroupsAndUnsupportedNativeRules(t *testing.T) {
+	legacyJSON := `{
+  "schemaVersion": 3,
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "P1",
+      "profile": {
+        "lines": [
+          {
+            "id": "l-hop1",
+            "name": "Hop 1",
+            "type": "socks",
+            "server": "10.0.0.1",
+            "server_port": 1080,
+            "native_options": { "detour": "g-cross" }
+          },
+          {
+            "id": "l-direct-detour",
+            "name": "Direct Detour",
+            "type": "socks",
+            "server": "10.0.0.2",
+            "server_port": 1080,
+            "native_options": { "detour": "direct" }
+          },
+          {
+            "id": "l-disabled",
+            "name": "Disabled Target",
+            "type": "socks",
+            "enabled": false,
+            "server": "10.0.0.3",
+            "server_port": 1080
+          },
+          {
+            "id": "l-disabled-detour",
+            "name": "Disabled Detour",
+            "type": "socks",
+            "server": "10.0.0.4",
+            "server_port": 1080,
+            "native_options": { "detour": "l-disabled" }
+          }
+        ],
+        "rule_sets": [
+          {
+            "id": "rs-native-invert",
+            "name": "Native Invert",
+            "type": "native",
+            "native_rule": {
+              "invert": true,
+              "domain_suffix": ["internal.corp"],
+              "ip_cidr": ["10.0.0.0/8"]
+            }
+          },
+          {
+            "id": "rs-native-unsupported",
+            "name": "Native Unsupported Keys",
+            "type": "native",
+            "native_rule": {
+              "domain_suffix": ["example.com"],
+              "network": ["udp"],
+              "source_ip_cidr": ["192.168.1.0/24"],
+              "ip_is_private": true
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "id": "g-cross",
+      "name": "Cross Cycle Group",
+      "type": "selector",
+      "group_members": ["l-hop1"]
+    },
+    {
+      "id": "g-cyc-a",
+      "name": "Cycle A",
+      "type": "selector",
+      "group_members": ["g-cyc-b"]
+    },
+    {
+      "id": "g-cyc-b",
+      "name": "Cycle B",
+      "type": "selector",
+      "group_members": ["g-cyc-a"]
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "s1",
+      "name": "Main",
+      "default_line_id": "g-cross",
+      "bindings": [
+        { "rule_set_id": "rs-native-invert", "line_id": "l-hop1" },
+        { "rule_set_id": "rs-native-unsupported", "line_id": "l-hop1" }
+      ]
+    }
+  ]
+}`
+	res, err := MigratePlaintext([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("MigratePlaintext failed: %v", err)
+	}
+	if err := res.Library.Validate(); err != nil {
+		t.Fatalf("migrated library failed Validate(): %v", err)
+	}
+
+	// All direct/disabled/cross-cycle detours should have been stripped
+	for _, ln := range res.Library.Lines {
+		if _, hasDetour := ln.Extra["detour"]; hasDetour {
+			t.Fatalf("expected detour stripped on line %q, got %#v", ln.Name, ln.Extra["detour"])
+		}
+	}
+
+	// Pure-empty cycle groups (g-cyc-a, g-cyc-b) must have been pruned, leaving only g-cross
+	if len(res.Library.Groups) != 1 || res.Library.Groups[0].Name != "Cross Cycle Group" {
+		t.Fatalf("expected only 'Cross Cycle Group' surviving after cycle pruning, got %+v", res.Library.Groups)
+	}
+
+	// Native invert=true rule must NOT be migrated into a positive rule set
+	for _, rs := range res.Library.RuleSets {
+		if rs.Name == "Native Invert" {
+			t.Fatalf("expected inverted native_rule to be skipped, but got %+v", rs)
+		}
+	}
+
+	skippedBytes, _ := json.Marshal(res.Report.Skipped)
+	skippedStr := string(skippedBytes)
+	for _, want := range []string{"invert=true", "network", "source_ip_cidr", "ip_is_private"} {
+		if !strings.Contains(skippedStr, want) {
+			t.Errorf("expected Skipped report to mention %q, got: %s", want, skippedStr)
+		}
+	}
+}
+

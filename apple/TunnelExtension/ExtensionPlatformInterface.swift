@@ -54,6 +54,10 @@ public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
         return myInterfaces.contains(name)
     }
 
+    private static func isCellularPointToPointInterface(_ lowerName: String) -> Bool {
+        lowerName.hasPrefix("pdp_ip")
+    }
+
     private func isExcludedUnderlayInterfaceName(_ name: String) -> Bool {
         if name.isEmpty || isMyInterface(name) {
             return true
@@ -66,10 +70,12 @@ public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
             lower.hasPrefix("anpi") ||
             lower.hasPrefix("gif") ||
             lower.hasPrefix("stf") ||
-            lower.hasPrefix("xhc")
+            lower.hasPrefix("xhc") ||
+            lower.hasPrefix("ppp") ||
+            lower.hasPrefix("ipsec")
     }
 
-    /// Returns true only when an active physical (non-loopback, non-point-to-point, non-tunnel)
+    /// Returns true only when an active physical (non-loopback, non-tunnel; cellular pdp_ip* allowed)
     /// interface holds a global unicast IPv6 address (2000::/3). Prevents installing a fake
     /// IPv6 default route on utun that would defeat Happy Eyeballs on IPv4-only Wi-Fi/Ethernet.
     private func hasPhysicalGlobalIPv6() -> Bool {
@@ -87,20 +93,13 @@ public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
                   addr.pointee.sa_family == UInt8(AF_INET6) else {
                 continue
             }
+            let name = String(cString: cName)
+            let lower = name.lowercased()
             let flags = Int32(entry.pointee.ifa_flags)
             if (flags & Int32(IFF_UP)) == 0 ||
                 (flags & Int32(IFF_LOOPBACK)) != 0 ||
-                (flags & Int32(IFF_POINTOPOINT)) != 0 {
-                continue
-            }
-            let name = String(cString: cName)
-            let lower = name.lowercased()
-            if name.isEmpty ||
-                isMyInterface(name) ||
-                lower.hasPrefix("utun") ||
-                lower.hasPrefix("awdl") ||
-                lower.hasPrefix("llw") ||
-                lower.hasPrefix("anpi") {
+                ((flags & Int32(IFF_POINTOPOINT)) != 0 && !Self.isCellularPointToPointInterface(lower)) ||
+                isExcludedUnderlayInterfaceName(name) {
                 continue
             }
             let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
@@ -298,7 +297,6 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             }
         }
         monitor.start(queue: monitorQueue)
-        handlePathUpdate(monitor.currentPath, listener: listener)
     }
 
     public func closeDefaultInterfaceMonitor(_ listener: (any LibboxInterfaceUpdateListenerProtocol)?) throws {
@@ -346,10 +344,12 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             defer { cursor = entry.pointee.ifa_next }
             guard let cName = entry.pointee.ifa_name else { continue }
             let name = String(cString: cName)
+            let lower = name.lowercased()
             let flags = Int32(entry.pointee.ifa_flags)
+            let isCellularP2P = Self.isCellularPointToPointInterface(lower) || typeByName[name] == LibboxInterfaceTypeCellular
             if (flags & Int32(IFF_UP)) == 0 ||
                 (flags & Int32(IFF_LOOPBACK)) != 0 ||
-                (flags & Int32(IFF_POINTOPOINT)) != 0 ||
+                ((flags & Int32(IFF_POINTOPOINT)) != 0 && !isCellularP2P) ||
                 isExcludedUnderlayInterfaceName(name) {
                 continue
             }
@@ -427,12 +427,18 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
         guard let name, !name.isEmpty else { return }
         stateLock.lock()
         let inserted = myInterfaces.insert(name).inserted
-        let monitor = pathMonitor
-        let activeListener = interfaceListener
+        let hasActiveMonitor = pathMonitor != nil && interfaceListener != nil
         stateLock.unlock()
-        if inserted, let monitor, let activeListener {
+        if inserted, hasActiveMonitor {
             monitorQueue.async { [weak self] in
-                self?.handlePathUpdate(monitor.currentPath, listener: activeListener)
+                guard let self else { return }
+                self.stateLock.lock()
+                let monitor = self.pathMonitor
+                let activeListener = self.interfaceListener
+                self.stateLock.unlock()
+                if let monitor, let activeListener {
+                    self.handlePathUpdate(monitor.currentPath, listener: activeListener)
+                }
             }
         }
     }

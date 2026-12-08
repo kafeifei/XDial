@@ -244,11 +244,15 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		model.LineDirect: true,
 		model.LineBlock:  true,
 	}
-	lineByID := map[string]model.Line{}
+	lineByID := make(map[string]model.Line, len(lib.Lines))
+	enabledBySource := map[string][]model.Line{}
 	var newSourceEnabledLines []model.Line
 	for _, ln := range lib.Lines {
 		validTargets[ln.ID] = true
 		lineByID[ln.ID] = ln
+		if ln.IsEnabled() && ln.SourceID != "" {
+			enabledBySource[ln.SourceID] = append(enabledBySource[ln.SourceID], ln)
+		}
 		if ln.SourceID == sourceID && ln.IsEnabled() {
 			newSourceEnabledLines = append(newSourceEnabledLines, ln)
 		}
@@ -257,16 +261,31 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		validTargets[g.ID] = true
 	}
 
-	// Clean any line extra.detour pointing to removed nodes
+	// Clean any line extra.detour pointing to direct, block, self, missing, or disabled targets
 	for i := range lib.Lines {
 		if lib.Lines[i].Extra == nil {
 			continue
 		}
-		if detour, ok := lib.Lines[i].Extra["detour"].(string); ok {
-			d := strings.TrimSpace(detour)
-			if d != "" && (!validTargets[d] || d == model.LineBlock || d == lib.Lines[i].ID) {
-				delete(lib.Lines[i].Extra, "detour")
-			}
+		rawDetour, has := lib.Lines[i].Extra["detour"]
+		if !has {
+			continue
+		}
+		detour, ok := rawDetour.(string)
+		if !ok {
+			delete(lib.Lines[i].Extra, "detour")
+			continue
+		}
+		d := strings.TrimSpace(detour)
+		if d == "" || d == model.LineDirect || d == model.LineBlock || d == lib.Lines[i].ID || !validTargets[d] {
+			delete(lib.Lines[i].Extra, "detour")
+			continue
+		}
+		if targetLine, isLine := lineByID[d]; isLine && !targetLine.IsEnabled() {
+			delete(lib.Lines[i].Extra, "detour")
+			continue
+		}
+		if d != detour {
+			lib.Lines[i].Extra["detour"] = d
 		}
 	}
 
@@ -300,7 +319,7 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		}
 		grp.Members = cleanMembers
 
-		effective := lib.EffectiveGroupMembers(*grp)
+		effective := effectiveGroupMembersFromIndex(*grp, enabledBySource)
 		hasEnabled := false
 		for _, m := range effective {
 			if m == model.LineDirect {
@@ -326,7 +345,7 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 			if len(grp.Members) > 0 {
 				warnings = append(warnings, fmt.Sprintf("线路组「%s」原订阅节点已全部变更，已自动切换为该来源最新节点", grp.Name))
 			}
-			effective = lib.EffectiveGroupMembers(*grp)
+			effective = effectiveGroupMembersFromIndex(*grp, enabledBySource)
 		}
 
 		if grp.Selected != "" {
@@ -347,31 +366,56 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		}
 	}
 
-	groupByID := map[string]model.LineGroup{}
+	groupByID := make(map[string]model.LineGroup, len(lib.Groups))
 	for _, g := range lib.Groups {
 		groupByID[g.ID] = g
 	}
-	var isTargetUsable func(id string, visiting map[string]bool) bool
-	isTargetUsable = func(id string, visiting map[string]bool) bool {
-		if id == model.LineDirect || id == model.LineBlock {
-			return true
+	usableCache := map[string]bool{
+		model.LineDirect: true,
+		model.LineBlock:  true,
+	}
+	var isTargetUsable func(id string, visiting map[string]bool) (bool, bool)
+	isTargetUsable = func(id string, visiting map[string]bool) (bool, bool) {
+		if id == "" {
+			return false, false
 		}
-		if id == "" || visiting[id] {
-			return false
+		if cached, ok := usableCache[id]; ok {
+			return cached, false
+		}
+		if visiting[id] {
+			return false, true
 		}
 		visiting[id] = true
 		defer delete(visiting, id)
+
 		if ln, ok := lineByID[id]; ok {
-			return ln.IsEnabled()
+			en := ln.IsEnabled()
+			usableCache[id] = en
+			return en, false
 		}
 		if grp, ok := groupByID[id]; ok {
-			for _, m := range lib.EffectiveGroupMembers(grp) {
-				if isTargetUsable(m, visiting) {
-					return true
+			hitCycle := false
+			for _, m := range effectiveGroupMembersFromIndex(grp, enabledBySource) {
+				ok, cyc := isTargetUsable(m, visiting)
+				if ok {
+					usableCache[id] = true
+					return true, false
+				}
+				if cyc {
+					hitCycle = true
 				}
 			}
+			if !hitCycle {
+				usableCache[id] = false
+			}
+			return false, hitCycle
 		}
-		return false
+		usableCache[id] = false
+		return false, false
+	}
+	checkUsable := func(id string) bool {
+		ok, _ := isTargetUsable(id, map[string]bool{})
+		return ok
 	}
 
 	// Second pass: drop any group member pointing to an empty sub-group so nested groups stay valid.
@@ -379,14 +423,14 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		grp := &lib.Groups[i]
 		var kept []string
 		for _, m := range grp.Members {
-			if _, isGrp := groupByID[m]; isGrp && !isTargetUsable(m, map[string]bool{}) {
+			if _, isGrp := groupByID[m]; isGrp && !checkUsable(m) {
 				continue
 			}
 			kept = append(kept, m)
 		}
 		grp.Members = kept
 		groupByID[grp.ID] = *grp
-		effective := lib.EffectiveGroupMembers(*grp)
+		effective := effectiveGroupMembersFromIndex(*grp, enabledBySource)
 		if grp.Selected != "" {
 			found := false
 			for _, m := range effective {
@@ -406,10 +450,22 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		}
 	}
 
+	// Clean any line extra.detour pointing to an unusable/empty group.
+	for i := range lib.Lines {
+		if lib.Lines[i].Extra == nil {
+			continue
+		}
+		if d, ok := lib.Lines[i].Extra["detour"].(string); ok && d != "" {
+			if _, isGrp := groupByID[d]; isGrp && !checkUsable(d) {
+				delete(lib.Lines[i].Extra, "detour")
+			}
+		}
+	}
+
 	// Find a usable fallback target for sourceID if a scenario directly targeted a removed line or empty group.
 	sourceFallback := ""
 	for _, g := range lib.Groups {
-		if g.FollowSourceID == sourceID && isTargetUsable(g.ID, map[string]bool{}) {
+		if g.FollowSourceID == sourceID && checkUsable(g.ID) {
 			sourceFallback = g.ID
 			break
 		}
@@ -421,7 +477,7 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 	// Clean remote rule-set download detours
 	for i := range lib.RuleSets {
 		rs := &lib.RuleSets[i]
-		if rs.DownloadDetour != "" && (rs.DownloadDetour == model.LineBlock || !isTargetUsable(rs.DownloadDetour, map[string]bool{})) {
+		if rs.DownloadDetour != "" && (rs.DownloadDetour == model.LineBlock || !checkUsable(rs.DownloadDetour)) {
 			rs.DownloadDetour = ""
 		}
 	}
@@ -433,7 +489,7 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 	}
 	for i := range lib.Scenarios {
 		sc := &lib.Scenarios[i]
-		if sc.FinalLineID != "" && !isTargetUsable(sc.FinalLineID, map[string]bool{}) {
+		if sc.FinalLineID != "" && !checkUsable(sc.FinalLineID) {
 			oldFinal := sc.FinalLineID
 			if sourceFallback != "" {
 				sc.FinalLineID = sourceFallback
@@ -449,7 +505,7 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 				warnings = append(warnings, fmt.Sprintf("场景「%s」引用的规则集 %q 已下线，已清理对应规则", sc.Name, r.RuleSetID))
 				continue
 			}
-			if !isTargetUsable(r.LineID, map[string]bool{}) {
+			if !checkUsable(r.LineID) {
 				oldLine := r.LineID
 				if sourceFallback != "" {
 					r.LineID = sourceFallback
@@ -464,6 +520,30 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		sc.Rules = cleanRules
 	}
 	return warnings
+}
+
+func effectiveGroupMembersFromIndex(grp model.LineGroup, enabledBySource map[string][]model.Line) []string {
+	sourceLines := enabledBySource[grp.FollowSourceID]
+	out := make([]string, 0, len(grp.Members)+len(sourceLines))
+	seen := make(map[string]bool, len(grp.Members)+len(sourceLines))
+	for _, m := range grp.Members {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	if grp.FollowSourceID != "" {
+		for _, ln := range sourceLines {
+			if !seen[ln.ID] {
+				if grp.Mode == model.GroupModeURLTest && (ln.Type == model.LineTypeOpenConnect || ln.Type == model.LineTypeTailscale) {
+					continue
+				}
+				seen[ln.ID] = true
+				out = append(out, ln.ID)
+			}
+		}
+	}
+	return out
 }
 
 func mergeWarnings(groups ...[]string) []string {

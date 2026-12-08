@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -265,6 +266,7 @@ func MigratePlaintext(plainJSON []byte) (*MigrationResult, error) {
 	m.migrateSourcesAndLines()
 	m.migrateGroups()
 	m.sanitizeLineDetours()
+	m.buildRoutingIndex()
 	m.migrateRuleSets()
 	m.migrateScenarios()
 
@@ -323,6 +325,13 @@ type migrator struct {
 	condMap       map[string]*migratedCond
 	rsMembers     map[string][]string
 	skippedLineID map[string]bool
+
+	// Pre-built routing indexes and caches (populated after sanitizeLineDetours)
+	lineByID          map[string]model.Line
+	groupByID         map[string]model.LineGroup
+	enabledBySource   map[string][]model.Line
+	activeTargetCache map[string]bool
+	endpointCache     map[string]endpointReach
 }
 
 var nonIDChars = regexp.MustCompile(`[^a-z0-9]+`)
@@ -1003,6 +1012,48 @@ func (m *migrator) breakGroupCycles() {
 			dfs(g.ID)
 		}
 	}
+
+	// Iteratively prune any groups that became empty after breaking cycles,
+	// and remove references to those dropped groups from remaining groups.
+	for {
+		dropped := map[string]bool{}
+		var keptGroups []model.LineGroup
+		for _, g := range m.lib.Groups {
+			if len(g.Members) == 0 {
+				dropped[g.ID] = true
+				delete(m.usedTargets, g.ID)
+				m.addSkipped("线路组 "+g.Name, "打破循环引用后成员为空，已自动移除")
+				continue
+			}
+			keptGroups = append(keptGroups, g)
+		}
+		if len(dropped) == 0 {
+			break
+		}
+		m.lib.Groups = keptGroups
+		for oldID, newID := range m.lineIDs {
+			if dropped[newID] {
+				delete(m.lineIDs, oldID)
+				m.skippedLineID[oldID] = true
+			}
+		}
+		for i := range m.lib.Groups {
+			var filtered []string
+			for _, mem := range m.lib.Groups[i].Members {
+				if !dropped[mem] {
+					filtered = append(filtered, mem)
+				}
+			}
+			m.lib.Groups[i].Members = filtered
+			if m.lib.Groups[i].Selected != "" && dropped[m.lib.Groups[i].Selected] {
+				if len(filtered) > 0 {
+					m.lib.Groups[i].Selected = filtered[0]
+				} else {
+					m.lib.Groups[i].Selected = ""
+				}
+			}
+		}
+	}
 }
 
 func (m *migrator) migrateRuleSets() {
@@ -1086,14 +1137,20 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 		m.lib.RuleSets = append(m.lib.RuleSets, rs)
 
 	case "native":
-		rs, procRemoved, err := parseNativeRuleSet(label, sourceID, r.NativeRule)
+		rs, info, err := parseNativeRuleSet(label, sourceID, r.NativeRule)
 		if err != nil {
 			cond.skipped = true
 			m.addSkipped("规则 "+label, fmt.Sprintf("原生规则解析失败: %v", err))
 			return
 		}
-		if procRemoved {
+		if info.procRemoved {
 			m.addSkipped("规则 "+label+" 中的进程/应用条件", "Packet Tunnel 不支持按进程/应用分流，已剥离进程条件")
+		}
+		if info.hasInvert {
+			m.addSkipped("规则 "+label+" 中的 invert 条件", "原生规则内嵌 invert=true 暂不支持，已跳过对应取反子规则")
+		}
+		if len(info.unsupportedKeys) > 0 {
+			m.addSkipped("规则 "+label+" 中的不支持条件", fmt.Sprintf("原生规则包含不支持的条件键 (%s)，已忽略这些条件", strings.Join(info.unsupportedKeys, ", ")))
 		}
 		if !rs.HasDomainConditions() && !rs.HasIPConditions() && len(rs.Ports) == 0 && len(rs.PortRanges) == 0 {
 			cond.skipped = true
@@ -1148,25 +1205,39 @@ func detectLegacyRemoteFormat(r legacyRuleSet) string {
 	return "binary"
 }
 
-func parseNativeRuleSet(name, sourceID string, raw json.RawMessage) (model.RuleSet, bool, error) {
+type nativeRuleParseInfo struct {
+	procRemoved     bool
+	hasInvert       bool
+	unsupportedKeys []string
+}
+
+func parseNativeRuleSet(name, sourceID string, raw json.RawMessage) (model.RuleSet, nativeRuleParseInfo, error) {
 	rs := model.RuleSet{
 		Name:     name,
 		SourceID: sourceID,
 		Kind:     model.RuleSetInline,
 	}
+	var info nativeRuleParseInfo
 	if len(raw) == 0 || string(raw) == "null" {
-		return rs, false, fmt.Errorf("规则内容为空")
+		return rs, info, fmt.Errorf("规则内容为空")
 	}
 
 	var anyVal any
 	if err := json.Unmarshal(raw, &anyVal); err != nil {
-		return rs, false, err
+		return rs, info, err
 	}
 
 	var ruleMaps []map[string]any
 	switch v := anyVal.(type) {
 	case map[string]any:
 		if inner, ok := v["rules"].([]any); ok {
+			if len(v) > 1 {
+				for k := range v {
+					if k != "rules" {
+						info.unsupportedKeys = append(info.unsupportedKeys, k)
+					}
+				}
+			}
 			for _, item := range inner {
 				if im, ok := item.(map[string]any); ok {
 					ruleMaps = append(ruleMaps, im)
@@ -1182,22 +1253,37 @@ func parseNativeRuleSet(name, sourceID string, raw json.RawMessage) (model.RuleS
 			}
 		}
 	default:
-		return rs, false, fmt.Errorf("原生规则格式无效")
+		return rs, info, fmt.Errorf("原生规则格式无效")
 	}
 
-	procRemoved := false
+	unsupportedSet := map[string]bool{}
+	for _, k := range info.unsupportedKeys {
+		unsupportedSet[k] = true
+	}
+	info.unsupportedKeys = nil
+
 	for _, rm := range ruleMaps {
-		if _, has := rm["process_name"]; has {
-			procRemoved = true
+		if inv, ok := rm["invert"].(bool); ok && inv {
+			info.hasInvert = true
+			for k := range rm {
+				switch k {
+				case "process_name", "process_path", "process_path_regex", "package_name", "package_name_regex":
+					info.procRemoved = true
+				case "invert", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "port_range":
+				default:
+					unsupportedSet[k] = true
+				}
+			}
+			continue
 		}
-		if _, has := rm["process_path"]; has {
-			procRemoved = true
-		}
-		if _, has := rm["process_path_regex"]; has {
-			procRemoved = true
-		}
-		if _, has := rm["package_name"]; has {
-			procRemoved = true
+		for k := range rm {
+			switch k {
+			case "process_name", "process_path", "process_path_regex", "package_name", "package_name_regex":
+				info.procRemoved = true
+			case "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "port_range", "invert":
+			default:
+				unsupportedSet[k] = true
+			}
 		}
 		rs.Domains = append(rs.Domains, asStringSlice(rm["domain"])...)
 		rs.DomainSuffixes = append(rs.DomainSuffixes, asStringSlice(rm["domain_suffix"])...)
@@ -1223,7 +1309,14 @@ func parseNativeRuleSet(name, sourceID string, raw json.RawMessage) (model.RuleS
 			}
 		}
 	}
-	return rs, procRemoved, nil
+	if len(unsupportedSet) > 0 {
+		info.unsupportedKeys = make([]string, 0, len(unsupportedSet))
+		for k := range unsupportedSet {
+			info.unsupportedKeys = append(info.unsupportedKeys, k)
+		}
+		slices.Sort(info.unsupportedKeys)
+	}
+	return rs, info, nil
 }
 
 func (m *migrator) migrateScenarios() {
@@ -1350,27 +1443,124 @@ func (m *migrator) migrateScenarios() {
 	}
 }
 
+type endpointReach struct {
+	ocIDs []string
+	tsIDs []string
+}
+
+func (m *migrator) buildRoutingIndex() {
+	m.lineByID = make(map[string]model.Line, len(m.lib.Lines))
+	m.enabledBySource = map[string][]model.Line{}
+	for _, ln := range m.lib.Lines {
+		m.lineByID[ln.ID] = ln
+		if ln.IsEnabled() && ln.SourceID != "" {
+			m.enabledBySource[ln.SourceID] = append(m.enabledBySource[ln.SourceID], ln)
+		}
+	}
+	m.groupByID = make(map[string]model.LineGroup, len(m.lib.Groups))
+	for _, grp := range m.lib.Groups {
+		m.groupByID[grp.ID] = grp
+	}
+	m.activeTargetCache = map[string]bool{
+		model.LineDirect: true,
+		model.LineBlock:  true,
+	}
+	m.endpointCache = map[string]endpointReach{}
+}
+
+func (m *migrator) effectiveGroupMembers(grp model.LineGroup) []string {
+	sourceLines := m.enabledBySource[grp.FollowSourceID]
+	out := make([]string, 0, len(grp.Members)+len(sourceLines))
+	seen := make(map[string]bool, len(grp.Members)+len(sourceLines))
+	for _, mem := range grp.Members {
+		if !seen[mem] {
+			seen[mem] = true
+			out = append(out, mem)
+		}
+	}
+	if grp.FollowSourceID != "" {
+		for _, ln := range sourceLines {
+			if !seen[ln.ID] {
+				if grp.Mode == model.GroupModeURLTest && (ln.Type == model.LineTypeOpenConnect || ln.Type == model.LineTypeTailscale) {
+					continue
+				}
+				seen[ln.ID] = true
+				out = append(out, ln.ID)
+			}
+		}
+	}
+	return out
+}
+
+func (m *migrator) targetEndpoints(targetID string) endpointReach {
+	if targetID == "" || targetID == model.LineDirect || targetID == model.LineBlock {
+		return endpointReach{}
+	}
+	if cached, ok := m.endpointCache[targetID]; ok {
+		return cached
+	}
+	visited := map[string]bool{}
+	var ocIDs, tsIDs []string
+	var visit func(id string)
+	visit = func(id string) {
+		if id == "" || id == model.LineDirect || id == model.LineBlock || visited[id] {
+			return
+		}
+		visited[id] = true
+		if ln, ok := m.lineByID[id]; ok {
+			if !ln.IsEnabled() {
+				return
+			}
+			switch ln.Type {
+			case model.LineTypeOpenConnect:
+				if !slices.Contains(ocIDs, ln.ID) {
+					ocIDs = append(ocIDs, ln.ID)
+				}
+			case model.LineTypeTailscale:
+				if !slices.Contains(tsIDs, ln.ID) {
+					tsIDs = append(tsIDs, ln.ID)
+				}
+			}
+			if detour, ok := ln.Extra["detour"].(string); ok && detour != "" {
+				visit(detour)
+			}
+			return
+		}
+		if grp, ok := m.groupByID[id]; ok {
+			for _, mem := range m.effectiveGroupMembers(grp) {
+				visit(mem)
+			}
+		}
+	}
+	visit(targetID)
+	res := endpointReach{ocIDs: ocIDs, tsIDs: tsIDs}
+	m.endpointCache[targetID] = res
+	return res
+}
+
 func (m *migrator) enforceEndpointLimit(sc *model.Scenario) {
 	// Ensure at most 1 OpenConnect and 1 Tailscale reachable per scenario.
 	seenOC := ""
 	seenTS := ""
 
 	checkTarget := func(targetID string) (bool, string) {
-		lines := m.lib.ScenarioReachableLines(&model.Scenario{FinalLineID: targetID})
-		for _, ln := range lines {
-			switch ln.Type {
-			case model.LineTypeOpenConnect:
-				if seenOC != "" && seenOC != ln.ID {
-					return false, "单个场景最多支持 1 条 OpenConnect/AnyConnect 线路"
-				}
-				seenOC = ln.ID
-			case model.LineTypeTailscale:
-				if seenTS != "" && seenTS != ln.ID {
-					return false, "单个场景最多支持 1 条 Tailscale 线路"
-				}
-				seenTS = ln.ID
+		reach := m.targetEndpoints(targetID)
+		nextOC := seenOC
+		for _, id := range reach.ocIDs {
+			if nextOC != "" && nextOC != id {
+				return false, "单个场景最多支持 1 条 OpenConnect/AnyConnect 线路"
 			}
+			nextOC = id
 		}
+		nextTS := seenTS
+		for _, id := range reach.tsIDs {
+			if nextTS != "" && nextTS != id {
+				return false, "单个场景最多支持 1 条 Tailscale 线路"
+			}
+			nextTS = id
+		}
+		seenOC = nextOC
+		seenTS = nextTS
 		return true, ""
 	}
 
@@ -1407,6 +1597,7 @@ func (m *migrator) sanitizeLineDetours() {
 		}
 		rawDetour, has := m.lib.Lines[i].Extra["detour"]
 		if !has || rawDetour == nil {
+			delete(m.lib.Lines[i].Extra, "detour")
 			continue
 		}
 		detourStr, ok := rawDetour.(string)
@@ -1422,9 +1613,13 @@ func (m *migrator) sanitizeLineDetours() {
 		if mapped, ok := m.resolveTarget(detourStr); ok {
 			detourStr = mapped
 		}
-		_, isLine := lineIdx[detourStr]
+		if detourStr == model.LineDirect {
+			delete(m.lib.Lines[i].Extra, "detour")
+			continue
+		}
+		targetIdx, isLine := lineIdx[detourStr]
 		_, isGrp := groupMap[detourStr]
-		if detourStr == model.LineBlock || detourStr == m.lib.Lines[i].ID || (detourStr != model.LineDirect && !isLine && !isGrp) {
+		if detourStr == model.LineBlock || detourStr == m.lib.Lines[i].ID || (!isLine && !isGrp) || (isLine && !m.lib.Lines[targetIdx].IsEnabled()) {
 			m.addSkipped("线路 "+m.lib.Lines[i].Name+" detour", "原前置代理不可用，已自动剥离 detour")
 			delete(m.lib.Lines[i].Extra, "detour")
 			continue
@@ -1432,31 +1627,53 @@ func (m *migrator) sanitizeLineDetours() {
 		m.lib.Lines[i].Extra["detour"] = detourStr
 	}
 
-	// Break any cycle involving line extra.detour
+	// Break any cycle involving line extra.detour (including line -> group -> line cross-type cycles)
 	visiting := map[string]int{}
-	var dfs func(id string)
-	dfs = func(id string) {
+	var dfs func(id string) string
+	dfs = func(id string) string {
 		if id == "" || id == model.LineDirect || id == model.LineBlock || visiting[id] == 2 {
-			return
+			return ""
 		}
 		visiting[id] = 1
-		if idx, isLine := lineIdx[id]; isLine && m.lib.Lines[idx].Extra != nil {
-			if detour, ok := m.lib.Lines[idx].Extra["detour"].(string); ok && detour != "" {
-				if visiting[detour] == 1 {
-					m.addSkipped("线路 "+m.lib.Lines[idx].Name+" detour 循环", "检测到前置代理循环引用，已自动剥离 detour")
-					delete(m.lib.Lines[idx].Extra, "detour")
-				} else if visiting[detour] == 0 {
-					dfs(detour)
+		if idx, isLine := lineIdx[id]; isLine {
+			if m.lib.Lines[idx].Extra != nil {
+				if detour, ok := m.lib.Lines[idx].Extra["detour"].(string); ok && detour != "" {
+					if visiting[detour] == 1 {
+						m.addSkipped("线路 "+m.lib.Lines[idx].Name+" detour 循环", "检测到前置代理循环引用，已自动剥离 detour")
+						delete(m.lib.Lines[idx].Extra, "detour")
+						visiting[id] = 2
+						return ""
+					}
+					if visiting[detour] == 0 {
+						if cyc := dfs(detour); cyc != "" {
+							if cyc == id {
+								m.addSkipped("线路 "+m.lib.Lines[idx].Name+" detour 循环", "检测到前置代理循环引用，已自动剥离 detour")
+								delete(m.lib.Lines[idx].Extra, "detour")
+								visiting[id] = 2
+								return ""
+							}
+							visiting[id] = 0
+							return cyc
+						}
+					}
 				}
 			}
 		} else if grp, isGrp := groupMap[id]; isGrp {
 			for _, mem := range m.lib.EffectiveGroupMembers(grp) {
+				if visiting[mem] == 1 {
+					visiting[id] = 0
+					return mem
+				}
 				if visiting[mem] == 0 {
-					dfs(mem)
+					if cyc := dfs(mem); cyc != "" {
+						visiting[id] = 0
+						return cyc
+					}
 				}
 			}
 		}
 		visiting[id] = 2
+		return ""
 	}
 	for _, ln := range m.lib.Lines {
 		if visiting[ln.ID] == 0 {
@@ -1466,41 +1683,61 @@ func (m *migrator) sanitizeLineDetours() {
 }
 
 func (m *migrator) isTargetActiveForRouting(targetID string) bool {
-	return m.isTargetActiveVisited(targetID, map[string]bool{})
+	ok, _ := m.isTargetActiveVisited(targetID, map[string]bool{})
+	return ok
 }
 
-func (m *migrator) isTargetActiveVisited(targetID string, visiting map[string]bool) bool {
-	if targetID == model.LineDirect || targetID == model.LineBlock {
-		return true
+func (m *migrator) isTargetActiveVisited(targetID string, visiting map[string]bool) (bool, bool) {
+	if targetID == "" {
+		return false, false
 	}
-	if targetID == "" || visiting[targetID] {
-		return false
+	if m.activeTargetCache != nil {
+		if cached, ok := m.activeTargetCache[targetID]; ok {
+			return cached, false
+		}
+	}
+	if visiting[targetID] {
+		return false, true
 	}
 	visiting[targetID] = true
 	defer delete(visiting, targetID)
 
-	for _, ln := range m.lib.Lines {
-		if ln.ID == targetID {
-			if !ln.IsEnabled() {
-				return false
-			}
-			if detour, ok := ln.Extra["detour"].(string); ok && strings.TrimSpace(detour) != "" {
-				return m.isTargetActiveVisited(strings.TrimSpace(detour), visiting)
-			}
-			return true
+	if ln, ok := m.lineByID[targetID]; ok {
+		if !ln.IsEnabled() {
+			m.activeTargetCache[targetID] = false
+			return false, false
 		}
-	}
-	for _, grp := range m.lib.Groups {
-		if grp.ID == targetID {
-			for _, mem := range m.lib.EffectiveGroupMembers(grp) {
-				if m.isTargetActiveVisited(mem, visiting) {
-					return true
-				}
+		if detour, ok := ln.Extra["detour"].(string); ok && strings.TrimSpace(detour) != "" {
+			res, cyc := m.isTargetActiveVisited(strings.TrimSpace(detour), visiting)
+			if res || !cyc {
+				m.activeTargetCache[targetID] = res
 			}
-			return false
+			return res, cyc
 		}
+		m.activeTargetCache[targetID] = true
+		return true, false
 	}
-	return false
+	if grp, ok := m.groupByID[targetID]; ok {
+		hitCycle := false
+		for _, mem := range m.effectiveGroupMembers(grp) {
+			ok, cyc := m.isTargetActiveVisited(mem, visiting)
+			if ok {
+				m.activeTargetCache[targetID] = true
+				return true, false
+			}
+			if cyc {
+				hitCycle = true
+			}
+		}
+		if !hitCycle {
+			m.activeTargetCache[targetID] = false
+		}
+		return false, hitCycle
+	}
+	if m.activeTargetCache != nil {
+		m.activeTargetCache[targetID] = false
+	}
+	return false, false
 }
 
 func (m *migrator) resolveTarget(oldID string) (string, bool) {

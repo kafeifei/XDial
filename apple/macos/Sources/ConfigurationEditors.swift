@@ -184,6 +184,15 @@ struct LineEditorSheet: View {
         }
         let isPureUUIDType = lineType == XDialConstants.lineTypeVMess || lineType == XDialConstants.lineTypeVLESS
 
+        let initialSecret: String
+        if isPureUUIDType {
+            initialSecret = ""
+        } else if lineType == XDialConstants.lineTypeTailscale {
+            initialSecret = line?.tailscale?.authKeyRef.flatMap { store.credentials[$0] } ?? ""
+        } else {
+            initialSecret = line?.credentialRef.flatMap { store.credentials[$0] } ?? ""
+        }
+
         _id = State(initialValue: line?.id ?? "line-\(UUID().uuidString.prefix(6).lowercased())")
         _name = State(initialValue: line?.name ?? "")
         _type = State(initialValue: lineType)
@@ -191,7 +200,7 @@ struct LineEditorSheet: View {
         _server = State(initialValue: line?.server ?? "")
         _serverPortText = State(initialValue: line?.serverPort.map(String.init) ?? "443")
         _username = State(initialValue: line?.username ?? "")
-        _secretInput = State(initialValue: isPureUUIDType ? "" : (line?.credentialRef.flatMap { store.credentials[$0] } ?? ""))
+        _secretInput = State(initialValue: initialSecret)
         _uuid = State(initialValue: resolvedUUID)
         _method = State(initialValue: line?.method ?? "aes-256-gcm")
         _flow = State(initialValue: line?.flow ?? "")
@@ -388,7 +397,27 @@ struct LineEditorSheet: View {
         let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = UInt16(serverPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let cleanPortText = serverPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedServerPort: UInt16?
+        if type == XDialConstants.lineTypeTailscale || type == XDialConstants.lineTypeWireGuard {
+            resolvedServerPort = nil
+        } else if type == XDialConstants.lineTypeOpenConnect {
+            if cleanPortText.isEmpty {
+                resolvedServerPort = nil
+            } else if let parsed = UInt16(cleanPortText), parsed >= 1 {
+                resolvedServerPort = parsed
+            } else {
+                errorMessage = "端口无效：请输入 1–65535 之间的整数"
+                return
+            }
+        } else {
+            guard let parsed = UInt16(cleanPortText), parsed >= 1 else {
+                errorMessage = "端口无效：请输入 1–65535 之间的整数"
+                return
+            }
+            resolvedServerPort = parsed
+        }
 
         let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -397,12 +426,29 @@ struct LineEditorSheet: View {
         line.name = cleanName
         line.type = type
         line.enabled = enabled
-        line.server = cleanServer.isEmpty ? nil : cleanServer
-        line.serverPort = port > 0 ? port : nil
-        line.username = username.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        line.uuid = cleanUUID.nilIfEmpty
+        if type == XDialConstants.lineTypeTailscale || type == XDialConstants.lineTypeWireGuard {
+            line.server = nil
+            line.serverPort = nil
+        } else {
+            line.server = cleanServer.isEmpty ? nil : cleanServer
+            line.serverPort = resolvedServerPort
+        }
+        line.username = (type == XDialConstants.lineTypeSOCKS
+            || type == XDialConstants.lineTypeHTTP
+            || type == XDialConstants.lineTypeSSH
+            || type == XDialConstants.lineTypeOpenConnect)
+            ? username.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            : nil
+        line.uuid = (type == XDialConstants.lineTypeVMess
+            || type == XDialConstants.lineTypeVLESS
+            || type == XDialConstants.lineTypeTUIC)
+            ? cleanUUID.nilIfEmpty
+            : nil
         line.method = type == XDialConstants.lineTypeShadowsocks ? method.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
         line.flow = type == XDialConstants.lineTypeVLESS ? flow.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
+        if type != XDialConstants.lineTypeHysteria2 {
+            line.obfsPasswordRef = nil
+        }
 
         if line.isEndpoint {
             line.tls = nil
@@ -442,20 +488,17 @@ struct LineEditorSheet: View {
         var extraSecretForKeychain: String? = secretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         var extraTOTP: String?
         var postSaveCredential: (ref: String, secret: String)?
-        var unusedCredentialRefToRemove: String?
 
-        if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
-            extraSecretForKeychain = nil
-            if let oldRef = existingLine?.credentialRef, !cleanUUID.isEmpty {
-                line.credentialRef = nil
-                unusedCredentialRefToRemove = oldRef
+        if type == XDialConstants.lineTypeVMess
+            || type == XDialConstants.lineTypeVLESS
+            || type == XDialConstants.lineTypeTailscale
+            || type == XDialConstants.lineTypeWireGuard {
+            if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
+                extraSecretForKeychain = nil
             }
-        } else if type == XDialConstants.lineTypeTailscale || type == XDialConstants.lineTypeWireGuard {
-            line.uuid = nil
-            if let oldRef = existingLine?.credentialRef {
-                line.credentialRef = nil
-                unusedCredentialRefToRemove = oldRef
-            }
+            line.credentialRef = nil
+        } else if extraSecretForKeychain == nil {
+            line.credentialRef = nil
         }
 
         if type == XDialConstants.lineTypeOpenConnect {
@@ -465,20 +508,25 @@ struct LineEditorSheet: View {
             oc.noUDP = ocNoUDP ? true : nil
             oc.tokenMode = ocTokenMode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             oc.domains = parseCommaList(ocDomainsText)
-            line.openconnect = oc
             extraTOTP = totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            if extraTOTP == nil {
+                oc.totpCredentialRef = nil
+            }
+            line.openconnect = oc
         } else {
             line.openconnect = nil
         }
 
         if type == XDialConstants.lineTypeTailscale {
             var ts = existingLine?.tailscale ?? XDialTailscaleOptions()
-            var authKeyRef = ts.authKeyRef
+            var authKeyRef: String?
             if let authSecret = extraSecretForKeychain {
-                let targetRef = authKeyRef ?? "line:\(cleanID):ts-auth"
+                let targetRef = ts.authKeyRef ?? "line:\(cleanID):ts-auth"
                 authKeyRef = targetRef
                 postSaveCredential = (targetRef, authSecret)
                 extraSecretForKeychain = nil
+            } else {
+                authKeyRef = nil
             }
             ts.controlURL = tsControlURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ts.hostname = tsHostname.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -494,15 +542,22 @@ struct LineEditorSheet: View {
         }
 
         if type == XDialConstants.lineTypeWireGuard {
+            let cleanPeerPortText = wgPeerPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let peerPort = UInt16(cleanPeerPortText), peerPort >= 1 else {
+                errorMessage = "WireGuard Peer 端口无效：请输入 1–65535 之间的整数"
+                return
+            }
             let privRef = existingLine?.wireguard?.privateKeyRef ?? "line:\(cleanID):wg-priv"
             if let priv = wgPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
                 postSaveCredential = (privRef, priv)
+            } else if existingLine?.wireguard == nil {
+                errorMessage = "WireGuard 私钥不能为空"
+                return
             }
-            let peerPort = UInt16(wgPeerPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 51820
             let existingPeer = existingLine?.wireguard?.peers.first
             var peer = existingPeer ?? XDialWireGuardPeer(
                 server: "",
-                serverPort: 51820,
+                serverPort: peerPort,
                 publicKey: "",
                 allowedIPs: ["0.0.0.0/0", "::/0"]
             )
@@ -529,13 +584,15 @@ struct LineEditorSheet: View {
             line.wireguard = nil
         }
 
+        let previousRefs = existingLine?.credentialRefs ?? []
+
         do {
             try store.upsertLine(line, secret: extraSecretForKeychain, totpSecret: extraTOTP)
             if let postSaveCredential {
                 try store.setCredential(postSaveCredential.secret, forRef: postSaveCredential.ref)
             }
-            if let unusedCredentialRefToRemove, !isCredentialRefInUse(unusedCredentialRefToRemove) {
-                try store.setCredential(nil, forRef: unusedCredentialRefToRemove)
+            for oldRef in previousRefs where !isCredentialRefInUse(oldRef) {
+                try store.setCredential(nil, forRef: oldRef)
             }
             dismiss()
         } catch {
@@ -744,6 +801,21 @@ struct GroupEditorSheet: View {
             return true
         }
 
+        let parsedTolerance: UInt16?
+        if mode == XDialConstants.groupModeURLTest {
+            let trimmedTolerance = toleranceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedTolerance.isEmpty {
+                parsedTolerance = nil
+            } else if let tol = UInt16(trimmedTolerance), tol > 0 {
+                parsedTolerance = tol
+            } else {
+                errorMessage = "容差 (ms) 必须为 1–65535 之间的正整数"
+                return
+            }
+        } else {
+            parsedTolerance = nil
+        }
+
         let group = XDialLineGroup(
             id: cleanID,
             name: cleanName,
@@ -753,7 +825,7 @@ struct GroupEditorSheet: View {
             selected: mode == XDialConstants.groupModeSelector ? defaultSelected.nilIfEmpty : nil,
             testURL: mode == XDialConstants.groupModeURLTest ? testURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
             interval: mode == XDialConstants.groupModeURLTest ? interval.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
-            toleranceMS: mode == XDialConstants.groupModeURLTest ? UInt16(toleranceText) : nil
+            toleranceMS: parsedTolerance
         )
         do {
             try store.upsertGroup(group)

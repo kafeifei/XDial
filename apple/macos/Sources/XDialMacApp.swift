@@ -53,6 +53,11 @@ final class MacAppRuntimeCoordinator {
         }
     }
 
+    func prepareForRelaunch() {
+        controlServer.stop()
+        singleInstanceLock.release()
+    }
+
     func gracefulShutdown() async {
         if store.connectionPhase.isActive {
             await store.disconnect()
@@ -123,10 +128,14 @@ private struct MenuBarLabel: View {
             }
         }
         .onAppear {
-            AppIcon.applyDockState(connected: isConnected)
+            if NSApp.activationPolicy() == .regular {
+                AppIcon.applyDockState(connected: isConnected)
+            }
         }
         .onChange(of: isConnected) { _, nextConnected in
-            AppIcon.applyDockState(connected: nextConnected)
+            if NSApp.activationPolicy() == .regular {
+                AppIcon.applyDockState(connected: nextConnected)
+            }
         }
     }
 }
@@ -174,11 +183,14 @@ struct XDialMacApp: App {
                 store: coordinator.store,
                 extensionInstaller: coordinator.extensionInstaller,
                 updateManager: coordinator.updateManager,
-                deepLink: $coordinator.pendingDeepLink
+                deepLink: $coordinator.pendingDeepLink,
+                onBeforeRelocateRelaunch: {
+                    coordinator.prepareForRelaunch()
+                }
             )
             .onAppear {
-                AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
                 NSApp.setActivationPolicy(.regular)
+                AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
                 NSApp.activate(ignoringOtherApps: true)
             }
             .onDisappear {
@@ -197,9 +209,21 @@ struct XDialMacApp: App {
     }
 
     private func openWorkspaceWindow() {
-        AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
         openWindow(id: "workspace")
+        Task { @MainActor in
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where
+                window.identifier?.rawValue == "workspace"
+                || window.identifier?.rawValue.hasPrefix("workspace-") == true
+                || window.title == BuildIdentity.tunnelDisplayName
+            {
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 }

@@ -187,8 +187,19 @@ public enum AppIcon {
     }
 
     @MainActor
+    private static let cachedDockConnectedImage: NSImage = dock(size: 512, connected: true)
+    @MainActor
+    private static let cachedDockDisconnectedImage: NSImage = dock(size: 512, connected: false)
+    @MainActor
+    private static var lastAppliedDockConnected: Bool?
+
+    @MainActor
     public static func applyDockState(connected: Bool) {
-        NSApp?.applicationIconImage = dock(size: 512, connected: connected)
+        guard lastAppliedDockConnected != connected || NSApp?.applicationIconImage == nil else {
+            return
+        }
+        lastAppliedDockConnected = connected
+        NSApp?.applicationIconImage = connected ? cachedDockConnectedImage : cachedDockDisconnectedImage
     }
 
     public static func macTileRect(size: CGFloat) -> NSRect {
@@ -354,12 +365,80 @@ public enum MenuBarStatusIcon {
         return pulseMinimumOpacity + (1 - pulseMinimumOpacity) * triangle
     }
 
+    private struct ImageCacheKey: Hashable {
+        let connection: ConnectionState
+        let badge: Badge
+        let menuBarTone: MenuBarTone
+        let frame: Int
+        let accessibilityDescription: String
+    }
+
+    private final class ImageCache: @unchecked Sendable {
+        static let shared = ImageCache()
+        private let lock = NSLock()
+        private var cache: [ImageCacheKey: NSImage] = [:]
+        private var order: [ImageCacheKey] = []
+        private let maxEntries = 128
+
+        func image(for key: ImageCacheKey, build: () -> NSImage) -> NSImage {
+            lock.lock()
+            if let existing = cache[key] {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+
+            let created = build()
+
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = cache[key] {
+                return existing
+            }
+            if order.count >= maxEntries, let oldest = order.first {
+                order.removeFirst()
+                cache.removeValue(forKey: oldest)
+            }
+            order.append(key)
+            cache[key] = created
+            return created
+        }
+    }
+
     public static func image(
         connection: ConnectionState,
         badge: Badge,
         menuBarTone: MenuBarTone,
         animationFrame: Int = 0,
         accessibilityDescription: String = "XDial"
+    ) -> NSImage {
+        let effectiveFrame = connection == .connecting
+            ? (((animationFrame % animationFramesPerCycle) + animationFramesPerCycle) % animationFramesPerCycle)
+            : 0
+        let key = ImageCacheKey(
+            connection: connection,
+            badge: badge,
+            menuBarTone: menuBarTone,
+            frame: effectiveFrame,
+            accessibilityDescription: accessibilityDescription
+        )
+        return ImageCache.shared.image(for: key) {
+            renderImage(
+                connection: connection,
+                badge: badge,
+                menuBarTone: menuBarTone,
+                animationFrame: effectiveFrame,
+                accessibilityDescription: accessibilityDescription
+            )
+        }
+    }
+
+    private static func renderImage(
+        connection: ConnectionState,
+        badge: Badge,
+        menuBarTone: MenuBarTone,
+        animationFrame: Int,
+        accessibilityDescription: String
     ) -> NSImage {
         let isTemplate = badge != .update
         let ink: NSColor = isTemplate

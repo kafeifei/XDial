@@ -190,11 +190,13 @@ public enum ScenarioIconCatalog {
         for (valueIndex, value) in values.enumerated() {
             let normalizedValue = normalize(value)
             guard !normalizedValue.isEmpty else { continue }
+            let words = Set(normalizedValue.split(separator: " ").map(String.init))
             for candidate in presets {
                 for keyword in candidate[keyPath: keywords] {
                     guard let score = matchScore(
-                        keyword: keyword,
-                        in: normalizedValue
+                        normalizedKeyword: keyword,
+                        in: normalizedValue,
+                        words: words
                     ) else { continue }
                     let orderedScore = score
                         + semanticPriority(for: candidate.id)
@@ -222,17 +224,16 @@ public enum ScenarioIconCatalog {
     }
 
     private static func matchScore(
-        keyword: String,
-        in normalizedValue: String
+        normalizedKeyword: String,
+        in normalizedValue: String,
+        words: Set<String>
     ) -> Int? {
-        let normalizedKeyword = normalize(keyword)
         guard !normalizedKeyword.isEmpty else { return nil }
         let length = normalizedKeyword.count
         if normalizedValue == normalizedKeyword {
             return 5_000 + length
         }
 
-        let words = normalizedValue.split(separator: " ").map(String.init)
         if words.contains(normalizedKeyword) {
             return 4_000 + length
         }
@@ -272,8 +273,8 @@ public enum ScenarioIconCatalog {
             symbol: symbol,
             zhName: zhName,
             enName: enName,
-            nameKeywords: names,
-            ssidKeywords: ssids
+            nameKeywords: names.map(normalize).filter { !$0.isEmpty },
+            ssidKeywords: ssids.map(normalize).filter { !$0.isEmpty }
         )
     }
 }

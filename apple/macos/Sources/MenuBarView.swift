@@ -36,25 +36,12 @@ public struct MenuBarView: View {
                     localActionError = nil
                     store.clearError()
                 }
-            } else if let challenge = store.activeOpenConnectChallenge {
-                interactivePromptButton(
-                    title: "OpenConnect 需要认证：\(challenge.challenge.message.isEmpty ? challenge.endpointTag : challenge.challenge.message)",
-                    systemImage: "key.fill",
-                    tint: XDialTheme.connecting,
-                    action: onOpenOpenConnectAuth ?? onOpenWorkspace
-                )
-            } else if let tsAuth = store.activeTailscaleAuthURL {
-                interactivePromptButton(
-                    title: "Tailscale 需要登录授权（\(tsAuth.endpointTag)）",
-                    systemImage: "person.badge.key.fill",
-                    tint: XDialTheme.connecting,
-                    action: {
-                        if let onOpenTailscaleAuth {
-                            onOpenTailscaleAuth(tsAuth.endpointTag)
-                        } else {
-                            onOpenWorkspace()
-                        }
-                    }
+            } else {
+                MenuBarEndpointAuthBannersView(
+                    store: store,
+                    onOpenWorkspace: onOpenWorkspace,
+                    onOpenOpenConnectAuth: onOpenOpenConnectAuth,
+                    onOpenTailscaleAuth: onOpenTailscaleAuth
                 )
             }
 
@@ -229,7 +216,11 @@ public struct MenuBarView: View {
             }
         }
         .padding(8)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     private func runtimeMemberRows(_ group: RuntimeGroupSnapshot, targetNames: [String: String]) -> some View {
@@ -302,7 +293,11 @@ public struct MenuBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     // MARK: - Footer
@@ -325,6 +320,7 @@ public struct MenuBarView: View {
                     .font(.caption2)
                     .foregroundStyle(extensionInstaller.needsApprovalHint ? XDialTheme.connecting : .secondary)
                     .lineLimit(1)
+                    .help(extensionInstaller.statusDetail)
                 Text("·")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
@@ -340,6 +336,15 @@ public struct MenuBarView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
+
+            if !extensionInstaller.statusDetail.isEmpty {
+                Text(extensionInstaller.statusDetail)
+                    .font(.caption2)
+                    .foregroundStyle(extensionInstaller.needsApprovalHint ? XDialTheme.connecting : .secondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(extensionInstaller.statusDetail)
+            }
         }
     }
 
@@ -353,6 +358,7 @@ public struct MenuBarView: View {
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .lineLimit(3)
+                .help(text)
             Spacer(minLength: 4)
             Button(action: onDismiss) {
                 Image(systemName: "xmark.circle.fill")
@@ -362,25 +368,11 @@ public struct MenuBarView: View {
         }
         .padding(8)
         .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .help(text)
     }
 
     private func interactivePromptButton(title: String, systemImage: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: systemImage)
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(2)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(8)
-            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .buttonStyle(.plain)
+        MenuBarInteractivePromptButton(title: title, systemImage: systemImage, tint: tint, action: action)
     }
 
     private func togglePrimaryConnection() async {
@@ -432,6 +424,66 @@ public struct MenuBarView: View {
             try await store.triggerURLTest(groupTag: groupTag)
         } catch {
             localActionError = error.localizedDescription
+        }
+    }
+}
+
+private struct MenuBarInteractivePromptButton: View {
+    let title: String
+    let systemImage: String
+    let tint: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(2)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(title)
+    }
+}
+
+/// Isolates OpenConnect and Tailscale `@Observable` challenge/auth-URL tracking from `MenuBarView.body`
+/// so endpoint stream updates do not re-evaluate scenario and group rows.
+private struct MenuBarEndpointAuthBannersView: View {
+    let store: AppStore
+    let onOpenWorkspace: () -> Void
+    let onOpenOpenConnectAuth: (() -> Void)?
+    let onOpenTailscaleAuth: ((String) -> Void)?
+
+    var body: some View {
+        if let challenge = store.activeOpenConnectChallenge {
+            MenuBarInteractivePromptButton(
+                title: "OpenConnect 需要认证：\(challenge.challenge.message.isEmpty ? challenge.endpointTag : challenge.challenge.message)",
+                systemImage: "key.fill",
+                tint: XDialTheme.connecting,
+                action: onOpenOpenConnectAuth ?? onOpenWorkspace
+            )
+        } else if let tsAuth = store.activeTailscaleAuthURL {
+            MenuBarInteractivePromptButton(
+                title: "Tailscale 需要登录授权（\(tsAuth.endpointTag)）",
+                systemImage: "person.badge.key.fill",
+                tint: XDialTheme.connecting,
+                action: {
+                    if let onOpenTailscaleAuth {
+                        onOpenTailscaleAuth(tsAuth.endpointTag)
+                    } else {
+                        onOpenWorkspace()
+                    }
+                }
+            )
         }
     }
 }

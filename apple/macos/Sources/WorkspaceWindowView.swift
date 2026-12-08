@@ -66,6 +66,7 @@ public struct WorkspaceWindowView: View {
     @State private var showOpenConnectSheet = false
     @State private var showManifestTester = false
     @State private var manifestTestJSON = ""
+    @State private var manifestTestError: String?
     @State private var lineSearchText = ""
     @State private var lineSourceFilter = ""
     @State private var ruleSetSearchText = ""
@@ -88,7 +89,39 @@ public struct WorkspaceWindowView: View {
     @State private var showNewScenarioPopover = false
     @State private var pendingCascadeDeleteSource: (source: XDialSource, message: String)?
     @State private var pendingCascadeDeleteRuleSet: (ruleSet: XDialRuleSet, refs: [String])?
+    @State private var pendingDeleteTarget: PendingDeleteTarget?
+    @State private var isRelocatingBundle = false
     @State private var actionError: String?
+
+    private let onBeforeRelocateRelaunch: (@MainActor () async -> Void)?
+
+    private enum PendingDeleteTarget {
+        case scenario(XDialScenario)
+        case line(XDialLine)
+        case group(XDialLineGroup)
+
+        var title: String {
+            switch self {
+            case .scenario(let s):
+                return "确认删除场景「\(s.name)」？"
+            case .line(let l):
+                return "确认删除线路「\(l.name)」？"
+            case .group(let g):
+                return "确认删除线路组「\(g.name)」？"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .scenario:
+                return "删除后将移除该场景及其分流规则配置，且无法恢复。"
+            case .line:
+                return "若该线路仍被场景或规则集引用，删除将被安全阻止。"
+            case .group:
+                return "若该线路组仍被场景引用，删除将被安全阻止。"
+            }
+        }
+    }
 
     enum LineSheetTarget: Identifiable {
         case create
@@ -127,12 +160,14 @@ public struct WorkspaceWindowView: View {
         store: AppStore,
         extensionInstaller: SystemExtensionInstaller,
         updateManager: UpdateReleaseManager,
-        deepLink: Binding<WorkspaceDeepLink?> = .constant(nil)
+        deepLink: Binding<WorkspaceDeepLink?> = .constant(nil),
+        onBeforeRelocateRelaunch: (@MainActor () async -> Void)? = nil
     ) {
         self.store = store
         self.extensionInstaller = extensionInstaller
         self.updateManager = updateManager
         self._deepLink = deepLink
+        self.onBeforeRelocateRelaunch = onBeforeRelocateRelaunch
     }
 
     public var body: some View {
@@ -220,6 +255,11 @@ public struct WorkspaceWindowView: View {
         }
         .onChange(of: deepLink) { _, _ in
             consumeDeepLinkIfNeeded()
+        }
+        .onChange(of: store.activeOpenConnectChallenge == nil) { _, isNil in
+            if isNil && showOpenConnectSheet {
+                showOpenConnectSheet = false
+            }
         }
         .sheet(isPresented: $showSubscriptionImport) {
             SubscriptionImportSheet(store: store)
@@ -346,6 +386,32 @@ public struct WorkspaceWindowView: View {
         .sheet(isPresented: $showManifestTester) {
             manifestTesterSheet
         }
+        .confirmationDialog(
+            pendingDeleteTarget?.title ?? "确认删除？",
+            isPresented: Binding(
+                get: { pendingDeleteTarget != nil },
+                set: { if !$0 { pendingDeleteTarget = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteTarget
+        ) { target in
+            Button("删除", role: .destructive) {
+                pendingDeleteTarget = nil
+                switch target {
+                case .scenario(let s):
+                    deleteScenario(s.id)
+                case .line(let l):
+                    deleteLine(l.id)
+                case .group(let g):
+                    deleteGroup(g.id)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteTarget = nil
+            }
+        } message: { target in
+            Text(target.message)
+        }
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.yaml, .plainText, .json],
@@ -423,6 +489,9 @@ public struct WorkspaceWindowView: View {
                             TextField("场景名称（例如 办公 / 出行）", text: $newScenarioName)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 220)
+                                .onSubmit {
+                                    createScenario()
+                                }
                             HStack {
                                 Spacer()
                                 Button("取消") { showNewScenarioPopover = false }
@@ -430,6 +499,7 @@ public struct WorkspaceWindowView: View {
                                     createScenario()
                                 }
                                 .buttonStyle(.borderedProminent)
+                                .keyboardShortcut(.defaultAction)
                                 .disabled(newScenarioName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
@@ -494,7 +564,7 @@ public struct WorkspaceWindowView: View {
 
                     if store.library.scenarios.count > 1 {
                         Button(role: .destructive) {
-                            deleteScenario(scenario.id)
+                            pendingDeleteTarget = .scenario(scenario)
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -845,6 +915,7 @@ public struct WorkspaceWindowView: View {
                             Button("从文件导入…") {
                                 showFileImporter = true
                             }
+                            .disabled(store.isBusy)
                             Button("导入订阅 / 文本…") {
                                 showSubscriptionImport = true
                             }
@@ -977,7 +1048,7 @@ public struct WorkspaceWindowView: View {
                                             editingLine = .edit(line)
                                         }
                                         Button(role: .destructive) {
-                                            deleteLine(line.id)
+                                            pendingDeleteTarget = .line(line)
                                         } label: {
                                             Image(systemName: "trash")
                                         }
@@ -1053,7 +1124,7 @@ public struct WorkspaceWindowView: View {
                                         editingGroup = .edit(group)
                                     }
                                     Button(role: .destructive) {
-                                        deleteGroup(group.id)
+                                        pendingDeleteTarget = .group(group)
                                     } label: {
                                         Image(systemName: "trash")
                                     }
@@ -1244,9 +1315,12 @@ public struct WorkspaceWindowView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 GroupBox("路由与 DNS 归因分析 (Explain)") {
-                    ExplainInspectorView(scenarioName: store.activeScenario?.name ?? "默认") { target in
-                        try store.explain(target: target)
-                    }
+                    ExplainInspectorView(
+                        scenarioName: store.activeScenario?.name ?? "默认",
+                        onExplainAsync: { target in
+                            try await store.explainAsync(target: target)
+                        }
+                    )
                     .padding(6)
                 }
 
@@ -1259,14 +1333,14 @@ public struct WorkspaceWindowView: View {
                                     .onChange(of: mixedPortEnabled) { _, newValue in
                                         let currentlyEnabled = (store.library.settings.localMixedPort ?? 0) > 0
                                         guard didInitialSettingsSync, newValue != currentlyEnabled else { return }
-                                        applyGeneralSettings()
+                                        applyMixedPortSettings()
                                     }
                                 TextField("7890", text: $mixedPortText)
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 90)
                                     .disabled(!mixedPortEnabled)
-                                    .onSubmit { applyGeneralSettings() }
-                                Button("应用") { applyGeneralSettings() }
+                                    .onSubmit { applyMixedPortSettings() }
+                                Button("应用") { applyMixedPortSettings() }
                                     .buttonStyle(.bordered)
                             }
                         }
@@ -1296,10 +1370,12 @@ public struct WorkspaceWindowView: View {
                                 TextField("1.1.1.1", text: $remoteDNSServer)
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 150)
+                                    .onSubmit { applyRemoteDNSSettings() }
                                 TextField("/dns-query", text: $remoteDNSPath)
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 140)
-                                Button("保存 DNS") { applyGeneralSettings() }
+                                    .onSubmit { applyRemoteDNSSettings() }
+                                Button("保存 DNS") { applyRemoteDNSSettings() }
                                     .buttonStyle(.bordered)
                             }
                         }
@@ -1362,7 +1438,12 @@ public struct WorkspaceWindowView: View {
                                 Picker("更新通道", selection: Binding(
                                     get: { UpdateChannel.resolved(from: store.library.settings.updateChannel) },
                                     set: { next in
-                                        try? store.updateSettings { $0.updateChannel = next.rawValue }
+                                        actionError = nil
+                                        do {
+                                            try store.updateSettings { $0.updateChannel = next.rawValue }
+                                        } catch {
+                                            actionError = error.localizedDescription
+                                        }
                                     }
                                 )) {
                                     ForEach(UpdateChannel.allCases) { ch in
@@ -1396,6 +1477,7 @@ public struct WorkspaceWindowView: View {
                                 }
                                 .disabled(updateManager.isChecking)
                                 Button("验证清单 JSON…") {
+                                    manifestTestError = nil
                                     showManifestTester = true
                                 }
                             }
@@ -1419,6 +1501,11 @@ public struct WorkspaceWindowView: View {
                 TextEditor(text: $manifestTestJSON)
                     .font(.system(.caption, design: .monospaced))
                     .frame(minHeight: 220)
+                if let manifestTestError {
+                    Text(manifestTestError)
+                        .font(.callout)
+                        .foregroundStyle(XDialTheme.failed)
+                }
             }
             .padding()
             .navigationTitle("更新清单验证")
@@ -1428,12 +1515,13 @@ public struct WorkspaceWindowView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("评估") {
+                        manifestTestError = nil
                         let ch = UpdateChannel.resolved(from: store.library.settings.updateChannel)
                         do {
                             _ = try updateManager.evaluateLocalManifestData(Data(manifestTestJSON.utf8), channel: ch)
                             showManifestTester = false
                         } catch {
-                            actionError = error.localizedDescription
+                            manifestTestError = error.localizedDescription
                         }
                     }
                 }
@@ -1458,20 +1546,36 @@ public struct WorkspaceWindowView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("移至应用程序文件夹并重启") {
-                actionError = nil
-                do {
-                    try AppInstallLocationHelper.relocateToApplicationsAndRelaunch()
-                } catch {
-                    actionError = error.localizedDescription
-                }
+            Button(isRelocatingBundle ? "正在迁移..." : "移至应用程序文件夹并重启") {
+                relocateBundleToApplications()
             }
             .buttonStyle(.borderedProminent)
             .tint(XDialTheme.connecting)
+            .disabled(isRelocatingBundle)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(XDialTheme.connecting.opacity(0.12))
+    }
+
+    private func relocateBundleToApplications() {
+        guard !isRelocatingBundle else { return }
+        actionError = nil
+        isRelocatingBundle = true
+        Task { @MainActor in
+            do {
+                let targetURL = try await Task.detached(priority: .userInitiated) {
+                    try AppInstallLocationHelper.installBundleToApplications()
+                }.value
+                await AppInstallLocationHelper.launchInstalledBundleAndTerminate(
+                    at: targetURL,
+                    beforeLaunchCleanup: onBeforeRelocateRelaunch
+                )
+            } catch {
+                isRelocatingBundle = false
+                actionError = error.localizedDescription
+            }
+        }
     }
 
     private var filteredLines: [XDialLine] {
@@ -1620,13 +1724,44 @@ public struct WorkspaceWindowView: View {
         }
     }
 
-    private func applyGeneralSettings() {
-        let parsedPort = UInt16(mixedPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 7890
+    private func applyMixedPortSettings() {
+        actionError = nil
+        if mixedPortEnabled {
+            let trimmed = mixedPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsedPort = UInt16(trimmed), parsedPort >= 1 else {
+                actionError = "本地混合端口无效：请输入 1–65535 之间的整数"
+                return
+            }
+            do {
+                try store.updateSettings { settings in
+                    settings.localMixedPort = parsedPort
+                }
+            } catch {
+                actionError = error.localizedDescription
+            }
+        } else {
+            do {
+                try store.updateSettings { settings in
+                    settings.localMixedPort = nil
+                }
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
+    }
+
+    private func applyRemoteDNSSettings() {
+        actionError = nil
+        let cleanServer = remoteDNSServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPath = remoteDNSPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanServer.isEmpty else {
+            actionError = "远端加密 DNS 服务器地址不能为空"
+            return
+        }
         do {
             try store.updateSettings { settings in
-                settings.localMixedPort = mixedPortEnabled ? parsedPort : nil
-                settings.remoteDNSServer = remoteDNSServer.trimmingCharacters(in: .whitespacesAndNewlines)
-                settings.remoteDNSPath = remoteDNSPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                settings.remoteDNSServer = cleanServer
+                settings.remoteDNSPath = cleanPath.isEmpty ? "/dns-query" : cleanPath
             }
         } catch {
             actionError = error.localizedDescription
@@ -1754,7 +1889,18 @@ private struct WorkspaceLiveLogsCard: View {
     @State private var minLogLevel: Int32 = 0
 
     var body: some View {
-        GroupBox("实时结构化运行日志") {
+        let query = logSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleLogs = Array(
+            store.logs
+                .filter { entry in
+                    entry.level >= minLogLevel
+                        && (query.isEmpty || entry.message.localizedCaseInsensitiveContains(query))
+                }
+                .suffix(120)
+                .reversed()
+        )
+
+        return GroupBox("实时结构化运行日志") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     TextField("搜索日志…", text: $logSearchText)
@@ -1766,21 +1912,14 @@ private struct WorkspaceLiveLogsCard: View {
                         Text("Error+").tag(Int32(4))
                     }
                     .frame(width: 110)
+                    Button("复制全部") {
+                        copyLogsToPasteboard(visibleLogs)
+                    }
+                    .disabled(visibleLogs.isEmpty)
                     Button("清空") {
                         store.commandStreams.clearLogs()
                     }
                 }
-
-                let query = logSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let visibleLogs = Array(
-                    store.logs
-                        .filter { entry in
-                            entry.level >= minLogLevel
-                                && (query.isEmpty || entry.message.localizedCaseInsensitiveContains(query))
-                        }
-                        .suffix(120)
-                        .reversed()
-                )
 
                 if visibleLogs.isEmpty {
                     Text("暂无匹配日志（连接隧道后将通过 Libbox 实时推送）。")
@@ -1797,7 +1936,12 @@ private struct WorkspaceLiveLogsCard: View {
                                         .foregroundStyle(.secondary)
                                     Text(entry.message)
                                         .font(.caption.monospaced())
-                                        .textSelection(.enabled)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contextMenu {
+                                    Button("复制该行") {
+                                        copyLogsToPasteboard([entry])
+                                    }
                                 }
                             }
                         }
@@ -1808,5 +1952,13 @@ private struct WorkspaceLiveLogsCard: View {
             }
             .padding(6)
         }
+    }
+
+    private func copyLogsToPasteboard(_ entries: [RuntimeLogEntry]) {
+        let text = entries
+            .map { "[\(XDialTheme.formatLogTime($0.timestamp))] \($0.message)" }
+            .joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }

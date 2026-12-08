@@ -25,11 +25,16 @@ public struct IOSRootView: View {
 
     public var body: some View {
         TabView(selection: $selectedTab) {
-            homeTab
-                .tabItem {
-                    Label("连接", systemImage: "dial.high.fill")
-                }
-                .tag(IOSTab.home)
+            IOSHomeTabView(
+                store: store,
+                showOpenConnectSheet: $showOpenConnectSheet,
+                inspectingTailscale: $inspectingTailscale,
+                actionError: $actionError
+            )
+            .tabItem {
+                Label("连接", systemImage: "dial.high.fill")
+            }
+            .tag(IOSTab.home)
 
             IOSConfigView(store: store)
                 .tabItem {
@@ -52,6 +57,11 @@ public struct IOSRootView: View {
         .onChange(of: selectedTab) { _, _ in
             actionError = nil
             settingsNotice = nil
+        }
+        .onChange(of: store.activeOpenConnectChallenge == nil) { _, isNil in
+            if isNil {
+                showOpenConnectSheet = false
+            }
         }
         .sheet(isPresented: $showOpenConnectSheet) {
             if let challenge = store.activeOpenConnectChallenge {
@@ -99,9 +109,115 @@ public struct IOSRootView: View {
         }
     }
 
-    // MARK: - 1. Home Tab
+    // MARK: - 4. Settings Tab
 
-    private var homeTab: some View {
+    private var settingsTab: some View {
+        NavigationStack {
+            Form {
+                Section("网络与 DNS") {
+                    Picker("IPv6 策略", selection: Binding(
+                        get: { store.library.settings.ipv6Mode ?? "auto" },
+                        set: { next in
+                            settingsError = nil
+                            settingsNotice = nil
+                            do {
+                                try store.updateSettings { $0.ipv6Mode = next }
+                            } catch {
+                                settingsError = error.localizedDescription
+                            }
+                        }
+                    )) {
+                        Text("自动 (auto)").tag("auto")
+                        Text("优先 IPv4 (prefer_ipv4)").tag("prefer_ipv4")
+                        Text("仅 IPv4 (ipv4_only)").tag("ipv4_only")
+                    }
+
+                    TextField("远端 DoH 服务器", text: $remoteDNSServerDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { saveDNSSettings() }
+
+                    TextField("DoH 路径", text: $remoteDNSPathDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { saveDNSSettings() }
+
+                    Button("保存 DNS 设置") {
+                        saveDNSSettings()
+                    }
+                }
+
+                if let settingsError {
+                    Section {
+                        Text(settingsError)
+                            .foregroundStyle(XDialTheme.failed)
+                            .font(.callout)
+                    }
+                } else if let settingsNotice {
+                    Section {
+                        Text(settingsNotice)
+                            .foregroundStyle(XDialTheme.connected)
+                            .font(.callout)
+                    }
+                }
+
+                Section("应用与扩展信息") {
+                    LabeledContent("应用版本", value: BuildIdentity.versionDisplayString)
+                    LabeledContent("Bundle ID", value: BuildIdentity.appBundleID)
+                    LabeledContent("Tunnel ID", value: BuildIdentity.tunnelBundleID)
+                    if let groupID = BuildIdentity.appGroupID {
+                        LabeledContent("App Group", value: groupID)
+                    }
+                    LabeledContent("核心引擎", value: "sing-box + libbox")
+                    LabeledContent("Schema 版本", value: "v\(XDialConstants.currentSchemaVersion)")
+                }
+            }
+            .navigationTitle("设置")
+            .onAppear {
+                syncDNSDrafts()
+            }
+            .onChange(of: store.library.settings.remoteDNSServer) { _, newValue in
+                remoteDNSServerDraft = newValue ?? "1.1.1.1"
+            }
+            .onChange(of: store.library.settings.remoteDNSPath) { _, newValue in
+                remoteDNSPathDraft = newValue ?? "/dns-query"
+            }
+        }
+    }
+
+    // MARK: - DNS Actions
+
+    private func syncDNSDrafts() {
+        remoteDNSServerDraft = store.library.settings.remoteDNSServer ?? "1.1.1.1"
+        remoteDNSPathDraft = store.library.settings.remoteDNSPath ?? "/dns-query"
+    }
+
+    private func saveDNSSettings() {
+        settingsError = nil
+        settingsNotice = nil
+        let server = remoteDNSServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = remoteDNSPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try store.updateSettings { settings in
+                settings.remoteDNSServer = server.isEmpty ? nil : server
+                settings.remoteDNSPath = path.isEmpty ? nil : path
+            }
+            settingsNotice = "DNS 设置已保存"
+        } catch {
+            settingsError = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 1. Home Tab
+
+private struct IOSHomeTabView: View {
+    let store: AppStore
+    @Binding var showOpenConnectSheet: Bool
+    @Binding var inspectingTailscale: TailscaleRuntimeSnapshot?
+    @Binding var actionError: String?
+
+    var body: some View {
         let targetNames = store.library.targetDisplayNameMap()
         return NavigationStack {
             ScrollView {
@@ -368,81 +484,6 @@ public struct IOSRootView: View {
         }
     }
 
-    // MARK: - 4. Settings Tab
-
-    private var settingsTab: some View {
-        NavigationStack {
-            Form {
-                Section("网络与 DNS") {
-                    Picker("IPv6 策略", selection: Binding(
-                        get: { store.library.settings.ipv6Mode ?? "auto" },
-                        set: { next in
-                            settingsError = nil
-                            settingsNotice = nil
-                            do {
-                                try store.updateSettings { $0.ipv6Mode = next }
-                            } catch {
-                                settingsError = error.localizedDescription
-                            }
-                        }
-                    )) {
-                        Text("自动 (auto)").tag("auto")
-                        Text("优先 IPv4 (prefer_ipv4)").tag("prefer_ipv4")
-                        Text("仅 IPv4 (ipv4_only)").tag("ipv4_only")
-                    }
-
-                    TextField("远端 DoH 服务器", text: $remoteDNSServerDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onSubmit { saveDNSSettings() }
-
-                    TextField("DoH 路径", text: $remoteDNSPathDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onSubmit { saveDNSSettings() }
-
-                    Button("保存 DNS 设置") {
-                        saveDNSSettings()
-                    }
-                }
-
-                if let settingsError {
-                    Section {
-                        Text(settingsError)
-                            .foregroundStyle(XDialTheme.failed)
-                            .font(.callout)
-                    }
-                } else if let settingsNotice {
-                    Section {
-                        Text(settingsNotice)
-                            .foregroundStyle(XDialTheme.connected)
-                            .font(.callout)
-                    }
-                }
-
-                Section("应用与扩展信息") {
-                    LabeledContent("应用版本", value: BuildIdentity.versionDisplayString)
-                    LabeledContent("Bundle ID", value: BuildIdentity.appBundleID)
-                    LabeledContent("Tunnel ID", value: BuildIdentity.tunnelBundleID)
-                    if let groupID = BuildIdentity.appGroupID {
-                        LabeledContent("App Group", value: groupID)
-                    }
-                    LabeledContent("核心引擎", value: "sing-box + libbox")
-                    LabeledContent("Schema 版本", value: "v\(XDialConstants.currentSchemaVersion)")
-                }
-            }
-            .navigationTitle("设置")
-            .onAppear {
-                syncDNSDrafts()
-            }
-            .onChange(of: store.library.settings) { _, _ in
-                syncDNSDrafts()
-            }
-        }
-    }
-
-    // MARK: - Actions
-
     private func statusBanner(_ text: String, tint: Color, onDismiss: @escaping () -> Void) -> some View {
         HStack {
             Text(text)
@@ -504,27 +545,6 @@ public struct IOSRootView: View {
             actionError = error.localizedDescription
         }
     }
-
-    private func syncDNSDrafts() {
-        remoteDNSServerDraft = store.library.settings.remoteDNSServer ?? "1.1.1.1"
-        remoteDNSPathDraft = store.library.settings.remoteDNSPath ?? "/dns-query"
-    }
-
-    private func saveDNSSettings() {
-        settingsError = nil
-        settingsNotice = nil
-        let server = remoteDNSServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let path = remoteDNSPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            try store.updateSettings { settings in
-                settings.remoteDNSServer = server.isEmpty ? nil : server
-                settings.remoteDNSPath = path.isEmpty ? nil : path
-            }
-            settingsNotice = "DNS 设置已保存"
-        } catch {
-            settingsError = error.localizedDescription
-        }
-    }
 }
 
 private struct IOSDiagnosticsTabView: View {
@@ -534,37 +554,48 @@ private struct IOSDiagnosticsTabView: View {
         NavigationStack {
             List {
                 Section("路由与 DNS 归因分析 (Explain)") {
-                    ExplainInspectorView(scenarioName: store.activeScenario?.name ?? "默认") { target in
-                        try store.explain(target: target)
-                    }
+                    ExplainInspectorView(
+                        scenarioName: store.activeScenario?.name ?? "默认",
+                        onExplainAsync: { target in
+                            try await store.explainAsync(target: target)
+                        }
+                    )
                     .padding(.vertical, 4)
                 }
 
-                Section {
-                    if store.logs.isEmpty {
-                        Text("暂无运行日志，连接隧道后自动接收实时日志。")
+                IOSLogsSectionView(store: store)
+            }
+            .navigationTitle("诊断")
+        }
+    }
+}
+
+private struct IOSLogsSectionView: View {
+    let store: AppStore
+
+    var body: some View {
+        Section {
+            if store.logs.isEmpty {
+                Text("暂无运行日志，连接隧道后自动接收实时日志。")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(store.logs.suffix(120).reversed())) { entry in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(XDialTheme.formatLogTime(entry.timestamp))
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(Array(store.logs.suffix(120).reversed())) { entry in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(XDialTheme.formatLogTime(entry.timestamp))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Text(entry.message)
-                                    .font(.caption.monospaced())
-                            }
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text("运行日志")
-                        Spacer()
-                        Button("清空") { store.commandStreams.clearLogs() }
-                            .font(.caption)
+                        Text(entry.message)
+                            .font(.caption.monospaced())
                     }
                 }
             }
-            .navigationTitle("诊断")
+        } header: {
+            HStack {
+                Text("运行日志")
+                Spacer()
+                Button("清空") { store.commandStreams.clearLogs() }
+                    .font(.caption)
+            }
         }
     }
 }

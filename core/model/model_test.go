@@ -258,3 +258,67 @@ func TestValidateDisabledLineDetourCyclePortRangeAndWireGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRejectsDetourToBlockAndCachesGroupEnabledState(t *testing.T) {
+	lib := &Library{
+		SchemaVersion: CurrentSchemaVersion,
+		Sources: []Source{
+			{ID: "src-1", Name: "Sub 1", Kind: SourceSubscription},
+		},
+		Lines: []Line{
+			{
+				ID:         "socks-bad-detour",
+				Name:       "Bad Detour",
+				SourceID:   "src-1",
+				Type:       LineTypeSOCKS,
+				Server:     "1.2.3.4",
+				ServerPort: 1080,
+				Extra:      map[string]any{"detour": LineBlock},
+			},
+			{
+				ID:         "ss-off",
+				Name:       "Disabled SS",
+				SourceID:   "src-1",
+				Type:       LineTypeShadowsocks,
+				Enabled:    BoolPtr(false),
+				Server:     "2.3.4.5",
+				ServerPort: 8388,
+			},
+		},
+		Groups: []LineGroup{
+			{ID: "g-disabled", Name: "Disabled Group", Mode: GroupModeSelector, Members: []string{"ss-off"}},
+			{ID: "g-nested-disabled", Name: "Nested Disabled", Mode: GroupModeSelector, Members: []string{"g-disabled"}},
+			{ID: "g-ok", Name: "OK Group", Mode: GroupModeSelector, FollowSourceID: "src-1"},
+		},
+		RuleSets: []RuleSet{
+			{ID: "rs-1", Name: "R1", Kind: RuleSetInline, DomainSuffixes: []string{"a.com"}},
+			{ID: "rs-2", Name: "R2", Kind: RuleSetInline, DomainSuffixes: []string{"b.com"}},
+		},
+		Scenarios: []Scenario{
+			{
+				ID:   "sc-1",
+				Name: "S1",
+				Rules: []ScenarioRule{
+					{RuleSetID: "rs-1", LineID: "g-disabled"},
+					{RuleSetID: "rs-2", LineID: "g-nested-disabled"},
+				},
+				FinalLineID: "g-ok",
+			},
+		},
+	}
+
+	err := lib.Validate()
+	if err == nil {
+		t.Fatal("expected validation errors, got nil")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"extra.detour 不能指向 block",
+		`引用的线路组 "g-disabled" 没有可用启用成员`,
+		`引用的线路组 "g-nested-disabled" 没有可用启用成员`,
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected error containing %q, got:\n%s", want, msg)
+		}
+	}
+}

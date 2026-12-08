@@ -190,17 +190,24 @@ func (lib *Library) Validate() error {
 				continue
 			}
 			if detour == LineBlock {
-				add(p, "线路 detour 不能指向 block")
+				add(p, "extra.detour 不能指向 block")
 			} else if _, exists := targetIDs[detour]; !exists {
 				add(p, fmt.Sprintf("引用了不存在的 detour 目标 %q", detour))
 			}
 		}
 	}
 
+	// Pre-index enabled lines by SourceID and precompute effective members per group.
+	enabledBySource := lib.indexEnabledLinesBySource()
+	effectiveMembersByGroup := make(map[string][]string, len(lib.Groups))
+	for _, grp := range lib.Groups {
+		effectiveMembersByGroup[grp.ID] = effectiveGroupMembersWithSourceIndex(grp, enabledBySource)
+	}
+
 	// Validate group members and check cycles
 	for i, grp := range lib.Groups {
 		p := fmt.Sprintf("groups[%d]", i)
-		resolved := lib.EffectiveGroupMembers(grp)
+		resolved := effectiveMembersByGroup[grp.ID]
 		seenMember := map[string]bool{}
 		for j, m := range resolved {
 			mp := fmt.Sprintf("%s.members[%d]", p, j)
@@ -255,7 +262,7 @@ func (lib *Library) Validate() error {
 		}
 		visiting[id] = 1
 		if grp, isGrp := groupByID[id]; isGrp {
-			for _, m := range lib.EffectiveGroupMembers(grp) {
+			for _, m := range effectiveMembersByGroup[grp.ID] {
 				if dfsTarget(m, append(stack, id)) {
 					return true
 				}
@@ -353,41 +360,49 @@ func (lib *Library) Validate() error {
 	}
 
 	groupEnabledCache := map[string]bool{}
-	var groupHasEnabledMember func(grpID string, visiting map[string]bool) bool
-	groupHasEnabledMember = func(grpID string, visiting map[string]bool) bool {
-		if groupEnabledCache[grpID] {
-			return true
+	var groupHasEnabledMember func(grpID string, visiting map[string]bool) (bool, bool)
+	groupHasEnabledMember = func(grpID string, visiting map[string]bool) (bool, bool) {
+		if cached, ok := groupEnabledCache[grpID]; ok {
+			return cached, false
 		}
 		if visiting[grpID] {
-			return false
+			return false, true
 		}
-		grp, ok := groupByID[grpID]
-		if !ok {
-			return false
+		if _, ok := groupByID[grpID]; !ok {
+			groupEnabledCache[grpID] = false
+			return false, false
 		}
 		visiting[grpID] = true
 		defer delete(visiting, grpID)
 
-		for _, m := range lib.EffectiveGroupMembers(grp) {
+		hitCycle := false
+		for _, m := range effectiveMembersByGroup[grpID] {
 			if m == LineDirect {
 				groupEnabledCache[grpID] = true
-				return true
+				return true, false
 			}
 			if ln, isLine := lineByID[m]; isLine {
 				if ln.IsEnabled() {
 					groupEnabledCache[grpID] = true
-					return true
+					return true, false
 				}
 				continue
 			}
 			if _, isGrp := groupByID[m]; isGrp {
-				if groupHasEnabledMember(m, visiting) {
+				ok, cyc := groupHasEnabledMember(m, visiting)
+				if ok {
 					groupEnabledCache[grpID] = true
-					return true
+					return true, false
+				}
+				if cyc {
+					hitCycle = true
 				}
 			}
 		}
-		return false
+		if !hitCycle {
+			groupEnabledCache[grpID] = false
+		}
+		return false, hitCycle
 	}
 
 	scenarioIDs := map[string]bool{}
@@ -468,9 +483,9 @@ func (lib *Library) Validate() error {
 				}
 				return
 			}
-			if grp, ok := groupByID[id]; ok {
+			if _, ok := groupByID[id]; ok {
 				reachableGroupIDs = append(reachableGroupIDs, id)
-				for _, m := range lib.EffectiveGroupMembers(grp) {
+				for _, m := range effectiveMembersByGroup[id] {
 					if ln, isLine := lineByID[m]; isLine && !ln.IsEnabled() {
 						continue
 					}
@@ -489,7 +504,7 @@ func (lib *Library) Validate() error {
 		}
 		visitForGroups(finalID, "")
 		for _, grpID := range reachableGroupIDs {
-			if !groupHasEnabledMember(grpID, map[string]bool{}) {
+			if ok, _ := groupHasEnabledMember(grpID, map[string]bool{}); !ok {
 				add(p, fmt.Sprintf("场景 %q 引用的线路组 %q 没有可用启用成员", sc.ID, grpID))
 			}
 		}
@@ -575,6 +590,40 @@ func validateLineFields(ln Line, path string, add func(string, string)) {
 	}
 }
 
+func (lib *Library) indexEnabledLinesBySource() map[string][]Line {
+	bySource := make(map[string][]Line)
+	for _, ln := range lib.Lines {
+		if ln.SourceID != "" && ln.IsEnabled() {
+			bySource[ln.SourceID] = append(bySource[ln.SourceID], ln)
+		}
+	}
+	return bySource
+}
+
+func effectiveGroupMembersWithSourceIndex(grp LineGroup, enabledBySource map[string][]Line) []string {
+	sourceLines := enabledBySource[grp.FollowSourceID]
+	out := make([]string, 0, len(grp.Members)+len(sourceLines))
+	seen := make(map[string]bool, len(grp.Members)+len(sourceLines))
+	for _, m := range grp.Members {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	if grp.FollowSourceID != "" {
+		for _, ln := range sourceLines {
+			if !seen[ln.ID] {
+				if grp.Mode == GroupModeURLTest && (ln.Type == LineTypeOpenConnect || ln.Type == LineTypeTailscale) {
+					continue
+				}
+				seen[ln.ID] = true
+				out = append(out, ln.ID)
+			}
+		}
+	}
+	return out
+}
+
 // EffectiveGroupMembers returns explicit members plus enabled lines belonging to FollowSourceID.
 func (lib *Library) EffectiveGroupMembers(grp LineGroup) []string {
 	out := make([]string, 0, len(grp.Members)+8)
@@ -603,9 +652,13 @@ func (lib *Library) EffectiveGroupMembers(grp LineGroup) []string {
 // final_line_id, and referenced remote rule-set download detours, in deterministic order.
 func (lib *Library) ScenarioReachableLines(sc *Scenario) []Line {
 	lineMap := make(map[string]Line, len(lib.Lines))
+	enabledBySource := make(map[string][]Line)
 	for _, ln := range lib.Lines {
 		if ln.IsEnabled() {
 			lineMap[ln.ID] = ln
+			if ln.SourceID != "" {
+				enabledBySource[ln.SourceID] = append(enabledBySource[ln.SourceID], ln)
+			}
 		}
 	}
 	groupMap := make(map[string]LineGroup, len(lib.Groups))
@@ -638,7 +691,7 @@ func (lib *Library) ScenarioReachableLines(sc *Scenario) []Line {
 			return
 		}
 		if grp, ok := groupMap[id]; ok {
-			for _, m := range lib.EffectiveGroupMembers(grp) {
+			for _, m := range effectiveGroupMembersWithSourceIndex(grp, enabledBySource) {
 				visitTarget(m)
 			}
 		}

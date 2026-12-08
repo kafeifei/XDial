@@ -279,22 +279,21 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		groups = buildDefaultGroups(src, lines, tracker)
 	}
 
-	survivingGroups := map[string]bool{}
+	survivingGroups := make(map[string]bool, len(groups))
 	for _, g := range groups {
 		survivingGroups[g.ID] = true
+	}
+	survivingLineIDs := make(map[string]bool, len(lines))
+	for _, ln := range lines {
+		survivingLineIDs[ln.ID] = true
 	}
 	resolveRuleTarget := func(raw string) (string, bool) {
 		t, ok := resolveTarget(raw)
 		if !ok {
 			return "", false
 		}
-		if t == model.LineDirect || t == model.LineBlock || survivingGroups[t] {
+		if t == model.LineDirect || t == model.LineBlock || survivingGroups[t] || survivingLineIDs[t] {
 			return t, true
-		}
-		for _, ln := range lines {
-			if ln.ID == t {
-				return t, true
-			}
 		}
 		return "", false
 	}
@@ -671,7 +670,11 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			creds[ref] = pw
 			ln.CredentialRef = ref
 		}
-		return ln, true, ""
+		var warn string
+		if tlsOpts != nil && tlsOpts.Enabled {
+			warn = fmt.Sprintf("Surge 节点 %q (%s) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", name, typ)
+		}
+		return ln, true, warn
 
 	default:
 		return model.Line{}, false, fmt.Sprintf("已忽略不支持的 Surge 节点协议 %q（节点 %q）", typ, name)

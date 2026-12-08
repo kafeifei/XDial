@@ -426,7 +426,7 @@ public final class NetworkRecoveryCoordinator {
 
     // MARK: - Physical IPv6 Detection
 
-    /// Returns true only when an active physical (non-loopback, non-point-to-point, non-tunnel)
+    /// Returns true only when an active physical (non-loopback, non-tunnel; cellular pdp_ip* allowed)
     /// interface holds a global unicast IPv6 address (2000::/3).
     public nonisolated static func detectPhysicalGlobalIPv6() -> Bool {
         var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
@@ -443,13 +443,14 @@ public final class NetworkRecoveryCoordinator {
                   addr.pointee.sa_family == UInt8(AF_INET6) else {
                 continue
             }
+            let name = String(cString: cName)
+            let lower = name.lowercased()
             let flags = Int32(entry.pointee.ifa_flags)
             if (flags & Int32(IFF_UP)) == 0 ||
                 (flags & Int32(IFF_LOOPBACK)) != 0 ||
-                (flags & Int32(IFF_POINTOPOINT)) != 0 {
+                ((flags & Int32(IFF_POINTOPOINT)) != 0 && !lower.hasPrefix("pdp_ip")) {
                 continue
             }
-            let name = String(cString: cName)
             if isExcludedInterfaceName(name) {
                 continue
             }
@@ -484,22 +485,29 @@ public final class NetworkRecoveryCoordinator {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
             guard let self, !Task.isCancelled else { return }
-            guard !self.explicitDisconnect, !self.isSleeping, !self.isParked else { return }
+            guard !self.explicitDisconnect, !self.isSleeping, !self.isParked else {
+                self.pendingRetryTask = nil
+                self.observationBag.setTask(nil, forKey: "retry")
+                return
+            }
             if let underlay = self.currentUnderlay, !underlay.isSatisfied {
                 self.pendingReconnectOnSatisfied = true
                 self.pendingRetryTask = nil
                 self.observationBag.setTask(nil, forKey: "retry")
                 return
             }
-            self.pendingRetryTask = nil
-            self.observationBag.setTask(nil, forKey: "retry")
             await self.onReconnectRequested?()
+            if !Task.isCancelled {
+                self.pendingRetryTask = nil
+                self.observationBag.setTask(nil, forKey: "retry")
+            }
         }
         pendingRetryTask = task
         observationBag.setTask(task, forKey: "retry")
     }
 
     private func scheduleDebouncedPathUpdate(_ snapshot: UnderlaySnapshot) {
+        guard isMonitoring else { return }
         pathDebounceTask?.cancel()
         if pathDebounceInterval <= 0 {
             observationBag.setTask(nil, forKey: "debounce")
@@ -509,7 +517,7 @@ public final class NetworkRecoveryCoordinator {
         let delay = pathDebounceInterval
         let task = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.isMonitoring else { return }
             self.pathDebounceTask = nil
             self.observationBag.setTask(nil, forKey: "debounce")
             self.applyUnderlaySnapshot(snapshot)
@@ -580,10 +588,16 @@ public final class NetworkRecoveryCoordinator {
         guard pendingRetryTask == nil else { return }
         let task = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
-            guard !self.explicitDisconnect, !self.isSleeping, !self.isParked else { return }
-            self.pendingRetryTask = nil
-            self.observationBag.setTask(nil, forKey: "retry")
+            guard !self.explicitDisconnect, !self.isSleeping, !self.isParked else {
+                self.pendingRetryTask = nil
+                self.observationBag.setTask(nil, forKey: "retry")
+                return
+            }
             await self.onReconnectRequested?()
+            if !Task.isCancelled {
+                self.pendingRetryTask = nil
+                self.observationBag.setTask(nil, forKey: "retry")
+            }
         }
         pendingRetryTask = task
         observationBag.setTask(task, forKey: "retry")
@@ -598,7 +612,12 @@ public final class NetworkRecoveryCoordinator {
             lower.hasPrefix("utun") ||
             lower.hasPrefix("awdl") ||
             lower.hasPrefix("llw") ||
-            lower.hasPrefix("anpi")
+            lower.hasPrefix("anpi") ||
+            lower.hasPrefix("gif") ||
+            lower.hasPrefix("stf") ||
+            lower.hasPrefix("xhc") ||
+            lower.hasPrefix("ppp") ||
+            lower.hasPrefix("ipsec")
     }
 
     private nonisolated static func primaryPhysicalInterfaceName(from path: NWPath) -> String {

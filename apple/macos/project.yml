@@ -61,6 +61,8 @@ targets:
     info:
       path: Support/TunnelExtension-Info.plist
       properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CFBundlePackageType: SYSX
         NSSystemExtensionUsageDescription: "XDial 使用网络扩展通过原生 Packet Tunnel 执行场景分流与防泄漏 DNS。"
         NetworkExtension:
@@ -110,6 +112,8 @@ targets:
     info:
       path: Support/XDialMac-Info.plist
       properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSUIElement: true
         NSSystemExtensionUsageDescription: "XDial 使用网络扩展通过原生 Packet Tunnel 执行场景分流与防泄漏 DNS。"
     dependencies:

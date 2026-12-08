@@ -7,21 +7,12 @@ public struct TVRootView: View {
     @State private var showOpenConnectSheet = false
     @State private var inspectingTailscale: TailscaleRuntimeSnapshot?
 
-    @State private var importMode: TVSubscriptionImportMode = .url
-    @State private var subscriptionName = ""
-    @State private var subscriptionURL = ""
-    @State private var subscriptionText = ""
-    @State private var importLinesOnly = false
-    @State private var activateAfterImport = true
-
     @State private var sourcePendingDeletion: XDialSource?
     @State private var scenarioPendingDeletion: XDialScenario?
     @State private var editingScenario: XDialScenario?
     @State private var showNewScenarioSheet = false
     @State private var quickLinePreset: TVQuickLinePreset?
 
-    @State private var remoteDNSServer = "1.1.1.1"
-    @State private var remoteDNSPath = "/dns-query"
     @State private var actionError: String?
 
     enum TVTab: Hashable {
@@ -30,39 +21,54 @@ public struct TVRootView: View {
         case diagnostics
     }
 
-    enum TVSubscriptionImportMode: String, CaseIterable, Identifiable {
-        case url = "远程订阅链接"
-        case text = "粘贴节点 / 配置文本"
-
-        var id: String { rawValue }
-    }
-
     public init(store: AppStore) {
         self.store = store
     }
 
     public var body: some View {
         TabView(selection: $selectedTab) {
-            dashboardTab
-                .tabItem {
-                    Label("连接", systemImage: "dial.high.fill")
-                }
-                .tag(TVTab.dashboard)
+            TVDashboardTabView(
+                store: store,
+                showOpenConnectSheet: $showOpenConnectSheet,
+                inspectingTailscale: $inspectingTailscale,
+                actionError: $actionError
+            )
+            .tabItem {
+                Label("连接", systemImage: "dial.high.fill")
+            }
+            .tag(TVTab.dashboard)
 
-            subscriptionsTab
-                .tabItem {
-                    Label("订阅与配置", systemImage: "square.and.arrow.down")
-                }
-                .tag(TVTab.subscriptions)
+            TVSubscriptionsTabView(
+                store: store,
+                inspectingTailscale: $inspectingTailscale,
+                sourcePendingDeletion: $sourcePendingDeletion,
+                scenarioPendingDeletion: $scenarioPendingDeletion,
+                editingScenario: $editingScenario,
+                showNewScenarioSheet: $showNewScenarioSheet,
+                quickLinePreset: $quickLinePreset,
+                actionError: $actionError
+            )
+            .tabItem {
+                Label("订阅与配置", systemImage: "square.and.arrow.down")
+            }
+            .tag(TVTab.subscriptions)
 
-            diagnosticsTab
-                .tabItem {
-                    Label("诊断与设置", systemImage: "stethoscope")
-                }
-                .tag(TVTab.diagnostics)
+            TVDiagnosticsTabView(
+                store: store,
+                actionError: $actionError
+            )
+            .tabItem {
+                Label("诊断与设置", systemImage: "stethoscope")
+            }
+            .tag(TVTab.diagnostics)
         }
         .onChange(of: selectedTab) { _, _ in
             actionError = nil
+        }
+        .onChange(of: store.activeOpenConnectChallenge == nil) { _, isNil in
+            if isNil {
+                showOpenConnectSheet = false
+            }
         }
         .sheet(isPresented: $showOpenConnectSheet) {
             if let challenge = store.activeOpenConnectChallenge {
@@ -135,14 +141,10 @@ public struct TVRootView: View {
         } message: { source in
             Text("将移除来源「\(source.name)」及其导入的线路、规则集与关联场景，引用了该来源的规则也会被清理。")
         }
-        .alert(
-            "确认删除场景？",
-            isPresented: Binding(
-                get: { scenarioPendingDeletion != nil },
-                set: { if !$0 { scenarioPendingDeletion = nil } }
-            ),
-            presenting: scenarioPendingDeletion
-        ) { scenario in
+        .alert("确认删除场景？", isPresented: Binding(
+            get: { scenarioPendingDeletion != nil },
+            set: { if !$0 { scenarioPendingDeletion = nil } }
+        ), presenting: scenarioPendingDeletion) { scenario in
             Button("删除", role: .destructive) {
                 deleteScenarioConfirmed(scenario)
                 scenarioPendingDeletion = nil
@@ -155,20 +157,39 @@ public struct TVRootView: View {
         }
     }
 
-    // MARK: - Shared Banners
+    private func deleteSourceConfirmed(_ source: XDialSource) {
+        actionError = nil
+        do {
+            try store.deleteSource(id: source.id, forceCascade: true)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
 
-    @ViewBuilder
-    private var pendingChangesBannerIfNeeded: some View {
+    private func deleteScenarioConfirmed(_ scenario: XDialScenario) {
+        actionError = nil
+        do {
+            try store.deleteScenario(id: scenario.id)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Shared Banners
+
+private struct TVSharedBannersView: View {
+    let store: AppStore
+    @Binding var actionError: String?
+
+    var body: some View {
         if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
             PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
                 Task { await applyPendingChanges() }
             }
             .focusSection()
         }
-    }
 
-    @ViewBuilder
-    private var errorBannerIfNeeded: some View {
         if let err = actionError ?? store.lastError {
             HStack(spacing: 16) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -186,10 +207,7 @@ public struct TVRootView: View {
             .background(XDialTheme.failed.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .focusSection()
         }
-    }
 
-    @ViewBuilder
-    private var noticeBannerIfNeeded: some View {
         if let notice = store.lastNotice {
             HStack(spacing: 16) {
                 Image(systemName: "info.circle.fill")
@@ -208,17 +226,31 @@ public struct TVRootView: View {
         }
     }
 
-    // MARK: - 1. Dashboard Tab
+    private func applyPendingChanges() async {
+        actionError = nil
+        do {
+            try await store.applyPendingChanges()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+}
 
-    private var dashboardTab: some View {
+// MARK: - 1. Dashboard Tab
+
+private struct TVDashboardTabView: View {
+    let store: AppStore
+    @Binding var showOpenConnectSheet: Bool
+    @Binding var inspectingTailscale: TailscaleRuntimeSnapshot?
+    @Binding var actionError: String?
+
+    var body: some View {
         let targetNames = store.library.targetDisplayNameMap()
         return ScrollView {
             VStack(alignment: .leading, spacing: 36) {
                 heroBanner
 
-                pendingChangesBannerIfNeeded
-                errorBannerIfNeeded
-                noticeBannerIfNeeded
+                TVSharedBannersView(store: store, actionError: $actionError)
 
                 if let challenge = store.activeOpenConnectChallenge {
                     Button {
@@ -328,6 +360,7 @@ public struct TVRootView: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(phaseColor.opacity(0.45), lineWidth: 2)
         )
+        .focusSection()
     }
 
     private func tvScenarioCardContent(_ scenario: XDialScenario, isSelected: Bool, finalLineName: String) -> some View {
@@ -400,6 +433,7 @@ public struct TVRootView: View {
         }
         .padding(26)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .focusSection()
     }
 
     private func tvGroupsSection(targetNames: [String: String]) -> some View {
@@ -510,14 +544,78 @@ public struct TVRootView: View {
         }
     }
 
-    // MARK: - 2. Subscriptions & Config Tab
+    private func togglePrimaryConnection() async {
+        actionError = nil
+        do {
+            try await store.toggleConnection()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
 
-    private var subscriptionsTab: some View {
+    private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
+        actionError = nil
+        guard !isSelected else { return }
+        do {
+            if store.connectionPhase.isActive {
+                try await store.switchScenario(scenario.id)
+            } else {
+                try store.selectScenario(scenario.id)
+            }
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func selectGroupMember(groupTag: String, outboundTag: String) async {
+        actionError = nil
+        do {
+            try await store.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func runURLTest(groupTag: String) async {
+        actionError = nil
+        do {
+            try await store.triggerURLTest(groupTag: groupTag)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 2. Subscriptions & Config Tab
+
+private struct TVSubscriptionsTabView: View {
+    let store: AppStore
+    @Binding var inspectingTailscale: TailscaleRuntimeSnapshot?
+    @Binding var sourcePendingDeletion: XDialSource?
+    @Binding var scenarioPendingDeletion: XDialScenario?
+    @Binding var editingScenario: XDialScenario?
+    @Binding var showNewScenarioSheet: Bool
+    @Binding var quickLinePreset: TVQuickLinePreset?
+    @Binding var actionError: String?
+
+    @State private var importMode: TVSubscriptionImportMode = .url
+    @State private var subscriptionName = ""
+    @State private var subscriptionURL = ""
+    @State private var subscriptionText = ""
+    @State private var importLinesOnly = false
+    @State private var activateAfterImport = true
+
+    enum TVSubscriptionImportMode: String, CaseIterable, Identifiable {
+        case url = "远程订阅链接"
+        case text = "粘贴节点 / 配置文本"
+
+        var id: String { rawValue }
+    }
+
+    var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                pendingChangesBannerIfNeeded
-                errorBannerIfNeeded
-                noticeBannerIfNeeded
+                TVSharedBannersView(store: store, actionError: $actionError)
 
                 importSubscriptionCard
                     .focusSection()
@@ -819,21 +917,142 @@ public struct TVRootView: View {
         }
     }
 
-    // MARK: - 3. Diagnostics & Settings Tab
+    private func importSubscription() async {
+        actionError = nil
+        let cleanPayload = (importMode == .url ? subscriptionURL : subscriptionText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPayload.isEmpty else { return }
 
-    private var diagnosticsTab: some View {
+        let customName = subscriptionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName: String
+        if !customName.isEmpty {
+            resolvedName = customName
+        } else if importMode == .url, let host = URL(string: cleanPayload)?.host, !host.isEmpty {
+            resolvedName = host
+        } else {
+            resolvedName = "导入订阅 \(store.library.sources.count + 1)"
+        }
+
+        let previousScenarioCount = store.library.scenarios.count
+        let onlyHadDefaultDirect = previousScenarioCount == 1
+            && store.library.scenarios.first?.id == "default"
+            && store.library.scenarios.first?.rules.isEmpty == true
+            && store.library.scenarios.first?.finalLineID == XDialConstants.lineDirect
+
+        do {
+            let importedSourceID: String
+            if importMode == .url {
+                let result = try await store.importSubscription(
+                    fromURL: cleanPayload,
+                    name: resolvedName,
+                    linesOnly: importLinesOnly
+                )
+                importedSourceID = result.source.id
+            } else {
+                let source = try await store.importSubscriptionAsync(
+                    content: Data(cleanPayload.utf8),
+                    name: resolvedName,
+                    sourceURL: nil,
+                    linesOnly: importLinesOnly
+                )
+                importedSourceID = source.id
+            }
+
+            if activateAfterImport {
+                try applyPostImportActivation(sourceID: importedSourceID, onlyHadDefaultDirect: onlyHadDefaultDirect)
+            }
+
+            subscriptionName = ""
+            if importMode == .url {
+                subscriptionURL = ""
+            } else {
+                subscriptionText = ""
+            }
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func applyPostImportActivation(
+        sourceID: String,
+        onlyHadDefaultDirect: Bool
+    ) throws {
+        if let importedScenario = store.library.scenarios.first(where: { $0.id == "\(sourceID)-scenario" }) {
+            try store.selectScenario(importedScenario.id)
+            return
+        }
+
+        let sourceGroups = store.library.groups.filter { $0.followSourceID == sourceID }
+        let sourceLines = store.library.lines.filter { $0.sourceID == sourceID }
+        let preferredTargetID = (
+            sourceGroups.first(where: { $0.mode == XDialConstants.groupModeSelector })
+                ?? sourceGroups.first
+        )?.id ?? sourceLines.first?.id
+
+        guard let targetID = preferredTargetID,
+              onlyHadDefaultDirect,
+              var defaultScenario = store.library.scenarios.first(where: { $0.id == "default" }) else {
+            return
+        }
+
+        defaultScenario.finalLineID = targetID
+        try store.upsertScenario(defaultScenario)
+        try store.selectScenario(defaultScenario.id)
+    }
+
+    private func refreshSource(_ source: XDialSource) async {
+        actionError = nil
+        do {
+            _ = try await store.refreshSubscription(sourceID: source.id)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func lineSubtitle(for line: XDialLine) -> String {
+        if line.type == XDialConstants.lineTypeTailscale {
+            var details = ["tailscale"]
+            if let hostname = line.tailscale?.hostname, !hostname.isEmpty {
+                details.append("主机名 \(hostname)")
+            }
+            if let controlURL = line.tailscale?.controlURL, !controlURL.isEmpty {
+                details.append(controlURL)
+            }
+            return details.joined(separator: " · ")
+        }
+        if let server = line.server, !server.isEmpty {
+            if let port = line.serverPort, port > 0 {
+                return "\(line.type) · \(server):\(port)"
+            }
+            return "\(line.type) · \(server)"
+        }
+        return line.type
+    }
+}
+
+// MARK: - 3. Diagnostics & Settings Tab
+
+private struct TVDiagnosticsTabView: View {
+    let store: AppStore
+    @Binding var actionError: String?
+
+    @State private var remoteDNSServer = "1.1.1.1"
+    @State private var remoteDNSPath = "/dns-query"
+
+    var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                pendingChangesBannerIfNeeded
-                errorBannerIfNeeded
-                noticeBannerIfNeeded
+                TVSharedBannersView(store: store, actionError: $actionError)
 
                 VStack(alignment: .leading, spacing: 14) {
                     Text("路由与 DNS 归因分析 (Explain)")
                         .font(.title3.weight(.semibold))
-                    ExplainInspectorView(scenarioName: store.activeScenario?.name ?? "默认") { target in
-                        try store.explain(target: target)
-                    }
+                    ExplainInspectorView(
+                        scenarioName: store.activeScenario?.name ?? "默认",
+                        onExplainAsync: { target in
+                            try await store.explainAsync(target: target)
+                        }
+                    )
                 }
                 .padding(24)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -843,20 +1062,25 @@ public struct TVRootView: View {
                     Text("网络与远端 DNS 设置")
                         .font(.title3.weight(.semibold))
 
-                    Picker("IPv6 策略", selection: Binding(
-                        get: { store.library.settings.ipv6Mode ?? "auto" },
-                        set: { next in
-                            actionError = nil
-                            do {
-                                try store.updateSettings { $0.ipv6Mode = next }
-                            } catch {
-                                actionError = error.localizedDescription
+                    HStack(spacing: 20) {
+                        Text("IPv6 策略")
+                            .font(.headline)
+                        Spacer()
+                        Picker("IPv6 策略", selection: Binding(
+                            get: { store.library.settings.ipv6Mode ?? "auto" },
+                            set: { next in
+                                actionError = nil
+                                do {
+                                    try store.updateSettings { $0.ipv6Mode = next }
+                                } catch {
+                                    actionError = error.localizedDescription
+                                }
                             }
+                        )) {
+                            Text("自动 (auto)").tag("auto")
+                            Text("优先 IPv4").tag("prefer_ipv4")
+                            Text("仅 IPv4").tag("ipv4_only")
                         }
-                    )) {
-                        Text("自动 (auto)").tag("auto")
-                        Text("优先 IPv4").tag("prefer_ipv4")
-                        Text("仅 IPv4").tag("ipv4_only")
                     }
 
                     Divider()
@@ -864,15 +1088,18 @@ public struct TVRootView: View {
                     Text("远端加密 DNS (DoH)")
                         .font(.headline)
 
-                    HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 14) {
                         TextField("远端加密 DNS 服务器（如 1.1.1.1 或 dns.google）", text: $remoteDNSServer)
                             .autocorrectionDisabled()
                         TextField("DoH 路径（如 /dns-query）", text: $remoteDNSPath)
                             .autocorrectionDisabled()
-                        Button("保存 DNS") {
-                            saveRemoteDNSSettings()
+                        HStack {
+                            Spacer()
+                            Button("保存 DNS") {
+                                saveRemoteDNSSettings()
+                            }
+                            .buttonStyle(.borderedProminent)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
 
                     Divider()
@@ -914,163 +1141,6 @@ public struct TVRootView: View {
         }
     }
 
-    // MARK: - Helpers
-
-    private func togglePrimaryConnection() async {
-        actionError = nil
-        do {
-            try await store.toggleConnection()
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func applyPendingChanges() async {
-        actionError = nil
-        do {
-            try await store.applyPendingChanges()
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
-        actionError = nil
-        guard !isSelected else { return }
-        do {
-            if store.connectionPhase.isActive {
-                try await store.switchScenario(scenario.id)
-            } else {
-                try store.selectScenario(scenario.id)
-            }
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func selectGroupMember(groupTag: String, outboundTag: String) async {
-        actionError = nil
-        do {
-            try await store.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func runURLTest(groupTag: String) async {
-        actionError = nil
-        do {
-            try await store.triggerURLTest(groupTag: groupTag)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func importSubscription() async {
-        actionError = nil
-        let cleanPayload = (importMode == .url ? subscriptionURL : subscriptionText)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanPayload.isEmpty else { return }
-
-        let customName = subscriptionName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName: String
-        if !customName.isEmpty {
-            resolvedName = customName
-        } else if importMode == .url, let host = URL(string: cleanPayload)?.host, !host.isEmpty {
-            resolvedName = host
-        } else {
-            resolvedName = "导入订阅 \(store.library.sources.count + 1)"
-        }
-
-        let previousScenarioCount = store.library.scenarios.count
-        let onlyHadDefaultDirect = previousScenarioCount == 1
-            && store.library.scenarios.first?.id == "default"
-            && store.library.scenarios.first?.rules.isEmpty == true
-            && store.library.scenarios.first?.finalLineID == XDialConstants.lineDirect
-
-        do {
-            let result: SubscriptionImportResult
-            if importMode == .url {
-                result = try await store.importSubscription(
-                    fromURL: cleanPayload,
-                    name: resolvedName,
-                    linesOnly: importLinesOnly
-                )
-            } else {
-                result = try store.importSubscription(
-                    content: Data(cleanPayload.utf8),
-                    sourceName: resolvedName,
-                    linesOnly: importLinesOnly
-                )
-            }
-
-            if activateAfterImport {
-                try applyPostImportActivation(result: result, onlyHadDefaultDirect: onlyHadDefaultDirect)
-            }
-
-            subscriptionName = ""
-            if importMode == .url {
-                subscriptionURL = ""
-            } else {
-                subscriptionText = ""
-            }
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func applyPostImportActivation(
-        result: SubscriptionImportResult,
-        onlyHadDefaultDirect: Bool
-    ) throws {
-        if let importedScenario = result.scenario {
-            try store.selectScenario(importedScenario.id)
-            return
-        }
-
-        let preferredTargetID = (
-            result.groups.first(where: { $0.mode == XDialConstants.groupModeSelector })
-                ?? result.groups.first
-        )?.id ?? result.lines.first?.id
-
-        guard let targetID = preferredTargetID,
-              onlyHadDefaultDirect,
-              var defaultScenario = store.library.scenarios.first(where: { $0.id == "default" }) else {
-            return
-        }
-
-        defaultScenario.finalLineID = targetID
-        try store.upsertScenario(defaultScenario)
-        try store.selectScenario(defaultScenario.id)
-    }
-
-    private func refreshSource(_ source: XDialSource) async {
-        actionError = nil
-        do {
-            _ = try await store.refreshSubscription(sourceID: source.id)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func deleteSourceConfirmed(_ source: XDialSource) {
-        actionError = nil
-        do {
-            try store.deleteSource(id: source.id, forceCascade: true)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func deleteScenarioConfirmed(_ scenario: XDialScenario) {
-        actionError = nil
-        do {
-            try store.deleteScenario(id: scenario.id)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
     private func syncDNSFieldsFromStore() {
         let server = (store.library.settings.remoteDNSServer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let path = (store.library.settings.remoteDNSPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1102,26 +1172,6 @@ public struct TVRootView: View {
         } catch {
             actionError = error.localizedDescription
         }
-    }
-
-    private func lineSubtitle(for line: XDialLine) -> String {
-        if line.type == XDialConstants.lineTypeTailscale {
-            var details = ["tailscale"]
-            if let hostname = line.tailscale?.hostname, !hostname.isEmpty {
-                details.append("主机名 \(hostname)")
-            }
-            if let controlURL = line.tailscale?.controlURL, !controlURL.isEmpty {
-                details.append(controlURL)
-            }
-            return details.joined(separator: " · ")
-        }
-        if let server = line.server, !server.isEmpty {
-            if let port = line.serverPort, port > 0 {
-                return "\(line.type) · \(server):\(port)"
-            }
-            return "\(line.type) · \(server)"
-        }
-        return line.type
     }
 }
 
@@ -1230,14 +1280,32 @@ private struct TVLiveLogsCard: View {
             } else {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(store.logs.suffix(40).reversed())) { entry in
-                        Text("[\(XDialTheme.formatLogTime(entry.timestamp))] \(entry.message)")
-                            .font(.caption.monospaced())
+                        TVLogRowView(text: "[\(XDialTheme.formatLogTime(entry.timestamp))] \(entry.message)")
                     }
                 }
             }
         }
         .padding(24)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+private struct TVLogRowView: View {
+    let text: String
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        Text(text)
+            .font(.caption.monospaced())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isFocused ? Color.white.opacity(0.14) : Color.clear)
+            )
+            .focusable()
+            .focused($isFocused)
     }
 }
 
@@ -1566,7 +1634,7 @@ private struct TVNewLineSheet: View {
             parsedPort = nil
         } else {
             let cleanPort = portText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleanPort.isEmpty && isOpenConnect {
+            if cleanPort.isEmpty {
                 parsedPort = 443
             } else if let portValue = UInt16(cleanPort), portValue > 0 {
                 parsedPort = portValue
@@ -1615,17 +1683,35 @@ private struct TVNewLineSheet: View {
             }
         }
 
-        do {
-            try store.upsertLine(line, secret: secretToSave)
-            savedLineID = lineID
-            if isTailscale, let authRef = line.tailscale?.authKeyRef, !trimmedSecret.isEmpty {
-                try store.setCredential(trimmedSecret, forRef: authRef)
-            }
+        var updatedLib = store.library
+        var updatedCreds = store.credentials
 
-            if setAsCurrentScenarioFinal, var active = store.activeScenario {
-                active.finalLineID = lineID
-                try store.upsertScenario(active)
-            }
+        if let secretToSave, !secretToSave.isEmpty {
+            let ref = line.credentialRef?.isEmpty == false
+                ? line.credentialRef!
+                : "line:\(lineID):secret"
+            line.credentialRef = ref
+            updatedCreds[ref] = secretToSave
+        }
+        if isTailscale, let authRef = line.tailscale?.authKeyRef, !trimmedSecret.isEmpty {
+            updatedCreds[authRef] = trimmedSecret
+        }
+
+        if let index = updatedLib.lines.firstIndex(where: { $0.id == line.id }) {
+            updatedLib.lines[index] = line
+        } else {
+            updatedLib.lines.append(line)
+        }
+
+        if setAsCurrentScenarioFinal,
+           let activeID = updatedLib.activeScenario()?.id,
+           let scIndex = updatedLib.scenarios.firstIndex(where: { $0.id == activeID }) {
+            updatedLib.scenarios[scIndex].finalLineID = lineID
+        }
+
+        do {
+            try store.saveLibrary(updatedLib, credentials: updatedCreds)
+            savedLineID = lineID
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

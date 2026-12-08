@@ -215,15 +215,31 @@ public struct SemanticVersion: Comparable, Sendable, Equatable {
         let withoutPrefix = trimmed.hasPrefix("v") || trimmed.hasPrefix("V")
             ? String(trimmed.dropFirst())
             : trimmed
-        let withoutBuild = withoutPrefix.split(separator: "+", maxSplits: 1).first.map(String.init) ?? withoutPrefix
-        let parts = withoutBuild.split(separator: "-", maxSplits: 1)
-        let coreParts = parts[0].split(separator: ".")
-        guard (1...3).contains(coreParts.count),
-              let major = Int(coreParts[0]) else {
+        guard !withoutPrefix.isEmpty, !withoutPrefix.hasPrefix("+"), !withoutPrefix.hasPrefix("-") else {
             return nil
         }
-        let minor = coreParts.count > 1 ? Int(coreParts[1]) : 0
-        let patch = coreParts.count > 2 ? Int(coreParts[2]) : 0
+        let buildParts = withoutPrefix.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        let withoutBuild = buildParts[0]
+        guard !withoutBuild.isEmpty else { return nil }
+        let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let coreParts = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+
+        func parseNumericComponent(_ component: Substring) -> Int? {
+            guard !component.isEmpty,
+                  component.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                  let value = Int(component),
+                  value >= 0 else {
+                return nil
+            }
+            return value
+        }
+
+        guard (1...3).contains(coreParts.count),
+              let major = parseNumericComponent(coreParts[0]) else {
+            return nil
+        }
+        let minor = coreParts.count > 1 ? parseNumericComponent(coreParts[1]) : 0
+        let patch = coreParts.count > 2 ? parseNumericComponent(coreParts[2]) : 0
         guard let minor, let patch else { return nil }
 
         self.major = major
@@ -369,7 +385,9 @@ extension UpdateReleaseManifest {
             return .upToDate(currentVersion: currentVersion, channel: channel)
         }
 
-        let validatedDownloadURL = validatedHTTPSURL(feed.downloadURL)
+        guard let validatedDownloadURL = validatedHTTPSURL(feed.downloadURL) else {
+            return .upToDate(currentVersion: currentVersion, channel: channel)
+        }
 
         if latestSemVer > currentSemVer {
             if let feedBuild = feed.buildNumber, let curBuild = currentBuildNumber, feedBuild < curBuild {
@@ -502,6 +520,8 @@ public final class UpdateReleaseManager {
         manifestURL: URL = UpdateReleaseManager.defaultManifestURL,
         channel: UpdateChannel
     ) async {
+        guard !isChecking else { return }
+
         if BuildIdentity.isDevelopmentIdentity {
             self.lastDecision = .identityIsolated(
                 currentBundleID: BuildIdentity.appBundleID,
@@ -518,14 +538,20 @@ public final class UpdateReleaseManager {
         checkError = nil
 
         do {
-            let (data, response) = try await urlSession.data(from: manifestURL)
+            var request = URLRequest(
+                url: manifestURL,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 15
+            )
+            request.httpMethod = "GET"
+            let (data, response) = try await urlSession.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw UpdateReleaseError.invalidHTTPResponse
             }
             guard httpResponse.statusCode == 200 else {
                 throw UpdateReleaseError.unexpectedHTTPStatus(httpResponse.statusCode)
             }
-            if httpResponse.expectedContentLength > Int64(Self.maxManifestBytes) {
+            if httpResponse.expectedContentLength > 0 && httpResponse.expectedContentLength > Int64(Self.maxManifestBytes) {
                 throw UpdateReleaseError.manifestTooLarge(Int(httpResponse.expectedContentLength))
             }
             guard data.count <= Self.maxManifestBytes else {

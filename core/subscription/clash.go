@@ -269,26 +269,22 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		groups = buildDefaultGroups(src, lines, tracker)
 	}
 
-	// Refresh resolveTarget against surviving groups
-	survivingGroups := map[string]bool{}
+	// Refresh resolveTarget against surviving groups and lines
+	survivingGroups := make(map[string]bool, len(groups))
 	for _, g := range groups {
 		survivingGroups[g.ID] = true
+	}
+	survivingLineIDs := make(map[string]bool, len(lines))
+	for _, ln := range lines {
+		survivingLineIDs[ln.ID] = true
 	}
 	resolveRuleTarget := func(raw string) (string, bool) {
 		t, ok := resolveTarget(raw)
 		if !ok {
 			return "", false
 		}
-		if t == model.LineDirect || t == model.LineBlock {
+		if t == model.LineDirect || t == model.LineBlock || survivingGroups[t] || survivingLineIDs[t] {
 			return t, true
-		}
-		if survivingGroups[t] {
-			return t, true
-		}
-		for _, ln := range lines {
-			if ln.ID == t {
-				return t, true
-			}
 		}
 		return "", false
 	}
@@ -546,10 +542,49 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 		}
 	}
 
+	// Iteratively prune dangling group references and drop newly empty groups until fixed point.
+	dropped := make(map[string]bool, len(groups))
+	for {
+		survivingGroupIDs := make(map[string]bool, len(groups))
+		for _, g := range groups {
+			if len(g.Members) > 0 {
+				survivingGroupIDs[g.ID] = true
+			}
+		}
+		changed := false
+		for i := range groups {
+			if len(groups[i].Members) == 0 {
+				if !dropped[groups[i].ID] {
+					dropped[groups[i].ID] = true
+					addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", groups[i].Name))
+				}
+				continue
+			}
+			filtered := make([]string, 0, len(groups[i].Members))
+			for _, m := range groups[i].Members {
+				if m == model.LineDirect || validLineIDs[m] || survivingGroupIDs[m] {
+					filtered = append(filtered, m)
+				}
+			}
+			if len(filtered) != len(groups[i].Members) {
+				groups[i].Members = filtered
+				if len(filtered) == 0 {
+					changed = true
+				}
+			}
+			if len(groups[i].Members) == 0 && !dropped[groups[i].ID] {
+				dropped[groups[i].ID] = true
+				addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", groups[i].Name))
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
 	var out []model.LineGroup
 	for _, g := range groups {
 		if len(g.Members) == 0 {
-			addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", g.Name))
 			continue
 		}
 		if g.Mode == model.GroupModeSelector {
@@ -810,7 +845,11 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			creds[ref] = pw
 			ln.CredentialRef = ref
 		}
-		return ln, true, ""
+		var warn string
+		if ln.TLS != nil && ln.TLS.Enabled {
+			warn = fmt.Sprintf("Clash 节点 %q (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", name)
+		}
+		return ln, true, warn
 
 	case "http":
 		if server == "" || port == 0 {

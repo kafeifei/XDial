@@ -257,6 +257,8 @@ type ruleAggregator struct {
 	// Current inline buffer
 	curTarget string
 	curBuf    *model.RuleSet
+	seen      map[string]struct{}
+	seenPorts map[uint16]struct{}
 	segCount  int
 }
 
@@ -282,6 +284,8 @@ func (a *ruleAggregator) ensureInline(target string) *model.RuleSet {
 		SourceID: a.sourceID,
 		Kind:     model.RuleSetInline,
 	}
+	a.seen = make(map[string]struct{})
+	a.seenPorts = make(map[uint16]struct{})
 	return a.curBuf
 }
 
@@ -291,6 +295,8 @@ func (a *ruleAggregator) flush() {
 	}
 	rs := *a.curBuf
 	a.curBuf = nil
+	a.seen = nil
+	a.seenPorts = nil
 	target := a.curTarget
 	a.curTarget = ""
 
@@ -319,20 +325,20 @@ func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarnin
 	switch ruleType {
 	case "DOMAIN":
 		rs := a.ensureInline(target)
-		appendUniqueStr(&rs.Domains, value)
+		a.appendUniqueStr("domain", &rs.Domains, value)
 	case "DOMAIN-SUFFIX":
 		rs := a.ensureInline(target)
-		appendUniqueStr(&rs.DomainSuffixes, value)
+		a.appendUniqueStr("domain_suffix", &rs.DomainSuffixes, value)
 	case "DOMAIN-KEYWORD":
 		rs := a.ensureInline(target)
-		appendUniqueStr(&rs.DomainKeywords, value)
+		a.appendUniqueStr("domain_keyword", &rs.DomainKeywords, value)
 	case "DOMAIN-REGEX":
 		if _, err := regexp.Compile(value); err != nil {
 			addWarning(fmt.Sprintf("已忽略无效正则规则 %q: %v", value, err))
 			return
 		}
 		rs := a.ensureInline(target)
-		appendUniqueStr(&rs.DomainRegexes, value)
+		a.appendUniqueStr("domain_regex", &rs.DomainRegexes, value)
 	case "IP-CIDR", "IP-CIDR6":
 		if _, err := netip.ParsePrefix(value); err != nil {
 			if _, addrErr := netip.ParseAddr(value); addrErr != nil {
@@ -341,7 +347,7 @@ func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarnin
 			}
 		}
 		rs := a.ensureInline(target)
-		appendUniqueStr(&rs.IPCIDRs, value)
+		a.appendUniqueStr("ip_cidr", &rs.IPCIDRs, value)
 	case "DST-PORT":
 		port, portRange, ok := parsePortOrRange(value)
 		if !ok {
@@ -350,9 +356,9 @@ func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarnin
 		}
 		rs := a.ensureInline(target)
 		if port > 0 {
-			appendUniquePort(&rs.Ports, port)
+			a.appendUniquePort(&rs.Ports, port)
 		} else if portRange != "" {
-			appendUniqueStr(&rs.PortRanges, portRange)
+			a.appendUniqueStr("port_range", &rs.PortRanges, portRange)
 		}
 	}
 }
@@ -360,7 +366,7 @@ func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarnin
 func (a *ruleAggregator) addLANRule(target string) {
 	rs := a.ensureInline(target)
 	for _, cidr := range lanCIDRs {
-		appendUniqueStr(&rs.IPCIDRs, cidr)
+		a.appendUniqueStr("ip_cidr", &rs.IPCIDRs, cidr)
 	}
 }
 
@@ -421,21 +427,20 @@ func parsePortOrRange(s string) (uint16, string, bool) {
 	return 0, fmt.Sprintf("%d:%d", start, end), true
 }
 
-func appendUniqueStr(slice *[]string, val string) {
-	for _, existing := range *slice {
-		if existing == val {
-			return
-		}
+func (a *ruleAggregator) appendUniqueStr(field string, slice *[]string, val string) {
+	key := field + "\x00" + val
+	if _, exists := a.seen[key]; exists {
+		return
 	}
+	a.seen[key] = struct{}{}
 	*slice = append(*slice, val)
 }
 
-func appendUniquePort(slice *[]uint16, val uint16) {
-	for _, existing := range *slice {
-		if existing == val {
-			return
-		}
+func (a *ruleAggregator) appendUniquePort(slice *[]uint16, val uint16) {
+	if _, exists := a.seenPorts[val]; exists {
+		return
 	}
+	a.seenPorts[val] = struct{}{}
 	*slice = append(*slice, val)
 }
 

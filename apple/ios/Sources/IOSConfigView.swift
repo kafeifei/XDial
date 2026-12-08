@@ -163,6 +163,7 @@ struct IOSConfigView: View {
                 Button("创建") {
                     createScenario()
                 }
+                .disabled(newScenarioName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .alert(
                 "确认级联删除来源",
@@ -228,6 +229,7 @@ struct IOSConfigView: View {
             } label: {
                 Label("从本地文件导入订阅 / 配置", systemImage: "doc.badge.plus")
             }
+            .disabled(store.isBusy)
 
             ForEach(store.library.sources) { source in
                 HStack {
@@ -343,6 +345,7 @@ struct IOSConfigView: View {
                             Label(lineTypeFilter.isEmpty ? "类型：全部" : "类型：\(lineTypeFilter)", systemImage: "line.3.horizontal.decrease.circle")
                                 .font(.caption)
                         }
+                        .buttonStyle(.borderless)
 
                         if !store.library.sources.isEmpty {
                             Menu {
@@ -355,6 +358,7 @@ struct IOSConfigView: View {
                                 Label("来源：\(sourceName)", systemImage: "tray.full")
                                     .font(.caption)
                             }
+                            .buttonStyle(.borderless)
                         }
 
                         Spacer()
@@ -364,6 +368,7 @@ struct IOSConfigView: View {
                                 lineSourceFilter = ""
                             }
                             .font(.caption)
+                            .buttonStyle(.borderless)
                         }
                     }
                 }
@@ -535,21 +540,24 @@ struct IOSConfigView: View {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-            }
-            do {
-                let data = try Data(contentsOf: url)
-                let fallbackName = url.deletingPathExtension().lastPathComponent
-                let cleanName = fallbackName.isEmpty ? "本地导入" : fallbackName
-                _ = try store.importSubscription(
-                    content: data,
-                    sourceName: cleanName,
-                    sourceURL: ""
-                )
-            } catch {
-                errorMessage = error.localizedDescription
+            Task {
+                do {
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        let accessed = url.startAccessingSecurityScopedResource()
+                        defer {
+                            if accessed { url.stopAccessingSecurityScopedResource() }
+                        }
+                        return try Data(contentsOf: url)
+                    }.value
+                    let fallbackName = url.deletingPathExtension().lastPathComponent
+                    let cleanName = fallbackName.isEmpty ? "本地导入" : fallbackName
+                    _ = try await store.importSubscriptionAsync(
+                        content: data,
+                        name: cleanName
+                    )
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
             }
         case .failure(let error):
             errorMessage = error.localizedDescription
@@ -665,6 +673,8 @@ private struct IOSScenarioEditorView: View {
     @State private var newRuleInvert = false
     @State private var showDeleteConfirm = false
     @State private var errorMessage: String?
+    @State private var noticeMessage: String?
+    @FocusState private var isNameFieldFocused: Bool
 
     var body: some View {
         let ruleSetNames = store.library.ruleSetNameMap()
@@ -672,6 +682,7 @@ private struct IOSScenarioEditorView: View {
         return Form {
             Section("基本信息") {
                 TextField("名称", text: $scenario.name)
+                    .focused($isNameFieldFocused)
 
                 Picker("图标", selection: Binding(
                     get: { ScenarioIconCatalog.pickerSelectionKey(for: scenario.icon) },
@@ -751,13 +762,19 @@ private struct IOSScenarioEditorView: View {
                 Section {
                     Text(errorMessage).foregroundStyle(XDialTheme.failed)
                 }
+            } else if let noticeMessage {
+                Section {
+                    Text(noticeMessage).foregroundStyle(XDialTheme.connected)
+                }
             }
         }
-        .navigationTitle(scenario.name)
+        .navigationTitle(scenario.name.isEmpty ? "编辑场景" : scenario.name)
         .toolbar {
             ToolbarItemGroup(placement: .confirmationAction) {
                 EditButton()
-                Button("保存") { save() }
+                Button("保存") {
+                    save(showFeedback: true, dismissKeyboard: true)
+                }
             }
         }
         .onAppear {
@@ -790,12 +807,26 @@ private struct IOSScenarioEditorView: View {
         let rsName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
+                Toggle("启用", isOn: Binding(
+                    get: { scenario.rules[index].isEnabled },
+                    set: { isOn in
+                        scenario.rules[index].enabled = isOn
+                        save()
+                    }
+                ))
+                .labelsHidden()
+
                 Text("#\(index + 1)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+
                 Text(rule.invert == true ? "非 \(rsName)" : rsName)
                     .font(.subheadline.weight(.medium))
-                Spacer()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
                 Button {
                     moveRule(from: index, direction: -1)
                 } label: {
@@ -814,15 +845,6 @@ private struct IOSScenarioEditorView: View {
             }
 
             HStack(spacing: 12) {
-                Toggle("启用", isOn: Binding(
-                    get: { scenario.rules[index].isEnabled },
-                    set: { isOn in
-                        scenario.rules[index].enabled = isOn
-                        save()
-                    }
-                ))
-                .labelsHidden()
-
                 Toggle("反选", isOn: Binding(
                     get: { scenario.rules[index].invert ?? false },
                     set: { isInvert in
@@ -830,9 +852,10 @@ private struct IOSScenarioEditorView: View {
                         save()
                     }
                 ))
+                .font(.caption)
                 .fixedSize()
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 Picker("出口", selection: Binding(
                     get: { scenario.rules[index].lineID },
@@ -844,6 +867,7 @@ private struct IOSScenarioEditorView: View {
                     targetOptions()
                 }
                 .labelsHidden()
+                .lineLimit(1)
             }
         }
         .padding(.vertical, 2)
@@ -868,10 +892,27 @@ private struct IOSScenarioEditorView: View {
         save()
     }
 
-    private func save() {
+    private func save(showFeedback: Bool = false, dismissKeyboard: Bool = false) {
+        if dismissKeyboard {
+            isNameFieldFocused = false
+        }
+        noticeMessage = nil
+        var candidate = scenario
+        candidate.name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.name.isEmpty else {
+            errorMessage = "场景名称不能为空"
+            if let persisted = store.library.scenarios.first(where: { $0.id == scenario.id }) {
+                scenario = persisted
+            }
+            return
+        }
         do {
-            try store.upsertScenario(scenario)
+            try store.upsertScenario(candidate)
+            scenario = candidate
             errorMessage = nil
+            if showFeedback {
+                noticeMessage = "场景已保存"
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -981,6 +1022,14 @@ private struct IOSSubscriptionImportSheet: View {
     @State private var linesOnly = false
     @State private var errorMessage: String?
 
+    private var canImport: Bool {
+        guard !store.isBusy else { return false }
+        let hasName = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let payload = useText ? rawText : url
+        let hasPayload = !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasName && hasPayload
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -990,6 +1039,8 @@ private struct IOSSubscriptionImportSheet: View {
                     TextEditor(text: $rawText)
                         .frame(minHeight: 150)
                         .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 } else {
                     TextField("https://...", text: $url)
                         .textInputAutocapitalization(.never)
@@ -1011,7 +1062,7 @@ private struct IOSSubscriptionImportSheet: View {
                     Button(store.isBusy ? "导入中..." : "导入") {
                         Task { await runImport() }
                     }
-                    .disabled(store.isBusy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canImport)
                 }
             }
         }
@@ -1022,10 +1073,10 @@ private struct IOSSubscriptionImportSheet: View {
         do {
             let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if useText {
-                _ = try store.importSubscription(
+                _ = try await store.importSubscriptionAsync(
                     content: Data(rawText.utf8),
-                    sourceName: cleanName,
-                    sourceURL: "",
+                    name: cleanName,
+                    sourceURL: nil,
                     linesOnly: linesOnly
                 )
             } else {
@@ -1390,22 +1441,56 @@ private struct IOSLineEditorSheet: View {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPortText = serverPortText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = UInt16(cleanPortText) ?? 0
+
+        let parsedServerPort: UInt16?
+        if type == XDialConstants.lineTypeTailscale || type == XDialConstants.lineTypeWireGuard {
+            parsedServerPort = nil
+        } else if type == XDialConstants.lineTypeOpenConnect {
+            if cleanPortText.isEmpty {
+                parsedServerPort = nil
+            } else if let p = UInt16(cleanPortText), p > 0 {
+                parsedServerPort = p
+            } else {
+                errorMessage = "请输入有效的端口号 (1-65535)"
+                return
+            }
+        } else {
+            guard let p = UInt16(cleanPortText), p > 0 else {
+                errorMessage = "请输入有效的端口号 (1-65535)"
+                return
+            }
+            parsedServerPort = p
+        }
+
+        var nextLib = store.library
+        var nextCreds = store.credentials
 
         var line = existingLine ?? XDialLine(id: cleanID, name: cleanName, type: type)
         line.id = cleanID
         line.name = cleanName
         line.type = type
         line.enabled = enabled
-        line.server = cleanServer.nilIfEmpty
-        line.serverPort = port > 0 ? port : nil
-        line.username = username.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        line.server = (type == XDialConstants.lineTypeTailscale || type == XDialConstants.lineTypeWireGuard)
+            ? nil
+            : cleanServer.nilIfEmpty
+        line.serverPort = parsedServerPort
+        let usesUsername = type == XDialConstants.lineTypeSOCKS
+            || type == XDialConstants.lineTypeHTTP
+            || type == XDialConstants.lineTypeSSH
+            || type == XDialConstants.lineTypeOpenConnect
+        line.username = usesUsername ? username.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
         line.method = type == XDialConstants.lineTypeShadowsocks
             ? method.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             : nil
         line.flow = type == XDialConstants.lineTypeVLESS
             ? flow.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             : nil
+        if type != XDialConstants.lineTypeHysteria2 {
+            line.obfsType = nil
+            line.obfsPasswordRef = nil
+            line.upMbps = nil
+            line.downMbps = nil
+        }
 
         // Preserve non-edited TLS (`reality`, `alpn`, `certificatePEM`) and Transport (`host`, `headers`, `maxEarlyData`, `earlyDataHeaderName`),
         // as well as `line.multiplex` and `line.extra` inherited from `existingLine`.
@@ -1443,11 +1528,9 @@ private struct IOSLineEditorSheet: View {
             }
         }
 
-        // Unify UUID vs credentialRef for VMess / VLESS / TUIC.
+        // Unify UUID vs credentialRef for VMess / VLESS / TUIC / proxy / OpenConnect.
         let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSecret = secretInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        var secretToSave: String?
-        var totpToSave: String?
 
         if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
             if cleanUUID.isEmpty {
@@ -1457,7 +1540,7 @@ private struct IOSLineEditorSheet: View {
                       existingLine?.uuid?.nilIfEmpty == nil {
                 line.uuid = nil
                 line.credentialRef = existingRef
-                secretToSave = cleanUUID
+                nextCreds[existingRef] = cleanUUID
             } else {
                 line.uuid = cleanUUID
                 line.credentialRef = nil
@@ -1465,7 +1548,9 @@ private struct IOSLineEditorSheet: View {
         } else if type == XDialConstants.lineTypeTUIC {
             if !cleanSecret.isEmpty {
                 line.uuid = cleanUUID.nilIfEmpty
-                secretToSave = cleanSecret
+                let ref = existingLine?.credentialRef?.nilIfEmpty ?? "line:\(cleanID):secret"
+                line.credentialRef = ref
+                nextCreds[ref] = cleanSecret
             } else if cleanUUID.isEmpty {
                 line.uuid = nil
                 line.credentialRef = nil
@@ -1473,7 +1558,7 @@ private struct IOSLineEditorSheet: View {
                       existingLine?.uuid?.nilIfEmpty == nil {
                 line.uuid = nil
                 line.credentialRef = existingRef
-                secretToSave = cleanUUID
+                nextCreds[existingRef] = cleanUUID
             } else {
                 line.uuid = cleanUUID
                 line.credentialRef = nil
@@ -1484,7 +1569,9 @@ private struct IOSLineEditorSheet: View {
         } else {
             line.uuid = nil
             if !cleanSecret.isEmpty {
-                secretToSave = cleanSecret
+                let ref = existingLine?.credentialRef?.nilIfEmpty ?? "line:\(cleanID):secret"
+                line.credentialRef = ref
+                nextCreds[ref] = cleanSecret
             } else {
                 line.credentialRef = nil
             }
@@ -1497,8 +1584,11 @@ private struct IOSLineEditorSheet: View {
             oc.noUDP = ocNoUDP ? true : nil
             oc.tokenMode = ocTokenMode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             oc.domains = parseCommaList(ocDomainsText)
-            totpToSave = totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            if totpToSave == nil {
+            if let totp = totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                let ref = oc.totpCredentialRef?.nilIfEmpty ?? "line:\(cleanID):totp"
+                oc.totpCredentialRef = ref
+                nextCreds[ref] = totp
+            } else {
                 oc.totpCredentialRef = nil
             }
             line.openconnect = oc
@@ -1506,86 +1596,89 @@ private struct IOSLineEditorSheet: View {
             line.openconnect = nil
         }
 
-        if type == XDialConstants.lineTypeTailscale || type == XDialConstants.lineTypeWireGuard {
-            var nextLib = store.library
-            var nextCreds = store.credentials
+        if type == XDialConstants.lineTypeTailscale {
+            line.wireguard = nil
+            var ts = existingLine?.tailscale ?? XDialTailscaleOptions()
+            ts.controlURL = tsControlURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ts.hostname = tsHostname.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ts.acceptRoutes = tsAcceptRoutes
+            ts.exitNode = tsExitNode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ts.exitNodeAllowLAN = tsExitNodeAllowLAN
+            ts.ephemeral = tsEphemeral
+            ts.domains = parseCommaList(tsDomainsText)
 
-            if type == XDialConstants.lineTypeTailscale {
-                line.wireguard = nil
-                var ts = existingLine?.tailscale ?? XDialTailscaleOptions()
-                ts.controlURL = tsControlURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                ts.hostname = tsHostname.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                ts.acceptRoutes = tsAcceptRoutes
-                ts.exitNode = tsExitNode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                ts.exitNodeAllowLAN = tsExitNodeAllowLAN
-                ts.ephemeral = tsEphemeral
-                ts.domains = parseCommaList(tsDomainsText)
-
-                if !cleanSecret.isEmpty {
-                    let ref = ts.authKeyRef?.nilIfEmpty ?? "line:\(cleanID):ts-auth"
-                    ts.authKeyRef = ref
-                    nextCreds[ref] = cleanSecret
-                } else if let oldRef = ts.authKeyRef {
-                    nextCreds.removeValue(forKey: oldRef)
-                    ts.authKeyRef = nil
-                }
-                line.tailscale = ts
+            if !cleanSecret.isEmpty {
+                let ref = ts.authKeyRef?.nilIfEmpty ?? "line:\(cleanID):ts-auth"
+                ts.authKeyRef = ref
+                nextCreds[ref] = cleanSecret
             } else {
-                line.tailscale = nil
-                var wg = existingLine?.wireguard ?? XDialWireGuardOptions(
-                    localAddress: ["10.0.0.2/32"],
-                    privateKeyRef: "line:\(cleanID):wg-priv",
-                    peers: []
-                )
+                ts.authKeyRef = nil
+            }
+            line.tailscale = ts
+        } else if type == XDialConstants.lineTypeWireGuard {
+            line.tailscale = nil
+            let cleanWGPort = wgPeerPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let peerPort = UInt16(cleanWGPort), peerPort > 0 else {
+                errorMessage = "请输入有效的 Peer 端口号 (1-65535)"
+                return
+            }
+
+            var wg = existingLine?.wireguard ?? XDialWireGuardOptions(
+                localAddress: ["10.0.0.2/32"],
+                privateKeyRef: "line:\(cleanID):wg-priv",
+                peers: []
+            )
+            wg.localAddress = parseCommaList(wgLocalAddressText) ?? ["10.0.0.2/32"]
+
+            if let priv = wgPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
                 let privRef = wg.privateKeyRef.isEmpty ? "line:\(cleanID):wg-priv" : wg.privateKeyRef
                 wg.privateKeyRef = privRef
-                wg.localAddress = parseCommaList(wgLocalAddressText) ?? ["10.0.0.2/32"]
-
-                if let priv = wgPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-                    nextCreds[privRef] = priv
-                }
-
-                let peerPort = UInt16(wgPeerPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 51820
-                var firstPeer = wg.peers.first ?? XDialWireGuardPeer(
-                    server: "",
-                    serverPort: 51820,
-                    publicKey: "",
-                    allowedIPs: ["0.0.0.0/0", "::/0"]
-                )
-                firstPeer.server = wgPeerServer.trimmingCharacters(in: .whitespacesAndNewlines)
-                firstPeer.serverPort = peerPort
-                firstPeer.publicKey = wgPeerPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                if firstPeer.allowedIPs == nil || firstPeer.allowedIPs?.isEmpty == true {
-                    firstPeer.allowedIPs = ["0.0.0.0/0", "::/0"]
-                }
-                if wg.peers.isEmpty {
-                    wg.peers = [firstPeer]
-                } else {
-                    wg.peers[0] = firstPeer
-                }
-                line.wireguard = wg
-            }
-
-            if let index = nextLib.lines.firstIndex(where: { $0.id == line.id }) {
-                nextLib.lines[index] = line
+                nextCreds[privRef] = priv
             } else {
-                nextLib.lines.append(line)
+                wg.privateKeyRef = ""
             }
 
-            do {
-                try store.saveLibrary(nextLib, credentials: nextCreds)
-                dismiss()
-            } catch {
-                errorMessage = error.localizedDescription
+            var firstPeer = wg.peers.first ?? XDialWireGuardPeer(
+                server: "",
+                serverPort: 51820,
+                publicKey: "",
+                allowedIPs: ["0.0.0.0/0", "::/0"]
+            )
+            firstPeer.server = wgPeerServer.trimmingCharacters(in: .whitespacesAndNewlines)
+            firstPeer.serverPort = peerPort
+            firstPeer.publicKey = wgPeerPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if firstPeer.allowedIPs == nil || firstPeer.allowedIPs?.isEmpty == true {
+                firstPeer.allowedIPs = ["0.0.0.0/0", "::/0"]
             }
-            return
+            if wg.peers.isEmpty {
+                wg.peers = [firstPeer]
+            } else {
+                wg.peers[0] = firstPeer
+            }
+            line.wireguard = wg
+        } else {
+            line.tailscale = nil
+            line.wireguard = nil
         }
 
-        line.tailscale = nil
-        line.wireguard = nil
+        if let index = nextLib.lines.firstIndex(where: { $0.id == line.id }) {
+            nextLib.lines[index] = line
+        } else {
+            nextLib.lines.append(line)
+        }
+
+        // Prune old credential keys from `existingLine` that are no longer referenced anywhere in `nextLib`.
+        if let oldLine = existingLine {
+            let stillReferenced = nextLib.lines.reduce(into: Set<String>()) { acc, item in
+                acc.formUnion(item.credentialRefs)
+            }
+            for ref in oldLine.credentialRefs where !stillReferenced.contains(ref) {
+                nextCreds.removeValue(forKey: ref)
+            }
+        }
 
         do {
-            try store.upsertLine(line, secret: secretToSave, totpSecret: totpToSave)
+            try store.saveLibrary(nextLib, credentials: nextCreds)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -1784,6 +1877,18 @@ private struct IOSGroupEditorSheet: View {
             ? selectedDefault.nilIfEmpty
             : nil
 
+        var parsedTolerance: UInt16?
+        if mode == XDialConstants.groupModeURLTest {
+            let cleanTolerance = toleranceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTolerance.isEmpty {
+                guard let value = UInt16(cleanTolerance), value > 0 else {
+                    errorMessage = "容差必须为大于 0 的整数 (1-65535 ms)"
+                    return
+                }
+                parsedTolerance = value
+            }
+        }
+
         let group = XDialLineGroup(
             id: cleanID,
             name: cleanName,
@@ -1793,7 +1898,7 @@ private struct IOSGroupEditorSheet: View {
             selected: resolvedSelected,
             testURL: mode == XDialConstants.groupModeURLTest ? testURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
             interval: mode == XDialConstants.groupModeURLTest ? interval.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
-            toleranceMS: mode == XDialConstants.groupModeURLTest ? UInt16(toleranceText.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
+            toleranceMS: parsedTolerance
         )
         do {
             try store.upsertGroup(group)

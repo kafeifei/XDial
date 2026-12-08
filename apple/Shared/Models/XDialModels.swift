@@ -1468,6 +1468,18 @@ public struct ExplainReport: Codable, Sendable, Hashable {
         case notes
     }
 
+    private enum GoCodingKeys: String, CodingKey {
+        case parsedHost = "parsed_host"
+        case parsedIP = "parsed_ip"
+        case parsedPort = "parsed_port"
+        case matchedRuleIndex = "matched_rule_index"
+        case matchedReason = "matched_reason"
+        case selectedLineID = "selected_line_id"
+        case selectedLineType = "selected_line_type"
+        case dnsPerspective = "dns_perspective"
+        case candidateRemoteRuleSets = "candidate_remote_rule_sets"
+    }
+
     public init(
         scenarioID: String,
         target: String,
@@ -1498,18 +1510,74 @@ public struct ExplainReport: Codable, Sendable, Hashable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let goContainer = try decoder.container(keyedBy: GoCodingKeys.self)
+
         self.scenarioID = try container.decodeIfPresent(String.self, forKey: .scenarioID) ?? ""
         self.target = try container.decodeIfPresent(String.self, forKey: .target) ?? ""
-        self.targetKind = try container.decodeIfPresent(String.self, forKey: .targetKind) ?? "domain"
+
+        let parsedHost = try goContainer.decodeIfPresent(String.self, forKey: .parsedHost)
+        let parsedIP = try goContainer.decodeIfPresent(String.self, forKey: .parsedIP)
+        if let decodedTargetKind = try container.decodeIfPresent(String.self, forKey: .targetKind),
+           !decodedTargetKind.isEmpty {
+            self.targetKind = decodedTargetKind
+        } else if let parsedIP, !parsedIP.isEmpty, (parsedHost ?? "").isEmpty {
+            self.targetKind = "ip"
+        } else {
+            self.targetKind = "domain"
+        }
+
         self.matchedRuleSetID = try container.decodeIfPresent(String.self, forKey: .matchedRuleSetID)
         self.matchedRuleSetName = try container.decodeIfPresent(String.self, forKey: .matchedRuleSetName)
-        self.matchedCondition = try container.decodeIfPresent(String.self, forKey: .matchedCondition)
-        self.routeTargetID = try container.decodeIfPresent(String.self, forKey: .routeTargetID) ?? XDialConstants.lineDirect
-        self.routeTargetName = try container.decodeIfPresent(String.self, forKey: .routeTargetName) ?? self.routeTargetID
+        self.matchedCondition = try goContainer.decodeIfPresent(String.self, forKey: .matchedReason)
+            ?? container.decodeIfPresent(String.self, forKey: .matchedCondition)
+
+        self.routeTargetID = try goContainer.decodeIfPresent(String.self, forKey: .selectedLineID)
+            ?? container.decodeIfPresent(String.self, forKey: .routeTargetID)
+            ?? XDialConstants.lineDirect
+        let decodedRouteTargetName = try container.decodeIfPresent(String.self, forKey: .routeTargetName)
+        if let decodedRouteTargetName, !decodedRouteTargetName.isEmpty {
+            self.routeTargetName = decodedRouteTargetName
+        } else {
+            self.routeTargetName = self.routeTargetID
+        }
+
         self.dnsServerTag = try container.decodeIfPresent(String.self, forKey: .dnsServerTag) ?? ""
-        self.dnsResolutionDescription = try container.decodeIfPresent(String.self, forKey: .dnsResolutionDescription) ?? ""
-        self.isFallback = try container.decodeIfPresent(Bool.self, forKey: .isFallback) ?? false
-        self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
+        self.dnsResolutionDescription = try goContainer.decodeIfPresent(String.self, forKey: .dnsPerspective)
+            ?? container.decodeIfPresent(String.self, forKey: .dnsResolutionDescription)
+            ?? ""
+
+        if let explicitFallback = try container.decodeIfPresent(Bool.self, forKey: .isFallback) {
+            self.isFallback = explicitFallback
+        } else if let matchedRuleIndex = try goContainer.decodeIfPresent(Int.self, forKey: .matchedRuleIndex) {
+            self.isFallback = matchedRuleIndex < 0
+                && (self.matchedRuleSetID ?? "").isEmpty
+                && !(self.matchedCondition ?? "").contains("第一层")
+        } else {
+            self.isFallback = false
+        }
+
+        var decodedNotes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
+        if let candidates = try goContainer.decodeIfPresent([String].self, forKey: .candidateRemoteRuleSets),
+           !candidates.isEmpty {
+            decodedNotes.append("候选远程规则集未在离线态展开：\(candidates.joined(separator: ", "))")
+        }
+        self.notes = decodedNotes
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(scenarioID, forKey: .scenarioID)
+        try container.encode(target, forKey: .target)
+        try container.encode(targetKind, forKey: .targetKind)
+        try container.encodeIfPresent(matchedRuleSetID, forKey: .matchedRuleSetID)
+        try container.encodeIfPresent(matchedRuleSetName, forKey: .matchedRuleSetName)
+        try container.encodeIfPresent(matchedCondition, forKey: .matchedCondition)
+        try container.encode(routeTargetID, forKey: .routeTargetID)
+        try container.encode(routeTargetName, forKey: .routeTargetName)
+        try container.encode(dnsServerTag, forKey: .dnsServerTag)
+        try container.encode(dnsResolutionDescription, forKey: .dnsResolutionDescription)
+        try container.encode(isFallback, forKey: .isFallback)
+        try container.encode(notes, forKey: .notes)
     }
 }
 

@@ -1772,3 +1772,248 @@ func TestNormalizeRemoteDoHAndExplainSplitTunnelSubnetsAndRelocatedCache(t *test
 		t.Fatalf("expected relocated FilePath under %q, got %q", relocatedDir, relocatedMeta.FilePath)
 	}
 }
+
+func TestLayer1TSRouteSymmetryDetourDirectInvertAndSOCKSWarn(t *testing.T) {
+	cacheDir := t.TempDir()
+	remoteDomURL := "https://rules.example.com/pure-dom.json"
+	remoteIPURL := "https://rules.example.com/pure-ip.json"
+	if _, err := CacheRemoteRuleSet(cacheDir, remoteDomURL, "source", []byte(`{"version":2,"rules":[{"domain_suffix":["google.com"]}]}`), 0); err != nil {
+		t.Fatalf("CacheRemoteRuleSet domain: %v", err)
+	}
+	if _, err := CacheRemoteRuleSet(cacheDir, remoteIPURL, "source", []byte(`{"version":2,"rules":[{"ip_cidr":["10.0.0.0/8"]}]}`), 0); err != nil {
+		t.Fatalf("CacheRemoteRuleSet ip: %v", err)
+	}
+
+	privKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:         "ts-default",
+				Name:       "Tailscale No Domains",
+				Type:       model.LineTypeTailscale,
+				Tailscale:  &model.TailscaleOptions{Hostname: "mac"},
+			},
+			{
+				ID:         "socks-tls",
+				Name:       "SOCKS TLS Direct Detour",
+				Type:       model.LineTypeSOCKS,
+				Server:     "1.2.3.4",
+				ServerPort: 1080,
+				TLS:        &model.TLSOptions{Enabled: true},
+				Extra:      map[string]any{"detour": model.LineDirect},
+			},
+			{
+				ID:   "wg-direct-detour",
+				Name: "WG Direct Detour",
+				Type: model.LineTypeWireGuard,
+				WireGuard: &model.WireGuardOptions{
+					LocalAddress:  []string{"10.10.0.2/32"},
+					PrivateKeyRef: "wg-key",
+					Peers: []model.WireGuardPeer{
+						{Server: "5.6.7.8", ServerPort: 51820, PublicKey: privKey, AllowedIPs: []string{"0.0.0.0/0"}},
+					},
+				},
+				Extra: map[string]any{"detour": model.LineDirect},
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-pure-dom", Name: "Pure Domain", Kind: model.RuleSetInline, DomainSuffixes: []string{"corp.com"}},
+			{ID: "rs-pure-ip", Name: "Pure IP", Kind: model.RuleSetInline, IPCIDRs: []string{"192.168.0.0/16"}},
+			{ID: "rs-remote-dom", Name: "Remote Domain", Kind: model.RuleSetRemote, URL: remoteDomURL, Format: "source"},
+			{ID: "rs-remote-ip", Name: "Remote IP", Kind: model.RuleSetRemote, URL: remoteIPURL, Format: "source"},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "sym",
+				Name: "Symmetry",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-pure-dom", LineID: "socks-tls", Invert: true},
+					{RuleSetID: "rs-pure-ip", LineID: model.LineBlock, Invert: true},
+					{RuleSetID: "rs-remote-dom", LineID: "wg-direct-detour", Invert: true},
+					{RuleSetID: "rs-remote-ip", LineID: "ts-default", Invert: true},
+				},
+				FinalLineID: model.LineDirect,
+			},
+		},
+	}
+
+	res, err := Compile(lib, CompileOptions{
+		ScenarioID:      "sym",
+		Credentials:     model.Credentials{"wg-key": privKey},
+		RuleSetCacheDir: cacheDir,
+		EnableTUN:       true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig failed: %v\n%s", err, string(res.SingBoxJSON))
+	}
+
+	// 1. Fingerprint matches computeConfigFingerprint(res.Config)
+	wantFP, err := computeConfigFingerprint(res.Config)
+	if err != nil || res.RuntimeFingerprint != wantFP {
+		t.Fatalf("fingerprint mismatch: got %q, want %q (err=%v)", res.RuntimeFingerprint, wantFP, err)
+	}
+
+	// 2. SOCKS TLS warning emitted
+	if !strings.Contains(strings.Join(res.Warnings, "\n"), "sing-box socks 出站不支持 TLS") {
+		t.Fatalf("expected SOCKS TLS warning, got %v", res.Warnings)
+	}
+
+	// 3. direct detour stripped from both proxy outbound and endpoint
+	for _, ob := range mustSliceMap(t, res.Config["outbounds"]) {
+		if ob["tag"] == "socks-tls" {
+			if _, hasDetour := ob["detour"]; hasDetour {
+				t.Fatalf("expected direct detour stripped from proxy outbound, got %#v", ob)
+			}
+		}
+	}
+	for _, ep := range mustSliceMap(t, res.Config["endpoints"]) {
+		if ep["tag"] == "wg-direct-detour" {
+			if _, hasDetour := ep["detour"]; hasDetour {
+				t.Fatalf("expected direct detour stripped from endpoint, got %#v", ep)
+			}
+		}
+	}
+
+	// 4. Layer 1 .ts.net route rule always emitted when tsLine != nil
+	routeCfg := res.Config["route"].(map[string]any)
+	routeRules := mustSliceMap(t, routeCfg["rules"])
+	foundTSRoute := false
+	logicalInvertCount := 0
+	for _, rr := range routeRules {
+		if rr["outbound"] == "ts-default" {
+			if sufs, ok := rr["domain_suffix"].([]string); ok && len(sufs) == 1 && sufs[0] == ".ts.net" {
+				foundTSRoute = true
+			}
+		}
+		if rr["type"] == "logical" && rr["mode"] == "and" {
+			logicalInvertCount++
+		}
+	}
+	if !foundTSRoute {
+		t.Fatalf("expected Layer 1 .ts.net route rule even without explicit Tailscale.Domains, got rules: %#v", routeRules)
+	}
+	if logicalInvertCount != 4 {
+		t.Fatalf("expected 4 single-dimension invert logical AND route rules, got %d in %#v", logicalInvertCount, routeRules)
+	}
+}
+
+func TestExplainDNSAlignmentWithCompiledDNSRules(t *testing.T) {
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:         "ssh-jump",
+				Name:       "SSH Jump",
+				Type:       model.LineTypeSOCKS,
+				Server:     "10.0.0.1",
+				ServerPort: 1080,
+			},
+			{
+				ID:         "proxy-us",
+				Name:       "US Proxy",
+				Type:       model.LineTypeSOCKS,
+				Server:     "1.2.3.4",
+				ServerPort: 1080,
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{
+				ID:    "rs-ssh-port",
+				Name:  "SSH Port",
+				Kind:  model.RuleSetInline,
+				Ports: []uint16{22},
+			},
+			{
+				ID:             "rs-mixed-inv",
+				Name:           "Mixed Domain+IP",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"corp.internal"},
+				IPCIDRs:        []string{"10.0.0.0/8"},
+			},
+			{
+				ID:             "rs-github",
+				Name:           "GitHub",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"github.com"},
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "port-vs-final",
+				Name: "Port vs Final",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-ssh-port", LineID: "ssh-jump"},
+				},
+				FinalLineID: model.LineDirect,
+			},
+			{
+				ID:   "port-vs-domain-and-mixed-invert",
+				Name: "Port vs Domain & Mixed Invert",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-ssh-port", LineID: "ssh-jump"},
+					{RuleSetID: "rs-github", LineID: "proxy-us"},
+					{RuleSetID: "rs-mixed-inv", LineID: "proxy-us", Invert: true},
+				},
+				FinalLineID: model.LineDirect,
+			},
+		},
+	}
+
+	// 1. Domain/URL matching port-22 route rule must attribute DNS to dns.final (dns-direct), not dns-via-ssh-jump.
+	sshExp, err := Explain(lib, "port-vs-final", "ssh://github.com")
+	if err != nil {
+		t.Fatalf("Explain ssh://github.com failed: %v", err)
+	}
+	if sshExp.SelectedLineID != "ssh-jump" {
+		t.Fatalf("expected SelectedLineID=ssh-jump, got %+v", sshExp)
+	}
+	if sshExp.DNSServerTag != "dns-direct" {
+		t.Fatalf("expected DNSServerTag=dns-direct (from dns.final, not dns-via-ssh-jump), got %+v", sshExp)
+	}
+
+	// 2. When a subsequent domain DNS rule matches github.com, DNS follows that domain rule even though route matched port 22.
+	sshWithDomExp, err := Explain(lib, "port-vs-domain-and-mixed-invert", "ssh://github.com")
+	if err != nil {
+		t.Fatalf("Explain ssh://github.com (with domain rule) failed: %v", err)
+	}
+	if sshWithDomExp.SelectedLineID != "ssh-jump" {
+		t.Fatalf("expected SelectedLineID=ssh-jump, got %+v", sshWithDomExp)
+	}
+	if sshWithDomExp.DNSServerTag != "dns-via-proxy-us" {
+		t.Fatalf("expected DNSServerTag=dns-via-proxy-us from github.com DNS rule, got %+v", sshWithDomExp)
+	}
+
+	// 3. Mixed domain+IP Invert: true rule matches route for example.com, but compile.go omits it from dns.rules -> falls through to dns.final (dns-direct).
+	invExp, err := Explain(lib, "port-vs-domain-and-mixed-invert", "example.com")
+	if err != nil {
+		t.Fatalf("Explain example.com failed: %v", err)
+	}
+	if invExp.SelectedLineID != "proxy-us" {
+		t.Fatalf("expected SelectedLineID=proxy-us from inverted mixed rule, got %+v", invExp)
+	}
+	if invExp.DNSServerTag != "dns-direct" {
+		t.Fatalf("expected DNSServerTag=dns-direct (mixed Invert=true omitted from dns.rules), got %+v", invExp)
+	}
+
+	// Cross-check against compiled sing-box dns.rules to ensure 100% alignment.
+	compiled, err := Compile(lib, CompileOptions{ScenarioID: "port-vs-domain-and-mixed-invert", EnableTUN: true})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	dnsCfg := compiled.Config["dns"].(map[string]any)
+	if dnsCfg["final"] != "dns-direct" {
+		t.Fatalf("expected compiled dns.final=dns-direct, got %#v", dnsCfg["final"])
+	}
+	for _, dr := range mustSliceMap(t, dnsCfg["rules"]) {
+		if dr["server"] == "dns-via-ssh-jump" {
+			t.Fatalf("port-only rule must not appear in compiled dns.rules: %#v", dr)
+		}
+		if dr["invert"] == true {
+			t.Fatalf("mixed Invert=true rule must not appear in compiled dns.rules: %#v", dr)
+		}
+	}
+}

@@ -1,9 +1,9 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-#if os(macOS)
+#if canImport(AppKit)
 import AppKit
-#elseif os(iOS)
+#elseif canImport(UIKit)
 import UIKit
 #endif
 
@@ -83,10 +83,43 @@ private final class ThemeRenderCache: @unchecked Sendable {
 }
 
 public enum XDialTheme {
-    public static let accent = Color(red: 0.14, green: 0.45, blue: 0.88)
-    public static let connected = Color(red: 0.14, green: 0.67, blue: 0.44)
-    public static let connecting = Color(red: 0.86, green: 0.58, blue: 0.12)
-    public static let failed = Color(red: 0.84, green: 0.25, blue: 0.26)
+    private static func adaptiveColor(
+        light: (r: CGFloat, g: CGFloat, b: CGFloat),
+        dark: (r: CGFloat, g: CGFloat, b: CGFloat)
+    ) -> Color {
+        #if canImport(AppKit)
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1)
+        })
+        #elseif canImport(UIKit)
+        return Color(uiColor: UIColor { traits in
+            let isDark = traits.userInterfaceStyle == .dark
+            let c = isDark ? dark : light
+            return UIColor(red: c.r, green: c.g, blue: c.b, alpha: 1)
+        })
+        #else
+        return Color(red: light.r, green: light.g, blue: light.b)
+        #endif
+    }
+
+    public static let accent = adaptiveColor(
+        light: (0.08, 0.36, 0.78),
+        dark: (0.32, 0.62, 0.98)
+    )
+    public static let connected = adaptiveColor(
+        light: (0.06, 0.45, 0.26),
+        dark: (0.24, 0.78, 0.52)
+    )
+    public static let connecting = adaptiveColor(
+        light: (0.60, 0.33, 0.02),
+        dark: (0.95, 0.68, 0.22)
+    )
+    public static let failed = adaptiveColor(
+        light: (0.74, 0.15, 0.16),
+        dark: (0.96, 0.38, 0.36)
+    )
     public static let muted = Color.secondary
 
     public static func phaseColor(_ phase: TunnelConnectionPhase) -> Color {
@@ -1101,6 +1134,7 @@ public struct TailscaleStatusSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var actionError: String?
+    @State private var showLogoutConfirmation = false
 
     public init(
         snapshot: TailscaleRuntimeSnapshot,
@@ -1221,14 +1255,7 @@ public struct TailscaleStatusSheet: View {
 
                 Section {
                     Button(role: .destructive) {
-                        Task {
-                            do {
-                                try await onLogout()
-                                dismiss()
-                            } catch {
-                                actionError = error.localizedDescription
-                            }
-                        }
+                        showLogoutConfirmation = true
                     } label: {
                         Text("退出当前 Tailscale 登录")
                     }
@@ -1246,6 +1273,25 @@ public struct TailscaleStatusSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .confirmationDialog(
+                "确认退出 Tailscale 登录？",
+                isPresented: $showLogoutConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("退出登录", role: .destructive) {
+                    Task {
+                        do {
+                            try await onLogout()
+                            dismiss()
+                        } catch {
+                            actionError = error.localizedDescription
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("退出后需重新扫码或使用 Auth Key 登录授权，当前场景中的 Tailscale 流量将不可用。")
             }
         }
         #if os(macOS)
@@ -1268,10 +1314,12 @@ public struct TailscaleStatusSheet: View {
 public struct ExplainInspectorView: View {
     public let scenarioName: String
     public let onExplain: (String) throws -> ExplainReport
+    private let onExplainAsync: ((String) async throws -> ExplainReport)?
 
     @State private var targetInput = ""
     @State private var report: ExplainReport?
     @State private var errorMessage: String?
+    @State private var isExplaining = false
 
     public init(
         scenarioName: String,
@@ -1279,6 +1327,22 @@ public struct ExplainInspectorView: View {
     ) {
         self.scenarioName = scenarioName
         self.onExplain = onExplain
+        self.onExplainAsync = nil
+    }
+
+    public init(
+        scenarioName: String,
+        onExplainAsync: @escaping (String) async throws -> ExplainReport
+    ) {
+        self.scenarioName = scenarioName
+        self.onExplain = { _ in
+            throw NSError(
+                domain: "com.kafeifei.xdial.explain",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "请使用异步归因通道"]
+            )
+        }
+        self.onExplainAsync = onExplainAsync
     }
 
     public var body: some View {
@@ -1294,11 +1358,20 @@ public struct ExplainInspectorView: View {
                     .autocorrectionDisabled()
                     .onSubmit { runExplain() }
 
-                Button("归因分析") {
+                Button {
                     runExplain()
+                } label: {
+                    if isExplaining {
+                        ProgressView()
+                            #if !os(tvOS)
+                            .controlSize(.small)
+                            #endif
+                    } else {
+                        Text("归因分析")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(targetInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isExplaining || targetInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
             if let errorMessage {
@@ -1371,8 +1444,20 @@ public struct ExplainInspectorView: View {
 
     private func runExplain() {
         let trimmed = targetInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isExplaining else { return }
         errorMessage = nil
+        if let onExplainAsync {
+            isExplaining = true
+            Task { @MainActor in
+                defer { isExplaining = false }
+                do {
+                    report = try await onExplainAsync(trimmed)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+            return
+        }
         do {
             report = try onExplain(trimmed)
         } catch {

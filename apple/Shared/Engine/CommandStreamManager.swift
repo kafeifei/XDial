@@ -37,7 +37,11 @@ public final class CommandStreamManager {
     public private(set) var openConnectEndpoints: [OpenConnectRuntimeSnapshot] = []
     public private(set) var isConnected = false
     public private(set) var lastError: String?
+    public var onConnected: (@MainActor () -> Void)?
     public var onUnexpectedDisconnect: (@MainActor () -> Void)?
+
+    private static let setupLock = NSLock()
+    private static nonisolated(unsafe) var didInitialLibboxSetup = false
 
     private let maxLogEntries = 500
     private var isManuallyDisconnecting = false
@@ -56,7 +60,12 @@ public final class CommandStreamManager {
 
     public func connect(handshake: TunnelHandshakeResponse) {
         disconnect()
-        guard handshake.commandPort > 0, !handshake.commandSecret.isEmpty else {
+        #if os(macOS)
+        let hasValidEndpoint = handshake.commandPort > 0 && !handshake.commandSecret.isEmpty
+        #else
+        let hasValidEndpoint = handshake.commandPort >= 0 && !handshake.commandSecret.isEmpty
+        #endif
+        guard hasValidEndpoint else {
             return
         }
         isManuallyDisconnecting = false
@@ -87,8 +96,23 @@ public final class CommandStreamManager {
             withIntermediateDirectories: true
         )
 
-        var setupErr: NSError?
-        _ = LibboxSetup(setupOptions, &setupErr)
+        Self.setupLock.lock()
+        let shouldRunInitialSetup = !Self.didInitialLibboxSetup
+        if shouldRunInitialSetup {
+            Self.didInitialLibboxSetup = true
+        }
+        Self.setupLock.unlock()
+
+        if shouldRunInitialSetup {
+            var setupErr: NSError?
+            if !LibboxSetup(setupOptions, &setupErr), setupErr != nil {
+                Self.setupLock.lock()
+                Self.didInitialLibboxSetup = false
+                Self.setupLock.unlock()
+            }
+        } else {
+            LibboxReloadSetupOptions(setupOptions)
+        }
 
         let clientOptions = LibboxCommandClientOptions()
         clientOptions.statusInterval = 1_000_000_000
@@ -132,17 +156,27 @@ public final class CommandStreamManager {
         activeConnectionID = UUID()
 
         #if canImport(Libbox)
-        try? tailscaleSubscription?.close()
+        let tsSub = tailscaleSubscription
+        let ocSub = openConnectSubscription
+        let client = commandClient
+
         tailscaleSubscription = nil
         tailscaleAdapter = nil
-
-        try? openConnectSubscription?.close()
         openConnectSubscription = nil
         openConnectAdapter = nil
-
-        try? commandClient?.disconnect()
         commandClient = nil
         clientAdapter = nil
+
+        if tsSub != nil || ocSub != nil || client != nil {
+            let tsBox = SendableRef(value: tsSub)
+            let ocBox = SendableRef(value: ocSub)
+            let clientBox = SendableRef(value: client)
+            Task.detached(priority: .utility) {
+                try? tsBox.value?.close()
+                try? ocBox.value?.close()
+                try? clientBox.value?.disconnect()
+            }
+        }
         #endif
 
         isConnected = false
@@ -302,6 +336,7 @@ public final class CommandStreamManager {
         }
         isConnected = true
         lastError = nil
+        onConnected?()
     }
 
     fileprivate func handleDisconnected(connectionID: UUID, message: String) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -74,6 +75,9 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 				addWarning("已过滤订阅提示项: " + ln.Name)
 				continue
 			}
+			if ln.Type == model.LineTypeSOCKS && ln.TLS != nil && ln.TLS.Enabled {
+				addWarning(fmt.Sprintf("节点 %q (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", ln.Name))
+			}
 			lines = append(lines, ln)
 		}
 	}
@@ -105,6 +109,7 @@ type parsedRawURI struct {
 	userinfo string
 	host     string
 	port     uint16
+	path     string
 	query    url.Values
 	fragment string
 }
@@ -130,9 +135,11 @@ func splitRawURI(raw string) (parsedRawURI, error) {
 
 	if q := strings.IndexByte(rest, '?'); q >= 0 {
 		qStr := rest[q+1:]
-		if vals, err := url.ParseQuery(qStr); err == nil {
-			out.query = vals
+		vals, _ := url.ParseQuery(qStr)
+		if vals == nil {
+			vals = url.Values{}
 		}
+		out.query = vals
 		rest = rest[:q]
 	} else {
 		out.query = url.Values{}
@@ -140,8 +147,24 @@ func splitRawURI(raw string) (parsedRawURI, error) {
 
 	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
 		out.userinfo = rest[:at]
-		hostPort := strings.TrimSuffix(rest[at+1:], "/")
-		h, p, err := splitHostPortStrict(hostPort)
+		hostPort := rest[at+1:]
+		if slash := strings.IndexByte(hostPort, '/'); slash >= 0 {
+			out.path = hostPort[slash:]
+			hostPort = hostPort[:slash]
+		}
+		h, p, err := splitHostPortForScheme(out.scheme, hostPort)
+		if err != nil {
+			return out, err
+		}
+		out.host = h
+		out.port = p
+	} else if out.scheme == "http" || out.scheme == "https" || out.scheme == "socks" || out.scheme == "socks5" {
+		hostPort := rest
+		if slash := strings.IndexByte(hostPort, '/'); slash >= 0 {
+			out.path = hostPort[slash:]
+			hostPort = hostPort[:slash]
+		}
+		h, p, err := splitHostPortForScheme(out.scheme, hostPort)
 		if err != nil {
 			return out, err
 		}
@@ -152,6 +175,31 @@ func splitRawURI(raw string) (parsedRawURI, error) {
 		out.userinfo = strings.TrimSuffix(rest, "/")
 	}
 	return out, nil
+}
+
+func splitHostPortForScheme(scheme, hp string) (string, uint16, error) {
+	if _, _, splitErr := net.SplitHostPort(hp); splitErr == nil {
+		return splitHostPortStrict(hp)
+	}
+	if scheme == "http" || scheme == "https" {
+		trimmed := strings.TrimSpace(hp)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			if ip, err := netip.ParseAddr(inner); err == nil && ip.Is6() {
+				return inner, defaultHTTPProxyPort(scheme), nil
+			}
+		} else if trimmed != "" && !strings.Contains(trimmed, ":") {
+			return trimmed, defaultHTTPProxyPort(scheme), nil
+		}
+	}
+	return splitHostPortStrict(hp)
+}
+
+func defaultHTTPProxyPort(scheme string) uint16 {
+	if scheme == "https" {
+		return 443
+	}
+	return 80
 }
 
 func splitHostPortStrict(hp string) (string, uint16, error) {
@@ -233,11 +281,14 @@ func parseSSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Cred
 		// SIP002: ss://<base64(method:password)>@host:port/?plugin=...#name
 		// or plain ss://method:password@host:port
 		userPart := u.userinfo
+		decodedBase64 := false
 		if !strings.Contains(userPart, ":") {
 			if decoded, decErr := decodeBase64Flexible(userPart); decErr == nil && strings.Contains(string(decoded), ":") {
 				userPart = string(decoded)
+				decodedBase64 = true
 			} else if unesc, unescErr := url.PathUnescape(userPart); unescErr == nil && strings.Contains(unesc, ":") {
 				userPart = unesc
+				decodedBase64 = true
 			}
 		}
 		colon := strings.IndexByte(userPart, ':')
@@ -246,8 +297,10 @@ func parseSSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Cred
 		}
 		method = userPart[:colon]
 		password = userPart[colon+1:]
-		if unesc, err := url.PathUnescape(password); err == nil && strings.Contains(userPart, "%") {
-			password = unesc
+		if !decodedBase64 && strings.Contains(password, "%") {
+			if unesc, err := url.PathUnescape(password); err == nil {
+				password = unesc
+			}
 		}
 	}
 
@@ -332,7 +385,11 @@ type vmessV2RayN struct {
 }
 
 func parseVMessURI(raw, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
-	payload := strings.TrimSpace(strings.TrimPrefix(raw, "vmess://"))
+	payload := raw
+	if idx := strings.Index(payload, "://"); idx >= 0 {
+		payload = payload[idx+3:]
+	}
+	payload = strings.TrimSpace(payload)
 	if hash := strings.IndexByte(payload, '#'); hash >= 0 && !strings.Contains(payload, "@") {
 		payload = payload[:hash]
 	}

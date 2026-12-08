@@ -16,7 +16,7 @@ Apple 三端（macOS / iOS / tvOS）同构的网络场景分流客户端，基�
 - `core/compiler`：场景到 `sing-box` v1.14+ 标准配置的同源编译、`sing-box` 实例级校验与 `explain`
 - `core/subscription`：Clash YAML、Surge 配置、URI/Base64 订阅解析与增量刷新合并
 - `core/legacy`：`~/.xdial/configuration/profiles.enc`（AES-256-GCM，schema 3）只读无损迁移
-- `core/xdialbox`：供 `gomobile bind` 与 `experimental/libbox` 一并导出为 `XDialCore.xcframework` 的桥接层
+- `core/xdialbox`：供 `gomobile bind` 与 `experimental/libbox` 一并导出为 `Libbox.xcframework`（`build/frameworks/<platform>/Libbox.xcframework`）的桥接层
 - `cmd/xdial`：面向人与 AI 的命令行入口（全命令支持 `--json` 与 `schema` 自描述）
 - `apple/Shared`：三端共享的 Swift 6 模型、存储、钥匙串、隧道控制、状态流与通用视图组件
 - `apple/TunnelExtension`：三端共用的 `PacketTunnelProvider` 与 `LibboxPlatformInterface` 实现
@@ -24,7 +24,7 @@ Apple 三端（macOS / iOS / tvOS）同构的网络场景分流客户端，基�
 
 ## 常用命令
 
-- `make test`：运行全部 Go 单元测试（含 `-race`、配置不变量与 `sing-box` 实例校验）及纯洁性门禁
+- `make test`：运行全部 Go 单元测试（含 `-race`、配置不变量与 `sing-box` 实例校验）、macOS Swift 测试（`test-macos`）及纯洁性门禁
 - `make cli`：编译 `build/xdial` 命令行工具
-- `make xcframework-macos` / `make xcframework-ios` / `make xcframework-tvos`：编译各端 `XDialCore.xcframework`
+- `make xcframework-macos` / `make xcframework-ios` / `make xcframework-tvos`：编译各端 `Libbox.xcframework`（`build/frameworks/<platform>/Libbox.xcframework`）
 - `make build-macos` / `make build-ios` / `make build-tvos`：生成 Xcode 工程并编译对应平台产物

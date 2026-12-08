@@ -704,14 +704,8 @@ func (c *execContext) handleSubImport(args []string) int {
 		})
 	}
 	libRaw = append(libRaw, '\n')
-	if err := writeFileAtomic(libPath, libRaw, 0o644); err != nil {
-		return c.fail(cmdName, &cliError{
-			ExitCode: ExitRuntime,
-			Code:     "ERR_IO",
-			Message:  fmt.Sprintf("写回配置库失败: %v", err),
-		})
-	}
 
+	// Write credentials BEFORE library so a failed credentials write never leaves dangling CredentialRefs.
 	if *credsOut != "" {
 		credRaw, err := json.MarshalIndent(updatedCreds, "", "  ")
 		if err != nil {
@@ -729,6 +723,14 @@ func (c *execContext) handleSubImport(args []string) int {
 				Message:  fmt.Sprintf("写入凭据文件失败: %v", err),
 			})
 		}
+	}
+
+	if err := writeFileAtomic(libPath, libRaw, 0o644); err != nil {
+		return c.fail(cmdName, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_IO",
+			Message:  fmt.Sprintf("写回配置库失败: %v", err),
+		})
 	}
 
 	credRefs := sortedCredentialKeys(updatedCreds)
