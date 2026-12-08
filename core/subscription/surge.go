@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -42,6 +43,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	var lines []model.Line
 	lineIDByName := map[string]string{}
 	builtinProxy := map[string]string{}
+	filteredNodeNames := map[string]bool{}
 
 	for _, entry := range sections["proxy"] {
 		eqIdx := strings.IndexByte(entry, '=')
@@ -65,16 +67,42 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		}
 
 		ln, ok, warn := convertSurgeProxy(name, typ, parts[1:], src.ID, tracker, creds)
+		if !ok {
+			var rawSrv string
+			var rawPort uint16
+			if len(parts) >= 3 {
+				rawSrv = strings.TrimSpace(parts[1])
+				if p, pErr := strconv.Atoi(strings.TrimSpace(parts[2])); pErr == nil && p >= 0 && p <= 65535 {
+					rawPort = uint16(p)
+				}
+			}
+			if isInformationalNode(name, rawSrv, rawPort) {
+				filteredNodeNames[name] = true
+				addWarning("已过滤订阅提示项: " + name)
+				continue
+			}
+			if warn != "" {
+				addWarning(warn)
+			}
+			continue
+		}
 		if warn != "" {
 			addWarning(warn)
 		}
-		if !ok {
+		if isInformationalNode(ln.Name, ln.Server, ln.ServerPort) {
+			deleteLineCredentials(ln, creds)
+			filteredNodeNames[name] = true
+			addWarning("已过滤订阅提示项: " + ln.Name)
 			continue
 		}
 		lines = append(lines, ln)
 		if _, exists := lineIDByName[name]; !exists {
 			lineIDByName[name] = ln.ID
 		}
+	}
+
+	if len(lines) == 0 {
+		return nil, errors.New("订阅中未解析出任何有效节点")
 	}
 
 	res := &ParseResult{
@@ -200,7 +228,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		var members []string
 		seenMem := map[string]bool{}
 		for _, m := range g.members {
-			if isSurgeReject(m) || builtinProxy[m] == model.LineBlock {
+			if filteredNodeNames[m] || isSurgeReject(m) || builtinProxy[m] == model.LineBlock {
 				continue
 			}
 			target, ok := resolveTarget(m)
@@ -288,7 +316,11 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		rType := strings.ToUpper(parts[0])
 		switch rType {
 		case "FINAL":
-			target, ok := resolveRuleTarget(parts[1])
+			targetRaw := strings.TrimSpace(parts[1])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
+			target, ok := resolveRuleTarget(targetRaw)
 			if ok {
 				finalLineID = target
 			} else {
@@ -301,6 +333,9 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 				continue
 			}
 			targetRaw := extractClashRuleTarget(parts[2:])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
 				addWarning(fmt.Sprintf("Surge 规则 %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
@@ -314,6 +349,9 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			}
 			cc := strings.TrimSpace(parts[1])
 			targetRaw := extractClashRuleTarget(parts[2:])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
 				addWarning(fmt.Sprintf("Surge GEOIP 规则 %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
@@ -333,6 +371,9 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			}
 			rsRef := unquoteSurge(strings.TrimSpace(parts[1]))
 			targetRaw := extractClashRuleTarget(parts[2:])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
 				addWarning(fmt.Sprintf("Surge RULE-SET %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))

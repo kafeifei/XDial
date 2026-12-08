@@ -20,6 +20,7 @@ type CompileOptions struct {
 	ScenarioID        string
 	Credentials       model.Credentials
 	WorkingDir        string
+	RuleSetCacheDir   string
 	EnableTUN         bool
 	TUNStack          string // 默认 "mixed"
 	IncludeLocalPort  bool
@@ -28,14 +29,15 @@ type CompileOptions struct {
 
 // CompileResult contains the compiled sing-box configuration and closure metadata.
 type CompileResult struct {
-	ScenarioID   string         `json:"scenario_id"`
-	ScenarioName string         `json:"scenario_name"`
-	SingBoxJSON  []byte         `json:"-"`
-	Config       map[string]any `json:"config"`
-	ActiveLines  []string       `json:"active_lines"`
-	ActiveGroups []string       `json:"active_groups"`
-	RuleSets     []string       `json:"rule_sets"`
-	Warnings     []string       `json:"warnings,omitempty"`
+	ScenarioID         string         `json:"scenario_id"`
+	ScenarioName       string         `json:"scenario_name"`
+	RuntimeFingerprint string         `json:"runtime_fingerprint"`
+	SingBoxJSON        []byte         `json:"-"`
+	Config             map[string]any `json:"config"`
+	ActiveLines        []string       `json:"active_lines"`
+	ActiveGroups       []string       `json:"active_groups"`
+	RuleSets           []string       `json:"rule_sets"`
+	Warnings           []string       `json:"warnings,omitempty"`
 }
 
 // Compile validates lib, resolves the minimal reachable closure for opts.ScenarioID,
@@ -92,15 +94,21 @@ func Compile(lib *model.Library, opts CompileOptions) (*CompileResult, error) {
 		return nil, fmt.Errorf("marshal sing-box config: %w", err)
 	}
 
+	fingerprint, err := computeConfigFingerprint(config)
+	if err != nil {
+		return nil, err
+	}
+
 	return &CompileResult{
-		ScenarioID:   sc.ID,
-		ScenarioName: sc.Name,
-		SingBoxJSON:  rawJSON,
-		Config:       config,
-		ActiveLines:  c.activeLineIDs,
-		ActiveGroups: c.activeGroupIDs,
-		RuleSets:     c.activeRuleSetIDs,
-		Warnings:     c.warnings,
+		ScenarioID:         sc.ID,
+		ScenarioName:       sc.Name,
+		RuntimeFingerprint: fingerprint,
+		SingBoxJSON:        rawJSON,
+		Config:             config,
+		ActiveLines:        c.activeLineIDs,
+		ActiveGroups:       c.activeGroupIDs,
+		RuleSets:           c.activeRuleSetIDs,
+		Warnings:           c.warnings,
 	}, nil
 }
 
@@ -909,7 +917,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 			}
 			routeRules = append(routeRules, routeRule)
 
-			if dnsRule, ok := buildScenarioDNSRule(rs, r.Invert, map[string]any{"action": "reject"}); ok {
+			if dnsRule, ok := buildScenarioDNSRule(rs, r.Invert, map[string]any{"action": "reject"}, c.opts.RuleSetCacheDir); ok {
 				dnsRules = append(dnsRules, dnsRule)
 			}
 			continue
@@ -940,7 +948,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		default:
 			targetDNS = ensureRemoteDNS(r.LineID)
 		}
-		if dnsRule, ok := buildScenarioDNSRule(rs, r.Invert, map[string]any{"server": targetDNS}); ok {
+		if dnsRule, ok := buildScenarioDNSRule(rs, r.Invert, map[string]any{"server": targetDNS}, c.opts.RuleSetCacheDir); ok {
 			dnsRules = append(dnsRules, dnsRule)
 		}
 	}
@@ -1026,7 +1034,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 
 	compiledRuleSets := make([]map[string]any, 0, len(c.activeRuleSets))
 	for _, rs := range c.activeRuleSets {
-		compiledRuleSets = append(compiledRuleSets, compileRuleSet(rs))
+		compiledRuleSets = append(compiledRuleSets, compileRuleSet(rs, c.opts.RuleSetCacheDir))
 	}
 
 	routeConfig := map[string]any{
@@ -1044,8 +1052,16 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 	return dnsConfig, routeConfig, nil
 }
 
-func compileRuleSet(rs model.RuleSet) map[string]any {
+func compileRuleSet(rs model.RuleSet, ruleSetCacheDir string) map[string]any {
 	if rs.Kind == model.RuleSetRemote {
+		if meta, ok := LookupCachedRuleSet(ruleSetCacheDir, rs.URL); ok {
+			return map[string]any{
+				"type":   "local",
+				"tag":    rs.ID,
+				"format": meta.Format,
+				"path":   meta.FilePath,
+			}
+		}
 		m := map[string]any{
 			"type": "remote",
 			"tag":  rs.ID,
@@ -1362,19 +1378,38 @@ func cloneHeaders(h map[string]string) map[string]string {
 // buildScenarioDNSRule emits a domain-only DNS rule corresponding to rs without ever
 // referencing ip_cidr sub-rules in dns.rules (which would otherwise force sing-box into
 // legacyDNSMode speculative destination-IP DNS resolution across all queries).
-func buildScenarioDNSRule(rs model.RuleSet, invert bool, actionFields map[string]any) (map[string]any, bool) {
+func buildScenarioDNSRule(rs model.RuleSet, invert bool, actionFields map[string]any, ruleSetCacheDir string) (map[string]any, bool) {
 	var dnsRule map[string]any
 
 	if rs.Kind == model.RuleSetRemote {
-		// Remote rule-sets whose content cannot be statically proven pure-domain must not
-		// use invert in dns.rules (inverting only the domain portion of a mixed rule-set
-		// would misroute nearly all public DNS queries), and GeoIP/IP remote lists are skipped.
-		if invert || isLikelyPureIPRemoteRuleSet(rs) {
-			return nil, false
-		}
-		dnsRule = map[string]any{
-			"rule_set":                      []string{rs.ID},
-			"rule_set_ip_cidr_match_source": true,
+		if meta, ok := LookupCachedRuleSet(ruleSetCacheDir, rs.URL); ok {
+			if !meta.HasDomain {
+				return nil, false
+			}
+			if !meta.HasIP && !meta.HasOther {
+				dnsRule = map[string]any{
+					"rule_set": []string{rs.ID},
+				}
+			} else {
+				if invert {
+					return nil, false
+				}
+				dnsRule = map[string]any{
+					"rule_set":                      []string{rs.ID},
+					"rule_set_ip_cidr_match_source": true,
+				}
+			}
+		} else {
+			// Remote rule-sets whose content cannot be statically proven pure-domain must not
+			// use invert in dns.rules (inverting only the domain portion of a mixed rule-set
+			// would misroute nearly all public DNS queries), and GeoIP/IP remote lists are skipped.
+			if invert || isLikelyPureIPRemoteRuleSet(rs) {
+				return nil, false
+			}
+			dnsRule = map[string]any{
+				"rule_set":                      []string{rs.ID},
+				"rule_set_ip_cidr_match_source": true,
+			}
 		}
 	} else {
 		if !rs.HasDomainConditions() {

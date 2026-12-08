@@ -69,6 +69,11 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 			continue
 		}
 		if ok {
+			if isInformationalNode(ln.Name, ln.Server, ln.ServerPort) {
+				deleteLineCredentials(ln, creds)
+				addWarning("已过滤订阅提示项: " + ln.Name)
+				continue
+			}
 			lines = append(lines, ln)
 		}
 	}

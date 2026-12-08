@@ -643,3 +643,388 @@ proxies:
 	}
 }
 
+func TestFilterInformationalNodesAcrossFormats(t *testing.T) {
+	// 1. Clash YAML with informational nodes + real nodes (including loopback test node)
+	clashYAML := `
+proxies:
+  - name: "剩余流量：88.5 GB"
+    type: ss
+    server: 127.0.0.1
+    port: 80
+    cipher: aes-256-gcm
+    password: fake-pw-1
+  - name: "套餐到期：2027-01-01"
+    type: trojan
+    server: 0.0.0.0
+    port: 443
+    password: fake-pw-2
+  - name: "官网：https://example.com"
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "HK 01"
+    type: ss
+    server: hk01.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: real-hk-pw
+  - name: "Local SOCKS"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "剩余流量：88.5 GB"
+      - "套餐到期：2027-01-01"
+      - "HK 01"
+      - "Local SOCKS"
+
+rules:
+  - DOMAIN-SUFFIX,notice.example.com,官网：https://example.com
+  - MATCH,Proxy
+`
+	clashRes, err := Parse([]byte(clashYAML), ParseOptions{
+		SourceID:   "sub-info-clash",
+		SourceName: "机场测试",
+	})
+	if err != nil {
+		t.Fatalf("Parse Clash with informational nodes failed: %v", err)
+	}
+	if len(clashRes.Lines) != 2 {
+		t.Fatalf("expected 2 real Clash lines, got %d: %+v", len(clashRes.Lines), clashRes.Lines)
+	}
+	if clashRes.Lines[0].Name != "HK 01" || clashRes.Lines[1].Name != "Local SOCKS" {
+		t.Fatalf("unexpected remaining Clash lines: %+v", clashRes.Lines)
+	}
+	if len(clashRes.Credentials) != 1 {
+		t.Fatalf("expected fake credentials cleaned up (only 1 real credential), got %+v", clashRes.Credentials)
+	}
+	clashWarns := strings.Join(clashRes.Source.ImportWarnings, "\n")
+	for _, want := range []string{
+		"已过滤订阅提示项: 剩余流量：88.5 GB",
+		"已过滤订阅提示项: 套餐到期：2027-01-01",
+		"已过滤订阅提示项: 官网：https://example.com",
+	} {
+		if !strings.Contains(clashWarns, want) {
+			t.Errorf("expected Clash ImportWarnings to contain %q, got:\n%s", want, clashWarns)
+		}
+	}
+	if strings.Contains(clashWarns, "不存在的出口") {
+		t.Errorf("filtered node rule reference should be skipped silently without missing-target warning, got:\n%s", clashWarns)
+	}
+
+	// 2. URI list with informational nodes + real nodes (including loopback SOCKS)
+	uriList := strings.Join([]string{
+		"ss://YWVzLTI1Ni1nY206ZmFrZS1wdw@127.0.0.1:80#%E5%89%A9%E4%BD%99%E6%B5%81%E9%87%8F%EF%BC%9A88.5%20GB",
+		"trojan://fake-pw@0.0.0.0:443#%E5%A5%97%E9%A4%90%E5%88%B0%E6%9C%9F%EF%BC%9A2027-01-01",
+		"vless://11111111-1111-1111-1111-111111111111@example.com:443#%E5%AE%98%E7%BD%91%EF%BC%9Ahttps%3A%2F%2Fexample.com",
+		"ss://YWVzLTI1Ni1nY206cmVhbC1wdw@jp01.example.com:8388#JP%20IPLC%201.5x",
+		"socks5://user:localpw@127.0.0.1:1080#Local%20SOCKS",
+	}, "\n")
+	uriRes, err := Parse([]byte(uriList), ParseOptions{
+		SourceID:   "sub-info-uri",
+		SourceName: "URI机场",
+	})
+	if err != nil {
+		t.Fatalf("Parse URI with informational nodes failed: %v", err)
+	}
+	if len(uriRes.Lines) != 2 {
+		t.Fatalf("expected 2 real URI lines, got %d: %+v", len(uriRes.Lines), uriRes.Lines)
+	}
+	if uriRes.Lines[0].Name != "JP IPLC 1.5x" || uriRes.Lines[1].Name != "Local SOCKS" {
+		t.Fatalf("unexpected remaining URI lines: %+v", uriRes.Lines)
+	}
+	if len(uriRes.Credentials) != 2 {
+		t.Fatalf("expected fake URI credentials removed (only 2 real credentials), got %+v", uriRes.Credentials)
+	}
+	uriWarns := strings.Join(uriRes.Source.ImportWarnings, "\n")
+	for _, want := range []string{
+		"已过滤订阅提示项: 剩余流量：88.5 GB",
+		"已过滤订阅提示项: 套餐到期：2027-01-01",
+		"已过滤订阅提示项: 官网：https://example.com",
+	} {
+		if !strings.Contains(uriWarns, want) {
+			t.Errorf("expected URI ImportWarnings to contain %q, got:\n%s", want, uriWarns)
+		}
+	}
+
+	// 3. Surge config with informational node + real node
+	surgeConf := `
+[Proxy]
+剩余流量：88.5 GB = ss, 127.0.0.1, 80, encrypt-method=aes-256-gcm, password=fake-pw
+US BGP = trojan, us.example.com, 443, password=real-pw
+
+[Proxy Group]
+Proxy = select, 剩余流量：88.5 GB, US BGP
+
+[Rule]
+FINAL,Proxy
+`
+	surgeRes, err := Parse([]byte(surgeConf), ParseOptions{
+		SourceID:   "sub-info-surge",
+		SourceName: "Surge机场",
+	})
+	if err != nil {
+		t.Fatalf("Parse Surge with informational nodes failed: %v", err)
+	}
+	if len(surgeRes.Lines) != 1 || surgeRes.Lines[0].Name != "US BGP" {
+		t.Fatalf("expected only 'US BGP' line, got %+v", surgeRes.Lines)
+	}
+	if len(surgeRes.Credentials) != 1 {
+		t.Fatalf("expected fake Surge credentials removed, got %+v", surgeRes.Credentials)
+	}
+	if !strings.Contains(strings.Join(surgeRes.Source.ImportWarnings, "\n"), "已过滤订阅提示项: 剩余流量：88.5 GB") {
+		t.Errorf("expected Surge warning for filtered informational node, got %v", surgeRes.Source.ImportWarnings)
+	}
+
+	// 4. Fail parse when 0 valid lines remain after filtering
+	onlyInfoURI := "ss://YWVzLTI1Ni1nY206ZmFrZS1wdw@127.0.0.1:80#%E5%89%A9%E4%BD%99%E6%B5%81%E9%87%8F%EF%BC%9A88.5%20GB"
+	if _, err := Parse([]byte(onlyInfoURI), ParseOptions{SourceName: "全提示"}); err == nil {
+		t.Fatal("expected parse error when 0 valid lines remain")
+	}
+}
+
+func TestImportAndApplyDeduplicatesBySourceURL(t *testing.T) {
+	subURL := "https://sub.example.com/dedup.yaml"
+	subV1 := `
+proxies:
+  - name: "剩余流量：100 GB"
+    type: ss
+    server: 127.0.0.1
+    port: 80
+    cipher: aes-256-gcm
+    password: fake
+  - name: "HK 01"
+    type: ss
+    server: hk1.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw1
+  - name: "SG 01"
+    type: trojan
+    server: sg1.example.com
+    port: 443
+    password: pw2
+rules:
+  - DOMAIN-SUFFIX,google.com,HK 01
+  - MATCH,SG 01
+`
+	lib, creds, res1, warns1, err := ImportAndApply(nil, nil, []byte(subV1), ParseOptions{
+		SourceName: "主机场",
+		SourceURL:  subURL,
+	})
+	if err != nil {
+		t.Fatalf("first ImportAndApply failed: %v", err)
+	}
+	if len(lib.Sources) != 1 || len(lib.Lines) != 2 || len(lib.Scenarios) != 2 { // default + imported scenario
+		t.Fatalf("unexpected initial library counts: sources=%d lines=%d scenarios=%d", len(lib.Sources), len(lib.Lines), len(lib.Scenarios))
+	}
+	if !strings.Contains(strings.Join(warns1, "\n"), "已过滤订阅提示项: 剩余流量：100 GB") {
+		t.Errorf("expected informational warning from first import, got %v", warns1)
+	}
+	firstSourceID := res1.Source.ID
+
+	// Re-import same URL (with whitespace padding and empty SourceID/SourceName) with updated nodes
+	subV2 := `
+proxies:
+  - name: "HK 01"
+    type: ss
+    server: hk1-v2.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw1-new
+  - name: "JP 01"
+    type: vless
+    server: jp1.example.com
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+rules:
+  - DOMAIN-SUFFIX,google.com,HK 01
+  - MATCH,JP 01
+`
+	lib2, creds2, res2, _, err := ImportAndApply(lib, creds, []byte(subV2), ParseOptions{
+		SourceURL: "  " + subURL + "  ",
+	})
+	if err != nil {
+		t.Fatalf("second ImportAndApply failed: %v", err)
+	}
+	if res2.Source.ID != firstSourceID || res2.Source.Name != "主机场" {
+		t.Fatalf("expected reused SourceID=%q and SourceName='主机场', got id=%q name=%q", firstSourceID, res2.Source.ID, res2.Source.Name)
+	}
+	if len(lib2.Sources) != 1 {
+		t.Fatalf("expected 1 deduplicated source, got %d", len(lib2.Sources))
+	}
+	if len(lib2.Lines) != 2 {
+		t.Fatalf("expected 2 lines after in-place update, got %d", len(lib2.Lines))
+	}
+	if len(lib2.Scenarios) != 2 {
+		t.Fatalf("expected scenarios preserved without duplication (count=2), got %d", len(lib2.Scenarios))
+	}
+	var foundHK1 bool
+	for _, ln := range lib2.Lines {
+		if ln.Name == "HK 01" {
+			foundHK1 = true
+			if ln.Server != "hk1-v2.example.com" || creds2[ln.CredentialRef] != "pw1-new" {
+				t.Errorf("expected HK 01 updated in-place, got line=%+v cred=%q", ln, creds2[ln.CredentialRef])
+			}
+		}
+		if ln.Name == "SG 01" {
+			t.Errorf("removed node SG 01 should not remain after re-import")
+		}
+	}
+	if !foundHK1 {
+		t.Fatal("expected HK 01 to exist after re-import")
+	}
+}
+
+func TestRefreshWithWarningsEmitsScenarioFallbackWarnings(t *testing.T) {
+	initialSub := `
+proxies:
+  - name: "香港 01"
+    type: ss
+    server: hk1.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pass1
+  - name: "日本 01"
+    type: trojan
+    server: jp1.example.com
+    port: 443
+    password: pass2
+`
+	res1, err := Parse([]byte(initialSub), ParseOptions{
+		SourceID:   "sub-warn",
+		SourceName: "告警测试",
+		LinesOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("initial Parse failed: %v", err)
+	}
+	var hkID, jpID string
+	for _, ln := range res1.Lines {
+		if ln.Name == "香港 01" {
+			hkID = ln.ID
+		} else if ln.Name == "日本 01" {
+			jpID = ln.ID
+		}
+	}
+
+	// Case 1: Scenario FinalLineID & Rule point to jpID, and a FollowSourceID group exists as fallback.
+	libWithGroup := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Groups:        res1.Groups,
+		RuleSets: []model.RuleSet{
+			{ID: "rs-jp", Name: "JP Rules", Kind: model.RuleSetInline, DomainSuffixes: []string{"jp.example.com"}},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "sc-1",
+				Name: "日常场景",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-jp", LineID: jpID},
+				},
+				FinalLineID: jpID,
+			},
+		},
+		Settings: model.Settings{ActiveScenarioID: "sc-1"},
+	}
+	lib1, creds1, _, err := ApplyToLibraryWithWarnings(libWithGroup, nil, res1)
+	if err != nil {
+		t.Fatalf("ApplyToLibraryWithWarnings failed: %v", err)
+	}
+
+	// Refresh removing jpID, keeping hkID
+	refreshedSub := `
+proxies:
+  - name: "剩余流量：50 GB"
+    type: ss
+    server: 127.0.0.1
+    port: 80
+    cipher: aes-256-gcm
+    password: fake
+  - name: "香港 01"
+    type: ss
+    server: hk1.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pass1
+`
+	libAfter, _, warns, err := RefreshWithWarnings(lib1, creds1, "sub-warn", []byte(refreshedSub))
+	if err != nil {
+		t.Fatalf("RefreshWithWarnings failed: %v", err)
+	}
+	fallbackID := res1.Groups[0].ID
+	if libAfter.Scenarios[0].FinalLineID != fallbackID {
+		t.Errorf("expected FinalLineID fallback to %q, got %q", fallbackID, libAfter.Scenarios[0].FinalLineID)
+	}
+	if len(libAfter.Scenarios[0].Rules) != 1 || libAfter.Scenarios[0].Rules[0].LineID != fallbackID {
+		t.Errorf("expected rule LineID fallback to %q, got %+v", fallbackID, libAfter.Scenarios[0].Rules)
+	}
+	joined := strings.Join(warns, "\n")
+	if !strings.Contains(joined, "已过滤订阅提示项: 剩余流量：50 GB") {
+		t.Errorf("expected filtered info warning, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "原默认出口") || !strings.Contains(joined, "已自动切换至") {
+		t.Errorf("expected explicit FinalLineID switch warning, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "规则 \"rs-jp\" 原出口") {
+		t.Errorf("expected explicit rule fallback warning, got:\n%s", joined)
+	}
+
+	// Case 2: No FollowSourceID group and another source has no fallback for sourceID -> fallback to direct
+	libDirectFallback := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Sources: []model.Source{
+			{ID: "sub-other", Name: "Other", Kind: model.SourceSubscription},
+		},
+		Lines: []model.Line{
+			{
+				ID:         "other-node",
+				Name:       "Other Node",
+				SourceID:   "sub-other",
+				Type:       model.LineTypeShadowsocks,
+				Server:     "other.example.com",
+				ServerPort: 8388,
+				Method:     "aes-256-gcm",
+			},
+			{
+				ID:         hkID,
+				Name:       "香港 01",
+				SourceID:   "sub-warn",
+				Type:       model.LineTypeShadowsocks,
+				Server:     "hk1.example.com",
+				ServerPort: 8388,
+				Method:     "aes-256-gcm",
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:          "sc-direct",
+				Name:        "无备选场景",
+				FinalLineID: "other-node",
+			},
+		},
+	}
+	// Refresh sub-other with a disabled line so sourceFallback for sub-other is empty?
+	// Even simpler: pruneStaleReferences directly when sourceFallback == ""
+	pruneWarns := pruneStaleReferences(&model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Scenarios: []model.Scenario{
+			{
+				ID:          "sc-direct",
+				Name:        "无备选场景",
+				FinalLineID: "deleted-node",
+			},
+		},
+	}, "sub-empty")
+	if len(pruneWarns) != 1 || !strings.Contains(pruneWarns[0], "已回退为直连 (direct)") {
+		t.Errorf("expected direct fallback warning, got %v", pruneWarns)
+	}
+	_ = libDirectFallback
+}
+
+

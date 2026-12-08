@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -78,6 +79,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 
 	var lines []model.Line
 	lineIDByName := map[string]string{}
+	filteredNodeNames := map[string]bool{}
 
 	for _, pm := range rawProxies {
 		name := strings.TrimSpace(mapStr(pm, "name"))
@@ -87,16 +89,41 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			continue
 		}
 		ln, ok, warn := convertClashProxy(pm, src.ID, name, typ, tracker, creds)
+		if !ok {
+			rawSrv := strings.TrimSpace(mapStr(pm, "server"))
+			rawPort := mapPort(pm, "port")
+			if isInformationalNode(name, rawSrv, rawPort) {
+				filteredNodeNames[name] = true
+				addWarning("已过滤订阅提示项: " + name)
+				continue
+			}
+			if warn != "" {
+				addWarning(warn)
+			}
+			continue
+		}
 		if warn != "" {
 			addWarning(warn)
 		}
-		if !ok {
+		checkSrv, checkPort := ln.Server, ln.ServerPort
+		if ln.Type == model.LineTypeWireGuard && checkSrv == "" && ln.WireGuard != nil && len(ln.WireGuard.Peers) > 0 {
+			checkSrv = ln.WireGuard.Peers[0].Server
+			checkPort = ln.WireGuard.Peers[0].ServerPort
+		}
+		if isInformationalNode(ln.Name, checkSrv, checkPort) {
+			deleteLineCredentials(ln, creds)
+			filteredNodeNames[name] = true
+			addWarning("已过滤订阅提示项: " + ln.Name)
 			continue
 		}
 		lines = append(lines, ln)
 		if _, exists := lineIDByName[name]; !exists {
 			lineIDByName[name] = ln.ID
 		}
+	}
+
+	if len(lines) == 0 {
+		return nil, true, errors.New("订阅中未解析出任何有效节点")
 	}
 
 	res := &ParseResult{
@@ -183,7 +210,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		seenMem := map[string]bool{}
 		for _, m := range g.Proxies {
 			m = strings.TrimSpace(m)
-			if m == "" {
+			if m == "" || filteredNodeNames[m] {
 				continue
 			}
 			up := strings.ToUpper(m)
@@ -293,6 +320,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			if len(parts) >= 3 && strings.EqualFold(parts[1], "ALL") {
 				targetRaw = parts[2]
 			}
+			if filteredNodeNames[strings.TrimSpace(targetRaw)] {
+				continue
+			}
 			if t, ok := resolveRuleTarget(targetRaw); ok {
 				finalLineID = t
 			} else {
@@ -305,6 +335,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 				continue
 			}
 			targetRaw := extractClashRuleTarget(parts[2:])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
 				addWarning(fmt.Sprintf("规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
@@ -318,6 +351,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			cc := strings.TrimSpace(parts[1])
 			targetRaw := extractClashRuleTarget(parts[2:])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
 				addWarning(fmt.Sprintf("GEOIP 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
@@ -337,6 +373,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			site := strings.ToLower(strings.TrimSpace(parts[1]))
 			targetRaw := extractClashRuleTarget(parts[2:])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
 				addWarning(fmt.Sprintf("GEOSITE 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
@@ -351,6 +390,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			providerName := strings.TrimSpace(parts[1])
 			targetRaw := extractClashRuleTarget(parts[2:])
+			if filteredNodeNames[targetRaw] {
+				continue
+			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
 				addWarning(fmt.Sprintf("RULE-SET 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))

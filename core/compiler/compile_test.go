@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -16,13 +17,17 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kafeifei/xdial/core/model"
 	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/common/srs"
+	"github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
@@ -1243,5 +1248,415 @@ func TestMixedDomainIPRuleSetDoesNotPolluteDNSRulesAndAutoIPv6(t *testing.T) {
 	dnsV6 := resV6.Config["dns"].(map[string]any)
 	if dnsV6["strategy"] != "prefer_ipv4" {
 		t.Fatalf("expected prefer_ipv4 DNS strategy when host has global IPv6, got %#v", dnsV6["strategy"])
+	}
+}
+
+func cloneTestLibrary(t *testing.T, lib *model.Library) *model.Library {
+	t.Helper()
+	raw, err := json.Marshal(lib)
+	if err != nil {
+		t.Fatalf("marshal library: %v", err)
+	}
+	var cloned model.Library
+	if err := json.Unmarshal(raw, &cloned); err != nil {
+		t.Fatalf("unmarshal library: %v", err)
+	}
+	return &cloned
+}
+
+func TestRuntimeFingerprintInvarianceAndSensitivity(t *testing.T) {
+	noV6 := false
+	baseLib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Sources: []model.Source{
+			{ID: "src-1", Name: "Primary", Kind: model.SourceManual},
+			{ID: "src-unused", Name: "Unused", Kind: model.SourceManual},
+		},
+		Lines: []model.Line{
+			{
+				ID:            "line-hk",
+				Name:          "HK Node",
+				SourceID:      "src-1",
+				Type:          model.LineTypeTrojan,
+				Server:        "hk.example.com",
+				ServerPort:    443,
+				CredentialRef: "cred:hk",
+			},
+			{
+				ID:            "line-jp",
+				Name:          "JP Node",
+				SourceID:      "src-1",
+				Type:          model.LineTypeTrojan,
+				Server:        "jp.example.com",
+				ServerPort:    443,
+				CredentialRef: "cred:jp",
+			},
+			{
+				ID:            "line-unused",
+				Name:          "Unused Node",
+				SourceID:      "src-unused",
+				Type:          model.LineTypeTrojan,
+				Server:        "unused.example.com",
+				ServerPort:    443,
+				CredentialRef: "cred:unused",
+			},
+		},
+		Groups: []model.LineGroup{
+			{
+				ID:       "grp-auto",
+				Name:     "Proxy Group",
+				Mode:     model.GroupModeSelector,
+				Members:  []string{"line-hk", "line-jp"},
+				Selected: "line-hk",
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{
+				ID:             "rs-proxy",
+				Name:           "Proxy Domains",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"example.org"},
+			},
+			{
+				ID:             "rs-unused",
+				Name:           "Unused Rules",
+				Kind:           model.RuleSetInline,
+				DomainSuffixes: []string{"unused.org"},
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:          "work",
+				Name:        "Work",
+				Icon:        "briefcase",
+				Rules:       []model.ScenarioRule{{RuleSetID: "rs-proxy", LineID: "grp-auto"}},
+				FinalLineID: model.LineDirect,
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "work",
+			IPv6Mode:         "auto",
+			LocalMixedPort:   7890,
+			RemoteDNSServer:  "1.1.1.1",
+			RemoteDNSPath:    "/dns-query",
+			LaunchAtLogin:    false,
+		},
+	}
+	baseCreds := model.Credentials{
+		"cred:hk":     "secret-hk",
+		"cred:jp":     "secret-jp",
+		"cred:unused": "secret-unused",
+	}
+	baseOpts := CompileOptions{
+		ScenarioID:        "work",
+		Credentials:       baseCreds,
+		EnableTUN:         true,
+		IncludeLocalPort:  true,
+		HostHasGlobalIPv6: &noV6,
+	}
+
+	baseRes, err := Compile(baseLib, baseOpts)
+	if err != nil {
+		t.Fatalf("Compile base failed: %v", err)
+	}
+	if !strings.HasPrefix(baseRes.RuntimeFingerprint, RuntimeFingerprintPrefix) {
+		t.Fatalf("expected fingerprint prefix %q, got %q", RuntimeFingerprintPrefix, baseRes.RuntimeFingerprint)
+	}
+	fpDirect, err := ComputeRuntimeFingerprint(baseLib, baseOpts)
+	if err != nil {
+		t.Fatalf("ComputeRuntimeFingerprint failed: %v", err)
+	}
+	if fpDirect != baseRes.RuntimeFingerprint {
+		t.Fatalf("ComputeRuntimeFingerprint=%q != Compile().RuntimeFingerprint=%q", fpDirect, baseRes.RuntimeFingerprint)
+	}
+
+	// Cosmetic changes must keep the exact same RuntimeFingerprint.
+	cosmeticLib := cloneTestLibrary(t, baseLib)
+	cosmeticLib.Scenarios[0].Name = "Work Renamed"
+	cosmeticLib.Scenarios[0].Icon = "globe"
+	cosmeticLib.Settings.LaunchAtLogin = true
+	cosmeticLib.Sources[1].Name = "Unused Updated"
+	cosmeticLib.Lines[2].Server = "changed-unused.example.com"
+	cosmeticLib.Lines[2].ServerPort = 8443
+	cosmeticLib.RuleSets[1].DomainSuffixes = []string{"changed-unused.org"}
+	cosmeticFP, err := ComputeRuntimeFingerprint(cosmeticLib, baseOpts)
+	if err != nil {
+		t.Fatalf("ComputeRuntimeFingerprint cosmetic failed: %v", err)
+	}
+	if cosmeticFP != baseRes.RuntimeFingerprint {
+		t.Fatalf("cosmetic edits changed fingerprint: base=%q cosmetic=%q", baseRes.RuntimeFingerprint, cosmeticFP)
+	}
+
+	// Runtime-relevant changes must produce a different RuntimeFingerprint.
+	assertChanged := func(name string, mutate func(l *model.Library, o *CompileOptions)) {
+		t.Helper()
+		l := cloneTestLibrary(t, baseLib)
+		o := baseOpts
+		o.Credentials = model.Credentials{
+			"cred:hk":     "secret-hk",
+			"cred:jp":     "secret-jp",
+			"cred:unused": "secret-unused",
+		}
+		mutate(l, &o)
+		fp, err := ComputeRuntimeFingerprint(l, o)
+		if err != nil {
+			t.Fatalf("%s: ComputeRuntimeFingerprint failed: %v", name, err)
+		}
+		if fp == baseRes.RuntimeFingerprint {
+			t.Fatalf("%s: expected fingerprint to change, still %q", name, fp)
+		}
+	}
+
+	assertChanged("active rules", func(l *model.Library, _ *CompileOptions) {
+		l.Scenarios[0].Rules[0].Invert = true
+	})
+	assertChanged("FinalLineID", func(l *model.Library, _ *CompileOptions) {
+		l.Scenarios[0].FinalLineID = "grp-auto"
+	})
+	assertChanged("active line server", func(l *model.Library, _ *CompileOptions) {
+		l.Lines[0].Server = "hk2.example.com"
+	})
+	assertChanged("active line port", func(l *model.Library, _ *CompileOptions) {
+		l.Lines[0].ServerPort = 8443
+	})
+	assertChanged("active line credential", func(_ *model.Library, o *CompileOptions) {
+		o.Credentials["cred:hk"] = "rotated-secret-hk"
+	})
+	assertChanged("active group selected", func(l *model.Library, _ *CompileOptions) {
+		l.Groups[0].Selected = "line-jp"
+	})
+	assertChanged("RemoteDNSServer", func(l *model.Library, _ *CompileOptions) {
+		l.Settings.RemoteDNSServer = "8.8.8.8"
+	})
+	assertChanged("LocalMixedPort", func(l *model.Library, _ *CompileOptions) {
+		l.Settings.LocalMixedPort = 7891
+	})
+	assertChanged("HostHasGlobalIPv6", func(_ *model.Library, o *CompileOptions) {
+		hasV6 := true
+		o.HostHasGlobalIPv6 = &hasV6
+	})
+}
+
+func buildSRSBytes(t *testing.T, rules ...option.HeadlessRule) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	plain := option.PlainRuleSet{Rules: rules}
+	if err := srs.Write(&buf, plain, constant.RuleSetVersionCurrent); err != nil {
+		t.Fatalf("srs.Write failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestCacheRemoteRuleSetAndCompile(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "ruleset-cache")
+
+	// Reject empty/oversized inputs.
+	if _, err := CacheRemoteRuleSet("", "https://example.com/a.json", "", []byte("{}"), 0); err == nil {
+		t.Fatal("expected error for empty cacheDir")
+	}
+	if _, err := CacheRemoteRuleSet(cacheDir, "", "", []byte("{}"), 0); err == nil {
+		t.Fatal("expected error for empty URL")
+	}
+	if _, err := CacheRemoteRuleSet(cacheDir, "https://example.com/a.json", "", nil, 0); err == nil {
+		t.Fatal("expected error for empty content")
+	}
+	if _, err := CacheRemoteRuleSet(cacheDir, "https://example.com/a.json", "", []byte("12345"), 4); err == nil {
+		t.Fatal("expected error when content exceeds maxBytes")
+	}
+
+	// 1. Source JSON pure-domain ruleset.
+	domainURL := "https://example.com/domains.json"
+	domainJSON := []byte(`{"version":2,"rules":[{"domain_suffix":["google.com","youtube.com"]}]}`)
+	domainMeta, err := CacheRemoteRuleSet(cacheDir, domainURL, "", domainJSON, 0)
+	if err != nil {
+		t.Fatalf("CacheRemoteRuleSet (source domain) failed: %v", err)
+	}
+	if domainMeta.Format != "source" || !domainMeta.HasDomain || domainMeta.HasIP || domainMeta.HasOther {
+		t.Fatalf("unexpected domain meta: %#v", domainMeta)
+	}
+	if filepath.Ext(domainMeta.FilePath) != ".json" {
+		t.Fatalf("expected .json cached file, got %q", domainMeta.FilePath)
+	}
+
+	// 2. Binary SRS pure-IP ruleset.
+	ipURL := "https://example.com/china-ip.srs"
+	ipSRS := buildSRSBytes(t, option.HeadlessRule{
+		Type: constant.RuleTypeDefault,
+		DefaultOptions: option.DefaultHeadlessRule{
+			IPCIDR: []string{"1.1.1.0/24", "223.5.5.0/24"},
+		},
+	})
+	ipMeta, err := CacheRemoteRuleSet(cacheDir, ipURL, "", ipSRS, 0)
+	if err != nil {
+		t.Fatalf("CacheRemoteRuleSet (binary ip) failed: %v", err)
+	}
+	if ipMeta.Format != "binary" || ipMeta.HasDomain || !ipMeta.HasIP || ipMeta.HasOther {
+		t.Fatalf("unexpected ip meta: %#v", ipMeta)
+	}
+	if filepath.Ext(ipMeta.FilePath) != ".srs" {
+		t.Fatalf("expected .srs cached file, got %q", ipMeta.FilePath)
+	}
+
+	// 3. Binary SRS mixed domain + IP ruleset.
+	mixedURL := "https://example.com/mixed.srs"
+	mixedSRS := buildSRSBytes(t,
+		option.HeadlessRule{
+			Type: constant.RuleTypeDefault,
+			DefaultOptions: option.DefaultHeadlessRule{
+				DomainSuffix: []string{"corp.example.com"},
+			},
+		},
+		option.HeadlessRule{
+			Type: constant.RuleTypeDefault,
+			DefaultOptions: option.DefaultHeadlessRule{
+				IPCIDR: []string{"10.20.0.0/16"},
+			},
+		},
+	)
+	mixedMeta, err := CacheRemoteRuleSet(cacheDir, mixedURL, "", mixedSRS, 0)
+	if err != nil {
+		t.Fatalf("CacheRemoteRuleSet (binary mixed) failed: %v", err)
+	}
+	if mixedMeta.Format != "binary" || !mixedMeta.HasDomain || !mixedMeta.HasIP || mixedMeta.HasOther {
+		t.Fatalf("unexpected mixed meta: %#v", mixedMeta)
+	}
+
+	// 4. Fallback from binary to source when URL has no .json suffix and formatHint is empty.
+	fallbackURL := "https://example.com/fallback-list"
+	fallbackMeta, err := CacheRemoteRuleSet(cacheDir, fallbackURL, "", domainJSON, 0)
+	if err != nil {
+		t.Fatalf("CacheRemoteRuleSet (fallback source) failed: %v", err)
+	}
+	if fallbackMeta.Format != "source" || !fallbackMeta.HasDomain || fallbackMeta.HasIP || fallbackMeta.HasOther {
+		t.Fatalf("unexpected fallback meta: %#v", fallbackMeta)
+	}
+
+	// 5. Logical rule with port sets HasOther=true.
+	logicalURL := "https://example.com/logical.json"
+	logicalJSON := []byte(`{"version":2,"rules":[{"type":"logical","mode":"and","rules":[{"domain":["a.example.com"]},{"port":[443]}]}]}`)
+	logicalMeta, err := CacheRemoteRuleSet(cacheDir, logicalURL, "", logicalJSON, 0)
+	if err != nil {
+		t.Fatalf("CacheRemoteRuleSet (logical) failed: %v", err)
+	}
+	if !logicalMeta.HasDomain || logicalMeta.HasIP || !logicalMeta.HasOther {
+		t.Fatalf("unexpected logical meta: %#v", logicalMeta)
+	}
+
+	// Verify LookupCachedRuleSet detects missing data files.
+	if _, ok := LookupCachedRuleSet(cacheDir, domainURL); !ok {
+		t.Fatal("expected LookupCachedRuleSet to find cached domain ruleset")
+	}
+	if err := os.Remove(fallbackMeta.FilePath); err != nil {
+		t.Fatalf("remove fallback cache file: %v", err)
+	}
+	if _, ok := LookupCachedRuleSet(cacheDir, fallbackURL); ok {
+		t.Fatal("expected LookupCachedRuleSet to return false when cached file is missing")
+	}
+
+	// Compile scenario using cached remote rulesets and verify sing-box validation + DNS rules.
+	noV6 := false
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Sources: []model.Source{
+			{ID: "src-1", Name: "Manual", Kind: model.SourceManual},
+		},
+		Lines: []model.Line{
+			{
+				ID:            "proxy-1",
+				Name:          "Proxy",
+				SourceID:      "src-1",
+				Type:          model.LineTypeTrojan,
+				Server:        "proxy.example.com",
+				ServerPort:    443,
+				CredentialRef: "cred:proxy",
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-domain", Name: "Domains", Kind: model.RuleSetRemote, URL: domainURL},
+			{ID: "rs-ip", Name: "IPs", Kind: model.RuleSetRemote, URL: ipURL},
+			{ID: "rs-mixed", Name: "Mixed", Kind: model.RuleSetRemote, URL: mixedURL},
+			{ID: "rs-domain-inv", Name: "Inverted Domains", Kind: model.RuleSetRemote, URL: domainURL},
+			{ID: "rs-uncached", Name: "Uncached", Kind: model.RuleSetRemote, URL: "https://example.com/uncached.srs"},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "default",
+				Name: "Default",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-ip", LineID: model.LineDirect},
+					{RuleSetID: "rs-domain", LineID: "proxy-1"},
+					{RuleSetID: "rs-domain-inv", LineID: model.LineDirect, Invert: true},
+					{RuleSetID: "rs-mixed", LineID: "proxy-1"},
+					{RuleSetID: "rs-uncached", LineID: "proxy-1"},
+				},
+				FinalLineID: model.LineDirect,
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "default",
+			IPv6Mode:         "auto",
+			RemoteDNSServer:  "1.1.1.1",
+			RemoteDNSPath:    "/dns-query",
+		},
+	}
+
+	res, err := Compile(lib, CompileOptions{
+		ScenarioID:        "default",
+		Credentials:       model.Credentials{"cred:proxy": "secret"},
+		RuleSetCacheDir:   cacheDir,
+		EnableTUN:         true,
+		HostHasGlobalIPv6: &noV6,
+	})
+	if err != nil {
+		t.Fatalf("Compile with cache failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig with local cached rule-sets failed: %v\n%s", err, string(res.SingBoxJSON))
+	}
+
+	routeCfg := res.Config["route"].(map[string]any)
+	compiledRS := mustSliceMap(t, routeCfg["rule_set"])
+	rsByTag := map[string]map[string]any{}
+	for _, entry := range compiledRS {
+		rsByTag[entry["tag"].(string)] = entry
+	}
+	if rsByTag["rs-domain"]["type"] != "local" || rsByTag["rs-domain"]["format"] != "source" || rsByTag["rs-domain"]["path"] != domainMeta.FilePath {
+		t.Fatalf("expected rs-domain compiled as local source, got %#v", rsByTag["rs-domain"])
+	}
+	if rsByTag["rs-ip"]["type"] != "local" || rsByTag["rs-ip"]["format"] != "binary" || rsByTag["rs-ip"]["path"] != ipMeta.FilePath {
+		t.Fatalf("expected rs-ip compiled as local binary, got %#v", rsByTag["rs-ip"])
+	}
+	if rsByTag["rs-mixed"]["type"] != "local" || rsByTag["rs-mixed"]["format"] != "binary" || rsByTag["rs-mixed"]["path"] != mixedMeta.FilePath {
+		t.Fatalf("expected rs-mixed compiled as local binary, got %#v", rsByTag["rs-mixed"])
+	}
+	if rsByTag["rs-uncached"]["type"] != "remote" {
+		t.Fatalf("expected rs-uncached compiled as remote, got %#v", rsByTag["rs-uncached"])
+	}
+
+	dnsCfg := res.Config["dns"].(map[string]any)
+	dnsRules := mustSliceMap(t, dnsCfg["rules"])
+	dnsRuleByTag := map[string]map[string]any{}
+	for _, dr := range dnsRules {
+		if tags, ok := dr["rule_set"].([]string); ok && len(tags) > 0 {
+			dnsRuleByTag[tags[0]] = dr
+		}
+	}
+	if _, exists := dnsRuleByTag["rs-ip"]; exists {
+		t.Fatalf("pure-IP cached remote ruleset must be omitted from dns.rules: %#v", dnsRuleByTag["rs-ip"])
+	}
+	domDNS, ok := dnsRuleByTag["rs-domain"]
+	if !ok {
+		t.Fatal("expected pure-domain cached remote ruleset in dns.rules")
+	}
+	if _, hasMatchSource := domDNS["rule_set_ip_cidr_match_source"]; hasMatchSource {
+		t.Fatalf("pure-domain cached remote ruleset must NOT emit rule_set_ip_cidr_match_source: %#v", domDNS)
+	}
+	domInvDNS, ok := dnsRuleByTag["rs-domain-inv"]
+	if !ok || domInvDNS["invert"] != true {
+		t.Fatalf("expected inverted pure-domain cached remote ruleset in dns.rules with invert=true: %#v", domInvDNS)
+	}
+	mixedDNS, ok := dnsRuleByTag["rs-mixed"]
+	if !ok || mixedDNS["rule_set_ip_cidr_match_source"] != true {
+		t.Fatalf("expected mixed cached remote ruleset in dns.rules with rule_set_ip_cidr_match_source=true: %#v", mixedDNS)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kafeifei/xdial/core/model"
@@ -12,13 +13,48 @@ import (
 // ApplyToLibrary merges a ParseResult into a deep copy of lib and creds,
 // replacing previous items belonging to the same SourceID, and validates the resulting Library.
 func ApplyToLibrary(lib *model.Library, creds model.Credentials, res *ParseResult) (*model.Library, model.Credentials, error) {
+	outLib, outCreds, _, err := ApplyToLibraryWithWarnings(lib, creds, res)
+	return outLib, outCreds, err
+}
+
+// ImportAndApply parses subscription content (deduplicating repeated imports by SourceURL)
+// and merges the result into lib and creds, returning any import or fallback warnings.
+func ImportAndApply(lib *model.Library, creds model.Credentials, content []byte, opts ParseOptions) (*model.Library, model.Credentials, *ParseResult, []string, error) {
+	if trimmedURL := strings.TrimSpace(opts.SourceURL); trimmedURL != "" && lib != nil {
+		for _, existing := range lib.Sources {
+			if strings.TrimSpace(existing.URL) == trimmedURL {
+				opts.SourceID = existing.ID
+				if strings.TrimSpace(opts.SourceName) == "" {
+					opts.SourceName = existing.Name
+				}
+				break
+			}
+		}
+	}
+
+	res, err := Parse(content, opts)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	outLib, outCreds, warnings, err := ApplyToLibraryWithWarnings(lib, creds, res)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return outLib, outCreds, res, warnings, nil
+}
+
+// ApplyToLibraryWithWarnings merges a ParseResult into a deep copy of lib and creds,
+// replacing previous items belonging to the same SourceID, validates the resulting Library,
+// and returns deduplicated import and stale-reference fallback warnings.
+func ApplyToLibraryWithWarnings(lib *model.Library, creds model.Credentials, res *ParseResult) (*model.Library, model.Credentials, []string, error) {
 	if res == nil {
-		return nil, nil, errors.New("订阅解析结果为空")
+		return nil, nil, nil, errors.New("订阅解析结果为空")
 	}
 
 	outLib, err := cloneLibrary(lib)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	outCreds := cloneCredentials(creds)
 
@@ -98,20 +134,29 @@ func ApplyToLibrary(lib *model.Library, creds model.Credentials, res *ParseResul
 		}
 	}
 
-	pruneStaleReferences(outLib, src.ID)
+	pruneWarnings := pruneStaleReferences(outLib, src.ID)
 	pruneAndMergeCredentials(outLib, outCreds, oldRefs, res.Credentials)
 
 	if err := outLib.Validate(); err != nil {
-		return nil, nil, fmt.Errorf("合并订阅后配置校验失败：%w", err)
+		return nil, nil, nil, fmt.Errorf("合并订阅后配置校验失败：%w", err)
 	}
-	return outLib, outCreds, nil
+	warnings := mergeWarnings(res.Source.ImportWarnings, pruneWarnings)
+	return outLib, outCreds, warnings, nil
 }
 
 // Refresh re-parses newContent for an existing sourceID, preserves user scenarios and manual
 // selector groups, cleans up removed node references and stale credentials, and validates the library.
 func Refresh(lib *model.Library, creds model.Credentials, sourceID string, newContent []byte) (*model.Library, model.Credentials, error) {
+	outLib, outCreds, _, err := RefreshWithWarnings(lib, creds, sourceID, newContent)
+	return outLib, outCreds, err
+}
+
+// RefreshWithWarnings re-parses newContent for an existing sourceID, preserves user scenarios and manual
+// selector groups, cleans up removed node references and stale credentials, validates the library,
+// and returns deduplicated import and fallback warnings.
+func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID string, newContent []byte) (*model.Library, model.Credentials, []string, error) {
 	if lib == nil {
-		return nil, nil, errors.New("配置库为空")
+		return nil, nil, nil, errors.New("配置库为空")
 	}
 
 	var existingSrc *model.Source
@@ -122,7 +167,7 @@ func Refresh(lib *model.Library, creds model.Credentials, sourceID string, newCo
 		}
 	}
 	if existingSrc == nil {
-		return nil, nil, fmt.Errorf("找不到来源 %q", sourceID)
+		return nil, nil, nil, fmt.Errorf("找不到来源 %q", sourceID)
 	}
 
 	res, err := Parse(newContent, ParseOptions{
@@ -132,12 +177,12 @@ func Refresh(lib *model.Library, creds model.Credentials, sourceID string, newCo
 		LinesOnly:  true,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	outLib, err := cloneLibrary(lib)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	outCreds := cloneCredentials(creds)
 
@@ -176,18 +221,19 @@ func Refresh(lib *model.Library, creds model.Credentials, sourceID string, newCo
 	outLib.Lines = updatedLines
 
 	// Prune stale member/selected references across all groups and scenarios.
-	pruneStaleReferences(outLib, sourceID)
+	pruneWarnings := pruneStaleReferences(outLib, sourceID)
 
 	// Prune stale credentials from removed nodes and merge new credentials.
 	pruneAndMergeCredentials(outLib, outCreds, oldRefs, res.Credentials)
 
 	if err := outLib.Validate(); err != nil {
-		return nil, nil, fmt.Errorf("刷新订阅后配置校验失败：%w", err)
+		return nil, nil, nil, fmt.Errorf("刷新订阅后配置校验失败：%w", err)
 	}
-	return outLib, outCreds, nil
+	warnings := mergeWarnings(res.Source.ImportWarnings, pruneWarnings)
+	return outLib, outCreds, warnings, nil
 }
 
-func pruneStaleReferences(lib *model.Library, sourceID string) {
+func pruneStaleReferences(lib *model.Library, sourceID string) []string {
 	validTargets := map[string]bool{
 		model.LineDirect: true,
 		model.LineBlock:  true,
@@ -265,6 +311,7 @@ func pruneStaleReferences(lib *model.Library, sourceID string) {
 	}
 
 	// Clean scenario rules and final_line_id
+	var warnings []string
 	validRuleSets := map[string]bool{}
 	for _, rs := range lib.RuleSets {
 		validRuleSets[rs.ID] = true
@@ -272,21 +319,28 @@ func pruneStaleReferences(lib *model.Library, sourceID string) {
 	for i := range lib.Scenarios {
 		sc := &lib.Scenarios[i]
 		if sc.FinalLineID != "" && !validTargets[sc.FinalLineID] {
+			oldFinal := sc.FinalLineID
 			if sourceFallback != "" {
 				sc.FinalLineID = sourceFallback
+				warnings = append(warnings, fmt.Sprintf("场景「%s」原默认出口 %q 已下线，已自动切换至 %q", sc.Name, oldFinal, sourceFallback))
 			} else {
 				sc.FinalLineID = model.LineDirect
+				warnings = append(warnings, fmt.Sprintf("场景「%s」原默认出口 %q 已下线且无可用替代节点，已回退为直连 (direct)", sc.Name, oldFinal))
 			}
 		}
 		var cleanRules []model.ScenarioRule
 		for _, r := range sc.Rules {
 			if !validRuleSets[r.RuleSetID] {
+				warnings = append(warnings, fmt.Sprintf("场景「%s」引用的规则集 %q 已下线，已清理对应规则", sc.Name, r.RuleSetID))
 				continue
 			}
 			if !validTargets[r.LineID] {
+				oldLine := r.LineID
 				if sourceFallback != "" {
 					r.LineID = sourceFallback
+					warnings = append(warnings, fmt.Sprintf("场景「%s」规则 %q 原出口 %q 已下线，已自动切换至 %q", sc.Name, r.RuleSetID, oldLine, sourceFallback))
 				} else {
+					warnings = append(warnings, fmt.Sprintf("场景「%s」规则 %q 原出口 %q 已下线且无可用替代节点，已移除该规则", sc.Name, r.RuleSetID, oldLine))
 					continue
 				}
 			}
@@ -294,6 +348,22 @@ func pruneStaleReferences(lib *model.Library, sourceID string) {
 		}
 		sc.Rules = cleanRules
 	}
+	return warnings
+}
+
+func mergeWarnings(groups ...[]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, g := range groups {
+		for _, w := range g {
+			if w == "" || seen[w] {
+				continue
+			}
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func collectLineCredRefs(ln model.Line, out map[string]bool) {

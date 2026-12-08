@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 BUILD_DIR := build
 GOBIN := $(shell go env GOPATH)/bin
-SINGBOX_TAGS := with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale,with_openconnect
+SINGBOX_TAGS := with_gvisor,with_quic,with_wireguard,with_utls,with_tailscale,with_openconnect
 MACOS_MIN_VERSION := 15.0
 BUILD_NUMBER ?= $(shell date +%s)
 

@@ -576,3 +576,83 @@ func buildDefaultGroups(source model.Source, lines []model.Line, tracker *stable
 	// Place selector first so callers looking for groups[0] find the main selector.
 	return append([]model.LineGroup{sel}, groups...)
 }
+
+var quotaNodePattern = regexp.MustCompile(`(?i)\d+(\.\d+)?\s*(gb|tb)\s*[/|]`)
+
+var informationalNameKeywords = []string{
+	"剩余流量",
+	"套餐到期",
+	"到期时间",
+	"过期时间",
+	"距离下次重置",
+	"流量重置",
+	"官网",
+	"最新网址",
+	"备用网址",
+	"官方群",
+	"客服",
+	"公告",
+	"请勿外传",
+	"节点故障",
+	"traffic:",
+	"expire:",
+	"expired:",
+	"reset in",
+}
+
+var noticeCueKeywords = []string{
+	"：",
+	":",
+	"流量",
+	"到期",
+	"官网",
+	"http://",
+	"https://",
+}
+
+// isInformationalNode detects fake informational/notice entries injected by airport subscriptions
+// without falsely filtering legitimate proxy nodes (including loopback test proxies on valid ports).
+func isInformationalNode(name, server string, port uint16) bool {
+	trimmedName := strings.TrimSpace(name)
+	if trimmedName == "" {
+		return false
+	}
+	lowerName := strings.ToLower(trimmedName)
+	for _, kw := range informationalNameKeywords {
+		if strings.Contains(lowerName, kw) {
+			return true
+		}
+	}
+	if quotaNodePattern.MatchString(trimmedName) {
+		return true
+	}
+
+	srv := strings.ToLower(strings.TrimSpace(server))
+	isLoopbackOrZero := srv == "0.0.0.0" || srv == "127.0.0.1" || srv == "localhost"
+	if !isLoopbackOrZero && port > 1 {
+		return false
+	}
+	if (srv == "127.0.0.1" || srv == "localhost") && port <= 1 {
+		return true
+	}
+	if srv != "" && strings.EqualFold(trimmedName, fmt.Sprintf("%s:%d", srv, port)) {
+		return false
+	}
+	for _, cue := range noticeCueKeywords {
+		if strings.Contains(lowerName, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func deleteLineCredentials(ln model.Line, creds model.Credentials) {
+	if len(creds) == 0 {
+		return
+	}
+	refs := map[string]bool{}
+	collectLineCredRefs(ln, refs)
+	for ref := range refs {
+		delete(creds, ref)
+	}
+}

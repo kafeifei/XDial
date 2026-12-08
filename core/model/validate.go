@@ -263,6 +263,45 @@ func (lib *Library) Validate() error {
 	if len(lib.Scenarios) == 0 {
 		add("scenarios", "至少需要定义一个场景")
 	}
+
+	groupEnabledCache := map[string]bool{}
+	var groupHasEnabledMember func(grpID string, visiting map[string]bool) bool
+	groupHasEnabledMember = func(grpID string, visiting map[string]bool) bool {
+		if groupEnabledCache[grpID] {
+			return true
+		}
+		if visiting[grpID] {
+			return false
+		}
+		grp, ok := groupByID[grpID]
+		if !ok {
+			return false
+		}
+		visiting[grpID] = true
+		defer delete(visiting, grpID)
+
+		for _, m := range lib.EffectiveGroupMembers(grp) {
+			if m == LineDirect {
+				groupEnabledCache[grpID] = true
+				return true
+			}
+			if ln, isLine := lineByID[m]; isLine {
+				if ln.IsEnabled() {
+					groupEnabledCache[grpID] = true
+					return true
+				}
+				continue
+			}
+			if _, isGrp := groupByID[m]; isGrp {
+				if groupHasEnabledMember(m, visiting) {
+					groupEnabledCache[grpID] = true
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	scenarioIDs := map[string]bool{}
 	for i, sc := range lib.Scenarios {
 		p := fmt.Sprintf("scenarios[%d]", i)
@@ -310,6 +349,46 @@ func (lib *Library) Validate() error {
 		}
 		if tsCount > 1 {
 			add(p, fmt.Sprintf("单个场景最多只能使用 1 条 Tailscale 线路（当前引用了 %d 条）", tsCount))
+		}
+
+		// Verify every LineGroup reachable from this scenario has at least 1 enabled effective member
+		visitedTargets := map[string]bool{}
+		var reachableGroupIDs []string
+		var visitForGroups func(id string)
+		visitForGroups = func(id string) {
+			if id == "" || isReservedLineID(id) || visitedTargets[id] {
+				return
+			}
+			visitedTargets[id] = true
+			if ln, ok := lineByID[id]; ok {
+				if ln.IsEnabled() {
+					if detour, ok := ln.Extra["detour"].(string); ok && detour != "" {
+						visitForGroups(detour)
+					}
+				}
+				return
+			}
+			if grp, ok := groupByID[id]; ok {
+				reachableGroupIDs = append(reachableGroupIDs, id)
+				for _, m := range lib.EffectiveGroupMembers(grp) {
+					visitForGroups(m)
+				}
+			}
+		}
+		for _, r := range sc.Rules {
+			if !r.IsEnabled() {
+				continue
+			}
+			visitForGroups(r.LineID)
+			if rs, ok := ruleSetIDs[r.RuleSetID]; ok && rs.Kind == RuleSetRemote && rs.DownloadDetour != "" {
+				visitForGroups(rs.DownloadDetour)
+			}
+		}
+		visitForGroups(finalID)
+		for _, grpID := range reachableGroupIDs {
+			if !groupHasEnabledMember(grpID, map[string]bool{}) {
+				add(p, fmt.Sprintf("场景 %q 引用的线路组 %q 没有可用启用成员", sc.ID, grpID))
+			}
 		}
 	}
 
@@ -412,6 +491,9 @@ func (lib *Library) ScenarioReachableLines(sc *Scenario) []Line {
 			if !addedLines[ln.ID] {
 				addedLines[ln.ID] = true
 				ordered = append(ordered, ln)
+			}
+			if detour, ok := ln.Extra["detour"].(string); ok && detour != "" {
+				visitTarget(detour)
 			}
 			return
 		}
