@@ -1,5 +1,5 @@
 import Foundation
-import NetworkExtension
+@preconcurrency import NetworkExtension
 #if canImport(Libbox)
 @preconcurrency import Libbox
 #endif

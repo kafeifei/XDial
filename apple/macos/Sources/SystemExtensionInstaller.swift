@@ -1,9 +1,9 @@
 import AppKit
 import Foundation
-import NetworkExtension
+@preconcurrency import NetworkExtension
 import Observation
 import ServiceManagement
-import SystemExtensions
+@preconcurrency import SystemExtensions
 
 public enum SystemExtensionState: Sendable, Equatable {
     case unknown

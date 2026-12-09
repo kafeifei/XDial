@@ -1,5 +1,5 @@
 import Foundation
-import NetworkExtension
+@preconcurrency import NetworkExtension
 import Observation
 
 public enum TunnelControllerError: Error, LocalizedError, Sendable {

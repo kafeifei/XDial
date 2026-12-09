@@ -1,7 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
-import NetworkExtension
+@preconcurrency import NetworkExtension
 import XCTest
 #if canImport(Libbox)
 @preconcurrency import Libbox

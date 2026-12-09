@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Network
-import NetworkExtension
+@preconcurrency import NetworkExtension
 #if canImport(Libbox)
 @preconcurrency import Libbox
 #endif
