@@ -17,11 +17,15 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+func newCheckBaseContext() context.Context {
+	baseCtx := include.Context(context.Background())
+	return service.ContextWith[adapter.PlatformInterface](baseCtx, &checkPlatformStub{})
+}
+
 // ValidateSingBoxOptions decodes rawJSON strictly against sing-box option.Options (rejecting any
 // unknown or mistyped fields) without instantiating live cipher/network state.
 func ValidateSingBoxOptions(rawJSON []byte) error {
-	baseCtx := include.Context(context.Background())
-	baseCtx = service.ContextWith[adapter.PlatformInterface](baseCtx, &checkPlatformStub{})
+	baseCtx := newCheckBaseContext()
 	if _, err := json.UnmarshalExtendedContext[option.Options](baseCtx, rawJSON); err != nil {
 		return fmt.Errorf("decode sing-box config: %w", err)
 	}
@@ -49,6 +53,16 @@ func CheckSingBoxConfig(rawJSON []byte) error {
 	if err != nil {
 		return fmt.Errorf("validate sing-box instance: %w", err)
 	}
+	// Endpoints such as WireGuard allocate a gVisor netstack (spawning tcp.processor goroutines)
+	// inside box.New, but only register their Close hook onto a Scope during StartStateInitialize
+	// (which performs zero network I/O). Run StartStateInitialize on endpoints so Close releases them.
+	initScope := adapter.NewScope(ctx, instance.LogFactory().Logger())
+	if epMgr := instance.Endpoint(); epMgr != nil {
+		for _, ep := range epMgr.Endpoints() {
+			_ = ep.Start(adapter.StartStateInitialize, initScope)
+		}
+	}
+	_ = initScope.Close()
 	return instance.Close()
 }
 

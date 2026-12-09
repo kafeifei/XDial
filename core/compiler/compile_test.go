@@ -3,7 +3,6 @@ package compiler
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -28,7 +27,6 @@ import (
 	"github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
 )
@@ -1066,7 +1064,7 @@ func TestCompiledAnyTLSLoopbackDataplane(t *testing.T) {
 
 func startRealBox(t *testing.T, rawJSON []byte) *box.Box {
 	t.Helper()
-	ctx := include.Context(context.Background())
+	ctx := newCheckBaseContext()
 	options, err := sjson.UnmarshalExtendedContext[option.Options](ctx, rawJSON)
 	if err != nil {
 		t.Fatalf("decode box options: %v\n%s", err, string(rawJSON))
