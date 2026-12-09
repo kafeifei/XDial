@@ -384,7 +384,7 @@ final class XDialSharedTests: XCTestCase {
             coordinator.handleUnexpectedTunnelDrop(lastError: "transient network timeout")
             XCTAssertEqual(coordinator.attemptCount, expectedAttempt)
             XCTAssertFalse(coordinator.isParked)
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await waitForCondition { reconnectCount == before + 1 }
             XCTAssertEqual(reconnectCount, before + 1)
         }
 
@@ -400,7 +400,7 @@ final class XDialSharedTests: XCTestCase {
         )
         XCTAssertFalse(coordinator.isParked)
         XCTAssertEqual(coordinator.attemptCount, 0)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitForCondition { reconnectCount == reconnectsBeforeEpoch + 1 }
         XCTAssertEqual(reconnectCount, reconnectsBeforeEpoch + 1)
 
         // Terminal error parks immediately without retrying.
@@ -425,8 +425,22 @@ final class XDialSharedTests: XCTestCase {
         coordinator.handleSimulatedDidWake()
         XCTAssertFalse(coordinator.isSleeping)
         XCTAssertEqual(wakeCount, 1)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitForCondition { reconnectCount == reconnectsBeforeSleep + 1 }
         XCTAssertEqual(reconnectCount, reconnectsBeforeSleep + 1)
+    }
+
+    @MainActor
+    private func waitForCondition(
+        maxTicks: Int = 300,
+        intervalNanoseconds: UInt64 = 10_000_000,
+        _ predicate: () -> Bool
+    ) async throws {
+        for _ in 0..<maxTicks {
+            if predicate() {
+                return
+            }
+            try await Task.sleep(nanoseconds: intervalNanoseconds)
+        }
     }
 
     @MainActor
@@ -796,9 +810,7 @@ final class XDialSharedTests: XCTestCase {
         let connectAlphaTask = Task { @MainActor in
             try await store.connect(scenarioID: "alpha")
         }
-        for _ in 0..<40 where gatedBackend.startGate == nil {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitForCondition { gatedBackend.startGate != nil }
         XCTAssertNotNil(gatedBackend.startGate)
 
         // Queue "beta" while "alpha" is still mid-flight.
@@ -819,9 +831,7 @@ final class XDialSharedTests: XCTestCase {
         let cancelledConnectTask = Task { @MainActor in
             try? await store.connect(scenarioID: "alpha")
         }
-        for _ in 0..<40 where gatedBackend.startGate == nil {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitForCondition { gatedBackend.startGate != nil }
         await store.disconnect()
         gatedBackend.shouldGateStart = false
         gatedBackend.releaseStartGate()
@@ -863,9 +873,7 @@ final class XDialSharedTests: XCTestCase {
         let connectAlphaTask = Task { @MainActor in
             try await store.connect(scenarioID: "alpha")
         }
-        for _ in 0..<40 where gatedBackend.startGate == nil {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitForCondition { gatedBackend.startGate != nil }
         XCTAssertNotNil(gatedBackend.startGate)
         XCTAssertTrue(store.isBusy)
 
@@ -1051,7 +1059,10 @@ final class XDialSharedTests: XCTestCase {
         try await store.connect(scenarioID: "default")
         XCTAssertFalse(coordinator.explicitDisconnect)
         gatedBackend.simulateCleanExternalUserStop()
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitForCondition {
+            store.connectionPhase == .disconnected && coordinator.explicitDisconnect
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertEqual(store.connectionPhase, .disconnected)
         XCTAssertTrue(coordinator.explicitDisconnect)
         XCTAssertEqual(reconnectTriggered, 0)
