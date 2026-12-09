@@ -351,7 +351,9 @@ final class ControlSocketServerTests: XCTestCase {
             var responseData = Data()
             var buf = [UInt8](repeating: 0, count: 4096)
             while true {
-                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                let n = buf.withUnsafeMutableBytes { raw in
+                    Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+                }
                 if n > 0 {
                     responseData.append(contentsOf: buf[0..<n])
                     if responseData.contains(0x0A) {
@@ -1237,3 +1239,90 @@ final class RealLibboxCoreBridgeContractTests: XCTestCase {
     }
 }
 #endif
+
+final class ExtensionPlatformSockaddrSafetyTests: XCTestCase {
+    func testUnalignedAndTrimmedSockaddrFormatting() throws {
+        // 1-byte misaligned raw storage to guard against alignment assumptions on packed getifaddrs buffers.
+        let rawStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 128, alignment: 16)
+        defer { rawStorage.deallocate() }
+        rawStorage.initializeMemory(as: UInt8.self, repeating: 0xAA)
+
+        // 1. Misaligned IPv4 address (198.51.100.42) + BSD trimmed sa_len = 7 /24 netmask (255.255.255)
+        // Notice byte offset 7 of the mask (just past sa_len = 7) is poisoned with 0xFF to prove we honor sa_len!
+        let v4AddrBase = rawStorage.baseAddress!.advanced(by: 1)
+        let v4AddrBytes: [UInt8] = [16, UInt8(AF_INET), 0, 0, 198, 51, 100, 42, 0, 0, 0, 0, 0, 0, 0, 0]
+        for (i, b) in v4AddrBytes.enumerated() {
+            v4AddrBase.storeBytes(of: b, toByteOffset: i, as: UInt8.self)
+        }
+
+        let v4MaskBase = rawStorage.baseAddress!.advanced(by: 19)
+        let v4MaskBytes: [UInt8] = [7, UInt8(AF_INET), 0, 0, 255, 255, 255, 255]
+        for (i, b) in v4MaskBytes.enumerated() {
+            v4MaskBase.storeBytes(of: b, toByteOffset: i, as: UInt8.self)
+        }
+
+        let v4AddrPtr = v4AddrBase.assumingMemoryBound(to: sockaddr.self)
+        let v4MaskPtr = v4MaskBase.assumingMemoryBound(to: sockaddr.self)
+        XCTAssertEqual(
+            ExtensionPlatformInterface.formatIPv4CIDR(addr: v4AddrPtr, mask: v4MaskPtr),
+            "198.51.100.42/24"
+        )
+
+        // 2. Misaligned IPv6 address (2001:db8::42) + BSD trimmed sa_len = 16 /64 netmask (poisoned past byte 16)
+        let v6AddrBase = rawStorage.baseAddress!.advanced(by: 33)
+        var v6AddrBytes = [UInt8](repeating: 0, count: 28)
+        v6AddrBytes[0] = 28
+        v6AddrBytes[1] = UInt8(AF_INET6)
+        v6AddrBytes[8] = 0x20
+        v6AddrBytes[9] = 0x01
+        v6AddrBytes[10] = 0x0d
+        v6AddrBytes[11] = 0xb8
+        v6AddrBytes[23] = 0x42
+        for (i, b) in v6AddrBytes.enumerated() {
+            v6AddrBase.storeBytes(of: b, toByteOffset: i, as: UInt8.self)
+        }
+
+        let v6MaskBase = rawStorage.baseAddress!.advanced(by: 65)
+        var v6MaskBytes = [UInt8](repeating: 0xFF, count: 28)
+        v6MaskBytes[0] = 16 // Trimmed at 16 bytes (8-byte header + 8 bytes of 0xFF = /64)
+        v6MaskBytes[1] = UInt8(AF_INET6)
+        v6MaskBytes[2] = 0
+        v6MaskBytes[3] = 0
+        for (i, b) in v6MaskBytes.enumerated() {
+            v6MaskBase.storeBytes(of: b, toByteOffset: i, as: UInt8.self)
+        }
+
+        let v6AddrPtr = v6AddrBase.assumingMemoryBound(to: sockaddr.self)
+        let v6MaskPtr = v6MaskBase.assumingMemoryBound(to: sockaddr.self)
+        XCTAssertEqual(
+            ExtensionPlatformInterface.formatIPv6CIDR(addr: v6AddrPtr, mask: v6MaskPtr),
+            "2001:db8::42/64"
+        )
+        let headerBytes = ExtensionPlatformInterface.readIPv6HeaderBytes(addr: v6AddrPtr)
+        XCTAssertEqual(headerBytes?.first, 0x20)
+        XCTAssertEqual(headerBytes?.second, 0x01)
+
+        // 3. Truncated malformed sockaddr lengths return nil safely instead of reading out of bounds
+        v4AddrBase.storeBytes(of: UInt8(6), toByteOffset: 0, as: UInt8.self)
+        XCTAssertNil(ExtensionPlatformInterface.formatIPv4Address(addr: v4AddrPtr))
+        v6AddrBase.storeBytes(of: UInt8(12), toByteOffset: 0, as: UInt8.self)
+        XCTAssertNil(ExtensionPlatformInterface.formatIPv6Address(addr: v6AddrPtr))
+        XCTAssertNil(ExtensionPlatformInterface.readIPv6HeaderBytes(addr: v6AddrPtr))
+
+        #if canImport(Libbox)
+        // 4. Live host getInterfaces() round-trip through ExtensionPlatformInterface
+        let platform = ExtensionPlatformInterface(provider: NEPacketTunnelProvider())
+        let iter = try platform.getInterfaces()
+        while iter.hasNext() {
+            if let iface = iter.next() {
+                XCTAssertFalse(iface.name.isEmpty)
+                let addrIter = iface.addresses
+                while addrIter?.hasNext() == true {
+                    let cidr = addrIter?.next() ?? ""
+                    XCTAssertTrue(cidr.contains("/"), "Expected CIDR string, got \(cidr)")
+                }
+            }
+        }
+        #endif
+    }
+}

@@ -454,10 +454,12 @@ public final class NetworkRecoveryCoordinator {
             if isExcludedInterfaceName(name) {
                 continue
             }
-            let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-            let firstByte = withUnsafeBytes(of: sin6.sin6_addr) { raw in
-                raw.first ?? 0
+            let rawLen = Int(addr.pointee.sa_len)
+            let effectiveLen = rawLen == 0 ? MemoryLayout<sockaddr_in6>.size : rawLen
+            guard effectiveLen >= 24 else {
+                continue
             }
+            let firstByte = UnsafeRawPointer(addr).load(fromByteOffset: 8, as: UInt8.self)
             if (firstByte & 0xE0) == 0x20 {
                 return true
             }

@@ -361,7 +361,9 @@ public final class ControlSocketServer: @unchecked Sendable {
                 return
             }
 
-            let bytesRead = Darwin.recv(clientFD, &chunk, chunk.count, 0)
+            let bytesRead = chunk.withUnsafeMutableBytes { raw in
+                Darwin.recv(clientFD, raw.baseAddress, raw.count, 0)
+            }
             if bytesRead > 0 {
                 buffer.append(contentsOf: chunk[0..<bytesRead])
             } else if bytesRead == 0 {

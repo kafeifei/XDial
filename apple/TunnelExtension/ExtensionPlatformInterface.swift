@@ -132,15 +132,111 @@ public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
                 isExcludedUnderlayInterfaceName(name) {
                 continue
             }
-            let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-            let firstByte = withUnsafeBytes(of: sin6.sin6_addr) { raw in
-                raw.first ?? 0
-            }
-            if (firstByte & 0xE0) == 0x20 {
+            if let (firstByte, _) = Self.readIPv6HeaderBytes(addr: addr),
+               (firstByte & 0xE0) == 0x20 {
                 return true
             }
         }
         return false
+    }
+
+    // MARK: - Safe Unaligned Sockaddr Helpers
+
+    internal static func readIPv6HeaderBytes(addr: UnsafePointer<sockaddr>) -> (first: UInt8, second: UInt8)? {
+        guard addr.pointee.sa_family == UInt8(AF_INET6) else {
+            return nil
+        }
+        let rawLen = Int(addr.pointee.sa_len)
+        let effectiveLen = rawLen == 0 ? MemoryLayout<sockaddr_in6>.size : rawLen
+        guard effectiveLen >= 24 else {
+            return nil
+        }
+        let rawAddr = UnsafeRawPointer(addr)
+        let first = rawAddr.load(fromByteOffset: 8, as: UInt8.self)
+        let second = rawAddr.load(fromByteOffset: 9, as: UInt8.self)
+        return (first, second)
+    }
+
+    internal static func formatIPv4Address(addr: UnsafePointer<sockaddr>) -> String? {
+        guard addr.pointee.sa_family == UInt8(AF_INET) else {
+            return nil
+        }
+        let rawLen = Int(addr.pointee.sa_len)
+        let effectiveLen = rawLen == 0 ? MemoryLayout<sockaddr_in>.size : rawLen
+        guard effectiveLen >= 8 else {
+            return nil
+        }
+        let rawAddr = UnsafeRawPointer(addr)
+        let b0 = rawAddr.load(fromByteOffset: 4, as: UInt8.self)
+        let b1 = rawAddr.load(fromByteOffset: 5, as: UInt8.self)
+        let b2 = rawAddr.load(fromByteOffset: 6, as: UInt8.self)
+        let b3 = rawAddr.load(fromByteOffset: 7, as: UInt8.self)
+        return "\(b0).\(b1).\(b2).\(b3)"
+    }
+
+    internal static func formatIPv6Address(addr: UnsafePointer<sockaddr>) -> String? {
+        guard addr.pointee.sa_family == UInt8(AF_INET6) else {
+            return nil
+        }
+        let rawLen = Int(addr.pointee.sa_len)
+        let effectiveLen = rawLen == 0 ? MemoryLayout<sockaddr_in6>.size : rawLen
+        guard effectiveLen >= 24 else {
+            return nil
+        }
+        let rawAddr = UnsafeRawPointer(addr)
+        var ipv6 = in6_addr()
+        withUnsafeMutableBytes(of: &ipv6) { dst in
+            dst.copyBytes(from: UnsafeRawBufferPointer(start: rawAddr.advanced(by: 8), count: 16))
+        }
+        var cBuffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        return cBuffer.withUnsafeMutableBufferPointer { dstBuf in
+            withUnsafeBytes(of: &ipv6) { srcRaw in
+                guard let dstBase = dstBuf.baseAddress,
+                      let srcBase = srcRaw.baseAddress,
+                      inet_ntop(AF_INET6, srcBase, dstBase, socklen_t(dstBuf.count)) != nil else {
+                    return nil
+                }
+                return String(cString: dstBase)
+            }
+        }
+    }
+
+    internal static func formatIPv4CIDR(addr: UnsafePointer<sockaddr>, mask: UnsafePointer<sockaddr>?) -> String? {
+        guard let ipString = formatIPv4Address(addr: addr) else {
+            return nil
+        }
+        var prefixLength = 32
+        if let mask, mask.pointee.sa_family == UInt8(AF_INET) {
+            let rawMask = UnsafeRawPointer(mask)
+            let rawLen = Int(mask.pointee.sa_len)
+            let effectiveLen = rawLen == 0 ? MemoryLayout<sockaddr_in>.size : rawLen
+            let available = min(max(effectiveLen - 4, 0), 4)
+            var bits = 0
+            for offset in 0..<available {
+                bits += rawMask.load(fromByteOffset: 4 + offset, as: UInt8.self).nonzeroBitCount
+            }
+            prefixLength = bits
+        }
+        return "\(ipString)/\(prefixLength)"
+    }
+
+    internal static func formatIPv6CIDR(addr: UnsafePointer<sockaddr>, mask: UnsafePointer<sockaddr>?) -> String? {
+        guard let ipString = formatIPv6Address(addr: addr) else {
+            return nil
+        }
+        var prefixLength = 128
+        if let mask, mask.pointee.sa_family == UInt8(AF_INET6) {
+            let rawMask = UnsafeRawPointer(mask)
+            let rawLen = Int(mask.pointee.sa_len)
+            let effectiveLen = rawLen == 0 ? MemoryLayout<sockaddr_in6>.size : rawLen
+            let available = min(max(effectiveLen - 8, 0), 16)
+            var bits = 0
+            for offset in 0..<available {
+                bits += rawMask.load(fromByteOffset: 8 + offset, as: UInt8.self).nonzeroBitCount
+            }
+            prefixLength = bits
+        }
+        return "\(ipString)/\(prefixLength)"
     }
 }
 
@@ -431,9 +527,9 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
 
             if let addr = entry.pointee.ifa_addr {
                 let family = addr.pointee.sa_family
-                if family == UInt8(AF_INET), let cidr = formatIPv4CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
+                if family == UInt8(AF_INET), let cidr = Self.formatIPv4CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
                     acc.addresses.append(cidr)
-                } else if family == UInt8(AF_INET6), let cidr = formatIPv6CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
+                } else if family == UInt8(AF_INET6), let cidr = Self.formatIPv6CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
                     acc.addresses.append(cidr)
                 }
             }
@@ -627,21 +723,18 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
 
             let family = addr.pointee.sa_family
             if family == UInt8(AF_INET6) {
-                let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-                let (firstByte, secondByte) = withUnsafeBytes(of: sin6.sin6_addr) { raw -> (UInt8, UInt8) in
-                    let b0 = raw.count > 0 ? raw[0] : 0
-                    let b1 = raw.count > 1 ? raw[1] : 0
-                    return (b0, b1)
+                guard let (firstByte, secondByte) = Self.readIPv6HeaderBytes(addr: addr) else {
+                    continue
                 }
                 if (firstByte & 0xE0) == 0x20 {
                     hasGlobalV6 = true
                 }
                 let isLinkLocal = firstByte == 0xFE && (secondByte & 0xC0) == 0x80
-                if name == primaryName, !isLinkLocal, let cidr = formatIPv6CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
+                if name == primaryName, !isLinkLocal, let cidr = Self.formatIPv6CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
                     primaryAddresses.insert(cidr)
                 }
             } else if family == UInt8(AF_INET), name == primaryName {
-                if let cidr = formatIPv4CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
+                if let cidr = Self.formatIPv4CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
                     primaryAddresses.insert(cidr)
                 }
             }
@@ -829,22 +922,13 @@ private func findActiveUtunInterfaceName(expectedIPv4: String?, expectedIPv6: St
 
         let family = addr.pointee.sa_family
         if family == UInt8(AF_INET), let expectedIPv4, !expectedIPv4.isEmpty {
-            var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-            var buffer = [UInt8](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            if inet_ntop(AF_INET, &sin.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
-                let ip = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
-                if ip == expectedIPv4 {
-                    return name
-                }
+            if let ip = ExtensionPlatformInterface.formatIPv4Address(addr: addr), ip == expectedIPv4 {
+                return name
             }
         } else if family == UInt8(AF_INET6), let expectedIPv6, !expectedIPv6.isEmpty {
-            var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-            var buffer = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            if inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                let ip = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
-                if ip.caseInsensitiveCompare(expectedIPv6) == .orderedSame {
-                    ipv6Match = name
-                }
+            if let ip = ExtensionPlatformInterface.formatIPv6Address(addr: addr),
+               ip.caseInsensitiveCompare(expectedIPv6) == .orderedSame {
+                ipv6Match = name
             }
         }
     }
@@ -852,13 +936,21 @@ private func findActiveUtunInterfaceName(expectedIPv4: String?, expectedIPv6: St
 }
 
 private func queryUtunInterfaceName(fd: Int32) -> String? {
-    var buffer = [UInt8](repeating: 0, count: Int(IFNAMSIZ) + 1)
+    var cBuffer = [CChar](repeating: 0, count: Int(IFNAMSIZ) + 1)
     var length = socklen_t(IFNAMSIZ)
     // SYSPROTO_CONTROL = 2, UTUN_OPT_IFNAME = 2 on Darwin
-    guard getsockopt(fd, 2, 2, &buffer, &length) == 0, length > 0 else {
+    let ok = cBuffer.withUnsafeMutableBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return false }
+        return getsockopt(fd, 2, 2, base, &length) == 0
+    }
+    guard ok, length > 0 else {
         return nil
     }
-    let name = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+    cBuffer[Int(IFNAMSIZ)] = 0
+    let name = cBuffer.withUnsafeBufferPointer { buf -> String in
+        guard let base = buf.baseAddress else { return "" }
+        return String(cString: base)
+    }
     return name.isEmpty ? nil : name
 }
 
@@ -879,39 +971,5 @@ private func queryInterfaceMTU(name: String) -> Int32 {
         return Int32(req.ifr_ifru.ifru_mtu)
     }
     return 1500
-}
-
-private func formatIPv4CIDR(addr: UnsafePointer<sockaddr>, mask: UnsafePointer<sockaddr>?) -> String? {
-    var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-    var buffer = [UInt8](repeating: 0, count: Int(INET_ADDRSTRLEN))
-    guard inet_ntop(AF_INET, &sin.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
-        return nil
-    }
-    let ipString = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
-    var prefixLength = 32
-    if let mask, mask.pointee.sa_family == UInt8(AF_INET) {
-        let sinMask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-        let maskBits = UInt32(bigEndian: sinMask.sin_addr.s_addr)
-        prefixLength = maskBits.nonzeroBitCount
-    }
-    return "\(ipString)/\(prefixLength)"
-}
-
-private func formatIPv6CIDR(addr: UnsafePointer<sockaddr>, mask: UnsafePointer<sockaddr>?) -> String? {
-    var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-    var buffer = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-    guard inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
-        return nil
-    }
-    let ipString = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
-    var prefixLength = 128
-    if let mask, mask.pointee.sa_family == UInt8(AF_INET6) {
-        var sin6Mask = mask.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-        let count = withUnsafeBytes(of: &sin6Mask.sin6_addr) { raw -> Int in
-            raw.reduce(0) { $0 + $1.nonzeroBitCount }
-        }
-        prefixLength = count
-    }
-    return "\(ipString)/\(prefixLength)"
 }
 #endif
