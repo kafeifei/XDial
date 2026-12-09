@@ -194,6 +194,16 @@ public struct WorkspaceWindowView: View {
                     .padding(.vertical, 8)
                 }
 
+                EndpointAuthBannersView(
+                    store: store,
+                    onOpenOpenConnectAuth: {
+                        showOpenConnectSheet = true
+                    },
+                    onOpenTailscaleAuth: { snapshot in
+                        inspectingTailscale = snapshot
+                    }
+                )
+
                 if let err = actionError ?? store.lastError {
                     alertBar(message: err, tint: XDialTheme.failed) {
                         actionError = nil
@@ -232,6 +242,9 @@ public struct WorkspaceWindowView: View {
             if newRuleSetID.isEmpty {
                 newRuleSetID = store.library.ruleSets.first?.id ?? ""
             }
+            if store.activeOpenConnectChallenge != nil {
+                showOpenConnectSheet = true
+            }
             consumeDeepLinkIfNeeded()
         }
         .onChange(of: store.library.settings) { _, _ in
@@ -256,8 +269,10 @@ public struct WorkspaceWindowView: View {
         .onChange(of: deepLink) { _, _ in
             consumeDeepLinkIfNeeded()
         }
-        .onChange(of: store.activeOpenConnectChallenge == nil) { _, isNil in
-            if isNil && showOpenConnectSheet {
+        .onChange(of: store.activeOpenConnectChallenge?.challenge.id) { oldID, newID in
+            if let newID, !newID.isEmpty, newID != oldID {
+                showOpenConnectSheet = true
+            } else if newID == nil && showOpenConnectSheet {
                 showOpenConnectSheet = false
             }
         }
@@ -383,9 +398,11 @@ public struct WorkspaceWindowView: View {
         } message: { item in
             Text("规则集「\(item.ruleSet.name)」正被 \(item.refs.joined(separator: "、")) 引用，是否同时移除这些场景中的对应规则并删除该规则集？")
         }
+        #if DEBUG
         .sheet(isPresented: $showManifestTester) {
             manifestTesterSheet
         }
+        #endif
         .confirmationDialog(
             pendingDeleteTarget?.title ?? "确认删除？",
             isPresented: Binding(
@@ -520,9 +537,14 @@ public struct WorkspaceWindowView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if scenario.id == store.activeScenarioID && store.connectionPhase.isConnected {
+                        let runningScenarioID = store.appliedScenarioID ?? store.activeScenarioID
+                        if scenario.id == runningScenarioID && store.connectionPhase.isConnected {
                             Circle()
                                 .fill(XDialTheme.connected)
+                                .frame(width: 7, height: 7)
+                        } else if scenario.id == store.activeScenarioID && store.connectionPhase.isConnected {
+                            Circle()
+                                .fill(XDialTheme.connecting)
                                 .frame(width: 7, height: 7)
                         }
                     }
@@ -570,10 +592,14 @@ public struct WorkspaceWindowView: View {
                         }
                     }
 
-                    let isCurrentConnected = scenario.id == store.activeScenarioID && store.connectionPhase.isConnected
+                    let runningScenarioID = store.appliedScenarioID ?? store.activeScenarioID
+                    let isCurrentConnected = scenario.id == runningScenarioID && store.connectionPhase.isConnected
+                    let needsApplyForScenario = store.connectionPhase.isConnected
+                        && ((scenario.id == store.activeScenarioID && store.hasPendingRuntimeChanges)
+                            || (scenario.id == store.activeScenarioID && runningScenarioID != scenario.id))
                     Button {
                         Task {
-                            if isCurrentConnected && store.hasPendingRuntimeChanges {
+                            if needsApplyForScenario {
                                 await applyPendingChanges()
                             } else {
                                 await activateAndSwitchScenario(scenario.id)
@@ -583,8 +609,8 @@ public struct WorkspaceWindowView: View {
                         Label(
                             isCurrentConnected
                                 ? (store.hasPendingRuntimeChanges ? "重载并应用变更" : "已连接此场景")
-                                : "切换并应用",
-                            systemImage: isCurrentConnected && store.hasPendingRuntimeChanges
+                                : (needsApplyForScenario ? "立即应用此场景" : "切换并应用"),
+                            systemImage: (isCurrentConnected && store.hasPendingRuntimeChanges) || needsApplyForScenario
                                 ? "arrow.triangle.2.circlepath"
                                 : "bolt.fill"
                         )
@@ -1159,6 +1185,7 @@ public struct WorkspaceWindowView: View {
                                                 )
                                             }
                                             .buttonStyle(.plain)
+                                            .disabled(!runtime.selectable)
                                         }
                                     }
                                 } else {
@@ -1468,7 +1495,7 @@ public struct WorkspaceWindowView: View {
                                     .foregroundStyle(XDialTheme.failed)
                             }
 
-                            HStack {
+                            HStack(spacing: 10) {
                                 Button(updateManager.isChecking ? "检查中..." : "检查更新") {
                                     Task {
                                         let ch = UpdateChannel.resolved(from: store.library.settings.updateChannel)
@@ -1476,10 +1503,22 @@ public struct WorkspaceWindowView: View {
                                     }
                                 }
                                 .disabled(updateManager.isChecking)
+
+                                if let decision = updateManager.lastDecision,
+                                   let downloadURL = decision.actionDownloadURL {
+                                    Button(decision.isRollbackRequired ? "下载回退版本" : "下载新版本") {
+                                        NSWorkspace.shared.open(downloadURL)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(decision.isRollbackRequired ? XDialTheme.failed : XDialTheme.accent)
+                                }
+
+                                #if DEBUG
                                 Button("验证清单 JSON…") {
                                     manifestTestError = nil
                                     showManifestTester = true
                                 }
+                                #endif
                             }
                         }
                         .padding(6)
@@ -1859,25 +1898,112 @@ public struct WorkspaceWindowView: View {
     }
 
     private func handleImportedFile(_ result: Result<[URL], Error>) {
+        actionError = nil
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-            }
-            do {
-                let data = try Data(contentsOf: url)
-                _ = try store.importSubscription(
-                    content: data,
-                    sourceName: url.deletingPathExtension().lastPathComponent,
-                    sourceURL: ""
-                )
-            } catch {
-                actionError = error.localizedDescription
+            let fallbackName = url.deletingPathExtension().lastPathComponent
+            let cleanName = fallbackName.isEmpty ? "本地导入" : fallbackName
+            Task { @MainActor in
+                do {
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        let accessed = url.startAccessingSecurityScopedResource()
+                        defer {
+                            if accessed { url.stopAccessingSecurityScopedResource() }
+                        }
+                        return try Data(contentsOf: url)
+                    }.value
+                    _ = try await store.importSubscriptionAsync(
+                        content: data,
+                        name: cleanName,
+                        sourceURL: nil
+                    )
+                } catch {
+                    actionError = error.localizedDescription
+                }
             }
         case .failure(let error):
             actionError = error.localizedDescription
+        }
+    }
+}
+
+private struct EndpointAuthBannersView: View {
+    let store: AppStore
+    let onOpenOpenConnectAuth: () -> Void
+    let onOpenTailscaleAuth: (TailscaleRuntimeSnapshot) -> Void
+
+    var body: some View {
+        if let challenge = store.activeOpenConnectChallenge {
+            HStack(spacing: 12) {
+                Image(systemName: "key.fill")
+                    .foregroundStyle(XDialTheme.connecting)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("OpenConnect 需要认证（\(store.library.displayName(forTargetID: challenge.endpointTag))）")
+                        .font(.subheadline.weight(.semibold))
+                    if !challenge.challenge.message.isEmpty {
+                        Text(challenge.challenge.message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button("立即认证", action: onOpenOpenConnectAuth)
+                    .buttonStyle(.borderedProminent)
+                    .tint(XDialTheme.connecting)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(XDialTheme.connecting.opacity(0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(XDialTheme.connecting.opacity(0.4), lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+        }
+
+        if let tsAuth = store.activeTailscaleAuthURL {
+            HStack(spacing: 12) {
+                Image(systemName: "person.badge.key.fill")
+                    .foregroundStyle(XDialTheme.connecting)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Tailscale 需要登录授权（\(store.library.displayName(forTargetID: tsAuth.endpointTag))）")
+                        .font(.subheadline.weight(.semibold))
+                    Text("点击打开授权链接或扫描二维码完成设备接入")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button("打开登录授权") {
+                    let snapshot = store.tailscaleEndpoints.first(where: { $0.endpointTag == tsAuth.endpointTag })
+                        ?? TailscaleRuntimeSnapshot(
+                            endpointTag: tsAuth.endpointTag,
+                            backendState: "NeedsLogin",
+                            authURL: tsAuth.url.absoluteString
+                        )
+                    onOpenTailscaleAuth(snapshot)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(XDialTheme.connecting)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(XDialTheme.connecting.opacity(0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(XDialTheme.connecting.opacity(0.4), lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         }
     }
 }

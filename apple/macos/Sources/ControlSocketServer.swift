@@ -605,6 +605,18 @@ public final class ControlSocketServer: @unchecked Sendable {
                 "entries": .array(entries)
             ]))
 
+        case "reload":
+            do {
+                try store.reloadFromDisk()
+                return .success(buildStatusPayload())
+            } catch {
+                return .failure(
+                    code: "reload_failed",
+                    message: error.localizedDescription,
+                    hint: "请检查配置库文件与钥匙串权限状态"
+                )
+            }
+
         case "doctor":
             return .success(await buildDoctorPayload())
 
@@ -612,7 +624,7 @@ public final class ControlSocketServer: @unchecked Sendable {
             return .failure(
                 code: "unknown_method",
                 message: "不支持的方法：\(request.method)",
-                hint: "支持的方法：status, connect, disconnect, switch, select, urltest, logs, doctor"
+                hint: "支持的方法：status, connect, disconnect, switch, select, urltest, logs, reload, doctor"
             )
         }
     }

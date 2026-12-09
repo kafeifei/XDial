@@ -169,7 +169,7 @@ func TestLiveVaultSmoke(t *testing.T) {
 	}
 
 	// 2. Live OpenConnect Full-Tunnel Scenario ("xdvpn": final=xdvpn)
-	// Verifies BOTH Layer 1 internal DNS (git.xindong.com -> 172.19.186.1 via dns-oc-xdvpn)
+	// Verifies BOTH Layer 1 internal DNS (git.corp.example.internal -> 172.19.186.1 via dns-oc-xdvpn)
 	// AND Layer 3 public DoH DNS (cloudflare.com -> dns-via-xdvpn over CSTP)!
 	{
 		port, stop := startNonTUNBox(t, mig.Library, mig.Credentials, "xdvpn")
@@ -187,7 +187,15 @@ func TestLiveVaultSmoke(t *testing.T) {
 			Timeout:   10 * time.Second,
 			Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
 		}
-		for _, u := range []string{"https://git.xindong.com", "https://oa.xindong.com"} {
+		intranetTargets := []string{"https://git.corp.example.internal", "https://oa.corp.example.internal"}
+		if rawTargets := strings.TrimSpace(os.Getenv("XDIAL_SMOKE_INTRANET_URLS")); rawTargets != "" {
+			intranetTargets = strings.Split(rawTargets, ",")
+		}
+		for _, u := range intranetTargets {
+			u = strings.TrimSpace(u)
+			if u == "" {
+				continue
+			}
 			resp, err := hc.Get(u)
 			if err != nil {
 				stop()

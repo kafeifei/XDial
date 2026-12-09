@@ -2,19 +2,29 @@ name: CI
 
 on:
   push:
-    branches: [main, rewrite-v3]
+    branches: [main, xdial-beta, rewrite-v3]
   pull_request:
 
 jobs:
   go-and-cli:
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.x'
-      - name: Purity Gate
+          go-version-file: go.mod
+          cache: true
+      - name: Purity & Public Content Gate
         run: bash scripts/check-purity.sh
+      - name: Go Format Gate
+        run: |
+          unformatted="$(gofmt -l core/ cmd/)"
+          if [ -n "$unformatted" ]; then
+            echo "error: unformatted Go files:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
       - name: Go Vet & Race Tests (with sing-box check)
         run: make test-go
       - name: Build CLI & Verify JSON Schema Contract
@@ -25,20 +35,28 @@ jobs:
   apple-builds:
     runs-on: macos-15
     needs: go-and-cli
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.x'
+          go-version-file: go.mod
+          cache: true
       - name: Install SagerNet gomobile & xcodegen
         run: |
           brew install xcodegen
           go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
           go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Run macOS Swift Unit Tests
         run: make test-macos
-      - name: Build macOS App & Tunnel System Extension
-        run: make build-macos
+      - name: Build macOS App & Tunnel System Extension (Debug & Release identities)
+        run: |
+          make build-macos
+          xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMac \
+            -configuration Release -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$PWD/build/derived-macos-release" \
+            CODE_SIGNING_ALLOWED=NO build
       - name: Build iOS App & Tunnel Extension
         run: make build-ios
       - name: Build tvOS App & Tunnel Extension

@@ -81,23 +81,27 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 
 	hasDomain, hasIP, hasOther := classifyPlainRuleSet(plain)
 
+	storedBytes := content
+	if format == "source" {
+		var srsBuf bytes.Buffer
+		if err := srs.Write(&srsBuf, plain, constant.RuleSetVersionCurrent); err != nil {
+			return nil, fmt.Errorf("编译远程规则集为二进制 .srs 失败: %w", err)
+		}
+		storedBytes = srsBuf.Bytes()
+		format = "binary"
+	}
+
 	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
 		return nil, fmt.Errorf("创建规则集缓存目录失败: %w", err)
 	}
 
 	key := ruleSetCacheKey(trimmedURL)
-	ext := ".srs"
-	staleExt := ".json"
-	if format == "source" {
-		ext = ".json"
-		staleExt = ".srs"
-	}
 	baseDir := filepath.Clean(cleanDir)
-	dataPath := filepath.Join(baseDir, key+ext)
-	stalePath := filepath.Join(baseDir, key+staleExt)
+	dataPath := filepath.Join(baseDir, key+".srs")
+	stalePath := filepath.Join(baseDir, key+".json")
 	metaPath := filepath.Join(baseDir, key+".meta.json")
 
-	if err := writeFileAtomic(dataPath, content, 0o600); err != nil {
+	if err := writeFileAtomic(dataPath, storedBytes, 0o600); err != nil {
 		return nil, fmt.Errorf("写入规则集缓存文件失败: %w", err)
 	}
 
@@ -105,7 +109,7 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 		URL:       trimmedURL,
 		Format:    format,
 		FilePath:  dataPath,
-		SizeBytes: len(content),
+		SizeBytes: len(storedBytes),
 		HasDomain: hasDomain,
 		HasIP:     hasIP,
 		HasOther:  hasOther,

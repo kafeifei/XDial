@@ -882,6 +882,180 @@ final class XDialSharedTests: XCTestCase {
         XCTAssertFalse(store.isBusy)
         XCTAssertNil(store.lastError)
     }
+
+    func testTunnelIPCAndEnvelopeRuntimeFingerprintBackwardCompatibility() throws {
+        // Legacy reloadConfig without runtime_fingerprint decodes with nil fingerprint.
+        let legacyReloadJSON = Data(#"{"type":"reload_config","sing_box_json":"{}","scenario_id":"work"}"#.utf8)
+        let decodedLegacyReload = try TunnelIPCMessage.decode(from: legacyReloadJSON)
+        XCTAssertEqual(decodedLegacyReload, .reloadConfig(singBoxJSON: "{}", scenarioID: "work", runtimeFingerprint: nil))
+
+        // ReloadConfig with runtime_fingerprint round-trips cleanly.
+        let reloadWithFP = TunnelIPCMessage.reloadConfig(
+            singBoxJSON: #"{"log":{}}"#,
+            scenarioID: "work",
+            runtimeFingerprint: "fp-work-123"
+        )
+        let encodedReload = try reloadWithFP.encoded()
+        XCTAssertEqual(try TunnelIPCMessage.decode(from: encodedReload), reloadWithFP)
+
+        // Legacy handshake without runtime_fingerprint decodes cleanly.
+        let legacyHandshakeJSON = Data(#"{"command_port":29100,"command_secret":"sec","scenario_id":"work"}"#.utf8)
+        let legacyHandshake = try JSONDecoder().decode(TunnelHandshakeResponse.self, from: legacyHandshakeJSON)
+        XCTAssertEqual(legacyHandshake.scenarioID, "work")
+        XCTAssertNil(legacyHandshake.runtimeFingerprint)
+
+        let handshakeWithFP = TunnelHandshakeResponse(
+            commandPort: 29100,
+            commandSecret: "sec",
+            scenarioID: "work",
+            runtimeFingerprint: "fp-work-123",
+            lastError: nil
+        )
+        let decodedHandshake = try JSONDecoder().decode(
+            TunnelHandshakeResponse.self,
+            from: try JSONEncoder().encode(handshakeWithFP)
+        )
+        XCTAssertEqual(decodedHandshake, handshakeWithFP)
+
+        // Envelope backward compatibility + runtimeFingerprint persistence.
+        let legacyEnvelopeJSON = Data(#"{"schema_version":1,"scenario_id":"work","sing_box_json":"{}","updated_at":1700000000000}"#.utf8)
+        let legacyEnvelope = try JSONDecoder().decode(TunnelStartEnvelope.self, from: legacyEnvelopeJSON)
+        XCTAssertNil(legacyEnvelope.runtimeFingerprint)
+
+        let sharedURL = tempDirectory.appendingPathComponent("shared-fp/envelope.enc")
+        let key = SymmetricKey(size: .bits256)
+        try TunnelEnvelopeStore.saveSharedEnvelope(
+            singBoxJSON: #"{"log":{}}"#,
+            scenarioID: "work",
+            runtimeFingerprint: "fp-shared-999",
+            fileURL: sharedURL,
+            keyProvider: { key }
+        )
+        let loadedShared = try TunnelEnvelopeStore.loadSharedEnvelope(fileURL: sharedURL, keyProvider: { key })
+        XCTAssertEqual(loadedShared?.runtimeFingerprint, "fp-shared-999")
+
+        let workingDir = tempDirectory.appendingPathComponent("local-fp/working", isDirectory: true)
+        try TunnelEnvelopeStore.saveExtensionLocalEnvelope(
+            singBoxJSON: #"{"log":{}}"#,
+            scenarioID: "work",
+            runtimeFingerprint: "fp-local-999",
+            in: workingDir
+        )
+        let loadedLocal = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingDir)
+        XCTAssertEqual(loadedLocal?.runtimeFingerprint, "fp-local-999")
+    }
+
+    @MainActor
+    func testExternalModificationReloadSelectOutboundValidationAndOpenConnectCookie() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("convergent-fixes.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let externalWriter = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+
+        let suiteName = "xdial-clean-stop-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let coordinator = NetworkRecoveryCoordinator(
+            userDefaults: defaults,
+            retryDelays: [0.01],
+            pathDebounceInterval: 0,
+            wakeSettleDelay: 0
+        )
+        var reconnectTriggered = 0
+        coordinator.onReconnectRequested = {
+            reconnectTriggered += 1
+        }
+
+        let gatedBackend = GatedTunnelBackend()
+        let tunnelController = TunnelController(backend: gatedBackend)
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: MockCoreBridge(),
+            tunnelController: tunnelController,
+            recoveryCoordinator: coordinator
+        )
+        await store.bootstrap()
+        XCTAssertFalse(libraryStore.hasExternalModification())
+
+        // External writer modifies library.enc -> reloadIfExternallyModified picks up changes.
+        var externalLib = try externalWriter.load()
+        externalLib.settings.remoteDNSServer = "9.9.9.9"
+        try externalWriter.save(externalLib)
+        XCTAssertTrue(libraryStore.hasExternalModification())
+        store.reloadIfExternallyModified()
+        XCTAssertEqual(store.library.settings.remoteDNSServer, "9.9.9.9")
+        XCTAssertFalse(libraryStore.hasExternalModification())
+
+        // OpenConnect cookieRef upsert & credential pruning.
+        let ocLine = XDialLine(
+            id: "oc-sso",
+            name: "SSO AnyConnect",
+            type: XDialConstants.lineTypeOpenConnect,
+            server: "sso.corp.example.com"
+        )
+        try store.upsertLine(ocLine, secret: "pw", totpSecret: "totp", openConnectCookie: "webvpn-cookie-xyz")
+        XCTAssertEqual(store.credentials["line:oc-sso:cookie"], "webvpn-cookie-xyz")
+        XCTAssertEqual(
+            store.library.lines.first(where: { $0.id == "oc-sso" })?.openconnect?.cookieRef,
+            "line:oc-sso:cookie"
+        )
+        try store.deleteLine(id: "oc-sso")
+        XCTAssertNil(store.credentials["line:oc-sso:cookie"])
+
+        // selectOutbound validation: missing group, non-selector group, disabled or non-member outbound.
+        let enabledLine = XDialLine(id: "n-enabled", name: "Enabled", type: "trojan", server: "a.com", serverPort: 443)
+        let disabledLine = XDialLine(id: "n-disabled", name: "Disabled", type: "trojan", enabled: false, server: "b.com", serverPort: 443)
+        try store.upsertLine(enabledLine)
+        try store.upsertLine(disabledLine)
+        try store.upsertGroup(XDialLineGroup(
+            id: "grp-sel",
+            name: "Selector",
+            mode: XDialConstants.groupModeSelector,
+            members: ["n-enabled", "n-disabled"],
+            selected: "n-enabled"
+        ))
+        try store.upsertGroup(XDialLineGroup(
+            id: "grp-auto",
+            name: "Auto",
+            mode: XDialConstants.groupModeURLTest,
+            members: ["n-enabled"]
+        ))
+
+        do {
+            try await store.selectOutbound(groupTag: "missing-grp", outboundTag: "n-enabled")
+            XCTFail("Expected missing group error")
+        } catch {}
+
+        do {
+            try await store.selectOutbound(groupTag: "grp-auto", outboundTag: "n-enabled")
+            XCTFail("Expected non-selector group error")
+        } catch {}
+
+        do {
+            try await store.selectOutbound(groupTag: "grp-sel", outboundTag: "n-disabled")
+            XCTFail("Expected disabled member rejection")
+        } catch {}
+
+        // Clean external user stop (System Settings toggle OFF) sets explicitDisconnect and suppresses auto-reconnect.
+        try await store.connect(scenarioID: "default")
+        XCTAssertFalse(coordinator.explicitDisconnect)
+        gatedBackend.simulateCleanExternalUserStop()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.connectionPhase, .disconnected)
+        XCTAssertTrue(coordinator.explicitDisconnect)
+        XCTAssertEqual(reconnectTriggered, 0)
+    }
 }
 
 @MainActor
@@ -891,6 +1065,7 @@ private final class GatedTunnelBackend: TunnelBackendControlling {
     }
     private(set) var activeScenarioID: String?
     var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
+    var onExternalUserDisconnect: (@MainActor () -> Void)?
     var shouldGateStart = false
     var startGate: CheckedContinuation<Void, Never>?
     var failNextStartError: Error?
@@ -938,6 +1113,12 @@ private final class GatedTunnelBackend: TunnelBackendControlling {
         phase = .disconnected
     }
 
+    func simulateCleanExternalUserStop() {
+        activeScenarioID = nil
+        onExternalUserDisconnect?()
+        phase = .disconnected
+    }
+
     func sendMessage(_ message: TunnelIPCMessage) async throws -> Data? {
         switch message {
         case .handshake:
@@ -947,7 +1128,7 @@ private final class GatedTunnelBackend: TunnelBackendControlling {
                 scenarioID: activeScenarioID ?? "",
                 lastError: nil
             ))
-        case .reloadConfig(_, let scenarioID):
+        case .reloadConfig(_, let scenarioID, _):
             activeScenarioID = scenarioID
             return try JSONEncoder().encode(TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil))
         case .status:

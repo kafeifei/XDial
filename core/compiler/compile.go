@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,14 +19,15 @@ import (
 
 // CompileOptions controls how a scenario in a model.Library is compiled into a sing-box configuration.
 type CompileOptions struct {
-	ScenarioID        string
-	Credentials       model.Credentials
-	WorkingDir        string
-	RuleSetCacheDir   string
-	EnableTUN         bool
-	TUNStack          string // 默认 "mixed"
-	IncludeLocalPort  bool
-	HostHasGlobalIPv6 *bool // nil 时在 ipv6_mode="auto" 下自动检测宿主物理网卡是否具备全局公网 IPv6
+	ScenarioID                         string
+	Credentials                        model.Credentials
+	WorkingDir                         string
+	RuleSetCacheDir                    string
+	DisableLocalRuleSetMaterialization bool
+	EnableTUN                          bool
+	TUNStack                           string // 默认 "mixed"
+	IncludeLocalPort                   bool
+	HostHasGlobalIPv6                  *bool // nil 时在 ipv6_mode="auto" 下自动检测宿主物理网卡是否具备全局公网 IPv6
 }
 
 // CompileResult contains the compiled sing-box configuration and closure metadata.
@@ -604,6 +606,11 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 	if ln.Type == model.LineTypeAnyTLS {
 		delete(out, "tcp_fast_open")
 	}
+	if c.opts.EnableTUN && runtime.GOOS == "darwin" && out["bind_interface"] == nil && out["detour"] == nil {
+		if srv, _ := out["server"].(string); isLoopbackIPServer(srv) {
+			out["bind_interface"] = "lo0"
+		}
+	}
 	return out, nil
 }
 
@@ -775,6 +782,11 @@ func (c *compilerState) compileEndpoint(ln model.Line) (map[string]any, error) {
 
 	mergeExtra(ep, ln.Extra)
 	stripDirectDetour(ep)
+	if c.opts.EnableTUN && runtime.GOOS == "darwin" && ep["bind_interface"] == nil && ep["detour"] == nil {
+		if isEndpointLoopbackServer(ln) {
+			ep["bind_interface"] = "lo0"
+		}
+	}
 	return ep, nil
 }
 
@@ -854,6 +866,14 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		map[string]any{"action": "sniff"},
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
 	)
+	if c.opts.IncludeLocalPort && c.lib.Settings.LocalMixedPort > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"inbound": []string{"mixed-in"},
+			"ip_cidr": []string{"127.0.0.0/8", "::1/128"},
+			"port":    []uint16{c.lib.Settings.LocalMixedPort},
+			"action":  "reject",
+		})
+	}
 
 	// Layer 1: Intranet authoritative domain suffixes & server-pushed Split-DNS (Tailscale & OpenConnect)
 	if c.tsLine != nil {
@@ -955,7 +975,7 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		} else {
 			routeRules = append(routeRules, map[string]any{
 				"preferred_by": []string{c.tsLine.ID},
-				"ip_cidr":      []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"},
+				"ip_cidr":      tailscaleSplitTunnelCIDRs(c.tsLine.Tailscale),
 				"outbound":     c.tsLine.ID,
 			})
 		}
@@ -969,10 +989,29 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		} else {
 			routeRules = append(routeRules, map[string]any{
 				"preferred_by": []string{c.ocLine.ID},
-				"ip_cidr":      []string{"10.0.0.0/8", "172.16.0.0/12"},
+				"ip_cidr":      openConnectSplitTunnelCIDRs(),
 				"outbound":     c.ocLine.ID,
 			})
 		}
+	}
+
+	if shouldBypassLANBeforeFinal(c.finalLineID, c.tsLine) {
+		dnsRules = append(dnsRules, map[string]any{
+			"domain":        []string{"localhost"},
+			"domain_suffix": []string{".localhost", ".local"},
+			"server":        "dns-direct",
+		})
+		routeRules = append(routeRules,
+			map[string]any{
+				"domain":        []string{"localhost"},
+				"domain_suffix": []string{".localhost", ".local"},
+				"outbound":      model.LineDirect,
+			},
+			map[string]any{
+				"ip_is_private": true,
+				"outbound":      model.LineDirect,
+			},
+		)
 	}
 
 	// Layer 3: Final exit alignment (zero-leak guarantee)
@@ -1021,18 +1060,24 @@ func (c *compilerState) buildDNSAndRoute() (map[string]any, map[string]any, erro
 		dnsConfig["strategy"] = strategy
 	}
 
+	materializeCacheDir := c.opts.RuleSetCacheDir
+	if c.opts.DisableLocalRuleSetMaterialization {
+		materializeCacheDir = ""
+	}
 	compiledRuleSets := make([]map[string]any, 0, len(c.activeRuleSets))
 	for _, rs := range c.activeRuleSets {
-		compiledRuleSets = append(compiledRuleSets, compileRuleSet(rs, c.opts.RuleSetCacheDir))
+		compiledRuleSets = append(compiledRuleSets, compileRuleSet(rs, materializeCacheDir))
 	}
 
 	routeConfig := map[string]any{
-		"auto_detect_interface": true,
 		"default_domain_resolver": map[string]any{
-			"server": "dns-bootstrap",
+			"server": "dns-direct",
 		},
 		"rules": routeRules,
 		"final": routeFinal,
+	}
+	if c.opts.EnableTUN {
+		routeConfig["auto_detect_interface"] = true
 	}
 	if len(compiledRuleSets) > 0 {
 		routeConfig["rule_set"] = compiledRuleSets
@@ -1576,22 +1621,16 @@ func resolveHostGlobalIPv6(override *bool) bool {
 	return DetectPhysicalGlobalIPv6()
 }
 
-// DetectPhysicalGlobalIPv6 returns true iff at least one active non-loopback,
-// non-point-to-point physical network interface holds a global unicast IPv6 address (2000::/3).
+// DetectPhysicalGlobalIPv6 returns true iff at least one active physical
+// (non-loopback, non-tunnel; cellular pdp_ip* point-to-point allowed) network interface
+// holds a global unicast IPv6 address (2000::/3).
 func DetectPhysicalGlobalIPv6() bool {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return false
 	}
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
-			continue
-		}
-		lowerName := strings.ToLower(iface.Name)
-		if strings.HasPrefix(lowerName, "utun") ||
-			strings.HasPrefix(lowerName, "awdl") ||
-			strings.HasPrefix(lowerName, "llw") ||
-			strings.HasPrefix(lowerName, "anpi") {
+		if !isEligiblePhysicalIPv6Interface(iface.Name, iface.Flags) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -1616,4 +1655,106 @@ func DetectPhysicalGlobalIPv6() bool {
 		}
 	}
 	return false
+}
+
+func isEligiblePhysicalIPv6Interface(name string, flags net.Flags) bool {
+	if strings.TrimSpace(name) == "" {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if flags&net.FlagUp == 0 || flags&net.FlagLoopback != 0 {
+		return false
+	}
+	if flags&net.FlagPointToPoint != 0 && !strings.HasPrefix(lower, "pdp_ip") {
+		return false
+	}
+	for _, prefix := range []string{"lo", "utun", "awdl", "llw", "anpi", "gif", "stf", "xhc", "ppp", "ipsec"} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func isLoopbackIPServer(raw string) bool {
+	s := strings.TrimSpace(stripInvisibleRunes(raw))
+	if s == "" {
+		return false
+	}
+	host := s
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			host = u.Hostname()
+		}
+	} else if h, _, err := net.SplitHostPort(s); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func isEndpointLoopbackServer(ln model.Line) bool {
+	switch ln.Type {
+	case model.LineTypeOpenConnect:
+		return isLoopbackIPServer(ln.Server)
+	case model.LineTypeTailscale:
+		if ln.Tailscale != nil && isLoopbackIPServer(ln.Tailscale.ControlURL) {
+			return true
+		}
+		return isLoopbackIPServer(ln.Server)
+	case model.LineTypeWireGuard:
+		if ln.WireGuard != nil && len(ln.WireGuard.Peers) > 0 {
+			for _, p := range ln.WireGuard.Peers {
+				if !isLoopbackIPServer(p.Server) {
+					return false
+				}
+			}
+			return true
+		}
+		return isLoopbackIPServer(ln.Server)
+	default:
+		return false
+	}
+}
+
+func openConnectSplitTunnelCIDRs() []string {
+	return []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"100.64.0.0/10",
+		"fc00::/7",
+	}
+}
+
+func tailscaleSplitTunnelCIDRs(ts *model.TailscaleOptions) []string {
+	if ts != nil && ts.AcceptRoutes {
+		return []string{
+			"100.64.0.0/10",
+			"fd7a:115c:a1e0::/48",
+			"10.0.0.0/8",
+			"172.16.0.0/12",
+			"192.168.0.0/16",
+			"fc00::/7",
+		}
+	}
+	return []string{
+		"100.64.0.0/10",
+		"fd7a:115c:a1e0::/48",
+	}
+}
+
+func shouldBypassLANBeforeFinal(finalLineID string, tsLine *model.Line) bool {
+	if finalLineID == model.LineDirect || finalLineID == model.LineBlock {
+		return false
+	}
+	if tsLine != nil &&
+		finalLineID == tsLine.ID &&
+		tsLine.Tailscale != nil &&
+		strings.TrimSpace(tsLine.Tailscale.ExitNode) != "" &&
+		!tsLine.Tailscale.ExitNodeAllowLAN {
+		return false
+	}
+	return true
 }

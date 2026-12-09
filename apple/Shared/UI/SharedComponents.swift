@@ -241,6 +241,7 @@ public struct ScenarioOrbCard: View {
     public let scenario: XDialScenario
     public let finalLineName: String
     public let isSelected: Bool
+    public let appliedScenarioID: String?
     public let phase: TunnelConnectionPhase
     public let onSelect: () -> Void
 
@@ -248,17 +249,60 @@ public struct ScenarioOrbCard: View {
         scenario: XDialScenario,
         finalLineName: String,
         isSelected: Bool,
+        appliedScenarioID: String? = nil,
         phase: TunnelConnectionPhase,
         onSelect: @escaping () -> Void
     ) {
         self.scenario = scenario
         self.finalLineName = finalLineName
         self.isSelected = isSelected
+        self.appliedScenarioID = appliedScenarioID
         self.phase = phase
         self.onSelect = onSelect
     }
 
+    private var isRunningScenario: Bool {
+        guard phase.isConnected else { return false }
+        if let appliedScenarioID, !appliedScenarioID.isEmpty {
+            return scenario.id == appliedScenarioID
+        }
+        return isSelected
+    }
+
+    private var isPendingScenario: Bool {
+        guard phase.isConnected, isSelected, let appliedScenarioID, !appliedScenarioID.isEmpty else {
+            return false
+        }
+        return appliedScenarioID != scenario.id
+    }
+
+    private var isHighlighted: Bool {
+        isSelected || isRunningScenario
+    }
+
+    private var badgeInfo: (text: String, tint: Color)? {
+        if phase.isConnected {
+            if isRunningScenario {
+                return ("运行中", XDialTheme.connected)
+            }
+            if isPendingScenario {
+                return ("待应用", XDialTheme.connecting)
+            }
+            return nil
+        }
+        if isSelected {
+            return ("当前", activeColor)
+        }
+        return nil
+    }
+
     private var activeColor: Color {
+        if isRunningScenario {
+            return XDialTheme.connected
+        }
+        if isPendingScenario {
+            return XDialTheme.connecting
+        }
         guard isSelected else { return .secondary }
         return phase.isActive ? XDialTheme.phaseColor(phase) : XDialTheme.accent
     }
@@ -268,14 +312,14 @@ public struct ScenarioOrbCard: View {
             HStack(spacing: 14) {
                 ZStack {
                     Circle()
-                        .fill(activeColor.opacity(isSelected ? 0.16 : 0.08))
+                        .fill(activeColor.opacity(isHighlighted ? 0.16 : 0.08))
                         .frame(width: 44, height: 44)
                     Circle()
-                        .strokeBorder(activeColor.opacity(isSelected ? 0.7 : 0.2), lineWidth: isSelected ? 2 : 1)
+                        .strokeBorder(activeColor.opacity(isHighlighted ? 0.7 : 0.2), lineWidth: isHighlighted ? 2 : 1)
                         .frame(width: 44, height: 44)
                     Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(isSelected ? activeColor : .primary)
+                        .foregroundStyle(isHighlighted ? activeColor : .primary)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -284,13 +328,13 @@ public struct ScenarioOrbCard: View {
                             .font(.headline)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        if isSelected {
-                            Text(phase.isConnected ? "运行中" : "当前")
+                        if let badge = badgeInfo {
+                            Text(badge.text)
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(activeColor.opacity(0.15), in: Capsule())
-                                .foregroundStyle(activeColor)
+                                .background(badge.tint.opacity(0.15), in: Capsule())
+                                .foregroundStyle(badge.tint)
                         }
                     }
 
@@ -309,7 +353,7 @@ public struct ScenarioOrbCard: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isSelected ? activeColor.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.5 : 1)
+                    .strokeBorder(isHighlighted ? activeColor.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: isHighlighted ? 1.5 : 1)
             )
         }
         .buttonStyle(.plain)
@@ -447,7 +491,9 @@ public struct OpenConnectAuthSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var fieldValues: [String: String] = [:]
     @State private var browserCallbackURL: String = ""
+    @State private var manualWebvpnCookie: String = ""
     @State private var isSubmitting = false
+    @State private var submittedChallengeID: String?
     @State private var errorMessage: String?
     #if canImport(WebKit) && !os(tvOS)
     @State private var showEmbeddedWebAuth = false
@@ -494,10 +540,22 @@ public struct OpenConnectAuthSheet: View {
         browserCallbackURL.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var normalizedWebvpnCookie: String {
+        var raw = manualWebvpnCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.lowercased().hasPrefix("webvpn=") {
+            raw = String(raw.dropFirst("webvpn=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw
+    }
+
+    private var isAwaitingNextStep: Bool {
+        submittedChallengeID == challenge.id
+    }
+
     private var canSubmit: Bool {
-        if isSubmitting { return false }
+        if isSubmitting || isAwaitingNextStep { return false }
         if isBrowserOnlyChallenge {
-            return !trimmedBrowserCallbackURL.isEmpty
+            return !trimmedBrowserCallbackURL.isEmpty || !normalizedWebvpnCookie.isEmpty
         }
         return true
     }
@@ -554,8 +612,10 @@ public struct OpenConnectAuthSheet: View {
 
                         TextField("回调 Final URL", text: $browserCallbackURL)
                             .autocorrectionDisabled()
+                        SecureField("webvpn Cookie（可选）", text: $manualWebvpnCookie)
+                            .autocorrectionDisabled()
                         #else
-                        Text("推荐使用内置安全网页完成 SSO 登录，系统将自动捕获 Cookie 与回调地址；也可使用系统浏览器或手动粘贴回调地址。")
+                        Text("推荐使用内置安全网页完成 SSO 登录，系统将自动捕获 Cookie 与回调地址；也可使用系统浏览器并粘贴回调地址或 webvpn Cookie。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
 
@@ -577,6 +637,11 @@ public struct OpenConnectAuthSheet: View {
                         }
 
                         TextField("回调 Final URL", text: $browserCallbackURL)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                        SecureField("webvpn Cookie（外部浏览器可选）", text: $manualWebvpnCookie)
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             #endif
@@ -611,7 +676,7 @@ public struct OpenConnectAuthSheet: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isSubmitting ? "提交中..." : "提交") {
+                    Button((isSubmitting || isAwaitingNextStep) ? "提交中..." : "提交") {
                         Task { await submit() }
                     }
                     .disabled(!canSubmit)
@@ -621,7 +686,15 @@ public struct OpenConnectAuthSheet: View {
                 syncChallengeState(resetExisting: false)
             }
             .onChange(of: challenge.id) { _, _ in
+                submittedChallengeID = nil
+                isSubmitting = false
                 syncChallengeState(resetExisting: true)
+            }
+            .onChange(of: challenge.error) { _, nextError in
+                if let nextError, !nextError.isEmpty {
+                    submittedChallengeID = nil
+                    isSubmitting = false
+                }
             }
             #if canImport(WebKit) && !os(tvOS)
             .sheet(isPresented: $showEmbeddedWebAuth) {
@@ -675,6 +748,7 @@ public struct OpenConnectAuthSheet: View {
         if resetExisting {
             fieldValues = [:]
             browserCallbackURL = ""
+            manualWebvpnCookie = ""
             errorMessage = nil
             #if canImport(WebKit) && !os(tvOS)
             didAutoPresentWebAuth = false
@@ -682,7 +756,18 @@ public struct OpenConnectAuthSheet: View {
         }
         for field in challenge.formFields {
             let key = field.submissionKey.isEmpty ? field.name : field.submissionKey
-            if fieldValues[key] == nil {
+            if !field.options.isEmpty {
+                let current = fieldValues[key] ?? field.value
+                if field.options.contains(where: { $0.value == current }) {
+                    fieldValues[key] = current
+                } else {
+                    let defaultChoice = field.options.first?.value ?? ""
+                    fieldValues[key] = defaultChoice
+                    if !field.name.isEmpty && field.name != key {
+                        fieldValues[field.name] = defaultChoice
+                    }
+                }
+            } else if fieldValues[key] == nil {
                 fieldValues[key] = field.value
             }
         }
@@ -698,35 +783,56 @@ public struct OpenConnectAuthSheet: View {
         #endif
     }
 
+    private func markSubmittedAndScheduleUnlockFallback(for targetChallengeID: String) {
+        submittedChallengeID = targetChallengeID
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            if submittedChallengeID == targetChallengeID && challenge.id == targetChallengeID {
+                submittedChallengeID = nil
+            }
+        }
+    }
+
     private func submit() async {
+        let activeChallengeID = challenge.id
         isSubmitting = true
         defer { isSubmitting = false }
         errorMessage = nil
         do {
-            if challenge.browserRequest != nil && !trimmedBrowserCallbackURL.isEmpty {
-                try await onSubmitBrowserAuth(trimmedBrowserCallbackURL, [], [])
+            if let browser = challenge.browserRequest,
+               (!trimmedBrowserCallbackURL.isEmpty || !normalizedWebvpnCookie.isEmpty) {
+                let resolvedFinalURL = !trimmedBrowserCallbackURL.isEmpty
+                    ? trimmedBrowserCallbackURL
+                    : (browser.finalURL.isEmpty ? browser.url : browser.finalURL)
+                let cookies: [(String, String)] = normalizedWebvpnCookie.isEmpty
+                    ? []
+                    : [("webvpn", normalizedWebvpnCookie)]
+                try await onSubmitBrowserAuth(resolvedFinalURL, cookies, [])
             } else if isBrowserOnlyChallenge {
-                errorMessage = "请先完成 SSO 登录或输入回调 Final URL"
+                errorMessage = "请先完成 SSO 登录，或输入回调 Final URL / webvpn Cookie"
                 return
             } else {
                 try await onSubmitForm(fieldValues)
             }
-            dismiss()
+            markSubmittedAndScheduleUnlockFallback(for: activeChallengeID)
         } catch {
+            submittedChallengeID = nil
             errorMessage = error.localizedDescription
         }
     }
 
     #if canImport(WebKit) && !os(tvOS)
     private func submitCapturedBrowserAuth(finalURL: String, cookies: [(String, String)]) async {
+        let activeChallengeID = challenge.id
         browserCallbackURL = finalURL
         isSubmitting = true
         defer { isSubmitting = false }
         errorMessage = nil
         do {
             try await onSubmitBrowserAuth(finalURL, cookies, [])
-            dismiss()
+            markSubmittedAndScheduleUnlockFallback(for: activeChallengeID)
         } catch {
+            submittedChallengeID = nil
             errorMessage = error.localizedDescription
         }
     }
@@ -1200,6 +1306,15 @@ public struct TailscaleStatusSheet: View {
                         if let qrImage = XDialTheme.makeQRCodeImage(from: authURLString) {
                             HStack {
                                 Spacer()
+                                #if os(tvOS)
+                                qrImage
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 240, height: 240)
+                                    .padding(16)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                #else
                                 qrImage
                                     .interpolation(.none)
                                     .resizable()
@@ -1207,6 +1322,7 @@ public struct TailscaleStatusSheet: View {
                                     .frame(width: 156, height: 156)
                                     .padding(8)
                                     .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                                #endif
                                 Spacer()
                             }
                         }

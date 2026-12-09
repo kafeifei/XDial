@@ -7,13 +7,13 @@ import (
 )
 
 type schemaDoc struct {
-	CLIVersion      string            `json:"cli_version"`
-	SchemaVersion   int               `json:"schema_version"`
-	JSONEnvelope    envelopeSchema    `json:"json_envelope"`
-	GlobalFlags     []flagSchema      `json:"global_flags"`
-	ExitCodes       []exitCodeSchema  `json:"exit_codes"`
-	ControlProtocol controlProtoDoc   `json:"control_protocol"`
-	Commands        []commandSchema   `json:"commands"`
+	CLIVersion      string           `json:"cli_version"`
+	SchemaVersion   int              `json:"schema_version"`
+	JSONEnvelope    envelopeSchema   `json:"json_envelope"`
+	GlobalFlags     []flagSchema     `json:"global_flags"`
+	ExitCodes       []exitCodeSchema `json:"exit_codes"`
+	ControlProtocol controlProtoDoc  `json:"control_protocol"`
+	Commands        []commandSchema  `json:"commands"`
 }
 
 type envelopeSchema struct {
@@ -294,14 +294,15 @@ func buildSchemaDoc() schemaDoc {
 			{
 				Name:    "import-legacy",
 				Mode:    "offline",
-				Usage:   "import-legacy [--vault <profiles.enc>] [--key-hex <64-hex>] [--output <library.json>] [--credentials-out <creds.json>] [--dry-run] [--json]",
+				Usage:   "import-legacy [--vault <profiles.enc>] [--key-hex <64-hex>] [--output <library.json>] [--credentials-out <creds.json>] [--sync-keychain] [--dry-run] [--json]",
 				Summary: "只读解密并迁移旧版 ~/.xdial/configuration/profiles.enc（绝不回写或删除旧库，绝不打印明文凭据）",
 				Flags: []flagSchema{
 					{Name: "--vault", Type: "string", Default: "~/.xdial/configuration/profiles.enc", Description: "旧版加密配置库路径"},
 					{Name: "--key-hex", Type: "string", Description: "64 位十六进制 AES-256 密钥（未传时在 macOS 自动从系统钥匙串只读获取）"},
-					{Name: "--output", Type: "string", Description: "写出迁移后的 Library JSON 文件路径"},
-					{Name: "--credentials-out", Type: "string", Description: "写出迁移后的凭据字典 JSON 文件路径（权限 0600）"},
-					{Name: "--dry-run", Type: "bool", Default: "false", Description: "仅输出迁移统计报告，绝不写盘、绝不印出明文密码"},
+					{Name: "--output", Type: "string", Description: "写出迁移后的 Library JSON 文件路径（权限 0600，禁止直接写入 .enc）"},
+					{Name: "--credentials-out", Type: "string", Description: "写出迁移后的凭据字典 JSON 文件路径（权限 0600，禁止直接写入 .enc）"},
+					{Name: "--sync-keychain", Type: "bool", Default: "false", Description: "将迁移出的凭据同步合并写入 macOS 系统钥匙串（按 --identity 区分 release/debug）"},
+					{Name: "--dry-run", Type: "bool", Default: "false", Description: "仅输出迁移统计报告，绝不写盘、绝不写入钥匙串、绝不印出明文密码"},
 				},
 				DataFields: map[string]string{
 					"vault_path":      "读取的旧加密库路径",
@@ -309,9 +310,10 @@ func buildSchemaDoc() schemaDoc {
 					"report":          "迁移统计报告（sources/lines/groups/rule_sets/scenarios/secrets/skipped）",
 					"written_library": "写出的配置库路径（非 dry-run 且提供 --output）",
 					"written_creds":   "写出的凭据文件路径（非 dry-run 且提供 --credentials-out）",
+					"synced_keychain": "已同步凭据的目标钥匙串 service/account 标识（非 dry-run 且启用 --sync-keychain）",
 					"credential_refs": "迁移出的凭据引用键名列表（不含明文）",
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_INVALID_KEY", "ERR_LEGACY_KEYCHAIN", "ERR_LEGACY_MIGRATION", "ERR_IO", "ERR_JSON_ENCODE"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_INVALID_KEY", "ERR_LEGACY_KEYCHAIN", "ERR_LEGACY_MIGRATION", "ERR_KEYCHAIN_SYNC", "ERR_IO", "ERR_JSON_ENCODE"},
 			},
 			{
 				Name:       "status",

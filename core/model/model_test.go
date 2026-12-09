@@ -322,3 +322,39 @@ func TestValidateRejectsDetourToBlockAndCachesGroupEnabledState(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRejectsLoopbackSelfLoopToLocalMixedPort(t *testing.T) {
+	for _, server := range []string{"127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST."} {
+		lib := DefaultLibrary()
+		lib.Settings.LocalMixedPort = 7890
+		lib.Lines = []Line{
+			{
+				ID:         "self-loop",
+				Name:       "Self Loop",
+				Type:       LineTypeSOCKS,
+				Server:     server,
+				ServerPort: 7890,
+			},
+		}
+		err := lib.Validate()
+		if err == nil || !strings.Contains(err.Error(), "local_mixed_port") {
+			t.Fatalf("server=%q: expected self-loop validation error, got: %v", server, err)
+		}
+	}
+
+	// Different loopback port or LocalMixedPort == 0 must pass validation.
+	okLib := DefaultLibrary()
+	okLib.Settings.LocalMixedPort = 7890
+	okLib.Lines = []Line{
+		{
+			ID:         "local-up",
+			Name:       "Local Upstream",
+			Type:       LineTypeSOCKS,
+			Server:     "127.0.0.1",
+			ServerPort: 1080,
+		},
+	}
+	if err := okLib.Validate(); err != nil {
+		t.Fatalf("expected distinct loopback port to validate cleanly, got: %v", err)
+	}
+}

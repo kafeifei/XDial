@@ -13,11 +13,11 @@ import (
 const (
 	SchemaVersion = 1
 
-	ExitOK         = 0
-	ExitInvalidArg = 2
-	ExitValidation = 3
+	ExitOK          = 0
+	ExitInvalidArg  = 2
+	ExitValidation  = 3
 	ExitHostUnavail = 4
-	ExitRuntime    = 5
+	ExitRuntime     = 5
 )
 
 // Version can be overridden at build time via -ldflags "-X main.Version=..."

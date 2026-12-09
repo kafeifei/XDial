@@ -294,16 +294,54 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 		srcSlug = "sub"
 	}
 	ownedGroupPrefix := srcSlug + "-grp-"
+	ownedLinePrefix := srcSlug + "-"
+
+	referencedTargets := map[string]bool{}
+	for _, sc := range lib.Scenarios {
+		if sc.FinalLineID != "" {
+			referencedTargets[sc.FinalLineID] = true
+		}
+		for _, r := range sc.Rules {
+			if r.LineID != "" {
+				referencedTargets[r.LineID] = true
+			}
+		}
+	}
+	for _, g := range lib.Groups {
+		for _, m := range g.Members {
+			if m != g.ID {
+				referencedTargets[m] = true
+			}
+		}
+	}
+	for _, ln := range lib.Lines {
+		if d, ok := ln.Extra["detour"].(string); ok && d != "" {
+			referencedTargets[d] = true
+		}
+	}
+	for _, rs := range lib.RuleSets {
+		if rs.DownloadDetour != "" {
+			referencedTargets[rs.DownloadDetour] = true
+		}
+	}
 
 	// Clean groups and repopulate subscription-owned static groups whose members from sourceID were all renamed/replaced.
 	for i := range lib.Groups {
 		grp := &lib.Groups[i]
 		hadOldSourceMember := false
+		allPriorMembersFromSource := len(grp.Members) > 0
+		allPriorMembersMigratedID := len(grp.Members) > 0
 		var cleanMembers []string
 		seen := map[string]bool{}
 		for _, m := range grp.Members {
 			if oldSourceLineIDs[m] {
 				hadOldSourceMember = true
+				if strings.HasPrefix(m, ownedLinePrefix) {
+					allPriorMembersMigratedID = false
+				}
+			} else {
+				allPriorMembersFromSource = false
+				allPriorMembersMigratedID = false
 			}
 			if !validTargets[m] || m == grp.ID || seen[m] {
 				continue
@@ -332,7 +370,8 @@ func pruneStaleReferences(lib *model.Library, sourceID string, oldSourceLineIDs 
 			}
 		}
 
-		if !hasEnabled && hadOldSourceMember && strings.HasPrefix(grp.ID, ownedGroupPrefix) && len(newSourceEnabledLines) > 0 {
+		shouldRefillPureSourceGroup := allPriorMembersFromSource && (referencedTargets[grp.ID] || allPriorMembersMigratedID)
+		if !hasEnabled && hadOldSourceMember && (strings.HasPrefix(grp.ID, ownedGroupPrefix) || shouldRefillPureSourceGroup) && len(newSourceEnabledLines) > 0 {
 			for _, ln := range newSourceEnabledLines {
 				if grp.Mode == model.GroupModeURLTest && (ln.Type == model.LineTypeOpenConnect || ln.Type == model.LineTypeTailscale) {
 					continue

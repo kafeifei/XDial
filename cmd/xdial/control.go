@@ -58,8 +58,12 @@ func resolveControlSocket(identityFlag string) (sockPath string, resolvedIdentit
 		}
 	}
 
-	releaseSock := filepath.Join(home, ".xdial", "v3", "run", "release", "control.sock")
-	debugSock := filepath.Join(home, ".xdial", "v3", "run", "debug", "control.sock")
+	v3Root := filepath.Join(home, ".xdial", "v3")
+	if customHome := os.Getenv("XDIAL_HOME"); customHome != "" {
+		v3Root = customHome
+	}
+	releaseSock := filepath.Join(v3Root, "run", "release", "control.sock")
+	debugSock := filepath.Join(v3Root, "run", "debug", "control.sock")
 
 	id := identityFlag
 	if id == "" {
@@ -417,7 +421,7 @@ func (c *execContext) handleDoctor(args []string) int {
 	}
 
 	// Local environment checks (always run so doctor provides complete diagnostics)
-	report.Checks = append(report.Checks, collectLocalDoctorChecks()...)
+	report.Checks = append(report.Checks, collectLocalDoctorChecks(report.Identity)...)
 
 	return c.success("doctor", report, func(w io.Writer) error {
 		statusLabel := "离线 (宿主未运行)"
@@ -452,7 +456,18 @@ func (c *execContext) handleDoctor(args []string) int {
 	})
 }
 
-func collectLocalDoctorChecks() []doctorCheck {
+func resolveExpectedLibraryVaultPath(home, identity string) string {
+	if customHome := os.Getenv("XDIAL_HOME"); customHome != "" {
+		return filepath.Join(customHome, "library.enc")
+	}
+	fileName := "library.enc"
+	if identity == "debug" {
+		fileName = "library-debug.enc"
+	}
+	return filepath.Join(home, ".xdial", "v3", fileName)
+}
+
+func collectLocalDoctorChecks(identity string) []doctorCheck {
 	var checks []doctorCheck
 	checks = append(checks, doctorCheck{
 		Name:   "cli_environment",
@@ -470,8 +485,7 @@ func collectLocalDoctorChecks() []doctorCheck {
 		return checks
 	}
 
-	v3Root := filepath.Join(home, ".xdial", "v3")
-	libEnc := filepath.Join(v3Root, "library.enc")
+	libEnc := resolveExpectedLibraryVaultPath(home, identity)
 	if info, err := os.Stat(libEnc); err == nil {
 		checks = append(checks, doctorCheck{
 			Name:   "library_vault",

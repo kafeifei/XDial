@@ -70,7 +70,7 @@ func TestBridgeCacheAndFingerprint(t *testing.T) {
 	if err := json.Unmarshal([]byte(metaStr), &meta); err != nil {
 		t.Fatalf("unmarshal CachedRuleSetMeta: %v", err)
 	}
-	if meta.Format != "source" || !meta.HasDomain || meta.HasIP || meta.HasOther {
+	if meta.Format != "binary" || filepath.Ext(meta.FilePath) != ".srs" || !meta.HasDomain || meta.HasIP || meta.HasOther {
 		t.Fatalf("unexpected cached meta: %#v", meta)
 	}
 
@@ -154,6 +154,32 @@ func TestBridgeCacheAndFingerprint(t *testing.T) {
 	if changedFP == fp {
 		t.Fatalf("runtime change did not alter fingerprint: %q", fp)
 	}
+
+	// Verify CompileScenarioWithOptions / ComputeRuntimeFingerprintWithOptions when materializeLocalRuleSets=false (macOS System Extension sandbox mode).
+	remoteCompiledStr, err := CompileScenarioWithOptions(string(libBytes), "default", credsJSON, workingDir, cacheDir, true, false, false)
+	if err != nil {
+		t.Fatalf("CompileScenarioWithOptions(materialize=false) failed: %v", err)
+	}
+	var remotePayload CompileScenarioPayload
+	if err := json.Unmarshal([]byte(remoteCompiledStr), &remotePayload); err != nil {
+		t.Fatalf("unmarshal remotePayload: %v", err)
+	}
+	var remoteSingBox map[string]any
+	if err := json.Unmarshal([]byte(remotePayload.SingBoxJSON), &remoteSingBox); err != nil {
+		t.Fatalf("unmarshal remote SingBoxJSON: %v", err)
+	}
+	remoteRoute := remoteSingBox["route"].(map[string]any)
+	remoteRuleSets := remoteRoute["rule_set"].([]any)
+	if len(remoteRuleSets) != 1 || remoteRuleSets[0].(map[string]any)["type"] != "remote" {
+		t.Fatalf("expected materializeLocalRuleSets=false to emit remote ruleset, got: %#v", remoteRuleSets)
+	}
+	remoteFP, err := ComputeRuntimeFingerprintWithOptions(string(libBytes), "default", credsJSON, workingDir, cacheDir, true, false, false)
+	if err != nil {
+		t.Fatalf("ComputeRuntimeFingerprintWithOptions failed: %v", err)
+	}
+	if remoteFP != remotePayload.RuntimeFingerprint || remoteFP == fp {
+		t.Fatalf("unexpected remote fingerprint: remoteFP=%q payload=%q localFP=%q", remoteFP, remotePayload.RuntimeFingerprint, fp)
+	}
 }
 
 func TestBridgeImportAndRefreshSubscriptionWithWarnings(t *testing.T) {
@@ -196,5 +222,16 @@ func TestBridgeImportAndRefreshSubscriptionWithWarnings(t *testing.T) {
 	}
 	if len(reimported.Library.Sources) != 1 || len(reimported.Library.Lines) != 1 {
 		t.Fatalf("expected deduplicated 1 source and 1 line, got sources=%d lines=%d", len(reimported.Library.Sources), len(reimported.Library.Lines))
+	}
+
+	// Verify MigrateLegacySingleProfile bridge entry point
+	profJSON := `{"format":"xdial-profile","schema_version":1,"revision":"r1","profile":{"active_scenario_id":"s1","lines":[{"id":"l1","name":"HK","type":"trojan","trojan_port":443}],"rule_sets":[],"scenarios":[{"id":"s1","name":"Default","default_line_id":"l1","bindings":[]}]}}`
+	vaultJSON := `{"format":"xdial-secure-vault","entries":{"xdial-line-l1-trojan-server":"hk.example.com","xdial-line-l1-trojan":"secret123"}}`
+	migStr, err := MigrateLegacySingleProfile(profJSON, vaultJSON)
+	if err != nil {
+		t.Fatalf("MigrateLegacySingleProfile failed: %v", err)
+	}
+	if !strings.Contains(migStr, "hk.example.com") || !strings.Contains(migStr, "secret123") {
+		t.Fatalf("unexpected MigrateLegacySingleProfile output: %s", migStr)
 	}
 }

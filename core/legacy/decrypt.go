@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	KeySize               = 32
 	LegacyVaultAAD        = "XDial Profile Library v1"
 	LegacyKeychainService = "com.kafeifei.xdial.configuration"
 	LegacyKeychainAccount = "profile-library-key-v1"
@@ -21,8 +22,8 @@ const (
 // DecryptVault decrypts an AES-256-GCM sealed legacy profiles.enc payload.
 // Format: 12-byte nonce || ciphertext || 16-byte GCM tag, with AAD LegacyVaultAAD.
 func DecryptVault(combined []byte, key []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("旧配置库密钥长度无效：期望 32 字节，实际 %d 字节", len(key))
+	if len(key) != KeySize {
+		return nil, fmt.Errorf("旧配置库密钥长度无效：期望 %d 字节，实际 %d 字节", KeySize, len(key))
 	}
 	if len(combined) > MaxVaultSize {
 		return nil, fmt.Errorf("旧配置库超过大小上限（最大 %d 字节）", MaxVaultSize)
@@ -48,24 +49,19 @@ func DecryptVault(combined []byte, key []byte) ([]byte, error) {
 
 // ParseKeychainKey normalizes raw keychain bytes (either raw 32 bytes or 64-char hex).
 func ParseKeychainKey(raw []byte) ([]byte, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 64 {
-		decoded, err := hex.DecodeString(string(trimmed))
-		if err == nil && len(decoded) == 32 {
-			return decoded, nil
-		}
-	}
-	if len(trimmed) == 32 {
-		out := make([]byte, 32)
-		copy(out, trimmed)
-		return out, nil
-	}
-	if len(raw) == 32 {
-		out := make([]byte, 32)
+	if len(raw) == KeySize {
+		out := make([]byte, KeySize)
 		copy(out, raw)
 		return out, nil
 	}
-	return nil, fmt.Errorf("旧配置库密钥长度无效：期望 32 字节，实际 %d 字节", len(raw))
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == KeySize*2 {
+		decoded, err := hex.DecodeString(string(trimmed))
+		if err == nil && len(decoded) == KeySize {
+			return decoded, nil
+		}
+	}
+	return nil, fmt.Errorf("旧配置库密钥长度无效：期望 %d 字节，实际 %d 字节", KeySize, len(raw))
 }
 
 func readVaultFile(encPath string) ([]byte, error) {

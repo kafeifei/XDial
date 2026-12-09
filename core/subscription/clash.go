@@ -21,13 +21,13 @@ func looksLikeClashYAML(text string) bool {
 }
 
 type clashDoc struct {
-	Proxies         []map[string]any         `yaml:"proxies"`
-	LegacyProxies   []map[string]any         `yaml:"Proxy"`
-	ProxyGroups     []clashGroup             `yaml:"proxy-groups"`
-	LegacyGroups    []clashGroup             `yaml:"Proxy Group"`
-	Rules           []string                 `yaml:"rules"`
-	LegacyRules     []string                 `yaml:"Rule"`
-	RuleProviders   map[string]clashProvider `yaml:"rule-providers"`
+	Proxies       []map[string]any         `yaml:"proxies"`
+	LegacyProxies []map[string]any         `yaml:"Proxy"`
+	ProxyGroups   []clashGroup             `yaml:"proxy-groups"`
+	LegacyGroups  []clashGroup             `yaml:"Proxy Group"`
+	Rules         []string                 `yaml:"rules"`
+	LegacyRules   []string                 `yaml:"Rule"`
+	RuleProviders map[string]clashProvider `yaml:"rule-providers"`
 }
 
 type clashGroup struct {

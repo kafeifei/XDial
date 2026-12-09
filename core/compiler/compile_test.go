@@ -105,16 +105,16 @@ func TestCompileGlobalProxyGroupsAndProtocols(t *testing.T) {
 				},
 			},
 			{
-				ID:            "hy2-1",
-				Name:          "Hysteria2",
-				SourceID:      "sub-1",
-				Type:          model.LineTypeHysteria2,
-				Server:        "hy2.example.com",
-				ServerPort:    8443,
-				CredentialRef: "cred-hy2",
-				UpMbps:        50,
-				DownMbps:      200,
-				ObfsType:      "salamander",
+				ID:              "hy2-1",
+				Name:            "Hysteria2",
+				SourceID:        "sub-1",
+				Type:            model.LineTypeHysteria2,
+				Server:          "hy2.example.com",
+				ServerPort:      8443,
+				CredentialRef:   "cred-hy2",
+				UpMbps:          50,
+				DownMbps:        200,
+				ObfsType:        "salamander",
 				ObfsPasswordRef: "cred-hy2-obfs",
 				TLS: &model.TLSOptions{
 					Enabled:    true,
@@ -830,10 +830,10 @@ func TestDataPlaneSmokeWithRealSingBox(t *testing.T) {
 		},
 		RuleSets: []model.RuleSet{
 			{
-				ID:      "rs-echo",
-				Name:    "Echo Port",
-				Kind:    model.RuleSetInline,
-				Ports:   []uint16{echoPort},
+				ID:    "rs-echo",
+				Name:  "Echo Port",
+				Kind:  model.RuleSetInline,
+				Ports: []uint16{echoPort},
 			},
 		},
 		Scenarios: []model.Scenario{
@@ -1134,11 +1134,11 @@ func TestMixedDomainIPRuleSetDoesNotPolluteDNSRulesAndAutoIPv6(t *testing.T) {
 				CredentialRef: "cred:xdvpn",
 			},
 			{
-				ID:            "proxy-us",
-				Name:          "US Proxy",
-				Type:          model.LineTypeSOCKS,
-				Server:        "127.0.0.1",
-				ServerPort:    1080,
+				ID:         "proxy-us",
+				Name:       "US Proxy",
+				Type:       model.LineTypeSOCKS,
+				Server:     "127.0.0.1",
+				ServerPort: 1080,
 			},
 		},
 		RuleSets: []model.RuleSet{
@@ -1146,7 +1146,7 @@ func TestMixedDomainIPRuleSetDoesNotPolluteDNSRulesAndAutoIPv6(t *testing.T) {
 				ID:             "intranet-mixed",
 				Name:           "内部域名与私网段",
 				Kind:           model.RuleSetInline,
-				DomainSuffixes: []string{"xindong.com", "cindy.com.cn"},
+				DomainSuffixes: []string{"corp.example.internal", "cindy.com.cn"},
 				IPCIDRs:        []string{"10.0.0.0/8", "172.16.0.0/12"},
 			},
 			{
@@ -1156,10 +1156,10 @@ func TestMixedDomainIPRuleSetDoesNotPolluteDNSRulesAndAutoIPv6(t *testing.T) {
 				URL:  "https://example.com/geoip-cn.srs",
 			},
 			{
-				ID:   "remote-geosite-gfw",
-				Name: "GFW Domains",
+				ID:   "remote-geosite-proxy",
+				Name: "Proxy Domains",
 				Kind: model.RuleSetRemote,
-				URL:  "https://example.com/geosite-gfw.srs",
+				URL:  "https://example.com/geosite-proxy.srs",
 			},
 		},
 		Scenarios: []model.Scenario{
@@ -1169,7 +1169,7 @@ func TestMixedDomainIPRuleSetDoesNotPolluteDNSRulesAndAutoIPv6(t *testing.T) {
 				Rules: []model.ScenarioRule{
 					{RuleSetID: "intranet-mixed", LineID: "xdvpn"},
 					{RuleSetID: "remote-geoip-cn", LineID: model.LineDirect},
-					{RuleSetID: "remote-geosite-gfw", LineID: "proxy-us"},
+					{RuleSetID: "remote-geosite-proxy", LineID: "proxy-us"},
 				},
 				FinalLineID: model.LineDirect,
 			},
@@ -1211,15 +1211,15 @@ func TestMixedDomainIPRuleSetDoesNotPolluteDNSRulesAndAutoIPv6(t *testing.T) {
 	dnsRules := mustSliceMap(t, dnsNoV6["rules"])
 	// Expected DNS rules:
 	// [0] preferred_by: [dns-oc-xdvpn]
-	// [1] domain_suffix: [xindong.com, cindy.com.cn] => dns-via-xdvpn (NO rule_set reference to ip_cidr!)
-	// [2] rule_set: [remote-geosite-gfw] with rule_set_ip_cidr_match_source: true (remote-geoip-cn skipped!)
+	// [1] domain_suffix: [corp.example.internal, cindy.com.cn] => dns-via-xdvpn (NO rule_set reference to ip_cidr!)
+	// [2] rule_set: [remote-geosite-proxy] with rule_set_ip_cidr_match_source: true (remote-geoip-cn skipped!)
 	if len(dnsRules) != 3 {
 		t.Fatalf("expected 3 DNS rules, got %d: %#v", len(dnsRules), dnsRules)
 	}
 	if _, hasRS := dnsRules[1]["rule_set"]; hasRS {
 		t.Fatalf("mixed domain+IP inline ruleset must NOT emit rule_set in dns.rules: %#v", dnsRules[1])
 	}
-	if !slices.Equal(dnsRules[1]["domain_suffix"].([]string), []string{"xindong.com", "cindy.com.cn"}) {
+	if !slices.Equal(dnsRules[1]["domain_suffix"].([]string), []string{"corp.example.internal", "cindy.com.cn"}) {
 		t.Fatalf("unexpected domain_suffix on mixed inline DNS rule: %#v", dnsRules[1])
 	}
 	if dnsRules[2]["rule_set_ip_cidr_match_source"] != true {
@@ -1464,18 +1464,18 @@ func TestCacheRemoteRuleSetAndCompile(t *testing.T) {
 		t.Fatal("expected error when content exceeds maxBytes")
 	}
 
-	// 1. Source JSON pure-domain ruleset.
+	// 1. Source JSON pure-domain ruleset (compiled into compact binary .srs on disk).
 	domainURL := "https://example.com/domains.json"
 	domainJSON := []byte(`{"version":2,"rules":[{"domain_suffix":["google.com","youtube.com"]}]}`)
 	domainMeta, err := CacheRemoteRuleSet(cacheDir, domainURL, "", domainJSON, 0)
 	if err != nil {
 		t.Fatalf("CacheRemoteRuleSet (source domain) failed: %v", err)
 	}
-	if domainMeta.Format != "source" || !domainMeta.HasDomain || domainMeta.HasIP || domainMeta.HasOther {
+	if domainMeta.Format != "binary" || !domainMeta.HasDomain || domainMeta.HasIP || domainMeta.HasOther {
 		t.Fatalf("unexpected domain meta: %#v", domainMeta)
 	}
-	if filepath.Ext(domainMeta.FilePath) != ".json" {
-		t.Fatalf("expected .json cached file, got %q", domainMeta.FilePath)
+	if filepath.Ext(domainMeta.FilePath) != ".srs" {
+		t.Fatalf("expected .srs cached file, got %q", domainMeta.FilePath)
 	}
 
 	// 2. Binary SRS pure-IP ruleset.
@@ -1521,13 +1521,13 @@ func TestCacheRemoteRuleSetAndCompile(t *testing.T) {
 		t.Fatalf("unexpected mixed meta: %#v", mixedMeta)
 	}
 
-	// 4. Fallback from binary to source when URL has no .json suffix and formatHint is empty.
+	// 4. Fallback from binary to source when URL has no .json suffix and formatHint is empty (still stored as compact binary .srs).
 	fallbackURL := "https://example.com/fallback-list"
 	fallbackMeta, err := CacheRemoteRuleSet(cacheDir, fallbackURL, "", domainJSON, 0)
 	if err != nil {
 		t.Fatalf("CacheRemoteRuleSet (fallback source) failed: %v", err)
 	}
-	if fallbackMeta.Format != "source" || !fallbackMeta.HasDomain || fallbackMeta.HasIP || fallbackMeta.HasOther {
+	if fallbackMeta.Format != "binary" || filepath.Ext(fallbackMeta.FilePath) != ".srs" || !fallbackMeta.HasDomain || fallbackMeta.HasIP || fallbackMeta.HasOther {
 		t.Fatalf("unexpected fallback meta: %#v", fallbackMeta)
 	}
 
@@ -1620,8 +1620,8 @@ func TestCacheRemoteRuleSetAndCompile(t *testing.T) {
 	for _, entry := range compiledRS {
 		rsByTag[entry["tag"].(string)] = entry
 	}
-	if rsByTag["rs-domain"]["type"] != "local" || rsByTag["rs-domain"]["format"] != "source" || rsByTag["rs-domain"]["path"] != domainMeta.FilePath {
-		t.Fatalf("expected rs-domain compiled as local source, got %#v", rsByTag["rs-domain"])
+	if rsByTag["rs-domain"]["type"] != "local" || rsByTag["rs-domain"]["format"] != "binary" || rsByTag["rs-domain"]["path"] != domainMeta.FilePath {
+		t.Fatalf("expected rs-domain compiled as local binary .srs, got %#v", rsByTag["rs-domain"])
 	}
 	if rsByTag["rs-ip"]["type"] != "local" || rsByTag["rs-ip"]["format"] != "binary" || rsByTag["rs-ip"]["path"] != ipMeta.FilePath {
 		t.Fatalf("expected rs-ip compiled as local binary, got %#v", rsByTag["rs-ip"])
@@ -1789,10 +1789,10 @@ func TestLayer1TSRouteSymmetryDetourDirectInvertAndSOCKSWarn(t *testing.T) {
 		SchemaVersion: model.CurrentSchemaVersion,
 		Lines: []model.Line{
 			{
-				ID:         "ts-default",
-				Name:       "Tailscale No Domains",
-				Type:       model.LineTypeTailscale,
-				Tailscale:  &model.TailscaleOptions{Hostname: "mac"},
+				ID:        "ts-default",
+				Name:      "Tailscale No Domains",
+				Type:      model.LineTypeTailscale,
+				Tailscale: &model.TailscaleOptions{Hostname: "mac"},
 			},
 			{
 				ID:         "socks-tls",
@@ -2014,6 +2014,180 @@ func TestExplainDNSAlignmentWithCompiledDNSRules(t *testing.T) {
 		}
 		if dr["invert"] == true {
 			t.Fatalf("mixed Invert=true rule must not appear in compiled dns.rules: %#v", dr)
+		}
+	}
+}
+
+func TestLoopbackBindInterfaceNonTUNAutoDetectDisableMaterializationAndLANBypass(t *testing.T) {
+	cacheDir := t.TempDir()
+	remoteDomURL := "https://rules.example.com/sandbox-dom.json"
+	if _, err := CacheRemoteRuleSet(cacheDir, remoteDomURL, "source", []byte(`{"version":2,"rules":[{"domain_suffix":["openai.com"]}]}`), 0); err != nil {
+		t.Fatalf("CacheRemoteRuleSet failed: %v", err)
+	}
+
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{
+				ID:         "local-proxy",
+				Name:       "Local Proxy",
+				Type:       model.LineTypeSOCKS,
+				Server:     "127.0.0.1",
+				ServerPort: 1080,
+			},
+			{
+				ID:        "ts-routes",
+				Name:      "Tailscale Subnet Router",
+				Type:      model.LineTypeTailscale,
+				Tailscale: &model.TailscaleOptions{AcceptRoutes: true},
+			},
+			{
+				ID:     "oc-split",
+				Name:   "OpenConnect Split",
+				Type:   model.LineTypeOpenConnect,
+				Server: "vpn.corp.example.internal",
+			},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-remote-dom", Name: "Remote Dom", Kind: model.RuleSetRemote, URL: remoteDomURL, Format: "source"},
+			{ID: "rs-ts-trigger", Name: "TS Trigger", Kind: model.RuleSetInline, DomainSuffixes: []string{"ts.corp.example.internal"}},
+			{ID: "rs-oc-trigger", Name: "OC Trigger", Kind: model.RuleSetInline, DomainSuffixes: []string{"oc.corp.example.internal"}},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:   "proxy-main",
+				Name: "Proxy Main",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-remote-dom", LineID: "local-proxy", Invert: true},
+					{RuleSetID: "rs-ts-trigger", LineID: "ts-routes"},
+					{RuleSetID: "rs-oc-trigger", LineID: "oc-split"},
+				},
+				FinalLineID: "local-proxy",
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "proxy-main",
+			LocalMixedPort:   7890,
+		},
+	}
+
+	// 1. EnableTUN=false omits auto_detect_interface and does not force bind_interface=lo0
+	nonTUNRes, err := Compile(lib, CompileOptions{
+		ScenarioID:       "proxy-main",
+		RuleSetCacheDir:  cacheDir,
+		EnableTUN:        false,
+		IncludeLocalPort: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile non-TUN failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(nonTUNRes.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig non-TUN failed: %v\n%s", err, string(nonTUNRes.SingBoxJSON))
+	}
+	nonTUNRoute := nonTUNRes.Config["route"].(map[string]any)
+	if _, hasAutoDetect := nonTUNRoute["auto_detect_interface"]; hasAutoDetect {
+		t.Fatalf("expected auto_detect_interface omitted when EnableTUN=false, got %#v", nonTUNRoute)
+	}
+	defResolver := nonTUNRoute["default_domain_resolver"].(map[string]any)
+	if defResolver["server"] != "dns-direct" {
+		t.Fatalf("expected default_domain_resolver.server=dns-direct, got %#v", defResolver)
+	}
+
+	// 2. EnableTUN=true + DisableLocalRuleSetMaterialization=true emits type=remote while still using cache metadata for pure-domain invert classification, and sets bind_interface=lo0 on darwin.
+	tunRes, err := Compile(lib, CompileOptions{
+		ScenarioID:                         "proxy-main",
+		RuleSetCacheDir:                    cacheDir,
+		DisableLocalRuleSetMaterialization: true,
+		EnableTUN:                          true,
+		IncludeLocalPort:                   true,
+	})
+	if err != nil {
+		t.Fatalf("Compile TUN failed: %v", err)
+	}
+	if err := CheckSingBoxConfig(tunRes.SingBoxJSON); err != nil {
+		t.Fatalf("CheckSingBoxConfig TUN failed: %v\n%s", err, string(tunRes.SingBoxJSON))
+	}
+	tunRoute := tunRes.Config["route"].(map[string]any)
+	if tunRoute["auto_detect_interface"] != true {
+		t.Fatalf("expected auto_detect_interface=true when EnableTUN=true")
+	}
+	for _, rsEntry := range mustSliceMap(t, tunRoute["rule_set"]) {
+		if rsEntry["tag"] == "rs-remote-dom" && rsEntry["type"] != "remote" {
+			t.Fatalf("expected DisableLocalRuleSetMaterialization to emit remote rule_set, got %#v", rsEntry)
+		}
+	}
+	// Cached pure-domain metadata must STILL allow inverted DNS rule emission!
+	foundInvDNS := false
+	foundLocalDNS := false
+	for _, dr := range mustSliceMap(t, tunRes.Config["dns"].(map[string]any)["rules"]) {
+		if dr["invert"] == true {
+			foundInvDNS = true
+		}
+		if dr["server"] == "dns-direct" {
+			if sufs, ok := dr["domain_suffix"].([]string); ok && slices.Contains(sufs, ".local") {
+				foundLocalDNS = true
+			}
+		}
+	}
+	if !foundInvDNS {
+		t.Fatal("expected cached pure-domain metadata to enable inverted DNS rule even with DisableLocalRuleSetMaterialization=true")
+	}
+	if !foundLocalDNS {
+		t.Fatal("expected localhost/.local dns-direct bypass rule when finalLineID != direct")
+	}
+
+	// Verify mixed-in self-loop guard rule and private IP direct fallback rule
+	foundMixedGuard := false
+	foundPrivateDirect := false
+	for _, rr := range mustSliceMap(t, tunRoute["rules"]) {
+		if rr["action"] == "reject" {
+			if inb, ok := rr["inbound"].([]string); ok && slices.Equal(inb, []string{"mixed-in"}) {
+				foundMixedGuard = true
+			}
+		}
+		if rr["ip_is_private"] == true && rr["outbound"] == model.LineDirect {
+			foundPrivateDirect = true
+		}
+	}
+	if !foundMixedGuard {
+		t.Fatal("expected mixed-in self-loop reject rule in route.rules")
+	}
+	if !foundPrivateDirect {
+		t.Fatal("expected ip_is_private -> direct rule in route.rules")
+	}
+
+	// Verify Explain parity for Tailscale AcceptRoutes RFC1918, .local, and link-local private IP
+	expTSRFC1918, err := Explain(lib, "proxy-main", "192.168.50.10")
+	if err != nil || expTSRFC1918.SelectedLineID != "ts-routes" {
+		t.Fatalf("expected 192.168.50.10 captured by ts-routes (AcceptRoutes=true), got %+v err=%v", expTSRFC1918, err)
+	}
+
+	// Scenario without endpoints: LAN IP and .local bypass final proxy to direct
+	lanLib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{ID: "proxy-1", Name: "Proxy", Type: model.LineTypeSOCKS, Server: "1.2.3.4", ServerPort: 1080},
+		},
+		Scenarios: []model.Scenario{
+			{ID: "global-proxy", Name: "Global Proxy", FinalLineID: "proxy-1"},
+		},
+	}
+	expLocal, err := Explain(lanLib, "global-proxy", "nas.local")
+	if err != nil || expLocal.SelectedLineID != model.LineDirect || expLocal.DNSServerTag != "dns-direct" {
+		t.Fatalf("expected nas.local -> direct/dns-direct, got %+v err=%v", expLocal, err)
+	}
+	expLAN, err := Explain(lanLib, "global-proxy", "192.168.50.20")
+	if err != nil || expLAN.SelectedLineID != model.LineDirect {
+		t.Fatalf("expected 192.168.50.20 -> direct, got %+v err=%v", expLAN, err)
+	}
+
+	// Verify DetectPhysicalGlobalIPv6 interface eligibility helper (cellular pdp_ip* allowed, virtual tunnels excluded)
+	if !isEligiblePhysicalIPv6Interface("pdp_ip0", net.FlagUp|net.FlagPointToPoint) {
+		t.Fatal("expected cellular pdp_ip0 point-to-point interface to be eligible for global IPv6 detection")
+	}
+	for _, excluded := range []string{"utun0", "gif0", "stf0", "xhc0", "ppp0", "ipsec0", "awdl0", "llw0", "anpi0", "lo0"} {
+		if isEligiblePhysicalIPv6Interface(excluded, net.FlagUp) {
+			t.Fatalf("expected virtual/tunnel interface %q to be excluded", excluded)
 		}
 	}
 }

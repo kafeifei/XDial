@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -142,6 +143,7 @@ func (lib *Library) Validate() error {
 			add(p+".source_id", fmt.Sprintf("引用了不存在的来源 %q", ln.SourceID))
 		}
 		validateLineFields(ln, p, add)
+		validateLineMixedPortLoop(ln, lib.Settings.LocalMixedPort, p, add)
 		targetIDs[ln.ID] = "line"
 		lineByID[ln.ID] = ln
 	}
@@ -588,6 +590,101 @@ func validateLineFields(ln Line, path string, add func(string, string)) {
 	default:
 		add(path+".type", fmt.Sprintf("不支持的线路类型 %q", ln.Type))
 	}
+}
+
+func validateLineMixedPortLoop(ln Line, localMixedPort uint16, path string, add func(string, string)) {
+	if localMixedPort == 0 {
+		return
+	}
+	switch ln.Type {
+	case LineTypeWireGuard:
+		if ln.WireGuard == nil {
+			return
+		}
+		for j, peer := range ln.WireGuard.Peers {
+			if peer.ServerPort == localMixedPort && isLoopbackOrLocalhostServer(peer.Server) {
+				add(
+					fmt.Sprintf("%s.wireguard.peers[%d].server_port", path, j),
+					fmt.Sprintf("WireGuard Peer 目标 %s:%d 与本地混合入站端口 settings.local_mixed_port (%d) 相同，会导致自环连接耗尽", strings.TrimSpace(peer.Server), localMixedPort, localMixedPort),
+				)
+			}
+		}
+	case LineTypeTailscale:
+		return
+	case LineTypeOpenConnect:
+		host, port := extractServerHostAndPort(ln.Server, ln.ServerPort, 443)
+		if port == localMixedPort && isLoopbackOrLocalhostHost(host) {
+			add(
+				path+".server_port",
+				fmt.Sprintf("线路目标 %s:%d 与本地混合入站端口 settings.local_mixed_port (%d) 相同，会导致自环连接耗尽", strings.TrimSpace(ln.Server), localMixedPort, localMixedPort),
+			)
+		}
+	default:
+		host, port := extractServerHostAndPort(ln.Server, ln.ServerPort, 0)
+		if port == localMixedPort && isLoopbackOrLocalhostHost(host) {
+			add(
+				path+".server_port",
+				fmt.Sprintf("线路目标 %s:%d 与本地混合入站端口 settings.local_mixed_port (%d) 相同，会导致自环连接耗尽", strings.TrimSpace(ln.Server), localMixedPort, localMixedPort),
+			)
+		}
+	}
+}
+
+func isLoopbackOrLocalhostServer(raw string) bool {
+	host, _ := extractServerHostAndPort(raw, 0, 0)
+	return isLoopbackOrLocalhostHost(host)
+}
+
+func extractServerHostAndPort(raw string, explicitPort uint16, defaultPort uint16) (string, uint16) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", explicitPort
+	}
+	port := explicitPort
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			if port == 0 {
+				if pStr := u.Port(); pStr != "" {
+					if p64, pErr := strconv.ParseUint(pStr, 10, 16); pErr == nil && p64 > 0 {
+						port = uint16(p64)
+					}
+				}
+			}
+			if port == 0 {
+				port = defaultPort
+			}
+			return u.Hostname(), port
+		}
+	}
+	if h, pStr, err := net.SplitHostPort(s); err == nil {
+		if port == 0 {
+			if p64, pErr := strconv.ParseUint(pStr, 10, 16); pErr == nil && p64 > 0 {
+				port = uint16(p64)
+			}
+		}
+		if port == 0 {
+			port = defaultPort
+		}
+		return strings.Trim(h, "[]"), port
+	}
+	if port == 0 {
+		port = defaultPort
+	}
+	return strings.Trim(s, "[]"), port
+}
+
+func isLoopbackOrLocalhostHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
 }
 
 func (lib *Library) indexEnabledLinesBySource() map[string][]Line {

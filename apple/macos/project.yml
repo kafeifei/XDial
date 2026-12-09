@@ -40,6 +40,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(XDIAL_TUNNEL_BUNDLE_ID)"
         PRODUCT_NAME: "$(XDIAL_TUNNEL_BUNDLE_ID)"
+        SKIP_INSTALL: YES
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: XDial Network Extension
         INFOPLIST_KEY_CFBundlePackageType: SYSX
@@ -58,6 +59,7 @@ targets:
           PROVISIONING_PROFILE_SPECIFIER: XDial Developer ID App Transparent Proxy
           CODE_SIGN_ENTITLEMENTS: Entitlements/XDialTunnelExtensionRelease.entitlements
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+          OTHER_CODE_SIGN_FLAGS: "--timestamp"
     info:
       path: Support/TunnelExtension-Info.plist
       properties:
@@ -109,6 +111,7 @@ targets:
           PROVISIONING_PROFILE_SPECIFIER: XDial Developer ID App Host 2026
           CODE_SIGN_ENTITLEMENTS: Entitlements/XDialMacRelease.entitlements
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+          OTHER_CODE_SIGN_FLAGS: "--timestamp"
     info:
       path: Support/XDialMac-Info.plist
       properties:
@@ -130,13 +133,13 @@ targets:
       - sdk: Security.framework
       - sdk: WebKit.framework
       - sdk: libresolv.tbd
-    postCompileScripts:
+    postBuildScripts:
       - name: Embed System Extension
         basedOnDependencyAnalysis: false
         script: |
           set -euo pipefail
           SRC="${BUILT_PRODUCTS_DIR}/${XDIAL_TUNNEL_BUNDLE_ID}.systemextension"
-          DST="${BUILT_PRODUCTS_DIR}/${SYSTEM_EXTENSIONS_FOLDER_PATH}"
+          DST="${TARGET_BUILD_DIR}/${SYSTEM_EXTENSIONS_FOLDER_PATH}"
           mkdir -p "${DST}"
           rm -rf "${DST}/${XDIAL_TUNNEL_BUNDLE_ID}.systemextension"
           /usr/bin/ditto "${SRC}" "${DST}/${XDIAL_TUNNEL_BUNDLE_ID}.systemextension"

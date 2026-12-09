@@ -1128,6 +1128,7 @@ private struct IOSLineEditorSheet: View {
     @State private var ocNoUDP: Bool
     @State private var ocDomainsText: String
     @State private var totpSecretInput: String
+    @State private var ocCookieInput: String
 
     // Tailscale
     @State private var tsControlURL: String
@@ -1219,6 +1220,7 @@ private struct IOSLineEditorSheet: View {
         _ocNoUDP = State(initialValue: line?.openconnect?.noUDP ?? false)
         _ocDomainsText = State(initialValue: (line?.openconnect?.domains ?? []).joined(separator: ", "))
         _totpSecretInput = State(initialValue: line?.openconnect?.totpCredentialRef.flatMap { store.credentials[$0] } ?? "")
+        _ocCookieInput = State(initialValue: line?.openconnect?.cookieRef.flatMap { store.credentials[$0] } ?? "")
 
         _tsControlURL = State(initialValue: line?.tailscale?.controlURL ?? "")
         _tsHostname = State(initialValue: line?.tailscale?.hostname ?? "")
@@ -1365,6 +1367,9 @@ private struct IOSLineEditorSheet: View {
                 .autocorrectionDisabled()
             SecureField("密码（可选，存于钥匙串）", text: $secretInput)
             SecureField("TOTP 密钥（可选，存于钥匙串）", text: $totpSecretInput)
+            SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
             TextField("Flavor（默认 anyconnect）", text: $ocFlavor)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -1590,6 +1595,13 @@ private struct IOSLineEditorSheet: View {
                 nextCreds[ref] = totp
             } else {
                 oc.totpCredentialRef = nil
+            }
+            if let cookie = ocCookieInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                let ref = oc.cookieRef?.nilIfEmpty ?? "line:\(cleanID):cookie"
+                oc.cookieRef = ref
+                nextCreds[ref] = cookie
+            } else {
+                oc.cookieRef = nil
             }
             line.openconnect = oc
         } else {

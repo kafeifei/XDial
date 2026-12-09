@@ -54,12 +54,19 @@ public struct IOSRootView: View {
                 }
                 .tag(IOSTab.settings)
         }
+        .onAppear {
+            if store.activeOpenConnectChallenge != nil {
+                showOpenConnectSheet = true
+            }
+        }
         .onChange(of: selectedTab) { _, _ in
             actionError = nil
             settingsNotice = nil
         }
-        .onChange(of: store.activeOpenConnectChallenge == nil) { _, isNil in
-            if isNil {
+        .onChange(of: store.activeOpenConnectChallenge?.challenge.id) { oldID, newID in
+            if let newID, !newID.isEmpty, newID != oldID {
+                showOpenConnectSheet = true
+            } else if newID == nil {
                 showOpenConnectSheet = false
             }
         }
@@ -303,6 +310,7 @@ private struct IOSHomeTabView: View {
                                     scenario: scenario,
                                     finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
                                     isSelected: isSelected,
+                                    appliedScenarioID: store.appliedScenarioID,
                                     phase: store.connectionPhase
                                 ) {
                                     Task { await handleScenarioTap(scenario, isSelected: isSelected) }
@@ -515,7 +523,8 @@ private struct IOSHomeTabView: View {
     }
 
     private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
-        guard !isSelected else { return }
+        let isAlreadyApplied = isSelected && (!store.connectionPhase.isConnected || store.appliedScenarioID == nil || store.appliedScenarioID == scenario.id)
+        guard !isAlreadyApplied else { return }
         actionError = nil
         do {
             if store.connectionPhase.isActive {

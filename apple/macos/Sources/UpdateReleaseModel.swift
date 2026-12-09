@@ -38,6 +38,12 @@ public struct WithdrawnVersionRecord: Codable, Sendable, Equatable {
         case rollbackSHA256 = "rollback_sha256"
     }
 
+    private enum CamelCodingKeys: String, CodingKey {
+        case rollbackTarget
+        case rollbackDownloadURL
+        case rollbackSHA256
+    }
+
     public init(
         version: String,
         rollbackTarget: String,
@@ -51,6 +57,22 @@ public struct WithdrawnVersionRecord: Codable, Sendable, Equatable {
         self.rollbackDownloadURL = rollbackDownloadURL
         self.rollbackSHA256 = rollbackSHA256
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let camel = try decoder.container(keyedBy: CamelCodingKeys.self)
+        self.version = try container.decode(String.self, forKey: .version)
+        if let target = try container.decodeIfPresent(String.self, forKey: .rollbackTarget) {
+            self.rollbackTarget = target
+        } else {
+            self.rollbackTarget = try camel.decode(String.self, forKey: .rollbackTarget)
+        }
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        self.rollbackDownloadURL = try container.decodeIfPresent(String.self, forKey: .rollbackDownloadURL)
+            ?? camel.decodeIfPresent(String.self, forKey: .rollbackDownloadURL)
+        self.rollbackSHA256 = try container.decodeIfPresent(String.self, forKey: .rollbackSHA256)
+            ?? camel.decodeIfPresent(String.self, forKey: .rollbackSHA256)
+    }
 }
 
 public struct UpdateChannelFeed: Codable, Sendable, Equatable {
@@ -60,6 +82,7 @@ public struct UpdateChannelFeed: Codable, Sendable, Equatable {
     public var sha256: String?
     public var releaseNotes: String?
     public var minimumMacOS: String?
+    public var minimumSupportedBuild: Int?
     public var withdrawnVersions: [WithdrawnVersionRecord]
 
     public enum CodingKeys: String, CodingKey {
@@ -69,7 +92,27 @@ public struct UpdateChannelFeed: Codable, Sendable, Equatable {
         case sha256
         case releaseNotes = "release_notes"
         case minimumMacOS = "minimum_macos"
+        case minimumSupportedBuild = "minimum_supported_build"
         case withdrawnVersions = "withdrawn_versions"
+    }
+
+    private enum AlternateCodingKeys: String, CodingKey {
+        case version
+        case marketingVersion
+        case marketingVersionSnake = "marketing_version"
+        case latestVersionCamel = "latestVersion"
+        case build
+        case buildNumberCamel = "buildNumber"
+        case downloadURLCamel = "downloadURL"
+        case url
+        case sha256Hex
+        case notes
+        case releaseNotesCamel = "releaseNotes"
+        case minimumMacOSCamel = "minimumMacOS"
+        case minimumSystemVersion
+        case minimumBuild
+        case minimumSupportedBuildCamel = "minimumSupportedBuild"
+        case withdrawnVersionsCamel = "withdrawnVersions"
     }
 
     public init(
@@ -79,6 +122,7 @@ public struct UpdateChannelFeed: Codable, Sendable, Equatable {
         sha256: String? = nil,
         releaseNotes: String? = nil,
         minimumMacOS: String? = nil,
+        minimumSupportedBuild: Int? = nil,
         withdrawnVersions: [WithdrawnVersionRecord] = []
     ) {
         self.latestVersion = latestVersion
@@ -87,18 +131,84 @@ public struct UpdateChannelFeed: Codable, Sendable, Equatable {
         self.sha256 = sha256
         self.releaseNotes = releaseNotes
         self.minimumMacOS = minimumMacOS
+        self.minimumSupportedBuild = minimumSupportedBuild
         self.withdrawnVersions = withdrawnVersions
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.latestVersion = try container.decode(String.self, forKey: .latestVersion)
-        self.buildNumber = try container.decodeIfPresent(Int.self, forKey: .buildNumber)
-        self.downloadURL = try container.decode(String.self, forKey: .downloadURL)
-        self.sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
-        self.releaseNotes = try container.decodeIfPresent(String.self, forKey: .releaseNotes)
-        self.minimumMacOS = try container.decodeIfPresent(String.self, forKey: .minimumMacOS)
-        self.withdrawnVersions = try container.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersions) ?? []
+        let alt = try decoder.container(keyedBy: AlternateCodingKeys.self)
+
+        var rawVersion = try container.decodeIfPresent(String.self, forKey: .latestVersion)
+        if rawVersion == nil { rawVersion = try alt.decodeIfPresent(String.self, forKey: .version) }
+        if rawVersion == nil { rawVersion = try alt.decodeIfPresent(String.self, forKey: .marketingVersion) }
+        if rawVersion == nil { rawVersion = try alt.decodeIfPresent(String.self, forKey: .marketingVersionSnake) }
+        if rawVersion == nil { rawVersion = try alt.decodeIfPresent(String.self, forKey: .latestVersionCamel) }
+        if let ver = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !ver.isEmpty {
+            self.latestVersion = ver
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.latestVersion,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing release version")
+            )
+        }
+
+        var resolvedBuild = Self.decodeFlexibleInt(in: container, key: .buildNumber)
+        if resolvedBuild == nil { resolvedBuild = Self.decodeFlexibleInt(in: alt, key: .build) }
+        if resolvedBuild == nil { resolvedBuild = Self.decodeFlexibleInt(in: alt, key: .buildNumberCamel) }
+        self.buildNumber = resolvedBuild
+
+        var rawDownloadURL = try container.decodeIfPresent(String.self, forKey: .downloadURL)
+        if rawDownloadURL == nil { rawDownloadURL = try alt.decodeIfPresent(String.self, forKey: .downloadURLCamel) }
+        if rawDownloadURL == nil { rawDownloadURL = try alt.decodeIfPresent(String.self, forKey: .url) }
+        if let dl = rawDownloadURL?.trimmingCharacters(in: .whitespacesAndNewlines), !dl.isEmpty {
+            self.downloadURL = dl
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.downloadURL,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing download URL")
+            )
+        }
+
+        if let sha = try container.decodeIfPresent(String.self, forKey: .sha256) {
+            self.sha256 = sha
+        } else {
+            self.sha256 = try alt.decodeIfPresent(String.self, forKey: .sha256Hex)
+        }
+
+        var rawNotes = try container.decodeIfPresent(String.self, forKey: .releaseNotes)
+        if rawNotes == nil { rawNotes = try alt.decodeIfPresent(String.self, forKey: .releaseNotesCamel) }
+        if rawNotes == nil { rawNotes = try alt.decodeIfPresent(String.self, forKey: .notes) }
+        self.releaseNotes = rawNotes
+
+        var rawMinOS = try container.decodeIfPresent(String.self, forKey: .minimumMacOS)
+        if rawMinOS == nil { rawMinOS = try alt.decodeIfPresent(String.self, forKey: .minimumMacOSCamel) }
+        if rawMinOS == nil { rawMinOS = try alt.decodeIfPresent(String.self, forKey: .minimumSystemVersion) }
+        self.minimumMacOS = rawMinOS
+
+        var resolvedMinBuild = Self.decodeFlexibleInt(in: container, key: .minimumSupportedBuild)
+        if resolvedMinBuild == nil { resolvedMinBuild = Self.decodeFlexibleInt(in: alt, key: .minimumBuild) }
+        if resolvedMinBuild == nil { resolvedMinBuild = Self.decodeFlexibleInt(in: alt, key: .minimumSupportedBuildCamel) }
+        self.minimumSupportedBuild = resolvedMinBuild
+
+        if let withdrawn = try container.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersions) {
+            self.withdrawnVersions = withdrawn
+        } else if let withdrawnCamel = try alt.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersionsCamel) {
+            self.withdrawnVersions = withdrawnCamel
+        } else {
+            self.withdrawnVersions = []
+        }
+    }
+
+    private static func decodeFlexibleInt<K: CodingKey>(in container: KeyedDecodingContainer<K>, key: K) -> Int? {
+        if let intVal = try? container.decodeIfPresent(Int.self, forKey: key) {
+            return intVal
+        }
+        if let strVal = try? container.decodeIfPresent(String.self, forKey: key) {
+            let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            return Int(trimmed)
+        }
+        return nil
     }
 }
 
@@ -117,6 +227,17 @@ public struct UpdateReleaseManifest: Codable, Sendable, Equatable {
         case withdrawnVersions = "withdrawn_versions"
     }
 
+    private enum SingleChannelCodingKeys: String, CodingKey {
+        case schemaVersionCamel = "schemaVersion"
+        case bundleIDCamel = "bundleID"
+        case bundleIdCamel = "bundleId"
+        case generatedAtCamel = "generatedAt"
+        case publishedAt
+        case publishedAtSnake = "published_at"
+        case channel
+        case withdrawnVersionsCamel = "withdrawnVersions"
+    }
+
     public init(
         schemaVersion: Int = 1,
         bundleID: String = "com.kafeifei.xdial.app",
@@ -133,32 +254,97 @@ public struct UpdateReleaseManifest: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
-        guard schemaVersion == 1 else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .schemaVersion,
-                in: container,
-                debugDescription: "Unsupported update manifest schema_version: \(schemaVersion)"
-            )
+        if container.contains(.channels) {
+            let schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+            guard schemaVersion == 1 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .schemaVersion,
+                    in: container,
+                    debugDescription: "Unsupported update manifest schema_version: \(schemaVersion)"
+                )
+            }
+
+            let rawBundleID = try container.decode(String.self, forKey: .bundleID)
+            let trimmedBundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedBundleID.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .bundleID,
+                    in: container,
+                    debugDescription: "Update manifest bundle_id must not be empty"
+                )
+            }
+
+            let channels = try container.decode([String: UpdateChannelFeed].self, forKey: .channels)
+
+            self.schemaVersion = schemaVersion
+            self.bundleID = trimmedBundleID
+            self.generatedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
+            self.channels = channels
+            self.withdrawnVersions = try container.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersions) ?? []
+            return
         }
 
-        let rawBundleID = try container.decode(String.self, forKey: .bundleID)
-        let trimmedBundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedBundleID.isEmpty else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .bundleID,
-                in: container,
-                debugDescription: "Update manifest bundle_id must not be empty"
-            )
+        // Single-channel live JSON format (e.g. saymiao.github.io/xdial-updates/{stable,beta}.json).
+        let single = try decoder.container(keyedBy: SingleChannelCodingKeys.self)
+        var explicitSchema = try container.decodeIfPresent(Int.self, forKey: .schemaVersion)
+        if explicitSchema == nil {
+            explicitSchema = try single.decodeIfPresent(Int.self, forKey: .schemaVersionCamel)
+        }
+        if let explicitSchema {
+            guard explicitSchema == 1 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .schemaVersion,
+                    in: container,
+                    debugDescription: "Unsupported update manifest schema_version: \(explicitSchema)"
+                )
+            }
+            self.schemaVersion = explicitSchema
+        } else {
+            self.schemaVersion = 1
         }
 
-        let channels = try container.decode([String: UpdateChannelFeed].self, forKey: .channels)
+        var explicitBundleID = try container.decodeIfPresent(String.self, forKey: .bundleID)
+        if explicitBundleID == nil { explicitBundleID = try single.decodeIfPresent(String.self, forKey: .bundleIDCamel) }
+        if explicitBundleID == nil { explicitBundleID = try single.decodeIfPresent(String.self, forKey: .bundleIdCamel) }
+        if let explicitBundleID {
+            let trimmed = explicitBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .bundleID,
+                    in: container,
+                    debugDescription: "Update manifest bundle_id must not be empty"
+                )
+            }
+            self.bundleID = trimmed
+        } else {
+            self.bundleID = "com.kafeifei.xdial.app"
+        }
 
-        self.schemaVersion = schemaVersion
-        self.bundleID = trimmedBundleID
-        self.generatedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
-        self.channels = channels
-        self.withdrawnVersions = try container.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersions) ?? []
+        let feed = try UpdateChannelFeed(from: decoder)
+        var resolvedGeneratedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
+        if resolvedGeneratedAt == nil { resolvedGeneratedAt = try single.decodeIfPresent(String.self, forKey: .generatedAtCamel) }
+        if resolvedGeneratedAt == nil { resolvedGeneratedAt = try single.decodeIfPresent(String.self, forKey: .publishedAt) }
+        if resolvedGeneratedAt == nil { resolvedGeneratedAt = try single.decodeIfPresent(String.self, forKey: .publishedAtSnake) }
+        self.generatedAt = resolvedGeneratedAt
+
+        if let rawChannel = try single.decodeIfPresent(String.self, forKey: .channel)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawChannel.isEmpty {
+            self.channels = [rawChannel: feed]
+        } else {
+            self.channels = [
+                UpdateChannel.stable.rawValue: feed,
+                UpdateChannel.beta.rawValue: feed
+            ]
+        }
+        if let withdrawn = try container.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersions) {
+            self.withdrawnVersions = withdrawn
+        } else if let withdrawnCamel = try single.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersionsCamel) {
+            self.withdrawnVersions = withdrawnCamel
+        } else {
+            self.withdrawnVersions = []
+        }
     }
 
     public func feed(for channel: UpdateChannel) -> UpdateChannelFeed? {
@@ -316,6 +502,19 @@ public enum UpdateDecision: Sendable, Equatable {
         return false
     }
 
+    public var actionDownloadURL: URL? {
+        switch self {
+        case .updateAvailable(_, _, let url, _, _, _),
+             .rollbackRequired(_, _, _, let url, _, _):
+            guard let url, url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty else {
+                return nil
+            }
+            return url
+        case .upToDate, .identityIsolated, .channelUnavailable:
+            return nil
+        }
+    }
+
     public var statusSummary: String {
         switch self {
         case .upToDate(let current, let channel):
@@ -461,8 +660,19 @@ public enum UpdateReleaseError: LocalizedError, Sendable {
 @MainActor
 @Observable
 public final class UpdateReleaseManager {
-    public static let defaultManifestURL = URL(string: "https://updates.xdial.app/v3/manifest.json")!
+    public static let stableManifestURL = URL(string: "https://saymiao.github.io/xdial-updates/stable.json")!
+    public static let betaManifestURL = URL(string: "https://saymiao.github.io/xdial-updates/beta.json")!
+    public static let defaultManifestURL = stableManifestURL
     public static let maxManifestBytes = 1_048_576
+
+    public static func manifestURL(for channel: UpdateChannel) -> URL {
+        switch channel {
+        case .stable:
+            return stableManifestURL
+        case .beta:
+            return betaManifestURL
+        }
+    }
 
     public private(set) var lastDecision: UpdateDecision?
     public private(set) var lastCheckedAt: Date?
@@ -517,7 +727,7 @@ public final class UpdateReleaseManager {
     }
 
     public func checkForUpdates(
-        manifestURL: URL = UpdateReleaseManager.defaultManifestURL,
+        manifestURL: URL? = nil,
         channel: UpdateChannel
     ) async {
         guard !isChecking else { return }
@@ -537,29 +747,51 @@ public final class UpdateReleaseManager {
         defer { isChecking = false }
         checkError = nil
 
+        let targetURL = manifestURL ?? Self.manifestURL(for: channel)
         do {
-            var request = URLRequest(
-                url: manifestURL,
-                cachePolicy: .reloadIgnoringLocalCacheData,
-                timeoutInterval: 15
+            let data = try await fetchManifestBytes(from: targetURL)
+            var manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: data)
+            if manifestURL == nil,
+               channel == .beta,
+               manifest.channels[UpdateChannel.stable.rawValue] == nil,
+               let stableData = try? await fetchManifestBytes(from: Self.stableManifestURL),
+               let stableManifest = try? JSONDecoder().decode(UpdateReleaseManifest.self, from: stableData),
+               let stableFeed = stableManifest.channels[UpdateChannel.stable.rawValue] {
+                manifest.channels[UpdateChannel.stable.rawValue] = stableFeed
+            }
+            let decision = manifest.evaluate(
+                currentVersion: currentVersion,
+                channel: channel,
+                currentBuildNumber: currentBuildNumber
             )
-            request.httpMethod = "GET"
-            let (data, response) = try await urlSession.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw UpdateReleaseError.invalidHTTPResponse
-            }
-            guard httpResponse.statusCode == 200 else {
-                throw UpdateReleaseError.unexpectedHTTPStatus(httpResponse.statusCode)
-            }
-            if httpResponse.expectedContentLength > 0 && httpResponse.expectedContentLength > Int64(Self.maxManifestBytes) {
-                throw UpdateReleaseError.manifestTooLarge(Int(httpResponse.expectedContentLength))
-            }
-            guard data.count <= Self.maxManifestBytes else {
-                throw UpdateReleaseError.manifestTooLarge(data.count)
-            }
-            _ = try evaluateLocalManifestData(data, channel: channel)
+            self.lastDecision = decision
+            self.lastCheckedAt = Date()
+            self.checkError = nil
         } catch {
             checkError = error.localizedDescription
         }
+    }
+
+    private func fetchManifestBytes(from url: URL) async throws -> Data {
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 15
+        )
+        request.httpMethod = "GET"
+        let (data, response) = try await urlSession.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw UpdateReleaseError.invalidHTTPResponse
+        }
+        guard httpResponse.statusCode == 200 else {
+            throw UpdateReleaseError.unexpectedHTTPStatus(httpResponse.statusCode)
+        }
+        if httpResponse.expectedContentLength > 0 && httpResponse.expectedContentLength > Int64(Self.maxManifestBytes) {
+            throw UpdateReleaseError.manifestTooLarge(Int(httpResponse.expectedContentLength))
+        }
+        guard data.count <= Self.maxManifestBytes else {
+            throw UpdateReleaseError.manifestTooLarge(data.count)
+        }
+        return data
     }
 }

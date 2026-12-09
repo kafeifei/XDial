@@ -11,7 +11,7 @@ public struct TVRootView: View {
     @State private var scenarioPendingDeletion: XDialScenario?
     @State private var editingScenario: XDialScenario?
     @State private var showNewScenarioSheet = false
-    @State private var quickLinePreset: TVQuickLinePreset?
+    @State private var lineSheetTarget: TVLineSheetTarget?
 
     @State private var actionError: String?
 
@@ -45,7 +45,7 @@ public struct TVRootView: View {
                 scenarioPendingDeletion: $scenarioPendingDeletion,
                 editingScenario: $editingScenario,
                 showNewScenarioSheet: $showNewScenarioSheet,
-                quickLinePreset: $quickLinePreset,
+                lineSheetTarget: $lineSheetTarget,
                 actionError: $actionError
             )
             .tabItem {
@@ -62,11 +62,18 @@ public struct TVRootView: View {
             }
             .tag(TVTab.diagnostics)
         }
+        .onAppear {
+            if store.activeOpenConnectChallenge != nil {
+                showOpenConnectSheet = true
+            }
+        }
         .onChange(of: selectedTab) { _, _ in
             actionError = nil
         }
-        .onChange(of: store.activeOpenConnectChallenge == nil) { _, isNil in
-            if isNil {
+        .onChange(of: store.activeOpenConnectChallenge?.challenge.id) { oldID, newID in
+            if let newID, !newID.isEmpty, newID != oldID {
+                showOpenConnectSheet = true
+            } else if newID == nil {
                 showOpenConnectSheet = false
             }
         }
@@ -120,8 +127,13 @@ public struct TVRootView: View {
         .sheet(isPresented: $showNewScenarioSheet) {
             TVNewScenarioSheet(store: store)
         }
-        .sheet(item: $quickLinePreset) { preset in
-            TVNewLineSheet(store: store, preset: preset)
+        .sheet(item: $lineSheetTarget) { target in
+            switch target {
+            case .create(let preset):
+                TVNewLineSheet(store: store, preset: preset, editingLine: nil)
+            case .edit(let line):
+                TVNewLineSheet(store: store, preset: nil, editingLine: line)
+            }
         }
         .alert(
             "确认删除来源？",
@@ -182,47 +194,60 @@ private struct TVSharedBannersView: View {
     let store: AppStore
     @Binding var actionError: String?
 
+    private var hasVisibleBanners: Bool {
+        (store.connectionPhase.isConnected && store.hasPendingRuntimeChanges)
+            || (actionError ?? store.lastError) != nil
+            || store.lastNotice != nil
+    }
+
     var body: some View {
-        if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
-            PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
-                Task { await applyPendingChanges() }
-            }
-            .focusSection()
-        }
-
-        if let err = actionError ?? store.lastError {
-            HStack(spacing: 16) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(XDialTheme.failed)
-                Text(err)
-                    .font(.callout)
-                Spacer()
-                Button("关闭") {
-                    actionError = nil
-                    store.clearError()
+        if hasVisibleBanners {
+            VStack(spacing: 14) {
+                if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
+                    PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
+                        Task { await applyPendingChanges() }
+                    }
+                    .focusSection()
                 }
-                .buttonStyle(.bordered)
-            }
-            .padding(20)
-            .background(XDialTheme.failed.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .focusSection()
-        }
 
-        if let notice = store.lastNotice {
-            HStack(spacing: 16) {
-                Image(systemName: "info.circle.fill")
-                    .foregroundStyle(XDialTheme.accent)
-                Text(notice)
-                    .font(.callout)
-                Spacer()
-                Button("关闭") {
-                    store.clearNotice()
+                if let err = actionError ?? store.lastError {
+                    HStack(spacing: 16) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(XDialTheme.failed)
+                        Text(err)
+                            .font(.callout)
+                        Spacer()
+                        Button("关闭") {
+                            actionError = nil
+                            store.clearError()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(20)
+                    .background(XDialTheme.failed.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .focusSection()
                 }
-                .buttonStyle(.bordered)
+
+                if let notice = store.lastNotice {
+                    HStack(spacing: 16) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(XDialTheme.accent)
+                        Text(notice)
+                            .font(.callout)
+                        Spacer()
+                        Button("关闭") {
+                            store.clearNotice()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(20)
+                    .background(XDialTheme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .focusSection()
+                }
             }
-            .padding(20)
-            .background(XDialTheme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .focusSection()
+            .padding(.horizontal, 48)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
         }
     }
 
@@ -246,71 +271,79 @@ private struct TVDashboardTabView: View {
 
     var body: some View {
         let targetNames = store.library.targetDisplayNameMap()
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 36) {
-                heroBanner
+        return VStack(spacing: 0) {
+            TVSharedBannersView(store: store, actionError: $actionError)
 
-                TVSharedBannersView(store: store, actionError: $actionError)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 36) {
+                    heroBanner
 
-                if let challenge = store.activeOpenConnectChallenge {
-                    Button {
-                        showOpenConnectSheet = true
-                    } label: {
-                        HStack(spacing: 16) {
-                            Image(systemName: "key.fill")
-                                .font(.title2)
-                                .foregroundStyle(XDialTheme.connecting)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("OpenConnect 需要输入认证凭据")
-                                    .font(.headline)
-                                Text(challenge.challenge.message.isEmpty ? challenge.endpointTag : challenge.challenge.message)
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
+                    if let challenge = store.activeOpenConnectChallenge {
+                        Button {
+                            showOpenConnectSheet = true
+                        } label: {
+                            HStack(spacing: 16) {
+                                Image(systemName: "key.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(XDialTheme.connecting)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("OpenConnect 需要输入认证凭据")
+                                        .font(.headline)
+                                    Text(challenge.challenge.message.isEmpty ? challenge.endpointTag : challenge.challenge.message)
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("打开认证")
+                                    .font(.callout.weight(.semibold))
                             }
-                            Spacer()
-                            Text("打开认证")
-                                .font(.callout.weight(.semibold))
+                            .padding(22)
                         }
-                        .padding(22)
+                        .buttonStyle(.card)
                     }
-                    .buttonStyle(.card)
-                }
 
-                if let tsAuth = store.tailscaleEndpoints.first(where: { $0.authURL != nil }) {
-                    tailscaleLargeQRCodeCard(tsAuth)
-                }
-
-                // Scenarios Grid
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("网络场景")
-                        .font(.title3.weight(.semibold))
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 24)], spacing: 24) {
-                        ForEach(store.library.scenarios) { scenario in
-                            let isSelected = scenario.id == store.activeScenarioID
-                            Button {
-                                Task { await handleScenarioTap(scenario, isSelected: isSelected) }
-                            } label: {
-                                tvScenarioCardContent(
-                                    scenario,
-                                    isSelected: isSelected,
-                                    finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID
-                                )
+                    if !store.tailscaleEndpoints.isEmpty {
+                        ForEach(store.tailscaleEndpoints) { ts in
+                            if ts.authURL != nil {
+                                tailscaleLargeQRCodeCard(ts)
+                            } else {
+                                tailscaleConnectedStatusCard(ts, targetNames: targetNames)
                             }
-                            .buttonStyle(.card)
                         }
                     }
-                }
-                .focusSection()
 
-                // Groups & Latency
-                if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
-                    tvGroupsSection(targetNames: targetNames)
-                        .focusSection()
+                    // Scenarios Grid
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text("网络场景")
+                            .font(.title3.weight(.semibold))
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 24)], spacing: 24) {
+                            ForEach(store.library.scenarios) { scenario in
+                                let isSelected = scenario.id == store.activeScenarioID
+                                Button {
+                                    Task { await handleScenarioTap(scenario, isSelected: isSelected) }
+                                } label: {
+                                    tvScenarioCardContent(
+                                        scenario,
+                                        isSelected: isSelected,
+                                        finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID
+                                    )
+                                }
+                                .buttonStyle(.card)
+                            }
+                        }
+                    }
+                    .focusSection()
+
+                    // Groups & Latency
+                    if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
+                        tvGroupsSection(targetNames: targetNames)
+                            .focusSection()
+                    }
                 }
+                .padding(.horizontal, 48)
+                .padding(.vertical, 32)
             }
-            .padding(.horizontal, 48)
-            .padding(.vertical, 32)
         }
     }
 
@@ -364,30 +397,48 @@ private struct TVDashboardTabView: View {
     }
 
     private func tvScenarioCardContent(_ scenario: XDialScenario, isSelected: Bool, finalLineName: String) -> some View {
-        let activeColor = isSelected
-            ? (store.connectionPhase.isActive ? XDialTheme.phaseColor(store.connectionPhase) : XDialTheme.accent)
-            : Color.secondary
+        let runningScenarioID = store.appliedScenarioID ?? store.activeScenarioID
+        let isRunningScenario = store.connectionPhase.isConnected && scenario.id == runningScenarioID
+        let isPendingScenario = store.connectionPhase.isConnected
+            && scenario.id == store.activeScenarioID
+            && store.appliedScenarioID != nil
+            && store.appliedScenarioID != scenario.id
+        let isHighlighted = isSelected || isRunningScenario
+        let activeColor: Color = {
+            if isRunningScenario { return XDialTheme.connected }
+            if isPendingScenario { return XDialTheme.connecting }
+            guard isSelected else { return Color.secondary }
+            return store.connectionPhase.isActive ? XDialTheme.phaseColor(store.connectionPhase) : XDialTheme.accent
+        }()
+        let badgeInfo: (text: String, tint: Color)? = {
+            if store.connectionPhase.isConnected {
+                if isRunningScenario { return ("运行中", XDialTheme.connected) }
+                if isPendingScenario { return ("待应用", XDialTheme.connecting) }
+                return nil
+            }
+            return isSelected ? ("当前", activeColor) : nil
+        }()
         return HStack(spacing: 18) {
             ZStack {
                 Circle()
-                    .fill(activeColor.opacity(isSelected ? 0.2 : 0.1))
+                    .fill(activeColor.opacity(isHighlighted ? 0.2 : 0.1))
                     .frame(width: 64, height: 64)
                 Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
                     .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(isSelected ? activeColor : .primary)
+                    .foregroundStyle(isHighlighted ? activeColor : .primary)
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Text(scenario.name)
                         .font(.title3.weight(.semibold))
-                    if isSelected {
-                        Text(store.connectionPhase.isConnected ? "运行中" : "当前")
+                    if let badge = badgeInfo {
+                        Text(badge.text)
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 3)
-                            .background(activeColor.opacity(0.18), in: Capsule())
-                            .foregroundStyle(activeColor)
+                            .background(badge.tint.opacity(0.18), in: Capsule())
+                            .foregroundStyle(badge.tint)
                     }
                 }
                 Text("\(scenario.rules.filter(\.isEnabled).count) 条规则 · 兜底 \(finalLineName)")
@@ -399,6 +450,35 @@ private struct TVDashboardTabView: View {
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tailscaleConnectedStatusCard(_ snapshot: TailscaleRuntimeSnapshot, targetNames: [String: String]) -> some View {
+        let displayName = targetNames[snapshot.endpointTag] ?? snapshot.endpointTag
+        let statusLine = snapshot.stateText.isEmpty ? snapshot.backendState : snapshot.stateText
+        let ipSuffix = (snapshot.selfPeer?.tailscaleIPs.first).map { " · IP \($0)" } ?? ""
+        let exitSuffix = snapshot.exitNode.map { " · Exit Node \($0.hostName)" } ?? ""
+        return Button {
+            inspectingTailscale = snapshot
+        } label: {
+            HStack(spacing: 18) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .font(.title2)
+                    .foregroundStyle(XDialTheme.connected)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tailscale · \(displayName)")
+                        .font(.headline)
+                    Text("\(statusLine)\(ipSuffix)\(exitSuffix)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("状态与 Exit Node")
+                    .font(.callout.weight(.semibold))
+            }
+            .padding(22)
+        }
+        .buttonStyle(.card)
+        .focusSection()
     }
 
     private func tailscaleLargeQRCodeCard(_ snapshot: TailscaleRuntimeSnapshot) -> some View {
@@ -490,55 +570,51 @@ private struct TVDashboardTabView: View {
                     let isSelector = group.mode == XDialConstants.groupModeSelector
                     let effectiveSelected = (group.selected?.isEmpty == false) ? group.selected : members.first
 
-                    VStack(alignment: .leading, spacing: 16) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(group.name)
-                                    .font(.headline)
-                                Text("模式：\(group.mode) · 成员 \(members.count)")
-                                    .font(.callout)
+                    if isSelector && !members.isEmpty {
+                        VStack(alignment: .leading, spacing: 16) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(group.name)
+                                        .font(.headline)
+                                    Text("模式：\(group.mode) · 成员 \(members.count)")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("可预设默认节点")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Text(isSelector ? "可预设默认节点" : "连接后自动测速")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
 
-                        if isSelector {
-                            if members.isEmpty {
-                                Text("该线路组暂无可用成员")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 18)], spacing: 18) {
-                                    ForEach(members, id: \.self) { memberID in
-                                        let isMemberSelected = effectiveSelected == memberID
-                                        Button {
-                                            Task { await selectGroupMember(groupTag: group.id, outboundTag: memberID) }
-                                        } label: {
-                                            HStack(spacing: 12) {
-                                                Image(systemName: isMemberSelected ? "checkmark.circle.fill" : "circle")
-                                                    .foregroundStyle(isMemberSelected ? XDialTheme.accent : .secondary)
-                                                Text(targetNames[memberID] ?? memberID)
-                                                    .lineLimit(1)
-                                                Spacer()
-                                            }
-                                            .padding(18)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 18)], spacing: 18) {
+                                ForEach(members, id: \.self) { memberID in
+                                    let isMemberSelected = effectiveSelected == memberID
+                                    Button {
+                                        Task { await selectGroupMember(groupTag: group.id, outboundTag: memberID) }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: isMemberSelected ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(isMemberSelected ? XDialTheme.accent : .secondary)
+                                            Text(targetNames[memberID] ?? memberID)
+                                                .lineLimit(1)
+                                            Spacer()
                                         }
-                                        .buttonStyle(.card)
+                                        .padding(18)
                                     }
+                                    .buttonStyle(.card)
                                 }
                             }
-                        } else if !members.isEmpty {
-                            let previewNames = members.prefix(6).map { targetNames[$0] ?? $0 }
-                            Text(previewNames.joined(separator: " · ") + (members.count > 6 ? " · 等 \(members.count) 个节点" : ""))
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
                         }
+                        .padding(22)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    } else {
+                        TVOfflineGroupCard(
+                            group: group,
+                            members: members,
+                            isSelector: isSelector,
+                            targetNames: targetNames
+                        )
                     }
-                    .padding(22)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 }
             }
         }
@@ -555,7 +631,8 @@ private struct TVDashboardTabView: View {
 
     private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
         actionError = nil
-        guard !isSelected else { return }
+        let isAlreadyApplied = isSelected && (!store.connectionPhase.isConnected || store.appliedScenarioID == nil || store.appliedScenarioID == scenario.id)
+        guard !isAlreadyApplied else { return }
         do {
             if store.connectionPhase.isActive {
                 try await store.switchScenario(scenario.id)
@@ -586,6 +663,51 @@ private struct TVDashboardTabView: View {
     }
 }
 
+private struct TVOfflineGroupCard: View {
+    let group: XDialLineGroup
+    let members: [String]
+    let isSelector: Bool
+    let targetNames: [String: String]
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.name)
+                        .font(.headline)
+                    Text("模式：\(group.mode) · 成员 \(members.count)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(isSelector ? "可预设默认节点" : "连接后自动测速")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if isSelector {
+                Text("该线路组暂无可用成员")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if !members.isEmpty {
+                let previewNames = members.prefix(6).map { targetNames[$0] ?? $0 }
+                Text(previewNames.joined(separator: " · ") + (members.count > 6 ? " · 等 \(members.count) 个节点" : ""))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(22)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isFocused ? Color.white.opacity(0.65) : Color.clear, lineWidth: 3)
+        )
+        .focusable()
+        .focused($isFocused)
+    }
+}
+
 // MARK: - 2. Subscriptions & Config Tab
 
 private struct TVSubscriptionsTabView: View {
@@ -595,7 +717,7 @@ private struct TVSubscriptionsTabView: View {
     @Binding var scenarioPendingDeletion: XDialScenario?
     @Binding var editingScenario: XDialScenario?
     @Binding var showNewScenarioSheet: Bool
-    @Binding var quickLinePreset: TVQuickLinePreset?
+    @Binding var lineSheetTarget: TVLineSheetTarget?
     @Binding var actionError: String?
 
     @State private var importMode: TVSubscriptionImportMode = .url
@@ -613,46 +735,48 @@ private struct TVSubscriptionsTabView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                TVSharedBannersView(store: store, actionError: $actionError)
+        VStack(spacing: 0) {
+            TVSharedBannersView(store: store, actionError: $actionError)
 
-                importSubscriptionCard
-                    .focusSection()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 28) {
+                    importSubscriptionCard
+                        .focusSection()
 
-                sourcesSection
-                    .focusSection()
+                    sourcesSection
+                        .focusSection()
 
-                scenariosManagementSection
-                    .focusSection()
+                    scenariosManagementSection
+                        .focusSection()
 
-                quickEndpointsAndLinesSection
-                    .focusSection()
+                    quickEndpointsAndLinesSection
+                        .focusSection()
 
-                if !store.tailscaleEndpoints.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("Tailscale 运行端点")
-                            .font(.title3.weight(.semibold))
-                        ForEach(store.tailscaleEndpoints) { ts in
-                            Button {
-                                inspectingTailscale = ts
-                            } label: {
-                                HStack {
-                                    Text(ts.endpointTag)
-                                    Spacer()
-                                    Text(ts.stateText.isEmpty ? ts.backendState : ts.stateText)
-                                        .foregroundStyle(.secondary)
+                    if !store.tailscaleEndpoints.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("Tailscale 运行端点")
+                                .font(.title3.weight(.semibold))
+                            ForEach(store.tailscaleEndpoints) { ts in
+                                Button {
+                                    inspectingTailscale = ts
+                                } label: {
+                                    HStack {
+                                        Text(ts.endpointTag)
+                                        Spacer()
+                                        Text(ts.stateText.isEmpty ? ts.backendState : ts.stateText)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(18)
                                 }
-                                .padding(18)
+                                .buttonStyle(.card)
                             }
-                            .buttonStyle(.card)
                         }
+                        .focusSection()
                     }
-                    .focusSection()
                 }
+                .padding(.horizontal, 48)
+                .padding(.vertical, 32)
             }
-            .padding(.horizontal, 48)
-            .padding(.vertical, 32)
         }
     }
 
@@ -864,14 +988,14 @@ private struct TVSubscriptionsTabView: View {
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Button {
-                    quickLinePreset = .tailscale
+                    lineSheetTarget = .create(.tailscale)
                 } label: {
                     Label("添加 Tailscale", systemImage: "point.3.connected.trianglepath.dotted")
                 }
                 .buttonStyle(.borderedProminent)
 
                 Button {
-                    quickLinePreset = .openconnect
+                    lineSheetTarget = .create(.openconnect)
                 } label: {
                     Label("添加 OpenConnect / 代理", systemImage: "plus.circle")
                 }
@@ -893,6 +1017,11 @@ private struct TVSubscriptionsTabView: View {
                         }
                         Spacer()
                         if (line.sourceID ?? "").isEmpty {
+                            Button("编辑") {
+                                lineSheetTarget = .edit(line)
+                            }
+                            .buttonStyle(.bordered)
+
                             Button("删除", role: .destructive) {
                                 actionError = nil
                                 do {
@@ -1040,11 +1169,12 @@ private struct TVDiagnosticsTabView: View {
     @State private var remoteDNSPath = "/dns-query"
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                TVSharedBannersView(store: store, actionError: $actionError)
+        VStack(spacing: 0) {
+            TVSharedBannersView(store: store, actionError: $actionError)
 
-                VStack(alignment: .leading, spacing: 14) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 14) {
                     Text("路由与 DNS 归因分析 (Explain)")
                         .font(.title3.weight(.semibold))
                     ExplainInspectorView(
@@ -1126,17 +1256,18 @@ private struct TVDiagnosticsTabView: View {
 
                 TVLiveLogsCard(store: store)
                     .focusSection()
-            }
-            .padding(.horizontal, 48)
-            .padding(.vertical, 32)
-            .onAppear {
-                syncDNSFieldsFromStore()
-            }
-            .onChange(of: store.library.settings.remoteDNSServer) { _, _ in
-                syncDNSFieldsFromStore()
-            }
-            .onChange(of: store.library.settings.remoteDNSPath) { _, _ in
-                syncDNSFieldsFromStore()
+                }
+                .padding(.horizontal, 48)
+                .padding(.vertical, 32)
+                .onAppear {
+                    syncDNSFieldsFromStore()
+                }
+                .onChange(of: store.library.settings.remoteDNSServer) { _, _ in
+                    syncDNSFieldsFromStore()
+                }
+                .onChange(of: store.library.settings.remoteDNSPath) { _, _ in
+                    syncDNSFieldsFromStore()
+                }
             }
         }
     }
@@ -1182,6 +1313,20 @@ private enum TVQuickLinePreset: String, Identifiable {
     case openconnect
 
     var id: String { rawValue }
+}
+
+private enum TVLineSheetTarget: Identifiable {
+    case create(TVQuickLinePreset)
+    case edit(XDialLine)
+
+    var id: String {
+        switch self {
+        case .create(let preset):
+            return "create-\(preset.rawValue)"
+        case .edit(let line):
+            return "edit-\(line.id)"
+        }
+    }
 }
 
 @ViewBuilder
@@ -1262,6 +1407,7 @@ private struct TVNewScenarioSheet: View {
 
 private struct TVLiveLogsCard: View {
     let store: AppStore
+    @FocusState private var isLogsContainerFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1274,16 +1420,29 @@ private struct TVLiveLogsCard: View {
                 }
                 .buttonStyle(.bordered)
             }
-            if store.logs.isEmpty {
-                Text("暂无运行日志")
-                    .foregroundStyle(.secondary)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 6) {
+                if store.logs.isEmpty {
+                    Text("暂无运行日志")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
                     ForEach(Array(store.logs.suffix(40).reversed())) { entry in
                         TVLogRowView(text: "[\(XDialTheme.formatLogTime(entry.timestamp))] \(entry.message)")
                     }
                 }
             }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(isLogsContainerFocused ? Color.white.opacity(0.08) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isLogsContainerFocused ? Color.white.opacity(0.6) : Color.clear, lineWidth: 2)
+            )
+            .focusable()
+            .focused($isLogsContainerFocused)
         }
         .padding(24)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -1292,20 +1451,13 @@ private struct TVLiveLogsCard: View {
 
 private struct TVLogRowView: View {
     let text: String
-    @FocusState private var isFocused: Bool
 
     var body: some View {
         Text(text)
             .font(.caption.monospaced())
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isFocused ? Color.white.opacity(0.14) : Color.clear)
-            )
-            .focusable()
-            .focused($isFocused)
+            .padding(.vertical, 4)
     }
 }
 
@@ -1468,34 +1620,79 @@ private struct TVScenarioEditorSheet: View {
 
 private struct TVNewLineSheet: View {
     @Bindable var store: AppStore
+    let editingLine: XDialLine?
     @Environment(\.dismiss) private var dismiss
 
     @State private var name: String
     @State private var lineType: String
-    @State private var server = ""
-    @State private var portText = "443"
-    @State private var username = ""
-    @State private var secret = ""
-    @State private var ssMethod = "aes-256-gcm"
+    @State private var server: String
+    @State private var portText: String
+    @State private var username: String
+    @State private var secret: String
+    @State private var ocCookieInput: String
+    @State private var ssMethod: String
     @State private var tlsEnabled: Bool
-    @State private var tailscaleHostname = ""
-    @State private var tailscaleControlURL = ""
-    @State private var tailscaleAcceptRoutes = true
-    @State private var setAsCurrentScenarioFinal = true
+    @State private var tailscaleHostname: String
+    @State private var tailscaleControlURL: String
+    @State private var tailscaleAcceptRoutes: Bool
+    @State private var setAsCurrentScenarioFinal: Bool
     @State private var savedLineID: String?
     @State private var errorMessage: String?
 
-    init(store: AppStore, preset: TVQuickLinePreset) {
+    init(store: AppStore, preset: TVQuickLinePreset?, editingLine: XDialLine? = nil) {
         self.store = store
-        switch preset {
-        case .tailscale:
-            self._name = State(initialValue: "Tailscale")
-            self._lineType = State(initialValue: XDialConstants.lineTypeTailscale)
-            self._tlsEnabled = State(initialValue: false)
-        case .openconnect:
-            self._name = State(initialValue: "")
-            self._lineType = State(initialValue: XDialConstants.lineTypeOpenConnect)
-            self._tlsEnabled = State(initialValue: true)
+        self.editingLine = editingLine
+        if let line = editingLine {
+            let type = line.type
+            self._name = State(initialValue: line.name)
+            self._lineType = State(initialValue: type)
+            self._server = State(initialValue: line.server ?? "")
+            self._portText = State(initialValue: line.serverPort.map(String.init) ?? "443")
+            self._username = State(initialValue: line.username ?? "")
+            let isUUID = type == XDialConstants.lineTypeVLESS
+                || type == XDialConstants.lineTypeVMess
+                || type == XDialConstants.lineTypeTUIC
+            let resolvedSecret: String
+            if type == XDialConstants.lineTypeTailscale {
+                resolvedSecret = line.tailscale?.authKeyRef.flatMap { store.credentials[$0] } ?? ""
+            } else if isUUID {
+                resolvedSecret = (line.uuid?.isEmpty == false ? line.uuid : nil)
+                    ?? line.credentialRef.flatMap { store.credentials[$0] }
+                    ?? ""
+            } else {
+                resolvedSecret = line.credentialRef.flatMap { store.credentials[$0] } ?? ""
+            }
+            self._secret = State(initialValue: resolvedSecret)
+            self._ocCookieInput = State(initialValue: line.openconnect?.cookieRef.flatMap { store.credentials[$0] } ?? "")
+            self._ssMethod = State(initialValue: line.method ?? "aes-256-gcm")
+            self._tlsEnabled = State(initialValue: line.tls?.enabled ?? (line.tls != nil))
+            self._tailscaleHostname = State(initialValue: line.tailscale?.hostname ?? "")
+            self._tailscaleControlURL = State(initialValue: line.tailscale?.controlURL ?? "")
+            self._tailscaleAcceptRoutes = State(initialValue: line.tailscale?.acceptRoutes ?? true)
+            self._setAsCurrentScenarioFinal = State(initialValue: store.activeScenario?.finalLineID == line.id)
+            self._savedLineID = State(initialValue: line.id)
+        } else {
+            switch preset ?? .openconnect {
+            case .tailscale:
+                self._name = State(initialValue: "Tailscale")
+                self._lineType = State(initialValue: XDialConstants.lineTypeTailscale)
+                self._tlsEnabled = State(initialValue: false)
+            case .openconnect:
+                self._name = State(initialValue: "")
+                self._lineType = State(initialValue: XDialConstants.lineTypeOpenConnect)
+                self._tlsEnabled = State(initialValue: true)
+            }
+            self._server = State(initialValue: "")
+            self._portText = State(initialValue: "443")
+            self._username = State(initialValue: "")
+            self._secret = State(initialValue: "")
+            self._ocCookieInput = State(initialValue: "")
+            self._ssMethod = State(initialValue: "aes-256-gcm")
+            self._tailscaleHostname = State(initialValue: "")
+            self._tailscaleControlURL = State(initialValue: "")
+            self._tailscaleAcceptRoutes = State(initialValue: true)
+            self._setAsCurrentScenarioFinal = State(initialValue: true)
+            self._savedLineID = State(initialValue: nil)
         }
     }
 
@@ -1576,6 +1773,11 @@ private struct TVNewLineSheet: View {
                             SecureField(isOpenConnect ? "密码（可选）" : "密码", text: $secret)
                         }
 
+                        if isOpenConnect {
+                            SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
+                                .autocorrectionDisabled()
+                        }
+
                         if supportsOptionalTLS {
                             Toggle("启用 TLS", isOn: $tlsEnabled)
                         }
@@ -1593,7 +1795,7 @@ private struct TVNewLineSheet: View {
                     }
                 }
             }
-            .navigationTitle(isTailscale ? "添加 Tailscale" : "添加线路")
+            .navigationTitle(editingLine != nil ? "编辑线路" : (isTailscale ? "添加 Tailscale" : "添加线路"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -1624,8 +1826,9 @@ private struct TVNewLineSheet: View {
             return
         }
 
-        let lineID = savedLineID ?? "line-\(UUID().uuidString.prefix(6).lowercased())"
+        let lineID = editingLine?.id ?? savedLineID ?? "line-\(UUID().uuidString.prefix(6).lowercased())"
         let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOCCookie = ocCookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1635,7 +1838,7 @@ private struct TVNewLineSheet: View {
         } else {
             let cleanPort = portText.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleanPort.isEmpty {
-                parsedPort = 443
+                parsedPort = isOpenConnect ? nil : 443
             } else if let portValue = UInt16(cleanPort), portValue > 0 {
                 parsedPort = portValue
             } else {
@@ -1644,63 +1847,104 @@ private struct TVNewLineSheet: View {
             }
         }
 
-        var line = XDialLine(
-            id: lineID,
-            name: cleanName,
-            type: lineType,
-            server: trimmedServer.isEmpty ? nil : trimmedServer,
-            serverPort: parsedPort,
-            username: trimmedUser.isEmpty ? nil : trimmedUser
-        )
-
-        var secretToSave: String?
-        if isTailscale {
-            let cleanHost = tailscaleHostname.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanControl = tailscaleControlURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let authRef = trimmedSecret.isEmpty ? nil : "line:\(lineID):ts-auth"
-            line.tailscale = XDialTailscaleOptions(
-                controlURL: cleanControl.isEmpty ? nil : cleanControl,
-                hostname: cleanHost.isEmpty ? nil : cleanHost,
-                acceptRoutes: tailscaleAcceptRoutes,
-                authKeyRef: authRef
-            )
-        } else if isOpenConnect {
-            line.openconnect = XDialOpenConnectOptions(flavor: "anyconnect")
-            if !trimmedSecret.isEmpty {
-                secretToSave = trimmedSecret
-            }
-        } else {
-            if lineType == XDialConstants.lineTypeShadowsocks {
-                line.method = ssMethod
-            }
-            if isUUIDProtocol {
-                line.uuid = trimmedSecret.isEmpty ? nil : trimmedSecret
-            } else if !trimmedSecret.isEmpty {
-                secretToSave = trimmedSecret
-            }
-            if supportsOptionalTLS && tlsEnabled {
-                line.tls = XDialTLSOptions(enabled: true)
-            }
-        }
+        var line = editingLine ?? XDialLine(id: lineID, name: cleanName, type: lineType)
+        line.id = lineID
+        line.name = cleanName
+        line.type = lineType
+        line.server = isTailscale ? nil : (trimmedServer.isEmpty ? nil : trimmedServer)
+        line.serverPort = parsedPort
+        let supportsUsername = isOpenConnect || lineType == XDialConstants.lineTypeSOCKS || lineType == XDialConstants.lineTypeHTTP || lineType == XDialConstants.lineTypeSSH
+        line.username = supportsUsername ? (trimmedUser.isEmpty ? nil : trimmedUser) : nil
 
         var updatedLib = store.library
         var updatedCreds = store.credentials
 
-        if let secretToSave, !secretToSave.isEmpty {
-            let ref = line.credentialRef?.isEmpty == false
-                ? line.credentialRef!
-                : "line:\(lineID):secret"
-            line.credentialRef = ref
-            updatedCreds[ref] = secretToSave
-        }
-        if isTailscale, let authRef = line.tailscale?.authKeyRef, !trimmedSecret.isEmpty {
-            updatedCreds[authRef] = trimmedSecret
+        if isTailscale {
+            line.uuid = nil
+            line.method = nil
+            line.tls = nil
+            line.openconnect = nil
+            line.wireguard = nil
+            line.credentialRef = nil
+            let cleanHost = tailscaleHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanControl = tailscaleControlURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            var ts = editingLine?.tailscale ?? XDialTailscaleOptions()
+            ts.controlURL = cleanControl.isEmpty ? nil : cleanControl
+            ts.hostname = cleanHost.isEmpty ? nil : cleanHost
+            ts.acceptRoutes = tailscaleAcceptRoutes
+            if !trimmedSecret.isEmpty {
+                let authRef = ts.authKeyRef?.isEmpty == false ? ts.authKeyRef! : "line:\(lineID):ts-auth"
+                ts.authKeyRef = authRef
+                updatedCreds[authRef] = trimmedSecret
+            } else {
+                ts.authKeyRef = nil
+            }
+            line.tailscale = ts
+        } else if isOpenConnect {
+            line.uuid = nil
+            line.method = nil
+            line.tls = nil
+            line.tailscale = nil
+            line.wireguard = nil
+            var oc = editingLine?.openconnect ?? XDialOpenConnectOptions(flavor: "anyconnect")
+            if (oc.flavor ?? "").isEmpty {
+                oc.flavor = "anyconnect"
+            }
+            if !trimmedSecret.isEmpty {
+                let ref = line.credentialRef?.isEmpty == false ? line.credentialRef! : "line:\(lineID):secret"
+                line.credentialRef = ref
+                updatedCreds[ref] = trimmedSecret
+            } else {
+                line.credentialRef = nil
+            }
+            if !trimmedOCCookie.isEmpty {
+                let cookieRef = oc.cookieRef?.isEmpty == false ? oc.cookieRef! : "line:\(lineID):cookie"
+                oc.cookieRef = cookieRef
+                updatedCreds[cookieRef] = trimmedOCCookie
+            } else {
+                oc.cookieRef = nil
+            }
+            line.openconnect = oc
+        } else {
+            line.openconnect = nil
+            line.tailscale = nil
+            line.wireguard = nil
+            line.method = (lineType == XDialConstants.lineTypeShadowsocks) ? ssMethod : nil
+            if isUUIDProtocol {
+                line.uuid = trimmedSecret.isEmpty ? nil : trimmedSecret
+                line.credentialRef = nil
+            } else {
+                line.uuid = nil
+                if !trimmedSecret.isEmpty {
+                    let ref = line.credentialRef?.isEmpty == false ? line.credentialRef! : "line:\(lineID):secret"
+                    line.credentialRef = ref
+                    updatedCreds[ref] = trimmedSecret
+                } else {
+                    line.credentialRef = nil
+                }
+            }
+            if supportsOptionalTLS && tlsEnabled {
+                var tls = editingLine?.tls ?? XDialTLSOptions(enabled: true)
+                tls.enabled = true
+                line.tls = tls
+            } else {
+                line.tls = nil
+            }
         }
 
         if let index = updatedLib.lines.firstIndex(where: { $0.id == line.id }) {
             updatedLib.lines[index] = line
         } else {
             updatedLib.lines.append(line)
+        }
+
+        if let oldLine = editingLine {
+            let stillReferenced = updatedLib.lines.reduce(into: Set<String>()) { acc, item in
+                acc.formUnion(item.credentialRefs)
+            }
+            for ref in oldLine.credentialRefs where !stillReferenced.contains(ref) {
+                updatedCreds.removeValue(forKey: ref)
+            }
         }
 
         if setAsCurrentScenarioFinal,

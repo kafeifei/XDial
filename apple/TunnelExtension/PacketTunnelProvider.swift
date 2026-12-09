@@ -11,11 +11,15 @@ private struct UnsafeSendableBox<T>: @unchecked Sendable {
 /// Single cross-platform `NEPacketTunnelProvider` shared by macOS System Extension,
 /// iOS App Extension, and tvOS App Extension.
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
+    private static let lifecycleQueue = DispatchQueue(label: "com.kafeifei.xdial.tunnel.lifecycle", qos: .userInitiated)
+    private static let activeProviderLock = NSLock()
+    nonisolated(unsafe) private static weak var activeProvider: PacketTunnelProvider?
+
     private let stateLock = NSLock()
-    private let lifecycleQueue = DispatchQueue(label: "com.kafeifei.xdial.tunnel.lifecycle", qos: .userInitiated)
     private var tunnelGeneration: UInt64 = 0
     private var platformInterface: ExtensionPlatformInterface?
     private var currentScenarioID: String = ""
+    private var currentRuntimeFingerprint: String?
     private var commandPort: Int = 0
     private var commandSecret: String = ""
     private var lastError: String?
@@ -56,7 +60,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         // Dispatch onto a dedicated serial lifecycle queue (off NEProvider's internal serial XPC queue)
         // so openTun can call setTunnelNetworkSettings(...) without deadlocking while serializing starts & reloads.
         let completionBox = UnsafeSendableBox(value: completionHandler)
-        lifecycleQueue.async { [weak self] in
+        Self.lifecycleQueue.async { [weak self] in
             guard let self else {
                 completionBox.value(NSError(domain: "com.kafeifei.xdial.tunnel", code: 9, userInfo: [
                     NSLocalizedDescriptionKey: "NEPacketTunnelProvider 已释放"
@@ -66,6 +70,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             self.startTunnelOffQueue(
                 singBoxJSON: singBoxJSON,
                 scenarioID: resolved.scenarioID,
+                runtimeFingerprint: resolved.runtimeFingerprint,
                 generation: generation,
                 baseRoot: baseRoot,
                 workingRoot: workingRoot,
@@ -78,6 +83,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private func startTunnelOffQueue(
         singBoxJSON: String,
         scenarioID: String,
+        runtimeFingerprint: String?,
         generation: UInt64,
         baseRoot: URL,
         workingRoot: URL,
@@ -94,10 +100,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 return
             }
 
+            if let oldProvider = Self.swapActiveProvider(with: self), oldProvider !== self {
+                oldProvider.invalidateGenerationForReplacement()
+                oldProvider.cleanupRuntime()
+            }
+
             // Ensure any leftover runtime from an ungraceful restart is closed before starting a new instance.
-            cleanupRuntime()
+            cleanupRuntime(clearActiveRegistration: false)
 
             guard isCurrentGeneration(generation) else {
+                Self.clearActiveProviderIfCurrent(self)
                 completionHandler(Self.cancelledStartError())
                 return
             }
@@ -129,8 +141,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             setupOptions.commandServerListenPort = listenPort
             setupOptions.commandServerSecret = secret
             setupOptions.crashReportSource = "tunnel"
+            setupOptions.appVersion = BuildIdentity.appBuildNumber
+            setupOptions.appMarketingVersion = BuildIdentity.appMarketingVersion
+            #if os(macOS)
             setupOptions.logMaxLines = 500
-            #if !os(macOS)
+            #else
+            setupOptions.logMaxLines = 100
             setupOptions.oomKillerEnabled = true
             setupOptions.oomMemoryLimit = 0
             #endif
@@ -144,11 +160,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             LibboxReloadSetupOptions(setupOptions)
 
             guard isCurrentGeneration(generation) else {
+                Self.clearActiveProviderIfCurrent(self)
                 completionHandler(Self.cancelledStartError())
                 return
             }
 
             let createdPlatform = ExtensionPlatformInterface(provider: self)
+            createdPlatform.onUnderlayAddressChanged = { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let activeServer = self.commandServer
+                self.stateLock.unlock()
+                activeServer?.resetNetwork()
+            }
             var serverError: NSError?
             guard let createdServer = LibboxNewCommandServer(self, createdPlatform, &serverError), serverError == nil else {
                 createdPlatform.stopMonitoring()
@@ -162,17 +186,22 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             try createdServer.start()
             guard isCurrentGeneration(generation) else {
                 Self.closeUnpublishedRuntime(platform: createdPlatform, server: createdServer)
+                Self.clearActiveProviderIfCurrent(self)
                 completionHandler(Self.cancelledStartError())
                 return
             }
 
             let overrideOptions = LibboxOverrideOptions()
-            try createdServer.startOrReloadService(singBoxJSON, options: overrideOptions)
+            do {
+                defer { scrubPlaintextConfigurationFile(baseRoot: baseRoot) }
+                try createdServer.startOrReloadService(singBoxJSON, options: overrideOptions)
+            }
 
             stateLock.lock()
             guard self.tunnelGeneration == generation else {
                 stateLock.unlock()
                 Self.closeUnpublishedRuntime(platform: createdPlatform, server: createdServer)
+                Self.clearActiveProviderIfCurrent(self)
                 completionHandler(Self.cancelledStartError())
                 return
             }
@@ -181,16 +210,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             self.commandPort = Int(listenPort)
             self.commandSecret = secret
             self.currentScenarioID = scenarioID
+            self.currentRuntimeFingerprint = runtimeFingerprint
             self.lastError = nil
             stateLock.unlock()
 
             try? TunnelEnvelopeStore.saveExtensionLocalEnvelope(
                 singBoxJSON: singBoxJSON,
                 scenarioID: scenarioID,
+                runtimeFingerprint: runtimeFingerprint,
                 in: workingRoot
             )
             completionHandler(nil)
         } catch {
+            scrubPlaintextConfigurationFile(baseRoot: baseRoot)
             Self.closeUnpublishedRuntime(platform: platform, server: server)
             if isCurrentGeneration(generation) {
                 recordError(error.localizedDescription, ifGeneration: generation)
@@ -199,7 +231,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             completionHandler(error)
         }
         #else
-        _ = (generation, baseRoot, workingRoot, tempRoot, singBoxJSON, scenarioID)
+        _ = (generation, baseRoot, workingRoot, tempRoot, singBoxJSON, scenarioID, runtimeFingerprint)
         let err = NSError(domain: "com.kafeifei.xdial.tunnel", code: 14, userInfo: [
             NSLocalizedDescriptionKey: "TunnelExtension 未链接 Libbox.xcframework"
         ])
@@ -212,16 +244,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        _ = reason
         stateLock.lock()
         tunnelGeneration &+= 1
         stateLock.unlock()
 
         let completionBox = UnsafeSendableBox(value: completionHandler)
-        lifecycleQueue.async { [weak self] in
+        Self.lifecycleQueue.async { [weak self] in
             self?.cleanupRuntime()
-            if reason == .userInitiated {
-                TunnelEnvelopeStore.clearSharedEnvelope()
-            }
             completionBox.value()
         }
     }
@@ -263,15 +293,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 commandPort: commandPort,
                 commandSecret: commandSecret,
                 scenarioID: currentScenarioID,
+                runtimeFingerprint: currentRuntimeFingerprint,
                 lastError: lastError
             )
             stateLock.unlock()
             completionHandler?(try? JSONEncoder().encode(response))
 
-        case .reloadConfig(let singBoxJSON, let scenarioID):
+        case .reloadConfig(let singBoxJSON, let scenarioID, let runtimeFingerprint):
             #if canImport(Libbox)
             let completionBox = UnsafeSendableBox(value: completionHandler)
-            lifecycleQueue.async { [weak self] in
+            Self.lifecycleQueue.async { [weak self] in
                 guard let self else {
                     completionBox.value?(nil)
                     return
@@ -285,8 +316,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     completionBox.value?(try? JSONEncoder().encode(response))
                     return
                 }
+                let workingRoot = self.resolveWorkingDirectory()
+                let baseRoot = self.resolveBaseDirectory(workingFallback: workingRoot)
+                let previousEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)
                 do {
-                    try server.startOrReloadService(singBoxJSON, options: LibboxOverrideOptions())
+                    do {
+                        defer { self.scrubPlaintextConfigurationFile(baseRoot: baseRoot) }
+                        try server.startOrReloadService(singBoxJSON, options: LibboxOverrideOptions())
+                    }
                     self.stateLock.lock()
                     guard self.tunnelGeneration == generation else {
                         self.stateLock.unlock()
@@ -295,23 +332,40 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         return
                     }
                     self.currentScenarioID = scenarioID
+                    self.currentRuntimeFingerprint = runtimeFingerprint
                     self.lastError = nil
                     self.stateLock.unlock()
                     try? TunnelEnvelopeStore.saveExtensionLocalEnvelope(
                         singBoxJSON: singBoxJSON,
                         scenarioID: scenarioID,
-                        in: self.resolveWorkingDirectory()
+                        runtimeFingerprint: runtimeFingerprint,
+                        in: workingRoot
                     )
                     let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
                     completionBox.value?(try? JSONEncoder().encode(response))
                 } catch {
+                    self.scrubPlaintextConfigurationFile(baseRoot: baseRoot)
                     self.recordError(error.localizedDescription, ifGeneration: generation)
+                    var rolledBack = false
+                    if let previousEnvelope, !previousEnvelope.singBoxJSON.isEmpty, self.isCurrentGeneration(generation) {
+                        do {
+                            defer { self.scrubPlaintextConfigurationFile(baseRoot: baseRoot) }
+                            try server.startOrReloadService(previousEnvelope.singBoxJSON, options: LibboxOverrideOptions())
+                            rolledBack = true
+                        } catch {
+                            rolledBack = false
+                        }
+                    }
+                    if !rolledBack && self.isCurrentGeneration(generation) {
+                        self.cleanupRuntime()
+                        self.cancelTunnelWithError(error)
+                    }
                     let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: error.localizedDescription)
                     completionBox.value?(try? JSONEncoder().encode(response))
                 }
             }
             #else
-            _ = (singBoxJSON, scenarioID)
+            _ = (singBoxJSON, scenarioID, runtimeFingerprint)
             let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "Libbox 不可用")
             completionHandler?(try? JSONEncoder().encode(response))
             #endif
@@ -368,7 +422,41 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     }
     #endif
 
-    private func cleanupRuntime() {
+    private static func swapActiveProvider(with next: PacketTunnelProvider?) -> PacketTunnelProvider? {
+        activeProviderLock.lock()
+        defer { activeProviderLock.unlock() }
+        let previous = activeProvider
+        activeProvider = next
+        return previous
+    }
+
+    private static func clearActiveProviderIfCurrent(_ candidate: PacketTunnelProvider) {
+        activeProviderLock.lock()
+        if activeProvider === candidate {
+            activeProvider = nil
+        }
+        activeProviderLock.unlock()
+    }
+
+    private func invalidateGenerationForReplacement() {
+        stateLock.lock()
+        tunnelGeneration &+= 1
+        stateLock.unlock()
+    }
+
+    private func scrubPlaintextConfigurationFile(baseRoot: URL? = nil) {
+        let working = resolveWorkingDirectory()
+        let resolvedBase = baseRoot ?? resolveBaseDirectory(workingFallback: working)
+        try? FileManager.default.removeItem(at: resolvedBase.appendingPathComponent("configuration.json", isDirectory: false))
+        if resolvedBase.standardizedFileURL != working.standardizedFileURL {
+            try? FileManager.default.removeItem(at: working.appendingPathComponent("configuration.json", isDirectory: false))
+        }
+    }
+
+    private func cleanupRuntime(clearActiveRegistration: Bool = true) {
+        if clearActiveRegistration {
+            Self.clearActiveProviderIfCurrent(self)
+        }
         stateLock.lock()
         let platform = platformInterface
         platformInterface = nil
@@ -378,6 +466,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         #endif
         commandPort = 0
         commandSecret = ""
+        currentRuntimeFingerprint = nil
         stateLock.unlock()
 
         platform?.stopMonitoring()
@@ -385,6 +474,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         try? server?.closeService()
         server?.close()
         #endif
+        scrubPlaintextConfigurationFile()
     }
 
     private func recordError(_ message: String, ifGeneration generation: UInt64? = nil) {
@@ -401,37 +491,41 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         options: [String: NSObject]?,
         providerConfiguration: [String: Any]?,
         workingRoot: URL
-    ) -> (singBoxJSON: String?, scenarioID: String) {
+    ) -> (singBoxJSON: String?, scenarioID: String, runtimeFingerprint: String?) {
         let explicitScenarioID = (options?[TunnelProviderOptionKey.scenarioID] as? String)
+        let explicitFingerprint = (options?[TunnelProviderOptionKey.runtimeFingerprint] as? String)
         let providerScenarioID = (providerConfiguration?[TunnelProviderOptionKey.scenarioID] as? String)
 
         if let explicitJSON = options?[TunnelProviderOptionKey.singBoxJSON] as? String,
            !explicitJSON.isEmpty {
             let scenarioID = explicitScenarioID ?? providerScenarioID ?? ""
-            return (explicitJSON, scenarioID)
+            return (explicitJSON, scenarioID, explicitFingerprint)
         }
 
+        let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)
+            .flatMap { $0.singBoxJSON.isEmpty ? nil : $0 }
         #if !os(macOS)
-        if let sharedEnvelope = try? TunnelEnvelopeStore.loadSharedEnvelope(),
-           !sharedEnvelope.singBoxJSON.isEmpty {
-            let scenarioID = explicitScenarioID
-                ?? (sharedEnvelope.scenarioID.isEmpty ? nil : sharedEnvelope.scenarioID)
-                ?? providerScenarioID
-                ?? ""
-            return (sharedEnvelope.singBoxJSON, scenarioID)
+        let sharedEnvelope = (try? TunnelEnvelopeStore.loadSharedEnvelope())
+            .flatMap { $0.singBoxJSON.isEmpty ? nil : $0 }
+        let chosenEnvelope: TunnelStartEnvelope?
+        if let localEnvelope, let sharedEnvelope {
+            chosenEnvelope = sharedEnvelope.updatedAt >= localEnvelope.updatedAt ? sharedEnvelope : localEnvelope
+        } else {
+            chosenEnvelope = sharedEnvelope ?? localEnvelope
         }
+        #else
+        let chosenEnvelope = localEnvelope
         #endif
 
-        if let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot),
-           !localEnvelope.singBoxJSON.isEmpty {
+        if let chosenEnvelope {
             let scenarioID = explicitScenarioID
-                ?? (localEnvelope.scenarioID.isEmpty ? nil : localEnvelope.scenarioID)
+                ?? (chosenEnvelope.scenarioID.isEmpty ? nil : chosenEnvelope.scenarioID)
                 ?? providerScenarioID
                 ?? ""
-            return (localEnvelope.singBoxJSON, scenarioID)
+            return (chosenEnvelope.singBoxJSON, scenarioID, chosenEnvelope.runtimeFingerprint)
         }
 
-        return (nil, explicitScenarioID ?? providerScenarioID ?? "")
+        return (nil, explicitScenarioID ?? providerScenarioID ?? "", explicitFingerprint)
     }
 
     private func resolveBaseDirectory(workingFallback: URL) -> URL {
@@ -471,7 +565,7 @@ extension PacketTunnelProvider: LibboxCommandServerHandlerProtocol {
         stateLock.lock()
         tunnelGeneration &+= 1
         stateLock.unlock()
-        lifecycleQueue.async { [weak self] in
+        Self.lifecycleQueue.async { [weak self] in
             guard let self else { return }
             self.cleanupRuntime()
             self.cancelTunnelWithError(nil)
@@ -479,10 +573,12 @@ extension PacketTunnelProvider: LibboxCommandServerHandlerProtocol {
     }
 
     public func serviceReload() throws {
-        lifecycleQueue.async { [weak self] in
+        Self.lifecycleQueue.async { [weak self] in
             guard let self else { return }
             let workingRoot = self.resolveWorkingDirectory()
+            let baseRoot = self.resolveBaseDirectory(workingFallback: workingRoot)
             let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)
+            let previousEnvelope = localEnvelope
             #if !os(macOS)
             let sharedEnvelope = try? TunnelEnvelopeStore.loadSharedEnvelope()
             let resolvedEnvelope: TunnelStartEnvelope?
@@ -509,17 +605,44 @@ extension PacketTunnelProvider: LibboxCommandServerHandlerProtocol {
                 return
             }
             do {
-                try server.startOrReloadService(envelope.singBoxJSON, options: LibboxOverrideOptions())
+                do {
+                    defer { self.scrubPlaintextConfigurationFile(baseRoot: baseRoot) }
+                    try server.startOrReloadService(envelope.singBoxJSON, options: LibboxOverrideOptions())
+                }
                 self.stateLock.lock()
                 if self.tunnelGeneration == generation {
                     if !envelope.scenarioID.isEmpty {
                         self.currentScenarioID = envelope.scenarioID
                     }
+                    self.currentRuntimeFingerprint = envelope.runtimeFingerprint
                     self.lastError = nil
                 }
                 self.stateLock.unlock()
+                try? TunnelEnvelopeStore.saveExtensionLocalEnvelope(
+                    singBoxJSON: envelope.singBoxJSON,
+                    scenarioID: envelope.scenarioID,
+                    runtimeFingerprint: envelope.runtimeFingerprint,
+                    in: workingRoot
+                )
             } catch {
+                self.scrubPlaintextConfigurationFile(baseRoot: baseRoot)
                 self.recordError(error.localizedDescription, ifGeneration: generation)
+                var rolledBack = false
+                if let previousEnvelope,
+                   !previousEnvelope.singBoxJSON.isEmpty,
+                   self.isCurrentGeneration(generation) {
+                    do {
+                        defer { self.scrubPlaintextConfigurationFile(baseRoot: baseRoot) }
+                        try server.startOrReloadService(previousEnvelope.singBoxJSON, options: LibboxOverrideOptions())
+                        rolledBack = true
+                    } catch {
+                        rolledBack = false
+                    }
+                }
+                if !rolledBack && self.isCurrentGeneration(generation) {
+                    self.cleanupRuntime()
+                    self.cancelTunnelWithError(error)
+                }
             }
         }
     }

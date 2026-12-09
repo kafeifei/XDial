@@ -119,11 +119,11 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 
 	// Parse [Proxy Group]
 	type rawSurgeGroup struct {
-		name     string
-		typ      string
-		members  []string
-		kv       map[string]string
-		hasUse   bool
+		name    string
+		typ     string
+		members []string
+		kv      map[string]string
+		hasUse  bool
 	}
 	var rawGroups []rawSurgeGroup
 	groupIDByName := map[string]string{}

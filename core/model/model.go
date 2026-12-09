@@ -163,32 +163,32 @@ type OpenConnectOptions struct {
 }
 
 type TailscaleOptions struct {
-	StateDirectory     string   `json:"state_directory,omitempty"`
-	ControlURL         string   `json:"control_url,omitempty"`
-	Hostname           string   `json:"hostname,omitempty"`
-	AcceptRoutes       bool     `json:"accept_routes,omitempty"`
-	ExitNode           string   `json:"exit_node,omitempty"`
-	ExitNodeAllowLAN   bool     `json:"exit_node_allow_lan,omitempty"`
-	AuthKeyRef         string   `json:"auth_key_ref,omitempty"`
-	Ephemeral          bool     `json:"ephemeral,omitempty"`
-	Domains            []string `json:"domains,omitempty"` // explicit tailnet suffixes in addition to .ts.net
+	StateDirectory   string   `json:"state_directory,omitempty"`
+	ControlURL       string   `json:"control_url,omitempty"`
+	Hostname         string   `json:"hostname,omitempty"`
+	AcceptRoutes     bool     `json:"accept_routes,omitempty"`
+	ExitNode         string   `json:"exit_node,omitempty"`
+	ExitNodeAllowLAN bool     `json:"exit_node_allow_lan,omitempty"`
+	AuthKeyRef       string   `json:"auth_key_ref,omitempty"`
+	Ephemeral        bool     `json:"ephemeral,omitempty"`
+	Domains          []string `json:"domains,omitempty"` // explicit tailnet suffixes in addition to .ts.net
 }
 
 type WireGuardOptions struct {
-	LocalAddress     []string        `json:"local_address"`
-	PrivateKeyRef    string          `json:"private_key_ref"`
-	MTU              uint32          `json:"mtu,omitempty"`
-	Peers            []WireGuardPeer `json:"peers"`
+	LocalAddress  []string        `json:"local_address"`
+	PrivateKeyRef string          `json:"private_key_ref"`
+	MTU           uint32          `json:"mtu,omitempty"`
+	Peers         []WireGuardPeer `json:"peers"`
 }
 
 type WireGuardPeer struct {
-	Server           string   `json:"server"`
-	ServerPort       uint16   `json:"server_port"`
-	PublicKey        string   `json:"public_key"`
-	PreSharedKeyRef  string   `json:"pre_shared_key_ref,omitempty"`
-	AllowedIPs       []string `json:"allowed_ips,omitempty"`
-	Reserved         []uint8  `json:"reserved,omitempty"`
-	PersistentKeepalive uint16 `json:"persistent_keepalive,omitempty"`
+	Server              string   `json:"server"`
+	ServerPort          uint16   `json:"server_port"`
+	PublicKey           string   `json:"public_key"`
+	PreSharedKeyRef     string   `json:"pre_shared_key_ref,omitempty"`
+	AllowedIPs          []string `json:"allowed_ips,omitempty"`
+	Reserved            []uint8  `json:"reserved,omitempty"`
+	PersistentKeepalive uint16   `json:"persistent_keepalive,omitempty"`
 }
 
 type LineGroup struct {

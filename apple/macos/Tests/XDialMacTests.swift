@@ -160,6 +160,23 @@ final class ControlSocketServerTests: XCTestCase {
         let disconnectData = try XCTUnwrap(disconnectResp["data"] as? [String: Any])
         XCTAssertEqual(disconnectData["phase"] as? String, "disconnected")
 
+        // 7b. reload picks up external disk modifications via ControlSocketServer RPC
+        let externalWriter = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        var externalLib = try externalWriter.load()
+        externalLib.settings.remoteDNSServer = "1.0.0.1"
+        try externalWriter.save(externalLib)
+        let reloadResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"reload","params":{}}"#
+        )
+        XCTAssertEqual(reloadResp["ok"] as? Bool, true)
+        XCTAssertEqual(store.library.settings.remoteDNSServer, "1.0.0.1")
+
         // 8. unknown method returns structured error
         let unknownResp = try await Self.sendSocketRequest(
             socketPath: socketURL.path,
@@ -630,6 +647,47 @@ final class UpdateReleaseModelTests: XCTestCase {
             isDevelopmentIdentity: false
         )
         XCTAssertEqual(decision, .upToDate(currentVersion: "3.0.0", channel: .stable))
+    }
+
+    @MainActor
+    func testLiveSingleChannelManifestDecodingAndChannelURLs() throws {
+        XCTAssertEqual(
+            UpdateReleaseManager.manifestURL(for: .stable).absoluteString,
+            "https://saymiao.github.io/xdial-updates/stable.json"
+        )
+        XCTAssertEqual(
+            UpdateReleaseManager.manifestURL(for: .beta).absoluteString,
+            "https://saymiao.github.io/xdial-updates/beta.json"
+        )
+
+        let liveSingleChannelJSON = """
+        {
+          "version": "3.1.2",
+          "build": 312,
+          "downloadURL": "https://saymiao.github.io/xdial-updates/XDial-3.1.2.dmg",
+          "sha256": "abc123def456",
+          "notes": "Hotfix release"
+        }
+        """.data(using: .utf8)!
+
+        let manifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: liveSingleChannelJSON)
+        let decision = manifest.evaluate(
+            currentVersion: "3.1.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false,
+            currentBuildNumber: 310
+        )
+        guard case .updateAvailable(let cur, let target, let url, let sha, let notes, let ch) = decision else {
+            return XCTFail("Expected updateAvailable from live single-channel JSON, got \(decision)")
+        }
+        XCTAssertEqual(cur, "3.1.0")
+        XCTAssertEqual(target, "3.1.2")
+        XCTAssertEqual(url?.absoluteString, "https://saymiao.github.io/xdial-updates/XDial-3.1.2.dmg")
+        XCTAssertEqual(decision.actionDownloadURL?.absoluteString, "https://saymiao.github.io/xdial-updates/XDial-3.1.2.dmg")
+        XCTAssertEqual(sha, "abc123def456")
+        XCTAssertEqual(notes, "Hotfix release")
+        XCTAssertEqual(ch, .stable)
     }
 }
 

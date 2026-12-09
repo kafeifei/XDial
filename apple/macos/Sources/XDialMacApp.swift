@@ -12,6 +12,7 @@ final class MacAppRuntimeCoordinator {
     @ObservationIgnored let singleInstanceLock = HostSingleInstanceLock()
     var pendingDeepLink: WorkspaceDeepLink?
     @ObservationIgnored private var didStart = false
+    @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
 
     init() {
         ProcessInfo.processInfo.disableAutomaticTermination("XDial menu bar host")
@@ -39,6 +40,16 @@ final class MacAppRuntimeCoordinator {
         }
         didStart = true
 
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.store.handleHostDidBecomeActive()
+            }
+        }
+
         Task { @MainActor [weak self] in
             guard let self else { return }
             try? self.controlServer.start()
@@ -54,14 +65,21 @@ final class MacAppRuntimeCoordinator {
     }
 
     func prepareForRelaunch() {
+        if let observer = appActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            appActiveObserver = nil
+        }
+        store.prepareForHostExit()
         controlServer.stop()
         singleInstanceLock.release()
     }
 
     func gracefulShutdown() async {
-        if store.connectionPhase.isActive {
-            await store.disconnect()
+        if let observer = appActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            appActiveObserver = nil
         }
+        store.prepareForHostExit()
         controlServer.stop()
         singleInstanceLock.release()
     }
@@ -194,7 +212,20 @@ struct XDialMacApp: App {
                 NSApp.activate(ignoringOtherApps: true)
             }
             .onDisappear {
-                NSApp.setActivationPolicy(.accessory)
+                Task { @MainActor in
+                    let hasOtherRegularWindow = NSApp.windows.contains { window in
+                        let className = NSStringFromClass(type(of: window))
+                        guard !className.contains("MenuBarExtra"),
+                              !className.contains("StatusBar"),
+                              !className.contains("Popup") else {
+                            return false
+                        }
+                        return window.isVisible && (window.canBecomeMain || window.isSheet || window.attachedSheet != nil)
+                    }
+                    if !hasOtherRegularWindow {
+                        NSApp.setActivationPolicy(.accessory)
+                    }
+                }
             }
         }
         .defaultSize(width: 1040, height: 680)

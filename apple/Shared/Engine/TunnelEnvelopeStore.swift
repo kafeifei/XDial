@@ -9,12 +9,14 @@ public struct TunnelStartEnvelope: Codable, Sendable, Equatable {
     public var schemaVersion: Int
     public var scenarioID: String
     public var singBoxJSON: String
+    public var runtimeFingerprint: String?
     public var updatedAt: Int64
 
     public enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case scenarioID = "scenario_id"
         case singBoxJSON = "sing_box_json"
+        case runtimeFingerprint = "runtime_fingerprint"
         case updatedAt = "updated_at"
     }
 
@@ -22,12 +24,23 @@ public struct TunnelStartEnvelope: Codable, Sendable, Equatable {
         schemaVersion: Int = Self.currentSchemaVersion,
         scenarioID: String,
         singBoxJSON: String,
+        runtimeFingerprint: String? = nil,
         updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
         self.schemaVersion = schemaVersion
         self.scenarioID = scenarioID
         self.singBoxJSON = singBoxJSON
+        self.runtimeFingerprint = runtimeFingerprint
         self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        self.scenarioID = try container.decode(String.self, forKey: .scenarioID)
+        self.singBoxJSON = try container.decode(String.self, forKey: .singBoxJSON)
+        self.runtimeFingerprint = try container.decodeIfPresent(String.self, forKey: .runtimeFingerprint)
+        self.updatedAt = try container.decode(Int64.self, forKey: .updatedAt)
     }
 
     public var isValid: Bool {
@@ -81,10 +94,15 @@ public enum TunnelEnvelopeStore {
     public static func saveSharedEnvelope(
         singBoxJSON: String,
         scenarioID: String,
+        runtimeFingerprint: String? = nil,
         fileURL: URL = BuildIdentity.sharedTunnelEnvelopeFileURL,
         keyProvider: (() throws -> SymmetricKey)? = nil
     ) throws {
-        let envelope = TunnelStartEnvelope(scenarioID: scenarioID, singBoxJSON: singBoxJSON)
+        let envelope = TunnelStartEnvelope(
+            scenarioID: scenarioID,
+            singBoxJSON: singBoxJSON,
+            runtimeFingerprint: runtimeFingerprint
+        )
         let key = try (keyProvider?() ?? loadOrCreateSharedKeychainKey())
         let combined = try sealEnvelope(envelope, using: key)
         try writeAtomically(combined, to: fileURL)
@@ -121,11 +139,17 @@ public enum TunnelEnvelopeStore {
     public static func saveExtensionLocalEnvelope(
         singBoxJSON: String,
         scenarioID: String,
+        runtimeFingerprint: String? = nil,
         in workingDir: URL
     ) throws {
         localLock.lock()
         defer { localLock.unlock() }
-        try saveExtensionLocalEnvelopeUnlocked(singBoxJSON: singBoxJSON, scenarioID: scenarioID, in: workingDir)
+        try saveExtensionLocalEnvelopeUnlocked(
+            singBoxJSON: singBoxJSON,
+            scenarioID: scenarioID,
+            runtimeFingerprint: runtimeFingerprint,
+            in: workingDir
+        )
     }
 
     public static func loadExtensionLocalEnvelope(in workingDir: URL) -> TunnelStartEnvelope? {
@@ -179,11 +203,16 @@ public enum TunnelEnvelopeStore {
     private static func saveExtensionLocalEnvelopeUnlocked(
         singBoxJSON: String,
         scenarioID: String,
+        runtimeFingerprint: String? = nil,
         in workingDir: URL
     ) throws {
         try FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
         let key = try loadOrCreateLocalKey(in: workingDir)
-        let envelope = TunnelStartEnvelope(scenarioID: scenarioID, singBoxJSON: singBoxJSON)
+        let envelope = TunnelStartEnvelope(
+            scenarioID: scenarioID,
+            singBoxJSON: singBoxJSON,
+            runtimeFingerprint: runtimeFingerprint
+        )
         let combined = try sealEnvelope(envelope, using: key)
         let envelopeURL = workingDir.appendingPathComponent(envelopeFileName, isDirectory: false)
         try writeAtomically(combined, to: envelopeURL)

@@ -1416,4 +1416,62 @@ FINAL,ProxyGroup
 	}
 }
 
+func TestRefreshRefillsMigratedPureSubscriptionGroupWithoutOwnedPrefix(t *testing.T) {
+	// Simulate a library migrated from legacy v2 where line IDs ("line-old-hk", "line-old-jp")
+	// and group ID ("group-migrated-proxy", without "<srcSlug>-grp-" prefix) belong 100% to source "legacy-airport".
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Sources: []model.Source{
+			{ID: "legacy-airport", Name: "Airport", Kind: model.SourceSubscription, URL: "https://sub.example.com/nodes"},
+		},
+		Lines: []model.Line{
+			{ID: "line-old-hk", Name: "Old HK", SourceID: "legacy-airport", Type: model.LineTypeTrojan, Server: "hk1.example.com", ServerPort: 443, CredentialRef: "cred:line-old-hk"},
+			{ID: "line-old-jp", Name: "Old JP", SourceID: "legacy-airport", Type: model.LineTypeTrojan, Server: "jp1.example.com", ServerPort: 443, CredentialRef: "cred:line-old-jp"},
+		},
+		Groups: []model.LineGroup{
+			{
+				ID:       "group-migrated-proxy",
+				Name:     "代理节点",
+				Mode:     model.GroupModeSelector,
+				Members:  []string{"line-old-hk", "line-old-jp"},
+				Selected: "line-old-jp",
+			},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID:          "sc-work",
+				Name:        "办公",
+				FinalLineID: "group-migrated-proxy",
+			},
+		},
+		Settings: model.Settings{
+			ActiveScenarioID: "sc-work",
+		},
+	}
+	creds := model.Credentials{
+		"cred:line-old-hk": "pw1",
+		"cred:line-old-jp": "pw2",
+	}
 
+	newSub := []byte(strings.Join([]string{
+		"trojan://newpw1@hk2.example.com:443?sni=hk2.example.com#New-HK",
+		"trojan://newpw2@sg1.example.com:443?sni=sg1.example.com#New-SG",
+	}, "\n"))
+
+	updatedLib, updatedCreds, warnings, err := RefreshWithWarnings(lib, creds, "legacy-airport", newSub)
+	if err != nil {
+		t.Fatalf("RefreshWithWarnings failed on migrated pure-subscription group: %v", err)
+	}
+	if len(updatedLib.Groups) != 1 || len(updatedLib.Groups[0].Members) != 2 {
+		t.Fatalf("expected group-migrated-proxy refilled with 2 new lines, got %+v", updatedLib.Groups)
+	}
+	if updatedLib.Scenarios[0].FinalLineID != "group-migrated-proxy" {
+		t.Fatalf("expected FinalLineID preserved as group-migrated-proxy, got %q", updatedLib.Scenarios[0].FinalLineID)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("expected warning noting group members were refreshed to latest source nodes")
+	}
+	if len(updatedCreds) != 2 {
+		t.Fatalf("expected 2 refreshed credentials and old ones pruned, got %+v", updatedCreds)
+	}
+}

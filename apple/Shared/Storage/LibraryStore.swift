@@ -52,6 +52,7 @@ public final class LibraryStore: @unchecked Sendable {
     private let legacyProfilesURL: URL?
     private let secretStore: any SecretStoring
     private let keychainAccessGroup: String?
+    private let allowHostLegacyFallbacks: Bool
     private let digestLock = NSLock()
     private var loadedDigest: Data?
 
@@ -65,6 +66,21 @@ public final class LibraryStore: @unchecked Sendable {
         self.legacyProfilesURL = legacyProfilesURL
         self.secretStore = secretStore
         self.keychainAccessGroup = keychainAccessGroup
+        let customHome = ProcessInfo.processInfo.environment["XDIAL_HOME"] ?? ""
+        self.allowHostLegacyFallbacks = customHome.isEmpty
+            && fileURL.standardizedFileURL == BuildIdentity.libraryFileURL.standardizedFileURL
+    }
+
+    public func hasExternalModification() -> Bool {
+        guard let expectedDigest = currentLoadedDigest() else {
+            return false
+        }
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let diskData = try? Data(contentsOf: fileURL) else {
+            return false
+        }
+        let diskDigest = Data(SHA256.hash(data: diskData))
+        return diskDigest != expectedDigest
     }
 
     public func load() throws -> XDialLibrary {
@@ -94,25 +110,27 @@ public final class LibraryStore: @unchecked Sendable {
                 throw LibraryStoreError.legacyKeyMissing
             }
 
-            let summary: MigrationSummary
+            var summary: MigrationSummary
             do {
                 summary = try coreBridge.migrateLegacyVault(encryptedData: encryptedData, keyData: legacyKeyData)
             } catch {
                 throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
             }
+            if allowHostLegacyFallbacks {
+                applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
+            }
+            return try persistMigratedSummary(summary)
+        }
 
-            return try withFileLock(shared: false) {
-                if FileManager.default.fileExists(atPath: fileURL.path) {
-                    let library = try loadUnlocked()
-                    return LibraryLoadResult(library: library)
-                }
-                var mergedCredentials = try secretStore.loadCredentials()
-                for (ref, value) in summary.credentials where !value.isEmpty {
-                    mergedCredentials[ref] = value
-                }
-                try secretStore.saveCredentials(mergedCredentials)
-                try saveUnlocked(summary.library)
-                return LibraryLoadResult(library: summary.library, migrationSummary: summary, createdDefault: false)
+        if allowHostLegacyFallbacks {
+            #if os(macOS)
+            if let fallbackSummary = try attemptMacOSFallbackVaultMigration(using: coreBridge) {
+                return try persistMigratedSummary(fallbackSummary)
+            }
+            #endif
+
+            if let singleProfileSummary = try attemptSingleProfileFallbackMigration(using: coreBridge) {
+                return try persistMigratedSummary(singleProfileSummary)
             }
         }
 
@@ -132,6 +150,170 @@ public final class LibraryStore: @unchecked Sendable {
         try withFileLock(shared: false) {
             try saveUnlocked(plaintext: plaintext)
         }
+    }
+
+    // MARK: - Legacy Migration Helpers
+
+    private func persistMigratedSummary(_ summary: MigrationSummary) throws -> LibraryLoadResult {
+        try withFileLock(shared: false) {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                let library = try loadUnlocked()
+                return LibraryLoadResult(library: library)
+            }
+            var mergedCredentials = try secretStore.loadCredentials()
+            for (ref, value) in summary.credentials where !value.isEmpty {
+                mergedCredentials[ref] = value
+            }
+            try secretStore.saveCredentials(mergedCredentials)
+            try saveUnlocked(summary.library)
+            return LibraryLoadResult(library: summary.library, migrationSummary: summary, createdDefault: false)
+        }
+    }
+
+    private func applyLegacyMacOSDefaultsIfPresent(to settings: inout XDialSettings, defaults: UserDefaults = .standard) {
+        #if os(macOS)
+        if let rawChannel = defaults.string(forKey: "xdial.update.channel")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           rawChannel == "beta" || rawChannel == "stable" {
+            settings.updateChannel = rawChannel
+        }
+        if defaults.object(forKey: "xdial.localSOCKSShare.enabled") != nil,
+           defaults.bool(forKey: "xdial.localSOCKSShare.enabled") {
+            let port = defaults.integer(forKey: "xdial.localSOCKSShare.port")
+            if (1...65535).contains(port) {
+                settings.localMixedPort = UInt16(port)
+            }
+        }
+        #else
+        _ = (settings, defaults)
+        #endif
+    }
+
+    #if os(macOS)
+    private func attemptMacOSFallbackVaultMigration(using coreBridge: any CoreDriving) throws -> MigrationSummary? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let releaseCandidate = (
+            url: home.appendingPathComponent(".xdial/profiles.enc", isDirectory: false),
+            service: "com.kafeifei.xdial"
+        )
+        let debugCandidate = (
+            url: home.appendingPathComponent(".xdial-debug/profiles.enc", isDirectory: false),
+            service: "com.kafeifei.xdial.debug"
+        )
+        let candidates = BuildIdentity.isDevelopmentIdentity
+            ? [debugCandidate, releaseCandidate]
+            : [releaseCandidate, debugCandidate]
+
+        for candidate in candidates where FileManager.default.fileExists(atPath: candidate.url.path) {
+            let encryptedData = try Data(contentsOf: candidate.url)
+            let keyData = try secretStore.loadSecretData(
+                service: candidate.service,
+                account: BuildIdentity.legacyKeychainAccount,
+                accessGroup: nil
+            ) ?? secretStore.loadSecretData(
+                service: BuildIdentity.legacyKeychainService,
+                account: BuildIdentity.legacyKeychainAccount,
+                accessGroup: nil
+            )
+            guard let keyData else {
+                continue
+            }
+            do {
+                var summary = try coreBridge.migrateLegacyVault(encryptedData: encryptedData, keyData: keyData)
+                applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
+                return summary
+            } catch {
+                throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
+            }
+        }
+        return nil
+    }
+    #endif
+
+    private func attemptSingleProfileFallbackMigration(using coreBridge: any CoreDriving) throws -> MigrationSummary? {
+        var profileData = UserDefaults.standard.data(forKey: "xdial.profile")
+        if profileData == nil,
+           let profileStr = UserDefaults.standard.string(forKey: "xdial.profile"),
+           !profileStr.isEmpty {
+            profileData = Data(profileStr.utf8)
+        }
+        #if !os(macOS)
+        if profileData == nil,
+           let groupID = BuildIdentity.appGroupID,
+           let groupDefaults = UserDefaults(suiteName: groupID) {
+            profileData = groupDefaults.data(forKey: "xdial.profile")
+                ?? groupDefaults.string(forKey: "xdial.profile").flatMap { $0.isEmpty ? nil : Data($0.utf8) }
+        }
+        #endif
+
+        guard let profileData, !profileData.isEmpty else {
+            return nil
+        }
+
+        var vaultData = try? secretStore.loadSecretData(
+            service: "com.kafeifei.xdial",
+            account: "xdial-vault",
+            accessGroup: nil
+        )
+        if vaultData == nil || vaultData?.isEmpty == true {
+            var fallbackVaultURLs: [URL] = []
+            if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                fallbackVaultURLs.append(appSupport.appendingPathComponent("xdial/vault.json", isDirectory: false))
+            }
+            #if !os(macOS)
+            fallbackVaultURLs.append(BuildIdentity.sharedRootDirectory.appendingPathComponent("xdial/vault.json", isDirectory: false))
+            fallbackVaultURLs.append(BuildIdentity.sharedRootDirectory.appendingPathComponent("vault.json", isDirectory: false))
+            #endif
+            for url in fallbackVaultURLs where FileManager.default.fileExists(atPath: url.path) {
+                if let fileData = try? Data(contentsOf: url), !fileData.isEmpty {
+                    vaultData = fileData
+                    break
+                }
+            }
+        }
+
+        var summary: MigrationSummary
+        do {
+            summary = try coreBridge.migrateLegacySingleProfile(profileData: profileData, vaultData: vaultData)
+        } catch {
+            throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
+        }
+
+        applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
+        preserveLegacyIOSTailscaleStateIfApplicable(for: summary.library)
+        return summary
+    }
+
+    private func preserveLegacyIOSTailscaleStateIfApplicable(for migratedLibrary: XDialLibrary) {
+        #if os(iOS)
+        let tailscaleLines = migratedLibrary.lines.filter { $0.type == XDialConstants.lineTypeTailscale }
+        guard tailscaleLines.count == 1, let tsLine = tailscaleLines.first else {
+            return
+        }
+        let legacyTailscaleDir = BuildIdentity.sharedRootDirectory
+            .appendingPathComponent("tailscale", isDirectory: true)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: legacyTailscaleDir.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return
+        }
+        let workingTailscaleRoot = BuildIdentity.workingDirectoryURL
+            .appendingPathComponent("tailscale", isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: workingTailscaleRoot.path) else {
+            return
+        }
+        let targetLineStateDir = workingTailscaleRoot
+            .appendingPathComponent(tsLine.id, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: workingTailscaleRoot, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: legacyTailscaleDir, to: targetLineStateDir)
+        } catch {
+            // Non-fatal best-effort state preservation.
+        }
+        #else
+        _ = migratedLibrary
+        #endif
     }
 
     // MARK: - Unlocked Core & CAS Helpers

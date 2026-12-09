@@ -116,6 +116,10 @@ public enum BuildIdentity: Sendable {
     }
 
     public static var legacyProfilesPath: URL? {
+        if let customHome = ProcessInfo.processInfo.environment["XDIAL_HOME"], !customHome.isEmpty {
+            return URL(fileURLWithPath: customHome, isDirectory: true)
+                .appendingPathComponent("configuration/profiles.enc", isDirectory: false)
+        }
         #if os(macOS)
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".xdial", isDirectory: true)

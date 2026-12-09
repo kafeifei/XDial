@@ -42,6 +42,16 @@ var lanCIDRs = []string{
 	"fe80::/10",
 }
 
+// DefaultGeoIPRuleSetURL returns the canonical remote .srs URL for a GeoIP country code.
+func DefaultGeoIPRuleSetURL(countryCode string) string {
+	return fmt.Sprintf("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-%s.srs", strings.ToLower(strings.TrimSpace(countryCode)))
+}
+
+// LANCIDRs returns a copy of the standard private/LAN CIDR list used for GEOIP,LAN expansion.
+func LANCIDRs() []string {
+	return append([]string(nil), lanCIDRs...)
+}
+
 // Parse auto-detects Clash/Mihomo YAML, Surge configuration, or URI/Base64 subscription
 // content and converts it into canonical XDial v3 structures.
 func Parse(content []byte, opts ParseOptions) (*ParseResult, error) {

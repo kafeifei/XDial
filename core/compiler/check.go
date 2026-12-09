@@ -17,6 +17,17 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+// ValidateSingBoxOptions decodes rawJSON strictly against sing-box option.Options (rejecting any
+// unknown or mistyped fields) without instantiating live cipher/network state.
+func ValidateSingBoxOptions(rawJSON []byte) error {
+	baseCtx := include.Context(context.Background())
+	baseCtx = service.ContextWith[adapter.PlatformInterface](baseCtx, &checkPlatformStub{})
+	if _, err := json.UnmarshalExtendedContext[option.Options](baseCtx, rawJSON); err != nil {
+		return fmt.Errorf("decode sing-box config: %w", err)
+	}
+	return nil
+}
+
 // CheckSingBoxConfig decodes rawJSON strictly (disallowing unknown fields) and instantiates
 // a real sing-box instance via box.New to verify inbounds, outbounds, endpoints, DNS, and routing.
 func CheckSingBoxConfig(rawJSON []byte) error {
@@ -63,10 +74,10 @@ func (*checkPlatformStub) UsePlatformNetworkInterfaces() bool { return true }
 func (*checkPlatformStub) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
 	return nil, nil
 }
-func (*checkPlatformStub) UnderNetworkExtension() bool                { return false }
-func (*checkPlatformStub) NetworkExtensionIncludeAllNetworks() bool   { return false }
-func (*checkPlatformStub) ClearDNSCache()                             {}
-func (*checkPlatformStub) RequestPermissionForWIFIState() error       { return nil }
+func (*checkPlatformStub) UnderNetworkExtension() bool              { return false }
+func (*checkPlatformStub) NetworkExtensionIncludeAllNetworks() bool { return false }
+func (*checkPlatformStub) ClearDNSCache()                           {}
+func (*checkPlatformStub) RequestPermissionForWIFIState() error     { return nil }
 func (*checkPlatformStub) ReadWIFIState(context.Context) adapter.WIFIState {
 	return adapter.WIFIState{}
 }
@@ -74,12 +85,12 @@ func (*checkPlatformStub) UsePlatformConnectionOwnerFinder() bool { return false
 func (*checkPlatformStub) FindConnectionOwner(*adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
 	return nil, nil
 }
-func (*checkPlatformStub) UsePlatformWIFIMonitor() bool                     { return false }
-func (*checkPlatformStub) UsePlatformNotification() bool                    { return false }
-func (*checkPlatformStub) SendNotification(*adapter.Notification) error     { return nil }
-func (*checkPlatformStub) CancelNotification(string, int32) error           { return nil }
-func (*checkPlatformStub) MyInterfaceAddress() []netip.Addr                 { return nil }
-func (*checkPlatformStub) UsePlatformNeighborResolver() bool                { return false }
+func (*checkPlatformStub) UsePlatformWIFIMonitor() bool                 { return false }
+func (*checkPlatformStub) UsePlatformNotification() bool                { return false }
+func (*checkPlatformStub) SendNotification(*adapter.Notification) error { return nil }
+func (*checkPlatformStub) CancelNotification(string, int32) error       { return nil }
+func (*checkPlatformStub) MyInterfaceAddress() []netip.Addr             { return nil }
+func (*checkPlatformStub) UsePlatformNeighborResolver() bool            { return false }
 func (*checkPlatformStub) StartNeighborMonitor(adapter.NeighborUpdateListener) error {
 	return nil
 }

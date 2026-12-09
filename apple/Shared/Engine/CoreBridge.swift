@@ -57,6 +57,11 @@ public protocol CoreDriving: Sendable {
         keyData: Data
     ) throws -> MigrationSummary
 
+    func migrateLegacySingleProfile(
+        profileData: Data,
+        vaultData: Data?
+    ) throws -> MigrationSummary
+
     func compileScenarioWithCache(
         _ library: XDialLibrary,
         credentials: [String: String],
@@ -66,6 +71,17 @@ public protocol CoreDriving: Sendable {
         includeLocalPort: Bool
     ) throws -> CompiledScenarioPayload
 
+    func compileScenarioWithOptions(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        enableTUN: Bool,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool
+    ) throws -> CompiledScenarioPayload
+
     func computeRuntimeFingerprint(
         _ library: XDialLibrary,
         credentials: [String: String],
@@ -73,6 +89,17 @@ public protocol CoreDriving: Sendable {
         workingDir: String,
         ruleSetCacheDir: String,
         includeLocalPort: Bool
+    ) throws -> String
+
+    func computeRuntimeFingerprintWithOptions(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        enableTUN: Bool,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool
     ) throws -> String
 
     func cacheRemoteRuleSet(
@@ -94,6 +121,34 @@ public protocol CoreDriving: Sendable {
 }
 
 public extension CoreDriving {
+    func migrateLegacySingleProfile(
+        profileData: Data,
+        vaultData: Data?
+    ) throws -> MigrationSummary {
+        _ = (profileData, vaultData)
+        throw CoreBridgeError.libboxUnavailable
+    }
+
+    func compileScenario(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool
+    ) throws -> CompiledScenarioPayload {
+        try compileScenarioWithOptions(
+            library,
+            credentials: credentials,
+            scenarioID: scenarioID,
+            workingDir: workingDir,
+            ruleSetCacheDir: "",
+            enableTUN: true,
+            includeLocalPort: includeLocalPort,
+            materializeLocalRuleSets: materializeLocalRuleSets
+        )
+    }
+
     func compileScenarioWithCache(
         _ library: XDialLibrary,
         credentials: [String: String],
@@ -108,6 +163,48 @@ public extension CoreDriving {
             credentials: credentials,
             scenarioID: scenarioID,
             workingDir: workingDir,
+            includeLocalPort: includeLocalPort
+        )
+    }
+
+    func compileScenarioWithCache(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool
+    ) throws -> CompiledScenarioPayload {
+        try compileScenarioWithOptions(
+            library,
+            credentials: credentials,
+            scenarioID: scenarioID,
+            workingDir: workingDir,
+            ruleSetCacheDir: ruleSetCacheDir,
+            enableTUN: true,
+            includeLocalPort: includeLocalPort,
+            materializeLocalRuleSets: materializeLocalRuleSets
+        )
+    }
+
+    func compileScenarioWithOptions(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        enableTUN: Bool = true,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool = false
+    ) throws -> CompiledScenarioPayload {
+        _ = (enableTUN, materializeLocalRuleSets)
+        return try compileScenarioWithCache(
+            library,
+            credentials: credentials,
+            scenarioID: scenarioID,
+            workingDir: workingDir,
+            ruleSetCacheDir: ruleSetCacheDir,
             includeLocalPort: includeLocalPort
         )
     }
@@ -128,6 +225,48 @@ public extension CoreDriving {
             ruleSetCacheDir: ruleSetCacheDir,
             includeLocalPort: includeLocalPort
         ).runtimeFingerprint
+    }
+
+    func computeRuntimeFingerprint(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool
+    ) throws -> String {
+        try computeRuntimeFingerprintWithOptions(
+            library,
+            credentials: credentials,
+            scenarioID: scenarioID,
+            workingDir: workingDir,
+            ruleSetCacheDir: ruleSetCacheDir,
+            enableTUN: true,
+            includeLocalPort: includeLocalPort,
+            materializeLocalRuleSets: materializeLocalRuleSets
+        )
+    }
+
+    func computeRuntimeFingerprintWithOptions(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        enableTUN: Bool = true,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool = false
+    ) throws -> String {
+        _ = (enableTUN, materializeLocalRuleSets)
+        return try computeRuntimeFingerprint(
+            library,
+            credentials: credentials,
+            scenarioID: scenarioID,
+            workingDir: workingDir,
+            ruleSetCacheDir: ruleSetCacheDir,
+            includeLocalPort: includeLocalPort
+        )
     }
 
     func cacheRemoteRuleSet(
@@ -337,6 +476,41 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
         #endif
     }
 
+    public func compileScenarioWithOptions(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        enableTUN: Bool = true,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool = false
+    ) throws -> CompiledScenarioPayload {
+        #if canImport(Libbox)
+        let libraryJSON = try encodeJSONString(library)
+        let credentialsJSON = try encodeJSONString(credentials)
+        var nsError: NSError?
+        let resultJSON = XdialboxCompileScenarioWithOptions(
+            libraryJSON,
+            scenarioID,
+            credentialsJSON,
+            workingDir,
+            ruleSetCacheDir,
+            enableTUN,
+            includeLocalPort,
+            materializeLocalRuleSets,
+            &nsError
+        )
+        if let nsError {
+            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+        }
+        return try decodeJSONString(CompiledScenarioPayload.self, from: resultJSON)
+        #else
+        _ = (library, credentials, scenarioID, workingDir, ruleSetCacheDir, enableTUN, includeLocalPort, materializeLocalRuleSets)
+        throw CoreBridgeError.libboxUnavailable
+        #endif
+    }
+
     public func computeRuntimeFingerprint(
         _ library: XDialLibrary,
         credentials: [String: String],
@@ -364,6 +538,41 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
         return fingerprint
         #else
         _ = (library, credentials, scenarioID, workingDir, ruleSetCacheDir, includeLocalPort)
+        throw CoreBridgeError.libboxUnavailable
+        #endif
+    }
+
+    public func computeRuntimeFingerprintWithOptions(
+        _ library: XDialLibrary,
+        credentials: [String: String],
+        scenarioID: String,
+        workingDir: String,
+        ruleSetCacheDir: String,
+        enableTUN: Bool = true,
+        includeLocalPort: Bool,
+        materializeLocalRuleSets: Bool = false
+    ) throws -> String {
+        #if canImport(Libbox)
+        let libraryJSON = try encodeJSONString(library)
+        let credentialsJSON = try encodeJSONString(credentials)
+        var nsError: NSError?
+        let fingerprint = XdialboxComputeRuntimeFingerprintWithOptions(
+            libraryJSON,
+            scenarioID,
+            credentialsJSON,
+            workingDir,
+            ruleSetCacheDir,
+            enableTUN,
+            includeLocalPort,
+            materializeLocalRuleSets,
+            &nsError
+        )
+        if let nsError {
+            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+        }
+        return fingerprint
+        #else
+        _ = (library, credentials, scenarioID, workingDir, ruleSetCacheDir, enableTUN, includeLocalPort, materializeLocalRuleSets)
         throw CoreBridgeError.libboxUnavailable
         #endif
     }
@@ -512,6 +721,35 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
         return try decodeJSONString(MigrationSummary.self, from: resultJSON)
         #else
         _ = (encryptedData, keyData)
+        throw CoreBridgeError.libboxUnavailable
+        #endif
+    }
+
+    public func migrateLegacySingleProfile(
+        profileData: Data,
+        vaultData: Data?
+    ) throws -> MigrationSummary {
+        #if canImport(Libbox)
+        guard let profileJSON = String(data: profileData, encoding: .utf8) else {
+            throw CoreBridgeError.encodingFailed("Legacy profile data is not valid UTF-8")
+        }
+        let vaultJSON: String
+        if let vaultData, !vaultData.isEmpty {
+            guard let decodedVault = String(data: vaultData, encoding: .utf8) else {
+                throw CoreBridgeError.encodingFailed("Legacy vault data is not valid UTF-8")
+            }
+            vaultJSON = decodedVault
+        } else {
+            vaultJSON = ""
+        }
+        var nsError: NSError?
+        let resultJSON = XdialboxMigrateLegacySingleProfile(profileJSON, vaultJSON, &nsError)
+        if let nsError {
+            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+        }
+        return try decodeJSONString(MigrationSummary.self, from: resultJSON)
+        #else
+        _ = (profileData, vaultData)
         throw CoreBridgeError.libboxUnavailable
         #endif
     }

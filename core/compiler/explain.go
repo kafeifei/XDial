@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kafeifei/xdial/core/model"
+	singnet "github.com/sagernet/sing/common/network"
 )
 
 // ExplainResult describes which rule, exit line, and DNS perspective apply to a target in a scenario.
@@ -155,9 +156,9 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 		}
 	}
 
-	// Post-Layer 2: Split-tunnel endpoint private subnet capture (aligned with compile.go)
+	// Post-Layer 2: Endpoint private subnet capture & LAN/localhost direct bypass (aligned with compile.go)
 	if parsedAddr.IsValid() {
-		if tsLine != nil && finalLineID != tsLine.ID && isTailscaleSubnetAddr(parsedAddr) {
+		if tsLine != nil && isTailscaleSubnetAddr(parsedAddr, tsLine.Tailscale) {
 			return buildResult(
 				-1,
 				"",
@@ -166,12 +167,33 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 				candidates,
 			), nil
 		}
-		if ocLine != nil && finalLineID != ocLine.ID && isOpenConnectPrivateAddr(parsedAddr) {
+		if ocLine != nil && isOpenConnectPrivateAddr(parsedAddr) {
 			return buildResult(
 				-1,
 				"",
 				fmt.Sprintf("命中 OpenConnect 企业内网网段候选捕获（%s，以网关实际下发路由为准）", parsedAddr.String()),
 				ocLine.ID,
+				candidates,
+			), nil
+		}
+	}
+
+	if shouldBypassLANBeforeFinal(finalLineID, tsLine) {
+		if parsedHost != "" && isLocalhostOrLocalDomain(parsedHost) {
+			return buildResult(
+				-1,
+				"",
+				fmt.Sprintf("命中本地域名直连保护（%s）", parsedHost),
+				model.LineDirect,
+				candidates,
+			), nil
+		}
+		if parsedAddr.IsValid() && !singnet.IsPublicAddr(parsedAddr) {
+			return buildResult(
+				-1,
+				"",
+				fmt.Sprintf("命中局域网/私网地址直连保护（%s）", parsedAddr.String()),
+				model.LineDirect,
 				candidates,
 			), nil
 		}
@@ -236,6 +258,10 @@ func resolveExplainDNS(sc *model.Scenario, ruleSetMap map[string]model.RuleSet, 
 		if domMatched {
 			return explainDNS(r.LineID, ocLine, tsLine, false, false, false)
 		}
+	}
+
+	if shouldBypassLANBeforeFinal(finalLineID, tsLine) && isLocalhostOrLocalDomain(parsedHost) {
+		return explainDNS(model.LineDirect, ocLine, tsLine, false, false, false)
 	}
 
 	// Layer 3: dns.final fallback
@@ -420,16 +446,39 @@ func matchDomainSuffix(host string, suffix string) bool {
 var (
 	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
-	ocPrivate10Prefix   = netip.MustParsePrefix("10.0.0.0/8")
-	ocPrivate172Prefix  = netip.MustParsePrefix("172.16.0.0/12")
+	private10Prefix     = netip.MustParsePrefix("10.0.0.0/8")
+	private172Prefix    = netip.MustParsePrefix("172.16.0.0/12")
+	private192Prefix    = netip.MustParsePrefix("192.168.0.0/16")
+	privateULAPrefix    = netip.MustParsePrefix("fc00::/7")
 )
 
-func isTailscaleSubnetAddr(addr netip.Addr) bool {
-	return tailscaleIPv4Prefix.Contains(addr) || tailscaleIPv6Prefix.Contains(addr)
+func isTailscaleSubnetAddr(addr netip.Addr, ts *model.TailscaleOptions) bool {
+	a := addr.Unmap()
+	if tailscaleIPv4Prefix.Contains(a) || tailscaleIPv6Prefix.Contains(a) {
+		return true
+	}
+	if ts != nil && ts.AcceptRoutes {
+		return private10Prefix.Contains(a) ||
+			private172Prefix.Contains(a) ||
+			private192Prefix.Contains(a) ||
+			privateULAPrefix.Contains(a)
+	}
+	return false
 }
 
 func isOpenConnectPrivateAddr(addr netip.Addr) bool {
-	return ocPrivate10Prefix.Contains(addr) || ocPrivate172Prefix.Contains(addr)
+	a := addr.Unmap()
+	return private10Prefix.Contains(a) ||
+		private172Prefix.Contains(a) ||
+		private192Prefix.Contains(a) ||
+		tailscaleIPv4Prefix.Contains(a) ||
+		privateULAPrefix.Contains(a)
+}
+
+func isLocalhostOrLocalDomain(host string) bool {
+	return host == "localhost" ||
+		matchDomainSuffix(host, ".localhost") ||
+		matchDomainSuffix(host, ".local")
 }
 
 func matchPortRange(port uint16, portRange string) bool {

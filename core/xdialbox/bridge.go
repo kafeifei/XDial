@@ -78,18 +78,24 @@ func CompileScenario(libraryJSON string, credentialsJSON string, scenarioID stri
 
 // CompileScenarioWithCache compiles the active or specified scenario using pre-materialized cached remote rule-sets.
 func CompileScenarioWithCache(libraryJSON, credentialsJSON, scenarioID, workingDir, ruleSetCacheDir string, includeLocalPort bool) (string, error) {
+	return CompileScenarioWithOptions(libraryJSON, scenarioID, credentialsJSON, workingDir, ruleSetCacheDir, true, includeLocalPort, true)
+}
+
+// CompileScenarioWithOptions compiles the active or specified scenario with explicit TUN, local port, and local rule-set materialization controls.
+func CompileScenarioWithOptions(libraryJSON, scenarioID, credentialsJSON, workingDir, ruleSetCacheDir string, enableTUN, includeLocalPort, materializeLocalRuleSets bool) (string, error) {
 	lib, creds, err := parseLibraryAndCreds(libraryJSON, credentialsJSON)
 	if err != nil {
 		return "", err
 	}
 	res, err := compiler.Compile(lib, compiler.CompileOptions{
-		ScenarioID:       scenarioID,
-		Credentials:      creds,
-		WorkingDir:       workingDir,
-		RuleSetCacheDir:  ruleSetCacheDir,
-		EnableTUN:        true,
-		TUNStack:         "mixed",
-		IncludeLocalPort: includeLocalPort,
+		ScenarioID:                         scenarioID,
+		Credentials:                        creds,
+		WorkingDir:                         workingDir,
+		RuleSetCacheDir:                    ruleSetCacheDir,
+		DisableLocalRuleSetMaterialization: !materializeLocalRuleSets,
+		EnableTUN:                          enableTUN,
+		TUNStack:                           "mixed",
+		IncludeLocalPort:                   includeLocalPort,
 	})
 	if err != nil {
 		return "", err
@@ -116,18 +122,24 @@ func CompileScenarioWithCache(libraryJSON, credentialsJSON, scenarioID, workingD
 
 // ComputeRuntimeFingerprint computes the deterministic runtime fingerprint for the specified scenario.
 func ComputeRuntimeFingerprint(libraryJSON, credentialsJSON, scenarioID, workingDir, ruleSetCacheDir string, includeLocalPort bool) (string, error) {
+	return ComputeRuntimeFingerprintWithOptions(libraryJSON, scenarioID, credentialsJSON, workingDir, ruleSetCacheDir, true, includeLocalPort, true)
+}
+
+// ComputeRuntimeFingerprintWithOptions computes the deterministic runtime fingerprint with explicit TUN, local port, and rule-set materialization controls.
+func ComputeRuntimeFingerprintWithOptions(libraryJSON, scenarioID, credentialsJSON, workingDir, ruleSetCacheDir string, enableTUN, includeLocalPort, materializeLocalRuleSets bool) (string, error) {
 	lib, creds, err := parseLibraryAndCreds(libraryJSON, credentialsJSON)
 	if err != nil {
 		return "", err
 	}
 	return compiler.ComputeRuntimeFingerprint(lib, compiler.CompileOptions{
-		ScenarioID:       scenarioID,
-		Credentials:      creds,
-		WorkingDir:       workingDir,
-		RuleSetCacheDir:  ruleSetCacheDir,
-		EnableTUN:        true,
-		TUNStack:         "mixed",
-		IncludeLocalPort: includeLocalPort,
+		ScenarioID:                         scenarioID,
+		Credentials:                        creds,
+		WorkingDir:                         workingDir,
+		RuleSetCacheDir:                    ruleSetCacheDir,
+		DisableLocalRuleSetMaterialization: !materializeLocalRuleSets,
+		EnableTUN:                          enableTUN,
+		TUNStack:                           "mixed",
+		IncludeLocalPort:                   includeLocalPort,
 	})
 }
 
@@ -256,6 +268,19 @@ func MigrateLegacyVault(encryptedData []byte, keyData []byte) (string, error) {
 		return "", err
 	}
 	res, err := legacy.MigratePlaintext(plain)
+	if err != nil {
+		return "", err
+	}
+	out, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// MigrateLegacySingleProfile rehydrates a single legacy Profile + secure vault payload and migrates it to XDial v3.
+func MigrateLegacySingleProfile(profileJSON, vaultJSON string) (string, error) {
+	res, err := legacy.MigrateSingleProfileVault([]byte(profileJSON), []byte(vaultJSON))
 	if err != nil {
 		return "", err
 	}

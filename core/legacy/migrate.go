@@ -1,6 +1,7 @@
 package legacy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -12,7 +13,9 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/kafeifei/xdial/core/compiler"
 	"github.com/kafeifei/xdial/core/model"
+	"github.com/kafeifei/xdial/core/subscription"
 )
 
 type SkippedItem struct {
@@ -36,14 +39,26 @@ type MigrationResult struct {
 	Report      MigrationReport   `json:"report"`
 }
 
+// Result aliases MigrationResult for caller convenience.
+type Result = MigrationResult
+
 // Legacy schema JSON structures (schema 3, backward-compatible with schema 1/2).
 
+type legacyGroupSource struct {
+	ProfileID      string   `json:"profileID"`
+	GroupID        string   `json:"groupID"`
+	FollowsMembers bool     `json:"followsMembers"`
+	SourceMembers  []string `json:"sourceMembers"`
+}
+
 type legacyLibrary struct {
-	SchemaVersion    int              `json:"schemaVersion"`
-	Profiles         []legacyRecord   `json:"profiles"`
-	Groups           []legacyLine     `json:"groups"`
-	Scenarios        []legacyScenario `json:"scenarios"`
-	ActiveScenarioID string           `json:"activeScenarioID"`
+	SchemaVersion    int                          `json:"schemaVersion"`
+	Profiles         []legacyRecord               `json:"profiles"`
+	ActiveProfileID  string                       `json:"activeProfileID"`
+	Groups           []legacyLine                 `json:"groups"`
+	Scenarios        []legacyScenario             `json:"scenarios"`
+	ActiveScenarioID string                       `json:"activeScenarioID"`
+	GroupSources     map[string]legacyGroupSource `json:"groupSources"`
 }
 
 type legacyProfileSource struct {
@@ -60,11 +75,51 @@ type legacyRecord struct {
 	Source  *legacyProfileSource `json:"source"`
 }
 
+type legacyProxyGroup struct {
+	Name     string   `json:"name"`
+	Type     string   `json:"type"`
+	Proxies  []string `json:"proxies"`
+	Selected string   `json:"selected"`
+	URL      string   `json:"url"`
+	Interval int      `json:"interval"`
+}
+
+type legacySubscriptionRule struct {
+	Options string `json:"options"`
+	Type    string `json:"type"`
+	Value   string `json:"value"`
+	Group   string `json:"group"`
+}
+
+type legacySubscription struct {
+	ID                      string                   `json:"id"`
+	Name                    string                   `json:"name"`
+	URL                     string                   `json:"url"`
+	Format                  string                   `json:"format"`
+	Enabled                 *bool                    `json:"enabled"`
+	Strategy                string                   `json:"strategy"`
+	Selected                string                   `json:"selected"`
+	Lines                   []legacyLine             `json:"lines"`
+	ProxyGroups             []legacyProxyGroup       `json:"proxy_groups"`
+	Rules                   []legacySubscriptionRule `json:"rules"`
+	GeoIPRuleSetURLTemplate string                   `json:"geoip_rule_set_url_template"`
+	UpdatedAt               int64                    `json:"updated_at"`
+	TestURL                 string                   `json:"test_url"`
+	TestInterval            int                      `json:"test_interval"`
+}
+
+func (s *legacySubscription) isEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
+}
+
 type legacyProfile struct {
-	Lines         []legacyLine      `json:"lines"`
-	RuleSets      []legacyRuleSet   `json:"rule_sets"`
-	Subscriptions []json.RawMessage `json:"subscriptions"`
-	Tailscale     struct {
+	ProfileID        string               `json:"profile_id"`
+	Lines            []legacyLine         `json:"lines"`
+	RuleSets         []legacyRuleSet      `json:"rule_sets"`
+	Scenarios        []legacyScenario     `json:"scenarios"`
+	ActiveScenarioID string               `json:"active_scenario_id"`
+	Subscriptions    []legacySubscription `json:"subscriptions"`
+	Tailscale        struct {
 		Hostname string `json:"hostname"`
 	} `json:"tailscale"`
 }
@@ -85,7 +140,8 @@ type legacyLine struct {
 	GroupURL      string   `json:"group_url"`
 	GroupInterval string   `json:"group_interval"`
 
-	NativeOptions json.RawMessage `json:"native_options"`
+	NativeOptions  json.RawMessage `json:"native_options"`
+	NativeOutbound json.RawMessage `json:"native_outbound"`
 
 	VPNServer    string `json:"vpn_server"`
 	VPNUsername  string `json:"vpn_username"`
@@ -152,6 +208,7 @@ type legacyLine struct {
 	// Generic fallback fields if present in older/custom records
 	Server     string `json:"server"`
 	ServerPort int    `json:"server_port"`
+	SNI        string `json:"sni"`
 	Username   string `json:"username"`
 	Password   string `json:"password"`
 	UUID       string `json:"uuid"`
@@ -167,21 +224,21 @@ func (l *legacyLine) isGroup() bool {
 }
 
 type legacyRuleSet struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Type         string            `json:"type"`
-	Enabled      *bool             `json:"enabled"`
-	URL          string            `json:"url"`
-	Format       string            `json:"format"`
-	FetchLineID  string            `json:"fetch_line_id"`
-	Invert       bool              `json:"invert"`
-	NoResolve    bool              `json:"no_resolve"`
-	Domains      []string          `json:"domains"`
-	CIDRs        []string          `json:"cidrs"`
-	Applications []legacyApp       `json:"applications"`
-	Processes    []string          `json:"processes"`
-	NativeRule   json.RawMessage   `json:"native_rule"`
-	Conditions   []legacyRuleSet   `json:"conditions"`
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Type         string          `json:"type"`
+	Enabled      *bool           `json:"enabled"`
+	URL          string          `json:"url"`
+	Format       string          `json:"format"`
+	FetchLineID  string          `json:"fetch_line_id"`
+	Invert       bool            `json:"invert"`
+	NoResolve    bool            `json:"no_resolve"`
+	Domains      []string        `json:"domains"`
+	CIDRs        []string        `json:"cidrs"`
+	Applications []legacyApp     `json:"applications"`
+	Processes    []string        `json:"processes"`
+	NativeRule   json.RawMessage `json:"native_rule"`
+	Conditions   []legacyRuleSet `json:"conditions"`
 }
 
 func (r *legacyRuleSet) isEnabled() bool {
@@ -240,18 +297,38 @@ func MigratePlaintext(plainJSON []byte) (*MigrationResult, error) {
 		return nil, fmt.Errorf("不支持的旧配置库版本 schemaVersion=%d（仅支持 schema 1~3）", raw.SchemaVersion)
 	}
 
+	nProfiles := len(raw.Profiles)
 	m := &migrator{
-		raw:         &raw,
-		lib:         model.DefaultLibrary(),
-		creds:       model.Credentials{},
-		usedTargets: map[string]bool{model.LineDirect: true, model.LineBlock: true},
-		usedSources: map[string]bool{},
-		usedRules:   map[string]bool{},
-		usedScens:   map[string]bool{},
-		lineIDs:     map[string]string{},
-		lineTypes:   map[string]string{},
-		condMap:     map[string]*migratedCond{},
-		rsMembers:   map[string][]string{},
+		raw:                  &raw,
+		lib:                  model.DefaultLibrary(),
+		creds:                model.Credentials{},
+		usedTargets:          map[string]bool{model.LineDirect: true, model.LineBlock: true},
+		usedSources:          map[string]bool{},
+		usedRules:            map[string]bool{},
+		usedScens:            map[string]bool{},
+		lineIDs:              map[string]string{},
+		lineTypes:            map[string]string{},
+		lineProfileIdx:       map[string]int{},
+		lineSourceID:         map[string]string{},
+		profileSourceID:      map[string]string{},
+		profileIdxSourceID:   make([]string, nProfiles),
+		profileLineIDMap:     make([]map[string]string, nProfiles),
+		profileGroupIDMap:    make([]map[string]string, nProfiles),
+		profileRuleIDMap:     make([]map[string][]string, nProfiles),
+		profileCondMap:       make([]map[string]*migratedCond, nProfiles),
+		profileSkippedLineID: make([]map[string]bool, nProfiles),
+		profileSubMap:        make([]map[string]*migratedSub, nProfiles),
+		condMap:              map[string]*migratedCond{},
+		rsMembers:            map[string][]string{},
+		subMap:               map[string]*migratedSub{},
+	}
+	for i := 0; i < nProfiles; i++ {
+		m.profileLineIDMap[i] = map[string]string{}
+		m.profileGroupIDMap[i] = map[string]string{}
+		m.profileRuleIDMap[i] = map[string][]string{}
+		m.profileCondMap[i] = map[string]*migratedCond{}
+		m.profileSkippedLineID[i] = map[string]bool{}
+		m.profileSubMap[i] = map[string]*migratedSub{}
 	}
 	m.lib.Scenarios = nil
 	m.lib.Settings.ActiveScenarioID = ""
@@ -259,7 +336,7 @@ func MigratePlaintext(plainJSON []byte) (*MigrationResult, error) {
 	if raw.SchemaVersion < 3 {
 		m.report.Skipped = append(m.report.Skipped, SkippedItem{
 			Name:   fmt.Sprintf("schemaVersion=%d", raw.SchemaVersion),
-			Reason: "检测到旧版 schema，已自动兼容展开内嵌线路组",
+			Reason: "检测到旧版 schema，已自动兼容展开内嵌线路组与场景",
 		})
 	}
 
@@ -268,6 +345,7 @@ func MigratePlaintext(plainJSON []byte) (*MigrationResult, error) {
 	m.sanitizeLineDetours()
 	m.buildRoutingIndex()
 	m.migrateRuleSets()
+	m.migrateSubscriptionRules()
 	m.migrateScenarios()
 
 	if len(m.lib.Scenarios) == 0 {
@@ -287,6 +365,9 @@ func MigratePlaintext(plainJSON []byte) (*MigrationResult, error) {
 	if err := m.lib.Validate(); err != nil {
 		return nil, fmt.Errorf("迁移后配置校验失败：%w", err)
 	}
+	if err := m.validateAndSanitizeCompiledScenarios(); err != nil {
+		return nil, fmt.Errorf("迁移后编译校验失败：%w", err)
+	}
 
 	m.report.Sources = len(m.lib.Sources)
 	m.report.Lines = len(m.lib.Lines)
@@ -302,10 +383,34 @@ func MigratePlaintext(plainJSON []byte) (*MigrationResult, error) {
 	}, nil
 }
 
+type migratedCondEntry struct {
+	newID  string
+	invert bool
+}
+
 type migratedCond struct {
 	oldRule legacyRuleSet
-	newID   string
+	entries []migratedCondEntry
 	skipped bool
+}
+
+type scopedLegacyGroup struct {
+	line       legacyLine
+	profileIdx int
+}
+
+type migratedSub struct {
+	oldID        string
+	name         string
+	sourceID     string
+	profileIdx   int
+	enabled      bool
+	rawSub       legacySubscription
+	mainTarget   string
+	finalTarget  string
+	groupTargets map[string]string
+	nameToTarget map[string]string
+	rules        []model.ScenarioRule
 }
 
 type migrator struct {
@@ -318,10 +423,23 @@ type migrator struct {
 	usedRules   map[string]bool
 	usedScens   map[string]bool
 
-	// lineIDs maps old line/group ID -> new ID ("direct" for direct, "" if skipped/disabled-invalid)
-	lineIDs       map[string]string
-	lineTypes     map[string]string
-	embeddedGrps  []legacyLine
+	// Global & per-profile resource ID maps
+	lineIDs              map[string]string
+	lineTypes            map[string]string
+	lineProfileIdx       map[string]int
+	lineSourceID         map[string]string
+	profileSourceID      map[string]string
+	profileIdxSourceID   []string
+	profileLineIDMap     []map[string]string
+	profileGroupIDMap    []map[string]string
+	profileRuleIDMap     []map[string][]string
+	profileCondMap       []map[string]*migratedCond
+	profileSkippedLineID []map[string]bool
+	profileSubMap        []map[string]*migratedSub
+
+	embeddedGrps  []scopedLegacyGroup
+	migratedSubs  []*migratedSub
+	subMap        map[string]*migratedSub
 	condMap       map[string]*migratedCond
 	rsMembers     map[string][]string
 	skippedLineID map[string]bool
@@ -382,45 +500,59 @@ func (m *migrator) migrateSourcesAndLines() {
 		if srcName == "" {
 			srcName = fmt.Sprintf("旧配置 %d", idx+1)
 		}
-		srcID := makeUniqueID("legacy", srcName, m.usedSources)
-		src := model.Source{
-			ID:   srcID,
-			Name: srcName,
-			Kind: model.SourceImported,
-		}
-		if rec.Source != nil && strings.TrimSpace(rec.Source.URL) != "" {
-			src.Kind = model.SourceSubscription
-			src.URL = strings.TrimSpace(rec.Source.URL)
-			if rec.Source.RefreshInterval >= 60 {
-				src.AutoUpdateIntervalMinutes = int(rec.Source.RefreshInterval / 60)
+
+		hasOwnNonDirectLine := false
+		for _, l := range rec.Profile.Lines {
+			if !l.isGroup() && l.Type != "direct" {
+				hasOwnNonDirectLine = true
+				break
 			}
-		} else if len(rec.Profile.Subscriptions) > 0 {
-			for _, rawSub := range rec.Profile.Subscriptions {
-				var subObj struct {
-					URL string `json:"url"`
-				}
-				if json.Unmarshal(rawSub, &subObj) == nil && strings.TrimSpace(subObj.URL) != "" {
-					src.Kind = model.SourceSubscription
-					src.URL = strings.TrimSpace(subObj.URL)
-					break
+		}
+		needProfileSource := len(rec.Profile.Subscriptions) == 0 ||
+			hasOwnNonDirectLine ||
+			len(rec.Profile.RuleSets) > 0 ||
+			rec.Source != nil
+
+		var srcID string
+		if needProfileSource {
+			srcID = makeUniqueID("legacy", srcName, m.usedSources)
+			src := model.Source{
+				ID:   srcID,
+				Name: srcName,
+				Kind: model.SourceImported,
+			}
+			if rec.Source != nil && strings.TrimSpace(rec.Source.URL) != "" {
+				src.Kind = model.SourceSubscription
+				src.URL = strings.TrimSpace(rec.Source.URL)
+				if rec.Source.RefreshInterval >= 60 {
+					src.AutoUpdateIntervalMinutes = int(rec.Source.RefreshInterval / 60)
 				}
 			}
-			src.ImportWarnings = append(src.ImportWarnings, fmt.Sprintf("旧配置包含 %d 条订阅记录，已保留导入的节点与规则", len(rec.Profile.Subscriptions)))
+			m.lib.Sources = append(m.lib.Sources, src)
+			m.profileIdxSourceID[idx] = srcID
+			if rec.ID != "" {
+				m.profileSourceID[rec.ID] = srcID
+			}
 		}
-		m.lib.Sources = append(m.lib.Sources, src)
 
 		for _, l := range rec.Profile.Lines {
 			if l.isGroup() {
-				// Schema 1/2 compatibility: lift embedded groups into global group migration list.
-				m.embeddedGrps = append(m.embeddedGrps, l)
+				// Schema 1/2 compatibility: lift embedded groups with profile scope.
+				m.embeddedGrps = append(m.embeddedGrps, scopedLegacyGroup{line: l, profileIdx: idx})
 				continue
 			}
 			if l.Type == "direct" {
-				m.lineIDs[l.ID] = model.LineDirect
+				m.profileLineIDMap[idx][l.ID] = model.LineDirect
+				if _, exists := m.lineIDs[l.ID]; !exists {
+					m.lineIDs[l.ID] = model.LineDirect
+				}
 				continue
 			}
 			if l.Type == "block" || l.Type == "reject" {
-				m.lineIDs[l.ID] = model.LineBlock
+				m.profileLineIDMap[idx][l.ID] = model.LineBlock
+				if _, exists := m.lineIDs[l.ID]; !exists {
+					m.lineIDs[l.ID] = model.LineBlock
+				}
 				continue
 			}
 
@@ -432,6 +564,7 @@ func (m *migrator) migrateSourcesAndLines() {
 			ln, skipReason := m.convertLine(l, rec, srcID, newID, lineName)
 			if skipReason != "" {
 				delete(m.usedTargets, newID)
+				m.profileSkippedLineID[idx][l.ID] = true
 				m.skippedLineID[l.ID] = true
 				m.addSkipped("线路 "+lineName, skipReason)
 				continue
@@ -439,11 +572,314 @@ func (m *migrator) migrateSourcesAndLines() {
 			if !l.isEnabled() {
 				ln.Enabled = model.BoolPtr(false)
 			}
-			m.lineIDs[l.ID] = ln.ID
+			m.profileLineIDMap[idx][l.ID] = ln.ID
+			if _, exists := m.lineIDs[l.ID]; !exists {
+				m.lineIDs[l.ID] = ln.ID
+			}
 			m.lineTypes[ln.ID] = ln.Type
+			m.lineProfileIdx[ln.ID] = idx
+			m.lineSourceID[ln.ID] = srcID
 			m.lib.Lines = append(m.lib.Lines, ln)
 		}
+
+		for subIdx, sub := range rec.Profile.Subscriptions {
+			m.migrateEmbeddedSubscription(idx, subIdx, rec, sub)
+		}
 	}
+}
+
+func isLegacyRejectTarget(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "REJECT", "REJECT-DROP", "REJECT-TINYGIF", "BLOCK":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *migrator) migrateEmbeddedSubscription(profileIdx, subIdx int, rec legacyRecord, sub legacySubscription) {
+	subName := strings.TrimSpace(sub.Name)
+	if subName == "" {
+		subName = fmt.Sprintf("%s 订阅 %d", firstNonEmpty(strings.TrimSpace(rec.Name), "旧配置"), subIdx+1)
+	}
+	subSrcID := makeUniqueID("sub", subName, m.usedSources)
+	src := model.Source{
+		ID:        subSrcID,
+		Name:      subName,
+		Kind:      model.SourceImported,
+		URL:       strings.TrimSpace(sub.URL),
+		UpdatedAt: sub.UpdatedAt,
+	}
+	if src.URL != "" {
+		src.Kind = model.SourceSubscription
+	}
+	m.lib.Sources = append(m.lib.Sources, src)
+	if m.profileIdxSourceID[profileIdx] == "" {
+		m.profileIdxSourceID[profileIdx] = subSrcID
+		if rec.ID != "" && m.profileSourceID[rec.ID] == "" {
+			m.profileSourceID[rec.ID] = subSrcID
+		}
+	}
+
+	subEnabled := sub.isEnabled()
+	mSub := &migratedSub{
+		oldID:        sub.ID,
+		name:         subName,
+		sourceID:     subSrcID,
+		profileIdx:   profileIdx,
+		enabled:      subEnabled,
+		rawSub:       sub,
+		groupTargets: map[string]string{},
+		nameToTarget: map[string]string{
+			"DIRECT": model.LineDirect,
+			"Direct": model.LineDirect,
+			"direct": model.LineDirect,
+		},
+	}
+
+	var allSubLineIDs []string
+	var enabledSubLineIDs []string
+	for _, l := range sub.Lines {
+		if l.isGroup() {
+			m.embeddedGrps = append(m.embeddedGrps, scopedLegacyGroup{line: l, profileIdx: profileIdx})
+			continue
+		}
+		if l.Type == "direct" {
+			if strings.TrimSpace(l.Name) != "" {
+				mSub.nameToTarget[strings.TrimSpace(l.Name)] = model.LineDirect
+			}
+			if l.ID != "" {
+				mSub.nameToTarget[l.ID] = model.LineDirect
+			}
+			continue
+		}
+		if l.Type == "block" || l.Type == "reject" {
+			if strings.TrimSpace(l.Name) != "" {
+				mSub.nameToTarget[strings.TrimSpace(l.Name)] = model.LineBlock
+			}
+			if l.ID != "" {
+				mSub.nameToTarget[l.ID] = model.LineBlock
+			}
+			continue
+		}
+
+		lineName := strings.TrimSpace(l.Name)
+		if lineName == "" {
+			lineName = l.Type + " 节点"
+		}
+		newID := makeUniqueID("line", lineName, m.usedTargets)
+		ln, skipReason := m.convertLine(l, rec, subSrcID, newID, lineName)
+		if skipReason != "" {
+			delete(m.usedTargets, newID)
+			m.addSkipped("订阅 "+subName+" 线路 "+lineName, skipReason)
+			continue
+		}
+		if !l.isEnabled() || !subEnabled {
+			ln.Enabled = model.BoolPtr(false)
+		}
+		m.lineTypes[ln.ID] = ln.Type
+		m.lineProfileIdx[ln.ID] = profileIdx
+		m.lineSourceID[ln.ID] = subSrcID
+		m.lib.Lines = append(m.lib.Lines, ln)
+
+		allSubLineIDs = append(allSubLineIDs, ln.ID)
+		if l.isEnabled() {
+			enabledSubLineIDs = append(enabledSubLineIDs, ln.ID)
+		}
+		mSub.nameToTarget[lineName] = ln.ID
+		if l.ID != "" {
+			mSub.nameToTarget[l.ID] = ln.ID
+			if _, exists := m.profileLineIDMap[profileIdx][l.ID]; !exists {
+				m.profileLineIDMap[profileIdx][l.ID] = ln.ID
+			}
+			if sub.ID != "" {
+				prefixed := sub.ID + "-" + l.ID
+				m.profileLineIDMap[profileIdx][prefixed] = ln.ID
+				if _, exists := m.lineIDs[prefixed]; !exists {
+					m.lineIDs[prefixed] = ln.ID
+				}
+			}
+			if _, exists := m.lineIDs[l.ID]; !exists {
+				m.lineIDs[l.ID] = ln.ID
+			}
+		}
+	}
+
+	activeMemberPool := enabledSubLineIDs
+	if !subEnabled {
+		activeMemberPool = allSubLineIDs
+	}
+
+	if len(sub.ProxyGroups) > 0 {
+		// Pass 1: allocate IDs for non-reject groups and mark pure-reject groups.
+		rawGroupIDs := map[string]string{}
+		for _, pg := range sub.ProxyGroups {
+			gName := strings.TrimSpace(pg.Name)
+			if gName == "" {
+				continue
+			}
+			if _, exists := rawGroupIDs[gName]; exists {
+				continue
+			}
+			hasNonReject := false
+			hasReject := false
+			for _, p := range pg.Proxies {
+				if isLegacyRejectTarget(p) {
+					hasReject = true
+				} else {
+					hasNonReject = true
+				}
+			}
+			if !hasNonReject && hasReject {
+				mSub.groupTargets[gName] = model.LineBlock
+				continue
+			}
+			newGrpID := makeUniqueID("group", gName, m.usedTargets)
+			rawGroupIDs[gName] = newGrpID
+			mSub.groupTargets[gName] = newGrpID
+		}
+
+		// Pass 2: resolve group members.
+		processed := map[string]bool{}
+		for _, pg := range sub.ProxyGroups {
+			gName := strings.TrimSpace(pg.Name)
+			newGrpID, ok := rawGroupIDs[gName]
+			if !ok || processed[gName] {
+				continue
+			}
+			processed[gName] = true
+
+			mode := model.GroupModeSelector
+			switch strings.ToLower(strings.TrimSpace(pg.Type)) {
+			case "urltest", "url-test":
+				mode = model.GroupModeURLTest
+			}
+
+			var members []string
+			seen := map[string]bool{}
+			selectedID := ""
+			for _, p := range pg.Proxies {
+				pTrim := strings.TrimSpace(p)
+				if pTrim == "" || isLegacyRejectTarget(pTrim) {
+					continue
+				}
+				var target string
+				if t, ok := mSub.nameToTarget[pTrim]; ok {
+					target = t
+				} else if t, ok := mSub.groupTargets[pTrim]; ok && t != model.LineBlock {
+					target = t
+				}
+				if target == "" || target == model.LineBlock || target == newGrpID || seen[target] {
+					continue
+				}
+				if mode == model.GroupModeURLTest {
+					lt := m.lineTypes[target]
+					if target == model.LineDirect || lt == model.LineTypeOpenConnect || lt == model.LineTypeTailscale {
+						continue
+					}
+				}
+				seen[target] = true
+				members = append(members, target)
+				if pTrim == strings.TrimSpace(pg.Selected) {
+					selectedID = target
+				}
+			}
+
+			if len(members) == 0 {
+				delete(m.usedTargets, newGrpID)
+				delete(mSub.groupTargets, gName)
+				continue
+			}
+
+			grp := model.LineGroup{
+				ID:      newGrpID,
+				Name:    gName,
+				Mode:    mode,
+				Members: members,
+			}
+			if mode == model.GroupModeSelector {
+				if selectedID != "" {
+					grp.Selected = selectedID
+				} else if pg.Selected != "" {
+					grp.Selected = members[0]
+				}
+			}
+			if mode == model.GroupModeURLTest {
+				if strings.TrimSpace(pg.URL) != "" {
+					grp.TestURL = strings.TrimSpace(pg.URL)
+				}
+				if pg.Interval > 0 {
+					grp.Interval = fmt.Sprintf("%ds", pg.Interval)
+				}
+			}
+			m.lib.Groups = append(m.lib.Groups, grp)
+			if mSub.mainTarget == "" {
+				mSub.mainTarget = grp.ID
+			}
+		}
+	} else if len(activeMemberPool) > 0 {
+		mode := model.GroupModeURLTest
+		switch strings.ToLower(strings.TrimSpace(sub.Strategy)) {
+		case "selector", "select", "manual":
+			mode = model.GroupModeSelector
+		}
+		var members []string
+		for _, lid := range activeMemberPool {
+			if mode == model.GroupModeURLTest {
+				lt := m.lineTypes[lid]
+				if lt == model.LineTypeOpenConnect || lt == model.LineTypeTailscale {
+					continue
+				}
+			}
+			members = append(members, lid)
+		}
+		if len(members) == 0 && mode == model.GroupModeURLTest {
+			mode = model.GroupModeSelector
+			members = append(members, activeMemberPool...)
+		}
+		if len(members) > 0 {
+			grpID := makeUniqueID("group", subName, m.usedTargets)
+			grp := model.LineGroup{
+				ID:             grpID,
+				Name:           subName,
+				Mode:           mode,
+				Members:        members,
+				FollowSourceID: subSrcID,
+			}
+			if mode == model.GroupModeSelector && strings.TrimSpace(sub.Selected) != "" {
+				if sel, ok := mSub.nameToTarget[strings.TrimSpace(sub.Selected)]; ok && slices.Contains(members, sel) {
+					grp.Selected = sel
+				} else {
+					grp.Selected = members[0]
+				}
+			}
+			if mode == model.GroupModeURLTest {
+				if strings.TrimSpace(sub.TestURL) != "" {
+					grp.TestURL = strings.TrimSpace(sub.TestURL)
+				}
+				if sub.TestInterval > 0 {
+					grp.Interval = fmt.Sprintf("%ds", sub.TestInterval)
+				}
+			}
+			m.lib.Groups = append(m.lib.Groups, grp)
+			mSub.mainTarget = grp.ID
+		}
+	}
+
+	if mSub.mainTarget == "" && len(activeMemberPool) > 0 {
+		mSub.mainTarget = activeMemberPool[0]
+	}
+	if mSub.mainTarget != "" {
+		mSub.groupTargets["__default__"] = mSub.mainTarget
+	}
+
+	if sub.ID != "" {
+		m.profileSubMap[profileIdx][sub.ID] = mSub
+		if _, exists := m.subMap[sub.ID]; !exists {
+			m.subMap[sub.ID] = mSub
+		}
+	}
+	m.migratedSubs = append(m.migratedSubs, mSub)
 }
 
 func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, name string) (model.Line, string) {
@@ -479,7 +915,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 		}
 		ln.TLS = &model.TLSOptions{
 			Enabled:    true,
-			ServerName: l.TrojanSNI,
+			ServerName: firstNonEmpty(l.TrojanSNI, l.SNI),
 			Insecure:   insecure,
 		}
 	case "vmess":
@@ -493,7 +929,9 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 			m.setCred(ref, uuid)
 			ln.CredentialRef = ref
 		}
-		if insecure {
+		if l.SNI != "" {
+			ln.TLS = &model.TLSOptions{Enabled: true, ServerName: l.SNI, Insecure: insecure}
+		} else if insecure {
 			ln.TLS = &model.TLSOptions{Insecure: true}
 		}
 	case "vless":
@@ -506,7 +944,9 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 			m.setCred(ref, uuid)
 			ln.CredentialRef = ref
 		}
-		if insecure {
+		if l.SNI != "" {
+			ln.TLS = &model.TLSOptions{Enabled: true, ServerName: l.SNI, Insecure: insecure}
+		} else if insecure {
 			ln.TLS = &model.TLSOptions{Insecure: true}
 		}
 	case "anytls":
@@ -518,7 +958,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 			m.setCred(ref, pw)
 			ln.CredentialRef = ref
 		}
-		sni := firstNonEmpty(l.AnyTLSSNI, ln.Server)
+		sni := firstNonEmpty(l.AnyTLSSNI, l.SNI, ln.Server)
 		ln.TLS = &model.TLSOptions{
 			Enabled:         true,
 			ServerName:      sni,
@@ -558,7 +998,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 		}
 		ln.TLS = &model.TLSOptions{
 			Enabled:    true,
-			ServerName: l.Hysteria2SNI,
+			ServerName: firstNonEmpty(l.Hysteria2SNI, l.SNI),
 			Insecure:   insecure,
 		}
 	case "tuic":
@@ -575,7 +1015,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 		}
 		ln.TLS = &model.TLSOptions{
 			Enabled:    true,
-			ServerName: l.TUICSNI,
+			ServerName: firstNonEmpty(l.TUICSNI, l.SNI),
 			Insecure:   insecure,
 		}
 	case "socks", "socks5":
@@ -650,7 +1090,10 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 		}
 	}
 
-	if err := applyNativeOptions(&ln, l.NativeOptions); err != nil {
+	if err := m.applyNativeOptions(&ln, newID, l.NativeOutbound); err != nil {
+		return model.Line{}, fmt.Sprintf("解析 native_outbound 失败: %v", err)
+	}
+	if err := m.applyNativeOptions(&ln, newID, l.NativeOptions); err != nil {
 		return model.Line{}, fmt.Sprintf("解析 native_options 失败: %v", err)
 	}
 
@@ -679,7 +1122,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 	return ln, ""
 }
 
-func applyNativeOptions(ln *model.Line, raw json.RawMessage) error {
+func (m *migrator) applyNativeOptions(ln *model.Line, newID string, raw json.RawMessage) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -693,6 +1136,8 @@ func applyNativeOptions(ln *model.Line, raw json.RawMessage) error {
 
 	for k, v := range opts {
 		switch k {
+		case "type", "tag":
+			continue
 		case "server":
 			if s, ok := v.(string); ok && ln.Server == "" {
 				ln.Server = s
@@ -700,6 +1145,64 @@ func applyNativeOptions(ln *model.Line, raw json.RawMessage) error {
 		case "server_port":
 			if p := asUint16(v); p > 0 && ln.ServerPort == 0 {
 				ln.ServerPort = p
+			}
+		case "password":
+			if s, ok := v.(string); ok && s != "" && ln.CredentialRef == "" {
+				ref := "cred:" + newID
+				m.setCred(ref, s)
+				ln.CredentialRef = ref
+			}
+		case "uuid":
+			if s, ok := v.(string); ok && s != "" {
+				if ln.Type == model.LineTypeTUIC {
+					if ln.UUID == "" {
+						ln.UUID = s
+					}
+				} else if ln.UUID == "" && ln.CredentialRef == "" {
+					ref := "cred:" + newID
+					m.setCred(ref, s)
+					ln.CredentialRef = ref
+				}
+			}
+		case "private_key":
+			if ln.CredentialRef == "" {
+				if s, ok := v.(string); ok && s != "" {
+					ref := "cred:" + newID
+					m.setCred(ref, s)
+					ln.CredentialRef = ref
+				} else if sl := asStringSlice(v); len(sl) > 0 {
+					ref := "cred:" + newID
+					m.setCred(ref, strings.Join(sl, "\n"))
+					ln.CredentialRef = ref
+				}
+			}
+		case "username", "user":
+			if s, ok := v.(string); ok && s != "" && ln.Username == "" {
+				ln.Username = s
+			}
+		case "alter_id":
+			if n := asInt(v); n > 0 && ln.AlterID == 0 {
+				ln.AlterID = n
+			}
+		case "up_mbps":
+			if n := asInt(v); n > 0 && ln.UpMbps == 0 {
+				ln.UpMbps = n
+			}
+		case "down_mbps":
+			if n := asInt(v); n > 0 && ln.DownMbps == 0 {
+				ln.DownMbps = n
+			}
+		case "congestion_control":
+			if s, ok := v.(string); ok && s != "" && ln.CongestionControl == "" {
+				ln.CongestionControl = s
+			}
+		case "udp_relay_mode":
+			if s, ok := v.(string); ok && s != "" && ln.UDPRelayMode == "" {
+				ln.UDPRelayMode = s
+			}
+		case "zero_rtt_handshake":
+			if b, ok := v.(bool); ok && b {
+				ln.ZeroRTTHandshake = true
 			}
 		case "method":
 			if s, ok := v.(string); ok && ln.Method == "" {
@@ -750,6 +1253,12 @@ func applyNativeOptions(ln *model.Line, raw json.RawMessage) error {
 			}
 		default:
 			if v == nil {
+				continue
+			}
+			if ln.Type == model.LineTypeAnyTLS && k == "tcp_fast_open" {
+				if b, ok := v.(bool); ok && b {
+					m.addSkipped(fmt.Sprintf("线路 %s TFO", ln.Name), "AnyTLS 与 TCP Fast Open 不兼容，已自动移除 tcp_fast_open")
+				}
 				continue
 			}
 			if ln.Extra == nil {
@@ -873,13 +1382,16 @@ func mergeNativeMultiplex(ln *model.Line, mx map[string]any) {
 }
 
 func (m *migrator) migrateGroups() {
-	allGroups := make([]legacyLine, 0, len(m.raw.Groups)+len(m.embeddedGrps))
-	allGroups = append(allGroups, m.raw.Groups...)
+	allGroups := make([]scopedLegacyGroup, 0, len(m.raw.Groups)+len(m.embeddedGrps))
+	for _, g := range m.raw.Groups {
+		allGroups = append(allGroups, scopedLegacyGroup{line: g, profileIdx: -1})
+	}
 	allGroups = append(allGroups, m.embeddedGrps...)
 
 	// Pass 1: allocate stable IDs for groups so nested groups resolve properly.
-	validGroupIDs := map[string]string{}
-	for _, g := range allGroups {
+	allocatedIDs := make([]string, len(allGroups))
+	for i, sg := range allGroups {
+		g := sg.line
 		if !g.isGroup() {
 			continue
 		}
@@ -888,16 +1400,25 @@ func (m *migrator) migrateGroups() {
 			name = "线路组"
 		}
 		newID := makeUniqueID("group", name, m.usedTargets)
-		validGroupIDs[g.ID] = newID
-		m.lineIDs[g.ID] = newID
+		allocatedIDs[i] = newID
+		if sg.profileIdx >= 0 {
+			m.profileGroupIDMap[sg.profileIdx][g.ID] = newID
+			m.profileLineIDMap[sg.profileIdx][g.ID] = newID
+			if _, exists := m.lineIDs[g.ID]; !exists {
+				m.lineIDs[g.ID] = newID
+			}
+		} else {
+			m.lineIDs[g.ID] = newID
+		}
 	}
 
 	// Pass 2: convert members and validate mode constraints.
-	for _, g := range allGroups {
+	for i, sg := range allGroups {
+		g := sg.line
 		if !g.isGroup() {
 			continue
 		}
-		newID := validGroupIDs[g.ID]
+		newID := allocatedIDs[i]
 		mode := model.GroupModeSelector
 		if g.Type == "urltest" {
 			mode = model.GroupModeURLTest
@@ -906,7 +1427,7 @@ func (m *migrator) migrateGroups() {
 		var members []string
 		seen := map[string]bool{}
 		for _, oldMem := range g.GroupMembers {
-			target, ok := m.resolveTarget(oldMem)
+			target, ok := m.resolveTargetInProfile(sg.profileIdx, oldMem)
 			if !ok || target == "" || target == newID || seen[target] {
 				continue
 			}
@@ -929,24 +1450,34 @@ func (m *migrator) migrateGroups() {
 			members = append(members, target)
 		}
 
-		if len(members) == 0 {
+		followSourceID := m.resolveGroupFollowSourceID(g.ID, members)
+
+		if len(members) == 0 && followSourceID == "" {
 			delete(m.usedTargets, newID)
-			delete(m.lineIDs, g.ID)
+			if sg.profileIdx >= 0 {
+				delete(m.profileGroupIDMap[sg.profileIdx], g.ID)
+				delete(m.profileLineIDMap[sg.profileIdx], g.ID)
+				m.profileSkippedLineID[sg.profileIdx][g.ID] = true
+			}
+			if m.lineIDs[g.ID] == newID {
+				delete(m.lineIDs, g.ID)
+			}
 			m.skippedLineID[g.ID] = true
 			m.addSkipped("线路组 "+g.Name, "没有可迁移的有效成员")
 			continue
 		}
 
 		grp := model.LineGroup{
-			ID:      newID,
-			Name:    firstNonEmpty(strings.TrimSpace(g.Name), newID),
-			Mode:    mode,
-			Members: members,
+			ID:             newID,
+			Name:           firstNonEmpty(strings.TrimSpace(g.Name), newID),
+			Mode:           mode,
+			Members:        members,
+			FollowSourceID: followSourceID,
 		}
 		if mode == model.GroupModeSelector && g.GroupDefault != "" {
-			if sel, ok := m.resolveTarget(g.GroupDefault); ok && seen[sel] {
+			if sel, ok := m.resolveTargetInProfile(sg.profileIdx, g.GroupDefault); ok && seen[sel] {
 				grp.Selected = sel
-			} else {
+			} else if len(members) > 0 {
 				grp.Selected = members[0]
 			}
 		}
@@ -959,6 +1490,34 @@ func (m *migrator) migrateGroups() {
 
 	// Break any accidental group cycles to guarantee Validate() passes.
 	m.breakGroupCycles()
+}
+
+func (m *migrator) resolveGroupFollowSourceID(oldGroupID string, members []string) string {
+	if len(m.raw.GroupSources) == 0 {
+		return ""
+	}
+	gs, ok := m.raw.GroupSources[oldGroupID]
+	if !ok || !gs.FollowsMembers {
+		return ""
+	}
+	if gs.ProfileID != "" {
+		if srcID := m.profileSourceID[gs.ProfileID]; srcID != "" {
+			return srcID
+		}
+	}
+	commonSrc := ""
+	for _, mem := range members {
+		srcID := m.lineSourceID[mem]
+		if srcID == "" {
+			return ""
+		}
+		if commonSrc == "" {
+			commonSrc = srcID
+		} else if commonSrc != srcID {
+			return ""
+		}
+	}
+	return commonSrc
 }
 
 func (m *migrator) breakGroupCycles() {
@@ -1037,6 +1596,15 @@ func (m *migrator) breakGroupCycles() {
 				m.skippedLineID[oldID] = true
 			}
 		}
+		for pIdx := range m.profileGroupIDMap {
+			for oldID, newID := range m.profileGroupIDMap[pIdx] {
+				if dropped[newID] {
+					delete(m.profileGroupIDMap[pIdx], oldID)
+					delete(m.profileLineIDMap[pIdx], oldID)
+					m.profileSkippedLineID[pIdx][oldID] = true
+				}
+			}
+		}
 		for i := range m.lib.Groups {
 			var filtered []string
 			for _, mem := range m.lib.Groups[i].Members {
@@ -1058,33 +1626,41 @@ func (m *migrator) breakGroupCycles() {
 
 func (m *migrator) migrateRuleSets() {
 	for idx, rec := range m.raw.Profiles {
-		srcID := ""
-		if idx < len(m.lib.Sources) {
-			srcID = m.lib.Sources[idx].ID
-		}
+		srcID := m.profileIdxSourceID[idx]
 		for _, r := range rec.Profile.RuleSets {
 			if r.Type != "group" {
-				m.rsMembers[r.ID] = []string{r.ID}
-				m.convertSingleRuleSet(r, r.isEnabled(), srcID)
+				m.profileRuleIDMap[idx][r.ID] = []string{r.ID}
+				if _, exists := m.rsMembers[r.ID]; !exists {
+					m.rsMembers[r.ID] = []string{r.ID}
+				}
+				m.convertSingleRuleSet(idx, r, r.isEnabled(), srcID)
 				continue
 			}
+			var groupCondIDs []string
 			for _, cond := range r.Conditions {
-				m.rsMembers[r.ID] = append(m.rsMembers[r.ID], cond.ID)
+				groupCondIDs = append(groupCondIDs, cond.ID)
 				cCopy := cond
 				if cCopy.Name == "" || cCopy.Name == r.Name {
 					cCopy.Name = r.Name
 				} else {
 					cCopy.Name = r.Name + " · " + cCopy.Name
 				}
-				m.convertSingleRuleSet(cCopy, r.isEnabled() && cond.isEnabled(), srcID)
+				m.convertSingleRuleSet(idx, cCopy, r.isEnabled() && cond.isEnabled(), srcID)
+			}
+			m.profileRuleIDMap[idx][r.ID] = groupCondIDs
+			if _, exists := m.rsMembers[r.ID]; !exists {
+				m.rsMembers[r.ID] = groupCondIDs
 			}
 		}
 	}
 }
 
-func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID string) {
+func (m *migrator) convertSingleRuleSet(profileIdx int, r legacyRuleSet, enabled bool, sourceID string) {
 	cond := &migratedCond{oldRule: r}
-	m.condMap[r.ID] = cond
+	m.profileCondMap[profileIdx][r.ID] = cond
+	if _, exists := m.condMap[r.ID]; !exists {
+		m.condMap[r.ID] = cond
+	}
 
 	label := firstNonEmpty(strings.TrimSpace(r.Name), r.ID)
 	if !enabled {
@@ -1099,7 +1675,7 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 		m.addSkipped("规则 "+label, "Packet Tunnel 不支持按进程/应用分流，已跳过该应用规则")
 		return
 
-	case "manual":
+	case "manual", "domain":
 		rs := model.RuleSet{
 			Name:     label,
 			SourceID: sourceID,
@@ -1133,11 +1709,11 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 			return
 		}
 		rs.ID = makeUniqueID("rule", label, m.usedRules)
-		cond.newID = rs.ID
+		cond.entries = []migratedCondEntry{{newID: rs.ID, invert: r.Invert}}
 		m.lib.RuleSets = append(m.lib.RuleSets, rs)
 
 	case "native":
-		rs, info, err := parseNativeRuleSet(label, sourceID, r.NativeRule)
+		parsedEntries, info, err := parseNativeRuleSets(label, sourceID, r.Invert, r.NativeRule)
 		if err != nil {
 			cond.skipped = true
 			m.addSkipped("规则 "+label, fmt.Sprintf("原生规则解析失败: %v", err))
@@ -1146,20 +1722,31 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 		if info.procRemoved {
 			m.addSkipped("规则 "+label+" 中的进程/应用条件", "Packet Tunnel 不支持按进程/应用分流，已剥离进程条件")
 		}
-		if info.hasInvert {
-			m.addSkipped("规则 "+label+" 中的 invert 条件", "原生规则内嵌 invert=true 暂不支持，已跳过对应取反子规则")
+		for _, reason := range info.logicalWarnings {
+			m.addSkipped("规则 "+label+" 中的逻辑条件", reason)
 		}
 		if len(info.unsupportedKeys) > 0 {
 			m.addSkipped("规则 "+label+" 中的不支持条件", fmt.Sprintf("原生规则包含不支持的条件键 (%s)，已忽略这些条件", strings.Join(info.unsupportedKeys, ", ")))
 		}
-		if !rs.HasDomainConditions() && !rs.HasIPConditions() && len(rs.Ports) == 0 && len(rs.PortRanges) == 0 {
+		if len(parsedEntries) == 0 {
 			cond.skipped = true
-			m.addSkipped("规则 "+label, "剥离不支持的条件后无剩余域名/IP/端口条件，已跳过")
+			if len(info.logicalWarnings) == 0 {
+				m.addSkipped("规则 "+label, "剥离不支持的条件后无剩余域名/IP/端口条件，已跳过")
+			}
 			return
 		}
-		rs.ID = makeUniqueID("rule", label, m.usedRules)
-		cond.newID = rs.ID
-		m.lib.RuleSets = append(m.lib.RuleSets, rs)
+		for idx, item := range parsedEntries {
+			rs := item.ruleSet
+			if len(parsedEntries) > 1 {
+				rs.Name = fmt.Sprintf("%s #%d", label, idx+1)
+			}
+			rs.ID = makeUniqueID("rule", rs.Name, m.usedRules)
+			cond.entries = append(cond.entries, migratedCondEntry{
+				newID:  rs.ID,
+				invert: item.invert,
+			})
+			m.lib.RuleSets = append(m.lib.RuleSets, rs)
+		}
 
 	case "url":
 		u, err := url.Parse(strings.TrimSpace(r.URL))
@@ -1177,19 +1764,252 @@ func (m *migrator) convertSingleRuleSet(r legacyRuleSet, enabled bool, sourceID 
 			Format:   detectLegacyRemoteFormat(r),
 		}
 		if r.FetchLineID != "" && r.FetchLineID != model.LineDirect {
-			if target, ok := m.resolveTarget(r.FetchLineID); ok && target != "" && target != model.LineBlock && m.isTargetActiveForRouting(target) {
+			if target, ok := m.resolveTargetInProfile(profileIdx, r.FetchLineID); ok && target != "" && target != model.LineBlock && m.isTargetActiveForRouting(target) {
 				rs.DownloadDetour = target
 			} else {
 				m.addSkipped("规则 "+label+" 的下载代理", "原下载线路不可用或已停用，已改为直连下载")
 			}
 		}
-		cond.newID = rs.ID
+		cond.entries = []migratedCondEntry{{newID: rs.ID, invert: r.Invert}}
 		m.lib.RuleSets = append(m.lib.RuleSets, rs)
 
 	default:
 		cond.skipped = true
 		m.addSkipped("规则 "+label, fmt.Sprintf("不支持的规则类型 %q", r.Type))
 	}
+}
+
+func (m *migrator) migrateSubscriptionRules() {
+	for _, mSub := range m.migratedSubs {
+		if !mSub.enabled || len(mSub.rawSub.Rules) == 0 {
+			continue
+		}
+		for idx, entry := range mSub.rawSub.Rules {
+			rType := strings.ToUpper(strings.TrimSpace(entry.Type))
+			val := sanitizeLegacyRuleEntry(entry.Value)
+			grpRaw := strings.TrimSpace(entry.Group)
+
+			target := m.resolveSubscriptionRuleTarget(mSub, grpRaw)
+			if target == "" {
+				m.addSkipped(fmt.Sprintf("订阅 %s 规则 #%d", mSub.name, idx+1), fmt.Sprintf("引用了不可用的出口 %q，已忽略", grpRaw))
+				continue
+			}
+
+			switch rType {
+			case "FINAL", "MATCH":
+				mSub.finalTarget = target
+
+			case "DOMAIN":
+				if val == "" {
+					continue
+				}
+				m.appendInlineSubRule(mSub, model.RuleSet{
+					Name:     fmt.Sprintf("%s · %s", mSub.name, val),
+					SourceID: mSub.sourceID,
+					Kind:     model.RuleSetInline,
+					Domains:  []string{val},
+				}, target)
+
+			case "DOMAIN-SUFFIX":
+				if val == "" {
+					continue
+				}
+				m.appendInlineSubRule(mSub, model.RuleSet{
+					Name:           fmt.Sprintf("%s · %s", mSub.name, val),
+					SourceID:       mSub.sourceID,
+					Kind:           model.RuleSetInline,
+					DomainSuffixes: []string{val},
+				}, target)
+
+			case "DOMAIN-KEYWORD":
+				if val == "" {
+					continue
+				}
+				m.appendInlineSubRule(mSub, model.RuleSet{
+					Name:           fmt.Sprintf("%s · %s", mSub.name, val),
+					SourceID:       mSub.sourceID,
+					Kind:           model.RuleSetInline,
+					DomainKeywords: []string{val},
+				}, target)
+
+			case "DOMAIN-REGEX", "URL-REGEX":
+				if val == "" {
+					continue
+				}
+				if _, err := regexp.Compile(val); err != nil {
+					m.addSkipped(fmt.Sprintf("订阅 %s 规则 %s", mSub.name, val), "无效的域名正则表达式，已忽略")
+					continue
+				}
+				m.appendInlineSubRule(mSub, model.RuleSet{
+					Name:          fmt.Sprintf("%s · 正则", mSub.name),
+					SourceID:      mSub.sourceID,
+					Kind:          model.RuleSetInline,
+					DomainRegexes: []string{val},
+				}, target)
+
+			case "IP-CIDR", "IP-CIDR6":
+				if val == "" {
+					continue
+				}
+				if _, err := netip.ParsePrefix(val); err != nil {
+					if _, ipErr := netip.ParseAddr(val); ipErr != nil {
+						m.addSkipped(fmt.Sprintf("订阅 %s 规则 %s", mSub.name, val), "无效的 IP/CIDR，已忽略")
+						continue
+					}
+				}
+				m.appendInlineSubRule(mSub, model.RuleSet{
+					Name:     fmt.Sprintf("%s · %s", mSub.name, val),
+					SourceID: mSub.sourceID,
+					Kind:     model.RuleSetInline,
+					IPCIDRs:  []string{val},
+				}, target)
+
+			case "DST-PORT":
+				if p, err := strconv.ParseUint(val, 10, 16); err == nil && p > 0 {
+					m.appendInlineSubRule(mSub, model.RuleSet{
+						Name:     fmt.Sprintf("%s · 端口 %s", mSub.name, val),
+						SourceID: mSub.sourceID,
+						Kind:     model.RuleSetInline,
+						Ports:    []uint16{uint16(p)},
+					}, target)
+				} else if model.IsValidPortRange(val) {
+					m.appendInlineSubRule(mSub, model.RuleSet{
+						Name:       fmt.Sprintf("%s · 端口范围 %s", mSub.name, val),
+						SourceID:   mSub.sourceID,
+						Kind:       model.RuleSetInline,
+						PortRanges: []string{val},
+					}, target)
+				}
+
+			case "GEOIP":
+				cc := strings.TrimSpace(val)
+				if cc == "" {
+					continue
+				}
+				if strings.EqualFold(cc, "LAN") || strings.EqualFold(cc, "PRIVATE") {
+					m.appendInlineSubRule(mSub, model.RuleSet{
+						Name:     fmt.Sprintf("%s · LAN", mSub.name),
+						SourceID: mSub.sourceID,
+						Kind:     model.RuleSetInline,
+						IPCIDRs:  subscription.LANCIDRs(),
+					}, target)
+					continue
+				}
+				lowerCC := strings.ToLower(cc)
+				rsURL := subscription.DefaultGeoIPRuleSetURL(lowerCC)
+				if tmpl := strings.TrimSpace(mSub.rawSub.GeoIPRuleSetURLTemplate); tmpl != "" {
+					if strings.Contains(tmpl, "{code}") {
+						rsURL = strings.ReplaceAll(tmpl, "{code}", lowerCC)
+					} else if strings.Contains(tmpl, "%s") {
+						rsURL = fmt.Sprintf(tmpl, lowerCC)
+					}
+				}
+				if u, err := url.Parse(rsURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					m.addSkipped(fmt.Sprintf("订阅 %s GEOIP %s", mSub.name, cc), fmt.Sprintf("无效的 GeoIP URL %q", rsURL))
+					continue
+				}
+				rsName := fmt.Sprintf("%s · GEOIP %s", mSub.name, strings.ToUpper(cc))
+				rs := model.RuleSet{
+					ID:       makeUniqueID("rule", rsName, m.usedRules),
+					Name:     rsName,
+					SourceID: mSub.sourceID,
+					Kind:     model.RuleSetRemote,
+					URL:      rsURL,
+					Format:   "binary",
+				}
+				m.lib.RuleSets = append(m.lib.RuleSets, rs)
+				mSub.rules = append(mSub.rules, model.ScenarioRule{RuleSetID: rs.ID, LineID: target})
+
+			case "RULE-SET":
+				u, err := url.Parse(val)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					m.addSkipped(fmt.Sprintf("订阅 %s RULE-SET", mSub.name), fmt.Sprintf("无效的远程规则集 URL %q", val))
+					continue
+				}
+				format := "binary"
+				if strings.EqualFold(path.Ext(u.Path), ".json") {
+					format = "source"
+				}
+				rsName := fmt.Sprintf("%s · 远程规则 #%d", mSub.name, idx+1)
+				rs := model.RuleSet{
+					ID:       makeUniqueID("rule", rsName, m.usedRules),
+					Name:     rsName,
+					SourceID: mSub.sourceID,
+					Kind:     model.RuleSetRemote,
+					URL:      val,
+					Format:   format,
+				}
+				m.lib.RuleSets = append(m.lib.RuleSets, rs)
+				mSub.rules = append(mSub.rules, model.ScenarioRule{RuleSetID: rs.ID, LineID: target})
+
+			default:
+				m.addSkipped(fmt.Sprintf("订阅 %s 规则 %s", mSub.name, rType), "Packet Tunnel 不支持该订阅规则类型，已忽略")
+			}
+		}
+	}
+}
+
+func (m *migrator) resolveSubscriptionRuleTarget(mSub *migratedSub, rawGroup string) string {
+	if rawGroup == "" || rawGroup == "__default__" {
+		if mSub.mainTarget != "" && m.isTargetActiveForRouting(mSub.mainTarget) {
+			return mSub.mainTarget
+		}
+		return ""
+	}
+	if strings.EqualFold(rawGroup, "DIRECT") {
+		return model.LineDirect
+	}
+	if isLegacyRejectTarget(rawGroup) {
+		return model.LineBlock
+	}
+	if t, ok := mSub.groupTargets[rawGroup]; ok {
+		if t == model.LineBlock || m.isTargetActiveForRouting(t) {
+			return t
+		}
+	}
+	if t, ok := mSub.nameToTarget[rawGroup]; ok {
+		if t == model.LineDirect || t == model.LineBlock || m.isTargetActiveForRouting(t) {
+			return t
+		}
+	}
+	return ""
+}
+
+func (m *migrator) appendInlineSubRule(mSub *migratedSub, candidate model.RuleSet, target string) {
+	if len(mSub.rules) > 0 && len(m.lib.RuleSets) > 0 {
+		lastScenarioRule := mSub.rules[len(mSub.rules)-1]
+		lastRS := &m.lib.RuleSets[len(m.lib.RuleSets)-1]
+		if lastScenarioRule.RuleSetID == lastRS.ID &&
+			lastScenarioRule.LineID == target &&
+			!lastScenarioRule.Invert &&
+			lastRS.Kind == model.RuleSetInline &&
+			sameInlineDimension(*lastRS, candidate) {
+			lastRS.Domains = append(lastRS.Domains, candidate.Domains...)
+			lastRS.DomainSuffixes = append(lastRS.DomainSuffixes, candidate.DomainSuffixes...)
+			lastRS.DomainKeywords = append(lastRS.DomainKeywords, candidate.DomainKeywords...)
+			lastRS.DomainRegexes = append(lastRS.DomainRegexes, candidate.DomainRegexes...)
+			lastRS.IPCIDRs = append(lastRS.IPCIDRs, candidate.IPCIDRs...)
+			lastRS.Ports = append(lastRS.Ports, candidate.Ports...)
+			lastRS.PortRanges = append(lastRS.PortRanges, candidate.PortRanges...)
+			return
+		}
+	}
+	candidate.ID = makeUniqueID("rule", candidate.Name, m.usedRules)
+	m.lib.RuleSets = append(m.lib.RuleSets, candidate)
+	mSub.rules = append(mSub.rules, model.ScenarioRule{
+		RuleSetID: candidate.ID,
+		LineID:    target,
+	})
+}
+
+func sameInlineDimension(a, b model.RuleSet) bool {
+	aDom := a.HasDomainConditions()
+	bDom := b.HasDomainConditions()
+	aIP := a.HasIPConditions()
+	bIP := b.HasIPConditions()
+	aPort := len(a.Ports) > 0 || len(a.PortRanges) > 0
+	bPort := len(b.Ports) > 0 || len(b.PortRanges) > 0
+	return aDom == bDom && aIP == bIP && aPort == bPort
 }
 
 func detectLegacyRemoteFormat(r legacyRuleSet) string {
@@ -1205,82 +2025,41 @@ func detectLegacyRemoteFormat(r legacyRuleSet) string {
 	return "binary"
 }
 
+type migratedNativeRule struct {
+	ruleSet model.RuleSet
+	invert  bool
+}
+
 type nativeRuleParseInfo struct {
 	procRemoved     bool
-	hasInvert       bool
+	logicalWarnings []string
 	unsupportedKeys []string
 }
 
-func parseNativeRuleSet(name, sourceID string, raw json.RawMessage) (model.RuleSet, nativeRuleParseInfo, error) {
-	rs := model.RuleSet{
-		Name:     name,
-		SourceID: sourceID,
-		Kind:     model.RuleSetInline,
-	}
+func parseNativeRuleSets(name, sourceID string, outerInvert bool, raw json.RawMessage) ([]migratedNativeRule, nativeRuleParseInfo, error) {
 	var info nativeRuleParseInfo
 	if len(raw) == 0 || string(raw) == "null" {
-		return rs, info, fmt.Errorf("规则内容为空")
+		return nil, info, fmt.Errorf("规则内容为空")
 	}
 
 	var anyVal any
 	if err := json.Unmarshal(raw, &anyVal); err != nil {
-		return rs, info, err
-	}
-
-	var ruleMaps []map[string]any
-	switch v := anyVal.(type) {
-	case map[string]any:
-		if inner, ok := v["rules"].([]any); ok {
-			if len(v) > 1 {
-				for k := range v {
-					if k != "rules" {
-						info.unsupportedKeys = append(info.unsupportedKeys, k)
-					}
-				}
-			}
-			for _, item := range inner {
-				if im, ok := item.(map[string]any); ok {
-					ruleMaps = append(ruleMaps, im)
-				}
-			}
-		} else {
-			ruleMaps = append(ruleMaps, v)
-		}
-	case []any:
-		for _, item := range v {
-			if im, ok := item.(map[string]any); ok {
-				ruleMaps = append(ruleMaps, im)
-			}
-		}
-	default:
-		return rs, info, fmt.Errorf("原生规则格式无效")
+		return nil, info, err
 	}
 
 	unsupportedSet := map[string]bool{}
-	for _, k := range info.unsupportedKeys {
-		unsupportedSet[k] = true
-	}
-	info.unsupportedKeys = nil
-
-	for _, rm := range ruleMaps {
-		if inv, ok := rm["invert"].(bool); ok && inv {
-			info.hasInvert = true
-			for k := range rm {
-				switch k {
-				case "process_name", "process_path", "process_path_regex", "package_name", "package_name_regex":
-					info.procRemoved = true
-				case "invert", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "port_range":
-				default:
-					unsupportedSet[k] = true
-				}
-			}
-			continue
+	parseDefaultMap := func(rm map[string]any) (model.RuleSet, bool, bool) {
+		rs := model.RuleSet{
+			Name:     name,
+			SourceID: sourceID,
+			Kind:     model.RuleSetInline,
 		}
+		subInvert, _ := rm["invert"].(bool)
 		for k := range rm {
 			switch k {
 			case "process_name", "process_path", "process_path_regex", "package_name", "package_name_regex":
 				info.procRemoved = true
-			case "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "port_range", "invert":
+			case "type", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "port_range", "invert":
 			default:
 				unsupportedSet[k] = true
 			}
@@ -1308,31 +2087,239 @@ func parseNativeRuleSet(name, sourceID string, raw json.RawMessage) (model.RuleS
 				rs.PortRanges = append(rs.PortRanges, pr)
 			}
 		}
+		hasAny := rs.HasDomainConditions() || rs.HasIPConditions() || len(rs.Ports) > 0 || len(rs.PortRanges) > 0
+		return rs, subInvert, hasAny
 	}
-	if len(unsupportedSet) > 0 {
-		info.unsupportedKeys = make([]string, 0, len(unsupportedSet))
-		for k := range unsupportedSet {
-			info.unsupportedKeys = append(info.unsupportedKeys, k)
+
+	finalizeUnsupported := func() {
+		if len(unsupportedSet) > 0 {
+			info.unsupportedKeys = make([]string, 0, len(unsupportedSet))
+			for k := range unsupportedSet {
+				info.unsupportedKeys = append(info.unsupportedKeys, k)
+			}
+			slices.Sort(info.unsupportedKeys)
 		}
-		slices.Sort(info.unsupportedKeys)
 	}
-	return rs, info, nil
+
+	var out []migratedNativeRule
+
+	parseORList := func(items []any, effectiveOuterInvert bool, splitEach bool) {
+		if effectiveOuterInvert && len(items) > 1 {
+			info.logicalWarnings = append(info.logicalWarnings, "取反的多分支 OR 规则等价于 AND，无法无损转换为单条规则集，已安全跳过")
+			return
+		}
+		hasSubInvert := false
+		for _, item := range items {
+			if im, ok := item.(map[string]any); ok {
+				if inv, _ := im["invert"].(bool); inv {
+					hasSubInvert = true
+				}
+			}
+		}
+		if splitEach || hasSubInvert {
+			for _, item := range items {
+				im, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if typ, _ := im["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "logical") {
+					info.logicalWarnings = append(info.logicalWarnings, "嵌套逻辑规则无法无损表示为单条规则集，已安全隔离并跳过该子分支")
+					continue
+				}
+				rs, subInv, hasAny := parseDefaultMap(im)
+				if !hasAny {
+					continue
+				}
+				out = append(out, migratedNativeRule{
+					ruleSet: rs,
+					invert:  effectiveOuterInvert != subInv,
+				})
+			}
+			return
+		}
+
+		merged := model.RuleSet{
+			Name:     name,
+			SourceID: sourceID,
+			Kind:     model.RuleSetInline,
+		}
+		for _, item := range items {
+			im, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if typ, _ := im["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "logical") {
+				info.logicalWarnings = append(info.logicalWarnings, "嵌套逻辑规则无法无损表示为单条规则集，已安全隔离并跳过该子分支")
+				continue
+			}
+			part, _, hasAny := parseDefaultMap(im)
+			if !hasAny {
+				continue
+			}
+			merged.Domains = append(merged.Domains, part.Domains...)
+			merged.DomainSuffixes = append(merged.DomainSuffixes, part.DomainSuffixes...)
+			merged.DomainKeywords = append(merged.DomainKeywords, part.DomainKeywords...)
+			merged.DomainRegexes = append(merged.DomainRegexes, part.DomainRegexes...)
+			merged.IPCIDRs = append(merged.IPCIDRs, part.IPCIDRs...)
+			merged.Ports = append(merged.Ports, part.Ports...)
+			merged.PortRanges = append(merged.PortRanges, part.PortRanges...)
+		}
+		if merged.HasDomainConditions() || merged.HasIPConditions() || len(merged.Ports) > 0 || len(merged.PortRanges) > 0 {
+			out = append(out, migratedNativeRule{
+				ruleSet: merged,
+				invert:  effectiveOuterInvert,
+			})
+		}
+	}
+
+	switch v := anyVal.(type) {
+	case map[string]any:
+		ruleType, _ := v["type"].(string)
+		if strings.EqualFold(strings.TrimSpace(ruleType), "logical") {
+			mode, _ := v["mode"].(string)
+			mode = strings.ToLower(strings.TrimSpace(mode))
+			logInvert, _ := v["invert"].(bool)
+			inner, _ := v["rules"].([]any)
+			for k := range v {
+				switch k {
+				case "type", "mode", "rules", "invert":
+				default:
+					unsupportedSet[k] = true
+				}
+			}
+			switch mode {
+			case "or":
+				parseORList(inner, outerInvert != logInvert, true)
+			case "and":
+				info.logicalWarnings = append(info.logicalWarnings, "原生逻辑规则 mode=and 无法无损表示为单条规则集，避免误转为 OR 已安全跳过")
+			default:
+				info.logicalWarnings = append(info.logicalWarnings, fmt.Sprintf("不支持的原生逻辑规则 mode=%q，已安全跳过", mode))
+			}
+		} else if inner, ok := v["rules"].([]any); ok {
+			for k := range v {
+				if k != "rules" && k != "version" {
+					unsupportedSet[k] = true
+				}
+			}
+			parseORList(inner, outerInvert, false)
+		} else {
+			rs, subInv, hasAny := parseDefaultMap(v)
+			if hasAny {
+				out = append(out, migratedNativeRule{
+					ruleSet: rs,
+					invert:  outerInvert != subInv,
+				})
+			}
+		}
+	case []any:
+		parseORList(v, outerInvert, false)
+	default:
+		return nil, info, fmt.Errorf("原生规则格式无效")
+	}
+
+	finalizeUnsupported()
+	return out, info, nil
+}
+
+type scopedLegacyScenario struct {
+	scenario   legacyScenario
+	profileIdx int
+	isActive   bool
+}
+
+func (m *migrator) lookupRuleMembers(profileIdx int, ruleSetID string) ([]string, bool) {
+	if profileIdx >= 0 && profileIdx < len(m.profileRuleIDMap) {
+		if ids, ok := m.profileRuleIDMap[profileIdx][ruleSetID]; ok {
+			return ids, true
+		}
+	}
+	ids, ok := m.rsMembers[ruleSetID]
+	return ids, ok
+}
+
+func (m *migrator) lookupCond(profileIdx int, condID string) *migratedCond {
+	if profileIdx >= 0 && profileIdx < len(m.profileCondMap) {
+		if c, ok := m.profileCondMap[profileIdx][condID]; ok {
+			return c
+		}
+	}
+	return m.condMap[condID]
+}
+
+func (m *migrator) lookupSub(profileIdx int, subID string) *migratedSub {
+	if subID == "" {
+		return nil
+	}
+	if profileIdx >= 0 && profileIdx < len(m.profileSubMap) {
+		if s, ok := m.profileSubMap[profileIdx][subID]; ok {
+			return s
+		}
+	}
+	return m.subMap[subID]
 }
 
 func (m *migrator) migrateScenarios() {
-	scenarios := append([]legacyScenario(nil), m.raw.Scenarios...)
+	var scenarios []scopedLegacyScenario
+	if len(m.raw.Scenarios) > 0 {
+		for _, s := range m.raw.Scenarios {
+			scenarios = append(scenarios, scopedLegacyScenario{
+				scenario:   s,
+				profileIdx: -1,
+				isActive:   m.raw.ActiveScenarioID != "" && s.ID == m.raw.ActiveScenarioID,
+			})
+		}
+	} else {
+		activeProfileIdx := -1
+		if m.raw.ActiveProfileID != "" {
+			for i, rec := range m.raw.Profiles {
+				if rec.ID == m.raw.ActiveProfileID {
+					activeProfileIdx = i
+					break
+				}
+			}
+		}
+		if activeProfileIdx < 0 && len(m.raw.Profiles) == 1 {
+			activeProfileIdx = 0
+		}
+		for i, rec := range m.raw.Profiles {
+			wantActiveScenID := rec.Profile.ActiveScenarioID
+			if wantActiveScenID == "" && m.raw.ActiveScenarioID != "" {
+				wantActiveScenID = m.raw.ActiveScenarioID
+			}
+			for _, s := range rec.Profile.Scenarios {
+				isAct := (i == activeProfileIdx || activeProfileIdx < 0) && wantActiveScenID != "" && s.ID == wantActiveScenID
+				scenarios = append(scenarios, scopedLegacyScenario{
+					scenario:   s,
+					profileIdx: i,
+					isActive:   isAct,
+				})
+			}
+		}
+	}
+
 	// Put active scenario first.
-	for i, s := range scenarios {
-		if s.ID == m.raw.ActiveScenarioID && i > 0 {
-			scenarios = append(append([]legacyScenario{s}, scenarios[:i]...), scenarios[i+1:]...)
+	for i, item := range scenarios {
+		if item.isActive && i > 0 {
+			scenarios = append(append([]scopedLegacyScenario{item}, scenarios[:i]...), scenarios[i+1:]...)
 			break
 		}
 	}
 
-	for _, s := range scenarios {
+	for _, item := range scenarios {
+		s := item.scenario
+		pIdx := item.profileIdx
 		scenName := firstNonEmpty(strings.TrimSpace(s.Name), "场景")
 		if len(s.MatchSSIDs) > 0 {
 			m.addSkipped("场景 "+scenName+" 按 Wi-Fi SSID 切换", "XDial v3 不支持按 Wi-Fi SSID 自动切换场景")
+		}
+
+		var referencedSubs []*migratedSub
+		seenSub := map[*migratedSub]bool{}
+		recordSub := func(sub *migratedSub) {
+			if sub != nil && sub.enabled && !seenSub[sub] {
+				seenSub[sub] = true
+				referencedSubs = append(referencedSubs, sub)
+			}
 		}
 
 		// Expand bindings into ordered condition IDs respecting MatchOrder.
@@ -1340,11 +2327,7 @@ func (m *migrator) migrateScenarios() {
 		owners := map[string]string{}
 		var natural []string
 		for _, b := range s.Bindings {
-			if b.SubscriptionID != "" {
-				m.addSkipped("场景 "+scenName+" 中的订阅直绑规则", "不再支持规则直接绑定到订阅ID，已跳过该绑定")
-				continue
-			}
-			ids, ok := m.rsMembers[b.RuleSetID]
+			ids, ok := m.lookupRuleMembers(pIdx, b.RuleSetID)
 			if !ok {
 				m.addSkipped("场景 "+scenName+" 规则绑定 "+b.RuleSetID, "引用的规则集在旧库中不存在，已跳过")
 				continue
@@ -1363,7 +2346,7 @@ func (m *migrator) migrateScenarios() {
 				ids = filtered
 			}
 			for _, cid := range ids {
-				if _, dup := selected[cid]; dup || m.condMap[cid] == nil {
+				if _, dup := selected[cid]; dup || m.lookupCond(pIdx, cid) == nil {
 					continue
 				}
 				selected[cid] = b
@@ -1399,9 +2382,23 @@ func (m *migrator) migrateScenarios() {
 
 		finalID := model.LineDirect
 		if s.DefaultSubscriptionID != "" {
-			m.addSkipped("场景 "+scenName+" 默认出口订阅", "不再支持默认出口直接指向订阅，已回退为直连")
+			mSub := m.lookupSub(pIdx, s.DefaultSubscriptionID)
+			if mSub != nil && mSub.enabled {
+				recordSub(mSub)
+				target := mSub.mainTarget
+				if mSub.finalTarget != "" {
+					target = mSub.finalTarget
+				}
+				if target != "" && m.isTargetActiveForRouting(target) {
+					finalID = target
+				} else {
+					m.addSkipped("场景 "+scenName+" 默认出口订阅", "原默认订阅无可用节点，已回退为直连")
+				}
+			} else {
+				m.addSkipped("场景 "+scenName+" 默认出口订阅", "原默认出口订阅不存在或已停用，已回退为直连")
+			}
 		} else if s.DefaultLineID != "" {
-			if target, ok := m.resolveTarget(s.DefaultLineID); ok && target != "" && m.isTargetActiveForRouting(target) {
+			if target, ok := m.resolveTargetInProfile(pIdx, s.DefaultLineID); ok && target != "" && m.isTargetActiveForRouting(target) {
 				finalID = target
 			} else {
 				m.addSkipped("场景 "+scenName+" 默认线路", "原默认线路不可用或已停用，已回退为直连")
@@ -1410,22 +2407,45 @@ func (m *migrator) migrateScenarios() {
 
 		var rules []model.ScenarioRule
 		for _, cid := range order {
-			cond := m.condMap[cid]
+			cond := m.lookupCond(pIdx, cid)
 			b := selected[cid]
-			if cond == nil || cond.skipped || cond.newID == "" {
+			if cond == nil || cond.skipped || len(cond.entries) == 0 {
 				m.addSkipped("场景 "+scenName+" 规则绑定 "+firstNonEmpty(condName(cond), cid), "引用的规则集已被跳过，已同步移除对应场景规则")
 				continue
 			}
-			lineID, ok := m.resolveTarget(b.LineID)
-			if !ok || lineID == "" || !m.isTargetActiveForRouting(lineID) {
-				m.addSkipped("场景 "+scenName+" 规则绑定 "+cond.oldRule.Name, "绑定的目标线路不可用或已停用，已跳过该规则")
+
+			var lineID string
+			var ok bool
+			if b.SubscriptionID != "" {
+				mSub := m.lookupSub(pIdx, b.SubscriptionID)
+				if mSub != nil && mSub.enabled && mSub.mainTarget != "" && m.isTargetActiveForRouting(mSub.mainTarget) {
+					recordSub(mSub)
+					lineID = mSub.mainTarget
+					ok = true
+				}
+			} else {
+				lineID, ok = m.resolveTargetInProfile(pIdx, b.LineID)
+				if ok && lineID != "" && !m.isTargetActiveForRouting(lineID) {
+					ok = false
+				}
+			}
+			if !ok || lineID == "" {
+				m.addSkipped("场景 "+scenName+" 规则绑定 "+cond.oldRule.Name, "绑定的目标线路或订阅不可用或已停用，已跳过该规则")
 				continue
 			}
-			rules = append(rules, model.ScenarioRule{
-				RuleSetID: cond.newID,
-				LineID:    lineID,
-				Invert:    cond.oldRule.Invert,
-			})
+
+			for _, entry := range cond.entries {
+				rules = append(rules, model.ScenarioRule{
+					RuleSetID: entry.newID,
+					LineID:    lineID,
+					Invert:    entry.invert,
+				})
+			}
+		}
+
+		// Append built-in rules from any referenced embedded subscriptions after user explicit bindings.
+		for _, mSub := range referencedSubs {
+			rules = append(rules, mSub.rules...)
 		}
 
 		sc := model.Scenario{
@@ -1437,7 +2457,7 @@ func (m *migrator) migrateScenarios() {
 		}
 		m.enforceEndpointLimit(&sc)
 		m.lib.Scenarios = append(m.lib.Scenarios, sc)
-		if s.ID == m.raw.ActiveScenarioID && m.lib.Settings.ActiveScenarioID == "" {
+		if item.isActive && m.lib.Settings.ActiveScenarioID == "" {
 			m.lib.Settings.ActiveScenarioID = sc.ID
 		}
 	}
@@ -1610,7 +2630,11 @@ func (m *migrator) sanitizeLineDetours() {
 			delete(m.lib.Lines[i].Extra, "detour")
 			continue
 		}
-		if mapped, ok := m.resolveTarget(detourStr); ok {
+		pIdx := -1
+		if idx, exists := m.lineProfileIdx[m.lib.Lines[i].ID]; exists {
+			pIdx = idx
+		}
+		if mapped, ok := m.resolveTargetInProfile(pIdx, detourStr); ok {
 			detourStr = mapped
 		}
 		if detourStr == model.LineDirect {
@@ -1740,6 +2764,30 @@ func (m *migrator) isTargetActiveVisited(targetID string, visiting map[string]bo
 	return false, false
 }
 
+func (m *migrator) resolveTargetInProfile(profileIdx int, oldID string) (string, bool) {
+	if oldID == model.LineDirect || oldID == "DIRECT" {
+		return model.LineDirect, true
+	}
+	if oldID == model.LineBlock || oldID == "REJECT" {
+		return model.LineBlock, true
+	}
+	if profileIdx >= 0 && profileIdx < len(m.profileLineIDMap) {
+		if m.profileSkippedLineID[profileIdx][oldID] {
+			return "", false
+		}
+		if id, ok := m.profileGroupIDMap[profileIdx][oldID]; ok && id != "" {
+			return id, true
+		}
+		if id, ok := m.profileLineIDMap[profileIdx][oldID]; ok && id != "" {
+			return id, true
+		}
+		if sub, ok := m.profileSubMap[profileIdx][oldID]; ok && sub != nil && sub.enabled && sub.mainTarget != "" {
+			return sub.mainTarget, true
+		}
+	}
+	return m.resolveTarget(oldID)
+}
+
 func (m *migrator) resolveTarget(oldID string) (string, bool) {
 	if oldID == model.LineDirect || oldID == "DIRECT" {
 		return model.LineDirect, true
@@ -1753,7 +2801,539 @@ func (m *migrator) resolveTarget(oldID string) (string, bool) {
 	if id, ok := m.lineIDs[oldID]; ok && id != "" {
 		return id, true
 	}
+	if sub, ok := m.subMap[oldID]; ok && sub != nil && sub.enabled && sub.mainTarget != "" {
+		return sub.mainTarget, true
+	}
 	return "", false
+}
+
+func (m *migrator) checkScenarioCompile(scID string) error {
+	noV6 := false
+	res, err := compiler.Compile(m.lib, compiler.CompileOptions{
+		ScenarioID:        scID,
+		Credentials:       m.creds,
+		EnableTUN:         true,
+		HostHasGlobalIPv6: &noV6,
+	})
+	if err != nil {
+		return err
+	}
+	return compiler.ValidateSingBoxOptions(res.SingBoxJSON)
+}
+
+func (m *migrator) checkSingleLineCompile(lineIdx int) error {
+	probeLib := &model.Library{
+		SchemaVersion: m.lib.SchemaVersion,
+		Sources:       m.lib.Sources,
+		Lines:         m.lib.Lines,
+		Groups:        m.lib.Groups,
+		Scenarios: []model.Scenario{
+			{
+				ID:          "probe-line-check",
+				Name:        "Probe",
+				FinalLineID: m.lib.Lines[lineIdx].ID,
+			},
+		},
+		Settings: m.lib.Settings,
+	}
+	probeLib.Settings.ActiveScenarioID = "probe-line-check"
+	noV6 := false
+	res, err := compiler.Compile(probeLib, compiler.CompileOptions{
+		ScenarioID:        "probe-line-check",
+		Credentials:       m.creds,
+		EnableTUN:         true,
+		HostHasGlobalIPv6: &noV6,
+	})
+	if err != nil {
+		return err
+	}
+	return compiler.ValidateSingBoxOptions(res.SingBoxJSON)
+}
+
+func (m *migrator) sanitizeLineExtra(lineIdx int) {
+	ln := &m.lib.Lines[lineIdx]
+	if !ln.IsEnabled() || len(ln.Extra) == 0 {
+		return
+	}
+	if err := m.checkSingleLineCompile(lineIdx); err == nil {
+		return
+	}
+
+	origExtra := make(map[string]any, len(ln.Extra))
+	keys := make([]string, 0, len(ln.Extra))
+	for k, v := range ln.Extra {
+		origExtra[k] = v
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	kept := map[string]any{}
+	var removed []string
+	// Preserve valid detour first if present.
+	if detourVal, hasDetour := origExtra["detour"]; hasDetour {
+		ln.Extra = map[string]any{"detour": detourVal}
+		if err := m.checkSingleLineCompile(lineIdx); err == nil {
+			kept["detour"] = detourVal
+		} else {
+			removed = append(removed, "detour")
+		}
+	}
+
+	for _, k := range keys {
+		if k == "detour" {
+			continue
+		}
+		candidate := make(map[string]any, len(kept)+1)
+		for ck, cv := range kept {
+			candidate[ck] = cv
+		}
+		candidate[k] = origExtra[k]
+		ln.Extra = candidate
+		if err := m.checkSingleLineCompile(lineIdx); err == nil {
+			kept[k] = origExtra[k]
+		} else {
+			removed = append(removed, k)
+		}
+	}
+
+	if len(kept) == 0 {
+		ln.Extra = nil
+	} else {
+		ln.Extra = kept
+	}
+	if len(removed) > 0 {
+		m.addSkipped(
+			fmt.Sprintf("线路 %s 原生扩展字段", ln.Name),
+			fmt.Sprintf("原生附加参数 (%s) 与 sing-box 引擎不兼容，已自动清理", strings.Join(removed, ", ")),
+		)
+	}
+}
+
+func (m *migrator) validateAndSanitizeCompiledScenarios() error {
+	for i := range m.lib.Lines {
+		if m.lib.Lines[i].IsEnabled() && len(m.lib.Lines[i].Extra) > 0 {
+			m.sanitizeLineExtra(i)
+		}
+	}
+	for _, sc := range m.lib.Scenarios {
+		if err := m.checkScenarioCompile(sc.ID); err != nil {
+			return fmt.Errorf("场景 %q (%s): %w", sc.Name, sc.ID, err)
+		}
+	}
+	return nil
+}
+
+// MigrateSingleProfileVault rehydrates a single legacy Profile (raw JSON, ProfilePersistenceEnvelope,
+// MobileConfigurationEnvelope, or early v0.2 exits/rules/strategies format) together with an optional
+// secure Vault payload (VaultEnvelope with entries/values or flat key-value dictionary), and migrates
+// the result to an XDial v3 Library.
+func MigrateSingleProfileVault(profileJSON []byte, vaultJSON []byte) (*MigrationResult, error) {
+	trimmedProf := bytes.TrimSpace(bytes.TrimPrefix(profileJSON, []byte("\xef\xbb\xbf")))
+	if len(trimmedProf) == 0 {
+		return nil, fmt.Errorf("旧版单配置 JSON 为空")
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(trimmedProf, &root); err != nil {
+		return nil, fmt.Errorf("解析旧版单配置 JSON 失败：%w", err)
+	}
+
+	// If caller passed a multi-profile legacyLibrary directly with empty vault, handle gracefully.
+	if _, hasProfiles := root["profiles"]; hasProfiles && root["lines"] == nil && root["profile"] == nil {
+		return MigratePlaintext(trimmedProf)
+	}
+
+	if rawFmt, hasFmt := root["format"]; hasFmt || root["profile"] != nil {
+		if fmtStr, ok := rawFmt.(string); ok && fmtStr != "" && fmtStr != "xdial-profile" && fmtStr != "xdial-mobile-configuration" {
+			return nil, fmt.Errorf("不支持的旧版单配置信封格式 %q", fmtStr)
+		}
+		nested, ok := root["profile"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("旧版单配置信封缺少 profile 对象")
+		}
+		root = nested
+	}
+
+	normalizeV02ProfileMap(root)
+
+	normalizedProfBytes, err := json.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("编码旧版单配置失败：%w", err)
+	}
+	var prof legacyProfile
+	if err := json.Unmarshal(normalizedProfBytes, &prof); err != nil {
+		return nil, fmt.Errorf("解码旧版单配置结构失败：%w", err)
+	}
+
+	vault, err := parseLegacyVaultEntries(vaultJSON)
+	if err != nil {
+		return nil, err
+	}
+	if len(vault) > 0 {
+		rehydrateProfileFromVault(&prof, vault)
+	}
+
+	profID := firstNonEmpty(strings.TrimSpace(prof.ProfileID), "default-profile")
+	wrapped := legacyLibrary{
+		SchemaVersion:    3,
+		ActiveProfileID:  profID,
+		ActiveScenarioID: prof.ActiveScenarioID,
+		Profiles: []legacyRecord{
+			{
+				ID:      profID,
+				Name:    "默认配置",
+				Profile: prof,
+			},
+		},
+	}
+	rawLib, err := json.Marshal(wrapped)
+	if err != nil {
+		return nil, fmt.Errorf("封装单配置迁移结构失败：%w", err)
+	}
+	return MigratePlaintext(rawLib)
+}
+
+func normalizeV02ProfileMap(root map[string]any) {
+	if root["lines"] != nil || root["exits"] == nil {
+		return
+	}
+	root["lines"] = root["exits"]
+	delete(root, "exits")
+	if root["rule_sets"] == nil && root["rules"] != nil {
+		root["rule_sets"] = root["rules"]
+		delete(root, "rules")
+	}
+	if root["scenarios"] == nil {
+		if strategies, ok := root["strategies"].([]any); ok {
+			converted := make([]any, 0, len(strategies))
+			for _, item := range strategies {
+				sm, ok := item.(map[string]any)
+				if !ok {
+					converted = append(converted, item)
+					continue
+				}
+				if v, has := sm["default_exit_id"]; has {
+					sm["default_line_id"] = v
+					delete(sm, "default_exit_id")
+				}
+				if bindings, ok := sm["bindings"].([]any); ok {
+					for _, bi := range bindings {
+						if bm, ok := bi.(map[string]any); ok {
+							if v, has := bm["rule_id"]; has {
+								bm["rule_set_id"] = v
+								delete(bm, "rule_id")
+							}
+							if v, has := bm["exit_id"]; has {
+								bm["line_id"] = v
+								delete(bm, "exit_id")
+							}
+						}
+					}
+				}
+				converted = append(converted, sm)
+			}
+			root["scenarios"] = converted
+		}
+		delete(root, "strategies")
+	}
+	if root["active_scenario_id"] == nil && root["active_strategy_id"] != nil {
+		root["active_scenario_id"] = root["active_strategy_id"]
+		delete(root, "active_strategy_id")
+	}
+}
+
+func parseLegacyVaultEntries(vaultJSON []byte) (map[string]string, error) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(vaultJSON, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return nil, fmt.Errorf("解析旧版 Vault JSON 失败：%w", err)
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+
+	extractMap := func(m map[string]any, dst map[string]string) {
+		for k, v := range m {
+			switch val := v.(type) {
+			case string:
+				dst[k] = val
+			case map[string]any, []any:
+				if b, err := json.Marshal(val); err == nil {
+					dst[k] = string(b)
+				}
+			}
+		}
+	}
+
+	if rawFmt, hasFmt := raw["format"]; hasFmt {
+		if fmtStr, ok := rawFmt.(string); ok && fmtStr != "" && fmtStr != "xdial-secure-vault" {
+			return nil, fmt.Errorf("不支持的旧版 Vault 信封格式 %q", fmtStr)
+		}
+		out := map[string]string{}
+		if vm, ok := raw["values"].(map[string]any); ok {
+			extractMap(vm, out)
+		}
+		if em, ok := raw["entries"].(map[string]any); ok {
+			extractMap(em, out)
+		}
+		return out, nil
+	}
+
+	if em, ok := raw["entries"].(map[string]any); ok && len(raw) <= 4 {
+		out := map[string]string{}
+		if vm, ok := raw["values"].(map[string]any); ok {
+			extractMap(vm, out)
+		}
+		extractMap(em, out)
+		return out, nil
+	}
+	if vm, ok := raw["values"].(map[string]any); ok && len(raw) <= 4 {
+		out := map[string]string{}
+		extractMap(vm, out)
+		return out, nil
+	}
+
+	out := make(map[string]string, len(raw))
+	extractMap(raw, out)
+	return out, nil
+}
+
+func v2StructuredVaultKey(parts ...string) string {
+	var b strings.Builder
+	b.WriteString("v2")
+	for _, p := range parts {
+		b.WriteByte('|')
+		b.WriteString(strconv.Itoa(len(p)))
+		b.WriteByte(':')
+		b.WriteString(p)
+	}
+	return b.String()
+}
+
+func rehydrateProfileFromVault(prof *legacyProfile, vault map[string]string) {
+	// Track ambiguous unprefixed legacy owner keys (<id>-<suffix>) to prevent cross-line collision.
+	ownerCounts := map[string]int{}
+	for _, ln := range prof.Lines {
+		for _, suf := range []string{"vpn", "trojan", "ss", "vmess", "vless", "anytls", "hysteria2", "tuic"} {
+			ownerCounts[ln.ID+"-"+suf]++
+		}
+	}
+	for _, sub := range prof.Subscriptions {
+		for _, ln := range sub.Lines {
+			for _, suf := range []string{"vpn", "trojan", "ss", "vmess", "vless", "anytls", "hysteria2", "tuic"} {
+				ownerCounts[sub.ID+"-"+ln.ID+"-"+suf]++
+			}
+		}
+	}
+
+	lookup := func(structured string, prefixed []string, unprefixed string) (string, bool) {
+		if structured != "" {
+			if v, ok := vault[structured]; ok && v != "" {
+				return v, true
+			}
+		}
+		for _, k := range prefixed {
+			if v, ok := vault[k]; ok && v != "" {
+				return v, true
+			}
+		}
+		if unprefixed != "" && ownerCounts[unprefixed] <= 1 {
+			if v, ok := vault[unprefixed]; ok && v != "" {
+				return v, true
+			}
+		}
+		return "", false
+	}
+
+	setIfFound := func(dst *string, structured string, prefixed []string, unprefixed string) {
+		if val, ok := lookup(structured, prefixed, unprefixed); ok {
+			if *dst == "" || (structured != "" && vault[structured] != "") {
+				*dst = val
+			}
+		}
+	}
+
+	setRawJSONIfFound := func(dst *json.RawMessage, structuredKeys []string, prefixedKeys []string) {
+		for _, sk := range structuredKeys {
+			if v, ok := vault[sk]; ok && strings.TrimSpace(v) != "" {
+				*dst = json.RawMessage(v)
+				return
+			}
+		}
+		if len(*dst) > 0 && string(*dst) != "null" {
+			return
+		}
+		for _, pk := range prefixedKeys {
+			if v, ok := vault[pk]; ok && strings.TrimSpace(v) != "" {
+				*dst = json.RawMessage(v)
+				return
+			}
+		}
+	}
+
+	rehydrateLine := func(ln *legacyLine, scope []string, prefixes []string, unprefBase string) {
+		sKey := func(field string) string {
+			return v2StructuredVaultKey(append(append([]string(nil), scope...), field)...)
+		}
+		pKeys := func(suffixes ...string) []string {
+			out := make([]string, 0, len(prefixes)*len(suffixes))
+			for _, p := range prefixes {
+				for _, suf := range suffixes {
+					out = append(out, p+suf)
+				}
+			}
+			return out
+		}
+		uKey := func(suf string) string {
+			if unprefBase == "" {
+				return ""
+			}
+			return unprefBase + "-" + suf
+		}
+
+		setIfFound(&ln.VPNServer, sKey("vpn-server"), pKeys("vpn-server", "vpn_server"), "")
+		setIfFound(&ln.VPNUsername, sKey("vpn-username"), pKeys("vpn-username", "vpn_username"), "")
+		setIfFound(&ln.VPNPassword, sKey("vpn-password"), pKeys("vpn-password", "vpn_password", "vpn"), uKey("vpn"))
+		if (ln.Type == "vpn" || ln.Type == "openconnect") && ln.VPNPassword == "" && ln.ID == "vpn" {
+			if v := vault["xdial-vpn"]; v != "" {
+				ln.VPNPassword = v
+			}
+		}
+
+		setIfFound(&ln.TrojanServer, sKey("trojan-server"), pKeys("trojan-server", "trojan_server"), "")
+		setIfFound(&ln.TrojanSNI, sKey("trojan-sni"), pKeys("trojan-sni", "trojan_sni"), "")
+		setIfFound(&ln.TrojanPassword, sKey("trojan"), pKeys("trojan-password", "trojan_password", "trojan"), uKey("trojan"))
+		setIfFound(&ln.TrojanPassword, sKey("trojan-password"), nil, "")
+
+		setIfFound(&ln.SSServer, sKey("ss-server"), pKeys("ss-server", "ss_server"), "")
+		setIfFound(&ln.SSMethod, sKey("ss-method"), pKeys("ss-method", "ss_method"), "")
+		setIfFound(&ln.SSPassword, sKey("ss"), pKeys("ss-password", "ss_password", "ss"), uKey("ss"))
+		setIfFound(&ln.SSPassword, sKey("ss-password"), nil, "")
+
+		setIfFound(&ln.VMessServer, sKey("vmess-server"), pKeys("vmess-server", "vmess_server"), "")
+		setIfFound(&ln.VMessUUID, sKey("vmess"), pKeys("vmess-uuid", "vmess_uuid", "vmess"), uKey("vmess"))
+		setIfFound(&ln.VMessUUID, sKey("vmess-uuid"), nil, "")
+
+		setIfFound(&ln.VLESSServer, sKey("vless-server"), pKeys("vless-server", "vless_server"), "")
+		setIfFound(&ln.VLESSUUID, sKey("vless"), pKeys("vless-uuid", "vless_uuid", "vless"), uKey("vless"))
+		setIfFound(&ln.VLESSUUID, sKey("vless-uuid"), nil, "")
+
+		setIfFound(&ln.AnyTLSServer, sKey("anytls-server"), pKeys("anytls-server", "anytls_server"), "")
+		setIfFound(&ln.AnyTLSSNI, sKey("anytls-sni"), pKeys("anytls-sni", "anytls_sni"), "")
+		setIfFound(&ln.AnyTLSPassword, sKey("anytls"), pKeys("anytls-password", "anytls_password", "anytls"), uKey("anytls"))
+		setIfFound(&ln.AnyTLSPassword, sKey("anytls-password"), nil, "")
+
+		setIfFound(&ln.Hysteria2Server, sKey("hysteria2-server"), pKeys("hysteria2-server", "hysteria2_server"), "")
+		setIfFound(&ln.Hysteria2SNI, sKey("hysteria2-sni"), pKeys("hysteria2-sni", "hysteria2_sni"), "")
+		setIfFound(&ln.Hysteria2Password, sKey("hysteria2"), pKeys("hysteria2-password", "hysteria2_password", "hysteria2"), uKey("hysteria2"))
+		setIfFound(&ln.Hysteria2Password, sKey("hysteria2-password"), nil, "")
+		setIfFound(&ln.Hysteria2ObfsPassword, sKey("hysteria2-obfs-password"), pKeys("hysteria2-obfs-password", "hysteria2_obfs_password"), "")
+
+		setIfFound(&ln.TUICServer, sKey("tuic-server"), pKeys("tuic-server", "tuic_server"), "")
+		setIfFound(&ln.TUICSNI, sKey("tuic-sni"), pKeys("tuic-sni", "tuic_sni"), "")
+		setIfFound(&ln.TUICUUID, sKey("tuic-uuid"), pKeys("tuic-uuid", "tuic_uuid"), "")
+		setIfFound(&ln.TUICPassword, sKey("tuic"), pKeys("tuic-password", "tuic_password", "tuic"), uKey("tuic"))
+		setIfFound(&ln.TUICPassword, sKey("tuic-password"), nil, "")
+
+		setIfFound(&ln.TailscaleExitNode, sKey("tailscale-exit-node"), pKeys("tailscale-exit-node", "tailscale_exit_node"), "")
+		setIfFound(&ln.TailscaleAuthKey, sKey("tailscale-auth-key"), pKeys("tailscale-auth-key", "tailscale_auth_key"), "")
+
+		setIfFound(&ln.Server, sKey("server"), pKeys("server"), "")
+		setIfFound(&ln.SNI, sKey("sni"), pKeys("sni"), "")
+		setIfFound(&ln.Username, sKey("username"), pKeys("username"), "")
+		setIfFound(&ln.Password, sKey("password"), pKeys("password"), "")
+		setIfFound(&ln.UUID, sKey("uuid"), pKeys("uuid"), "")
+
+		setRawJSONIfFound(&ln.NativeOutbound, []string{sKey("native-outbound"), sKey("native_outbound")}, pKeys("native-outbound", "native_outbound"))
+		setRawJSONIfFound(&ln.NativeOptions, []string{sKey("native-options"), sKey("native_options")}, pKeys("native-options", "native_options"))
+	}
+
+	for i := range prof.Lines {
+		id := prof.Lines[i].ID
+		rehydrateLine(
+			&prof.Lines[i],
+			[]string{"line", id},
+			[]string{"xdial-line-" + id + "-", "xdial-port-" + id + "-", "xdial-exit-" + id + "-", "line-" + id + "-"},
+			id,
+		)
+	}
+
+	var rehydrateRule func(r *legacyRuleSet)
+	rehydrateRule = func(r *legacyRuleSet) {
+		if r.ID != "" && (r.Type == "url" || r.URL == "") {
+			setIfFound(
+				&r.URL,
+				v2StructuredVaultKey("rule", r.ID, "url"),
+				[]string{"xdial-rule-" + r.ID + "-url", "rule-" + r.ID + "-url"},
+				"",
+			)
+		}
+		for i := range r.Conditions {
+			rehydrateRule(&r.Conditions[i])
+		}
+	}
+	for i := range prof.RuleSets {
+		rehydrateRule(&prof.RuleSets[i])
+	}
+
+	for sIdx := range prof.Subscriptions {
+		sub := &prof.Subscriptions[sIdx]
+		subID := sub.ID
+		setIfFound(
+			&sub.URL,
+			v2StructuredVaultKey("subscription", subID, "url"),
+			[]string{"xdial-sub-" + subID + "-url", "subscription-" + subID + "-url"},
+			"",
+		)
+		setIfFound(
+			&sub.TestURL,
+			v2StructuredVaultKey("subscription", subID, "test-url"),
+			[]string{"xdial-sub-" + subID + "-test-url", "subscription-" + subID + "-test-url"},
+			"",
+		)
+		setIfFound(
+			&sub.GeoIPRuleSetURLTemplate,
+			v2StructuredVaultKey("subscription", subID, "geoip-rule-set-url-template"),
+			[]string{"xdial-sub-" + subID + "-geoip-rule-set-url-template", "subscription-" + subID + "-geoip-rule-set-url-template"},
+			"",
+		)
+		for gIdx := range sub.ProxyGroups {
+			idxStr := strconv.Itoa(gIdx)
+			setIfFound(
+				&sub.ProxyGroups[gIdx].URL,
+				v2StructuredVaultKey("subscription", subID, "group", idxStr, "url"),
+				[]string{"xdial-sub-" + subID + "-group-" + idxStr + "-url", "subscription-" + subID + "-group-" + idxStr + "-url"},
+				"",
+			)
+		}
+		for rIdx := range sub.Rules {
+			if strings.EqualFold(strings.TrimSpace(sub.Rules[rIdx].Type), "RULE-SET") {
+				idxStr := strconv.Itoa(rIdx)
+				setIfFound(
+					&sub.Rules[rIdx].Value,
+					v2StructuredVaultKey("subscription", subID, "rule", idxStr, "url"),
+					[]string{"xdial-sub-" + subID + "-rule-" + idxStr + "-url", "subscription-" + subID + "-rule-" + idxStr + "-url"},
+					"",
+				)
+			}
+		}
+		for lIdx := range sub.Lines {
+			lid := sub.Lines[lIdx].ID
+			rehydrateLine(
+				&sub.Lines[lIdx],
+				[]string{"subscription", subID, "line", lid},
+				[]string{
+					"xdial-sub-" + subID + "-" + lid + "-",
+					"xdial-sub-" + subID + "-line-" + lid + "-",
+					"subscription-" + subID + "-line-" + lid + "-",
+				},
+				subID+"-"+lid,
+			)
+		}
+	}
 }
 
 func condName(c *migratedCond) string {

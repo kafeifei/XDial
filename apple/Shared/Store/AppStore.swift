@@ -39,9 +39,26 @@ public final class AppStore {
     private var streamReconnectGeneration: UInt64 = 0
     private var streamReconnectTask: Task<Void, Never>?
     private var wakeHealthCheckTask: Task<Void, Never>?
+    private var envelopeRefreshTask: Task<Void, Never>?
 
     private var ruleSetCachePath: String {
         BuildIdentity.ruleSetCacheDirectoryURL.path
+    }
+
+    private var runtimeWorkingDirPath: String {
+        #if os(macOS)
+        return ""
+        #else
+        return BuildIdentity.workingDirectoryURL.path
+        #endif
+    }
+
+    private var shouldMaterializeLocalRuleSets: Bool {
+        #if os(macOS)
+        return false
+        #else
+        return true
+        #endif
     }
 
     public init(
@@ -116,6 +133,10 @@ public final class AppStore {
             case .disconnecting:
                 break
             }
+        }
+
+        self.tunnelController.onExternalUserDisconnect = { [weak self] in
+            self?.recoveryCoordinator.recordUserDisconnectIntent()
         }
 
         self.recoveryCoordinator.onReconnectRequested = { [weak self] in
@@ -209,8 +230,11 @@ public final class AppStore {
                               !self.commandStreams.isConnected else {
                             break
                         }
-                        self.commandStreams.connect(handshake: handshake)
-                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        await self.commandStreams.connectAndAwaitReadiness(
+                            handshake: handshake,
+                            expectsGroups: !self.library.groups.isEmpty,
+                            timeout: 0.8
+                        )
                     }
                 }
             }
@@ -301,13 +325,34 @@ public final class AppStore {
         await tunnelController.prepare()
         if tunnelController.phase.isConnected {
             wasTunnelActive = true
-            reconcileConnectedBaselineState()
+            if let handshake = tunnelController.lastHandshake {
+                syncConnectedBaseline(from: handshake)
+            } else {
+                reconcileConnectedBaselineState()
+            }
         } else {
             clearAppliedRuntimeState()
+            scheduleDisconnectedStartEnvelopeRefreshIfNeeded()
         }
         await attachCommandStreamsIfConnected()
         if !tunnelController.usingSimulatedBackend {
             recoveryCoordinator.startMonitoring()
+        }
+        if isBootstrapped,
+           !tunnelController.usingSimulatedBackend,
+           tunnelController.hasConfiguredProfile,
+           !tunnelController.phase.isActive,
+           !recoveryCoordinator.explicitDisconnect {
+            Task { @MainActor [weak self] in
+                guard let self,
+                      !self.isConnecting,
+                      !self.isDisconnecting,
+                      !self.connectionPhase.isActive,
+                      !self.recoveryCoordinator.explicitDisconnect else {
+                    return
+                }
+                try? await self.performConnect(scenarioID: self.activeScenarioID, isAutomaticRetry: true)
+            }
         }
     }
 
@@ -320,16 +365,30 @@ public final class AppStore {
         }
         if commandStreams.isConnected {
             streamReconnectAttempt = 0
+            if appliedScenarioID == nil || appliedRuntimeFingerprint == nil {
+                if let handshake = try? await tunnelController.requestHandshake(),
+                   connectionPhase.isConnected,
+                   !isConnecting,
+                   !isDisconnecting {
+                    syncConnectedBaseline(from: handshake)
+                }
+            }
             return
         }
         if let handshake = try? await tunnelController.requestHandshake() {
             guard self.connectionPhase.isConnected,
                   !self.isConnecting,
-                  !self.isDisconnecting,
-                  !self.commandStreams.isConnected else {
+                  !self.isDisconnecting else {
                 return
             }
-            commandStreams.connect(handshake: handshake)
+            syncConnectedBaseline(from: handshake)
+            guard !self.commandStreams.isConnected else {
+                return
+            }
+            await commandStreams.connectAndAwaitReadiness(
+                handshake: handshake,
+                expectsGroups: !library.groups.isEmpty
+            )
         }
     }
 
@@ -343,10 +402,13 @@ public final class AppStore {
             return
         }
 
+        reloadIfExternallyModified()
         await tunnelController.prepare()
         if tunnelController.phase.isConnected {
             wasTunnelActive = true
-            if appliedScenarioID == nil {
+            if let handshake = tunnelController.lastHandshake {
+                syncConnectedBaseline(from: handshake)
+            } else if appliedScenarioID == nil {
                 reconcileConnectedBaselineState()
             }
             await attachCommandStreamsIfConnected()
@@ -356,7 +418,48 @@ public final class AppStore {
         }
     }
 
+    public func handleHostDidBecomeActive() async {
+        guard isBootstrapped else { return }
+        reloadIfExternallyModified()
+        await tunnelController.prepare()
+        if tunnelController.phase.isConnected {
+            wasTunnelActive = true
+            if let handshake = tunnelController.lastHandshake {
+                syncConnectedBaseline(from: handshake)
+            } else if appliedScenarioID == nil {
+                reconcileConnectedBaselineState()
+            }
+            await attachCommandStreamsIfConnected()
+        } else if !tunnelController.phase.isActive {
+            wasTunnelActive = false
+            clearAppliedRuntimeState()
+        }
+    }
+
+    public func prepareForHostExit() {
+        recoveryCoordinator.stopMonitoring()
+        cancelStreamReconnect()
+        wakeHealthCheckTask?.cancel()
+        wakeHealthCheckTask = nil
+        envelopeRefreshTask?.cancel()
+        envelopeRefreshTask = nil
+        commandStreams.disconnect()
+    }
+
     // MARK: - Persistence & CRUD
+
+    @discardableResult
+    public func reloadIfExternallyModified() -> Bool {
+        guard isBootstrapped, libraryStore.hasExternalModification() else {
+            return false
+        }
+        do {
+            try reloadFromDisk()
+            return true
+        } catch {
+            return false
+        }
+    }
 
     public func reloadFromDisk() throws {
         let reloadedLibrary = try libraryStore.reload()
@@ -366,7 +469,12 @@ public final class AppStore {
         self.credentials = reloadedCredentials
         self.isBootstrapped = true
         self.lastError = nil
-        refreshPendingRuntimeChangesState()
+        if connectionPhase.isConnected {
+            refreshPendingRuntimeChangesState()
+        } else {
+            hasPendingRuntimeChanges = false
+            scheduleDisconnectedStartEnvelopeRefreshIfNeeded()
+        }
     }
 
     public func saveLibrary(
@@ -397,6 +505,7 @@ public final class AppStore {
             refreshPendingRuntimeChangesState()
         } else {
             hasPendingRuntimeChanges = false
+            scheduleDisconnectedStartEnvelopeRefreshIfNeeded()
         }
     }
 
@@ -411,6 +520,8 @@ public final class AppStore {
         self.credentials = next
         if connectionPhase.isConnected {
             refreshPendingRuntimeChangesState()
+        } else {
+            scheduleDisconnectedStartEnvelopeRefreshIfNeeded()
         }
     }
 
@@ -543,7 +654,8 @@ public final class AppStore {
         _ line: XDialLine,
         secret: String? = nil,
         totpSecret: String? = nil,
-        obfsPassword: String? = nil
+        obfsPassword: String? = nil,
+        openConnectCookie: String? = nil
     ) throws {
         var nextLib = library
         var nextCreds = credentials
@@ -564,6 +676,15 @@ public final class AppStore {
             oc.totpCredentialRef = ref
             workingLine.openconnect = oc
             nextCreds[ref] = totpSecret
+        }
+        if let openConnectCookie, !openConnectCookie.isEmpty {
+            var oc = workingLine.openconnect ?? XDialOpenConnectOptions()
+            let ref = oc.cookieRef?.isEmpty == false
+                ? oc.cookieRef!
+                : "line:\(workingLine.id):cookie"
+            oc.cookieRef = ref
+            workingLine.openconnect = oc
+            nextCreds[ref] = openConnectCookie
         }
         if let obfsPassword, !obfsPassword.isEmpty {
             let ref = workingLine.obfsPasswordRef?.isEmpty == false
@@ -967,18 +1088,43 @@ public final class AppStore {
     }
 
     public func selectOutbound(groupTag: String, outboundTag: String) async throws {
+        guard let index = library.groups.firstIndex(where: { $0.id == groupTag }) else {
+            let message = "找不到线路组 \(groupTag)"
+            lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
+        let group = library.groups[index]
+        guard group.mode == XDialConstants.groupModeSelector else {
+            let message = "线路组「\(group.name)」不是手动选择 (selector) 模式，无法手动切换出口"
+            lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
+        let enabledLineIDs = Set(library.lines.filter(\.isEnabled).map(\.id))
+        let groupIDs = Set(library.groups.map(\.id))
+        let effectiveEnabledMembers = library.effectiveGroupMembers(group).filter { memberID in
+            memberID == XDialConstants.lineDirect
+                || memberID == XDialConstants.lineBlock
+                || enabledLineIDs.contains(memberID)
+                || groupIDs.contains(memberID)
+        }
+        guard effectiveEnabledMembers.contains(outboundTag) else {
+            let message = "目标节点 \(outboundTag) 不在线路组「\(group.name)」的有效启用成员中"
+            lastError = message
+            throw CoreBridgeError.coreFailure(message)
+        }
+
         let wasConnected = tunnelController.phase.isConnected
         let hadPendingBefore = hasPendingRuntimeChanges
         if wasConnected && !tunnelController.usingSimulatedBackend {
-            try await commandStreams.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
-        }
-        if let index = library.groups.firstIndex(where: { $0.id == groupTag }) {
-            var nextLib = library
-            nextLib.groups[index].selected = outboundTag
-            try saveLibrary(nextLib)
-            if wasConnected && !hadPendingBefore && appliedScenarioID == activeScenarioID {
-                syncAppliedRuntimeFingerprintIfCurrent()
+            if runtimeGroups.isEmpty || runtimeGroups.contains(where: { $0.tag == groupTag }) {
+                try await commandStreams.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
             }
+        }
+        var nextLib = library
+        nextLib.groups[index].selected = outboundTag
+        try saveLibrary(nextLib)
+        if wasConnected && !hadPendingBefore && appliedScenarioID == activeScenarioID {
+            syncAppliedRuntimeFingerprintIfCurrent()
         }
     }
 
@@ -1149,17 +1295,21 @@ public final class AppStore {
                 guard self.tunnelOpGeneration == opGen else { return }
 
                 let credsSnapshot = credentials
+                let workDir = runtimeWorkingDirPath
                 let cachePath = ruleSetCachePath
                 let includeLocalPort = BuildIdentity.platform == .macOS
+                let materializeLocal = shouldMaterializeLocalRuleSets
                 let bridge = coreBridge
                 let compiled = try await Task.detached(priority: .userInitiated) {
-                    try bridge.compileScenarioWithCache(
+                    try bridge.compileScenarioWithOptions(
                         candidateLib,
                         credentials: credsSnapshot,
                         scenarioID: targetID,
-                        workingDir: "",
+                        workingDir: workDir,
                         ruleSetCacheDir: cachePath,
-                        includeLocalPort: includeLocalPort
+                        enableTUN: true,
+                        includeLocalPort: includeLocalPort,
+                        materializeLocalRuleSets: materializeLocal
                     )
                 }.value
                 guard self.tunnelOpGeneration == opGen else { return }
@@ -1168,12 +1318,17 @@ public final class AppStore {
 
                 let handshake = try await tunnelController.connectOrReload(
                     singBoxJSON: compiled.singBoxJSON,
-                    scenarioID: targetID
+                    scenarioID: targetID,
+                    runtimeFingerprint: compiled.runtimeFingerprint.isEmpty ? nil : compiled.runtimeFingerprint
                 )
                 guard self.tunnelOpGeneration == opGen else { return }
 
                 if let handshake, !tunnelController.usingSimulatedBackend {
-                    commandStreams.connect(handshake: handshake)
+                    await commandStreams.connectAndAwaitReadiness(
+                        handshake: handshake,
+                        expectsGroups: !compiled.activeGroupIDs.isEmpty
+                    )
+                    guard self.tunnelOpGeneration == opGen else { return }
                 }
 
                 if library.settings.activeScenarioID != targetID {
@@ -1287,6 +1442,88 @@ public final class AppStore {
         }
     }
 
+    private func syncConnectedBaseline(from handshake: TunnelHandshakeResponse) {
+        let hsScenario = handshake.scenarioID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let fp = handshake.runtimeFingerprint, !fp.isEmpty {
+            if !hsScenario.isEmpty {
+                self.appliedScenarioID = hsScenario
+            } else if self.appliedScenarioID == nil {
+                self.appliedScenarioID = self.activeScenarioID
+            }
+            self.appliedRuntimeFingerprint = fp
+            self.refreshPendingRuntimeChangesState()
+        } else {
+            if !hsScenario.isEmpty {
+                self.appliedScenarioID = hsScenario
+            }
+            self.reconcileConnectedBaselineState()
+            self.refreshPendingRuntimeChangesState()
+        }
+    }
+
+    private func scheduleDisconnectedStartEnvelopeRefreshIfNeeded() {
+        guard isBootstrapped, !connectionPhase.isActive, !isConnecting else {
+            return
+        }
+        #if os(macOS)
+        guard !tunnelController.usingSimulatedBackend && tunnelController.hasConfiguredProfile else {
+            return
+        }
+        #else
+        guard !tunnelController.usingSimulatedBackend else {
+            return
+        }
+        #endif
+
+        envelopeRefreshTask?.cancel()
+        let libSnapshot = library
+        let credsSnapshot = credentials
+        let targetID = activeScenarioID
+        let workDir = runtimeWorkingDirPath
+        let cachePath = ruleSetCachePath
+        let includeLocalPort = BuildIdentity.platform == .macOS
+        let materializeLocal = shouldMaterializeLocalRuleSets
+        let bridge = coreBridge
+        let hasProfile = tunnelController.hasConfiguredProfile
+
+        envelopeRefreshTask = Task { @MainActor [weak self] in
+            let compileTask = Task.detached(priority: .utility) {
+                try bridge.compileScenarioWithOptions(
+                    libSnapshot,
+                    credentials: credsSnapshot,
+                    scenarioID: targetID,
+                    workingDir: workDir,
+                    ruleSetCacheDir: cachePath,
+                    enableTUN: true,
+                    includeLocalPort: includeLocalPort,
+                    materializeLocalRuleSets: materializeLocal
+                )
+            }
+            guard let compiled = try? await compileTask.value else {
+                return
+            }
+            guard let self, !Task.isCancelled, !self.connectionPhase.isActive, !self.isConnecting else {
+                return
+            }
+            let fp = compiled.runtimeFingerprint.isEmpty ? nil : compiled.runtimeFingerprint
+            if hasProfile || self.tunnelController.hasConfiguredProfile {
+                await self.tunnelController.persistConfigurationSnapshot(
+                    singBoxJSON: compiled.singBoxJSON,
+                    scenarioID: targetID,
+                    runtimeFingerprint: fp
+                )
+            } else {
+                #if !os(macOS)
+                try? TunnelEnvelopeStore.saveSharedEnvelope(
+                    singBoxJSON: compiled.singBoxJSON,
+                    scenarioID: targetID,
+                    runtimeFingerprint: fp
+                )
+                #endif
+            }
+        }
+    }
+
     private func reconcileConnectedBaselineState() {
         let runningScenarioID = [
             tunnelController.lastHandshake?.scenarioID,
@@ -1308,13 +1545,17 @@ public final class AppStore {
         } ?? activeScenarioID
 
         self.appliedScenarioID = baselineID
-        if let fp = try? coreBridge.computeRuntimeFingerprint(
+        if let hsFP = tunnelController.lastHandshake?.runtimeFingerprint, !hsFP.isEmpty {
+            self.appliedRuntimeFingerprint = hsFP
+        } else if let fp = try? coreBridge.computeRuntimeFingerprintWithOptions(
             library,
             credentials: credentials,
             scenarioID: baselineID,
-            workingDir: "",
+            workingDir: runtimeWorkingDirPath,
             ruleSetCacheDir: ruleSetCachePath,
-            includeLocalPort: BuildIdentity.platform == .macOS
+            enableTUN: true,
+            includeLocalPort: BuildIdentity.platform == .macOS,
+            materializeLocalRuleSets: shouldMaterializeLocalRuleSets
         ), !fp.isEmpty {
             self.appliedRuntimeFingerprint = fp
         } else {
@@ -1334,13 +1575,15 @@ public final class AppStore {
             hasPendingRuntimeChanges = false
             return
         }
-        let currentFP = try? coreBridge.computeRuntimeFingerprint(
+        let currentFP = try? coreBridge.computeRuntimeFingerprintWithOptions(
             library,
             credentials: credentials,
             scenarioID: activeScenarioID,
-            workingDir: "",
+            workingDir: runtimeWorkingDirPath,
             ruleSetCacheDir: ruleSetCachePath,
-            includeLocalPort: BuildIdentity.platform == .macOS
+            enableTUN: true,
+            includeLocalPort: BuildIdentity.platform == .macOS,
+            materializeLocalRuleSets: shouldMaterializeLocalRuleSets
         )
         hasPendingRuntimeChanges = (appliedScenarioID != nil && appliedScenarioID != activeScenarioID)
             || (currentFP != nil && appliedRuntimeFingerprint != nil && !(currentFP ?? "").isEmpty && currentFP != appliedRuntimeFingerprint)
@@ -1350,13 +1593,15 @@ public final class AppStore {
         guard connectionPhase.isConnected, appliedScenarioID == activeScenarioID else {
             return
         }
-        if let fp = try? coreBridge.computeRuntimeFingerprint(
+        if let fp = try? coreBridge.computeRuntimeFingerprintWithOptions(
             library,
             credentials: credentials,
             scenarioID: activeScenarioID,
-            workingDir: "",
+            workingDir: runtimeWorkingDirPath,
             ruleSetCacheDir: ruleSetCachePath,
-            includeLocalPort: BuildIdentity.platform == .macOS
+            enableTUN: true,
+            includeLocalPort: BuildIdentity.platform == .macOS,
+            materializeLocalRuleSets: shouldMaterializeLocalRuleSets
         ), !fp.isEmpty {
             appliedRuntimeFingerprint = fp
             hasPendingRuntimeChanges = false
@@ -1364,15 +1609,21 @@ public final class AppStore {
     }
 
     private func handleWakeOrForegroundResume() async {
+        reloadIfExternallyModified()
         await tunnelController.notifyWake()
 
         if connectionPhase.isConnected && !isConnecting && !isDisconnecting && !tunnelController.usingSimulatedBackend && !commandStreams.isConnected {
             if let handshake = try? await tunnelController.requestHandshake() {
                 if self.connectionPhase.isConnected,
                    !self.isConnecting,
-                   !self.isDisconnecting,
-                   !self.commandStreams.isConnected {
-                    commandStreams.connect(handshake: handshake)
+                   !self.isDisconnecting {
+                    syncConnectedBaseline(from: handshake)
+                    if !self.commandStreams.isConnected {
+                        await commandStreams.connectAndAwaitReadiness(
+                            handshake: handshake,
+                            expectsGroups: !library.groups.isEmpty
+                        )
+                    }
                 }
             }
         }

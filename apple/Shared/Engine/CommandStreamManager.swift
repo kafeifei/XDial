@@ -45,6 +45,8 @@ public final class CommandStreamManager {
     private let maxLogEntries = 500
     private var isManuallyDisconnecting = false
     private var activeConnectionID = UUID()
+    private var didReceiveGroupsSnapshot = false
+    private var readinessWaiters: [UUID: (expectsGroups: Bool, continuation: CheckedContinuation<Void, Never>)] = [:]
 
     #if canImport(Libbox)
     private var commandClient: LibboxCommandClient?
@@ -57,6 +59,34 @@ public final class CommandStreamManager {
 
     public init() {}
 
+    public func connectAndAwaitReadiness(
+        handshake: TunnelHandshakeResponse,
+        expectsGroups: Bool = false,
+        timeout: TimeInterval = 1.2
+    ) async {
+        connect(handshake: handshake)
+        #if canImport(Libbox)
+        guard commandClient != nil, !isManuallyDisconnecting else {
+            return
+        }
+        if isConnected && (!expectsGroups || didReceiveGroupsSnapshot) {
+            return
+        }
+        let waiterID = UUID()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            readinessWaiters[waiterID] = (expectsGroups: expectsGroups, continuation: continuation)
+            Task { @MainActor [weak self] in
+                if timeout > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                }
+                self?.finishReadinessWaiter(id: waiterID)
+            }
+        }
+        #else
+        _ = (expectsGroups, timeout)
+        #endif
+    }
+
     public func connect(handshake: TunnelHandshakeResponse) {
         disconnect()
         #if os(macOS)
@@ -68,6 +98,7 @@ public final class CommandStreamManager {
             return
         }
         isManuallyDisconnecting = false
+        didReceiveGroupsSnapshot = false
         let connID = UUID()
         activeConnectionID = connID
 
@@ -84,6 +115,8 @@ public final class CommandStreamManager {
         setupOptions.commandServerListenPort = Int32(handshake.commandPort)
         setupOptions.commandServerSecret = handshake.commandSecret
         setupOptions.crashReportSource = "app"
+        setupOptions.appVersion = BuildIdentity.appBuildNumber
+        setupOptions.appMarketingVersion = BuildIdentity.appMarketingVersion
         setupOptions.logMaxLines = Int(maxLogEntries)
 
         try? FileManager.default.createDirectory(
@@ -173,10 +206,12 @@ public final class CommandStreamManager {
         #endif
 
         isConnected = false
+        didReceiveGroupsSnapshot = false
         traffic = RuntimeTrafficSnapshot()
         groups = []
         tailscaleEndpoints = []
         openConnectEndpoints = []
+        flushAllReadinessWaiters()
     }
 
     public func clearLogs() {
@@ -329,6 +364,7 @@ public final class CommandStreamManager {
         }
         isConnected = true
         lastError = nil
+        notifySatisfiedReadinessWaiters()
         onConnected?()
     }
 
@@ -341,6 +377,7 @@ public final class CommandStreamManager {
         if !message.isEmpty {
             lastError = message
         }
+        flushAllReadinessWaiters()
         onUnexpectedDisconnect?()
     }
 
@@ -358,8 +395,37 @@ public final class CommandStreamManager {
     }
 
     fileprivate func updateGroups(_ newGroups: [RuntimeGroupSnapshot], connectionID: UUID) {
-        guard connectionID == activeConnectionID, groups != newGroups else { return }
-        groups = newGroups
+        guard connectionID == activeConnectionID else { return }
+        didReceiveGroupsSnapshot = true
+        if groups != newGroups {
+            groups = newGroups
+        }
+        notifySatisfiedReadinessWaiters()
+    }
+
+    private func finishReadinessWaiter(id: UUID) {
+        if let entry = readinessWaiters.removeValue(forKey: id) {
+            entry.continuation.resume()
+        }
+    }
+
+    private func notifySatisfiedReadinessWaiters() {
+        guard isConnected, !readinessWaiters.isEmpty else { return }
+        let readyIDs = readinessWaiters.compactMap { id, entry in
+            (!entry.expectsGroups || didReceiveGroupsSnapshot) ? id : nil
+        }
+        for id in readyIDs {
+            finishReadinessWaiter(id: id)
+        }
+    }
+
+    private func flushAllReadinessWaiters() {
+        guard !readinessWaiters.isEmpty else { return }
+        let waiters = readinessWaiters
+        readinessWaiters.removeAll()
+        for (_, entry) in waiters {
+            entry.continuation.resume()
+        }
     }
 
     fileprivate func clearLogs(connectionID: UUID) {
@@ -406,7 +472,9 @@ private func drainStringIterator(_ iterator: (any LibboxStringIteratorProtocol)?
     guard let iterator else { return [] }
     var values: [String] = []
     while iterator.hasNext() {
-        values.append(iterator.next())
+        autoreleasepool {
+            values.append(iterator.next())
+        }
     }
     return values
 }
@@ -467,8 +535,10 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
         guard let messageList else { return }
         var parsed: [RuntimeLogEntry] = []
         while messageList.hasNext() {
-            if let entry = messageList.next() {
-                parsed.append(RuntimeLogEntry(level: entry.level, message: entry.message))
+            autoreleasepool {
+                if let entry = messageList.next() {
+                    parsed.append(RuntimeLogEntry(level: entry.level, message: entry.message))
+                }
             }
         }
         let connID = connectionID
@@ -499,31 +569,35 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
         guard let message else { return }
         var parsedGroups: [RuntimeGroupSnapshot] = []
         while message.hasNext() {
-            guard let group = message.next() else { continue }
-            var members: [RuntimeGroupMemberSnapshot] = []
-            if let itemIter = group.getItems() {
-                while itemIter.hasNext() {
-                    if let item = itemIter.next() {
-                        members.append(
-                            RuntimeGroupMemberSnapshot(
-                                tag: item.tag,
-                                type: item.type,
-                                urlTestTime: item.urlTestTime,
-                                urlTestDelayMS: item.urlTestDelay
-                            )
-                        )
+            autoreleasepool {
+                guard let group = message.next() else { return }
+                var members: [RuntimeGroupMemberSnapshot] = []
+                if let itemIter = group.getItems() {
+                    while itemIter.hasNext() {
+                        autoreleasepool {
+                            if let item = itemIter.next() {
+                                members.append(
+                                    RuntimeGroupMemberSnapshot(
+                                        tag: item.tag,
+                                        type: item.type,
+                                        urlTestTime: item.urlTestTime,
+                                        urlTestDelayMS: item.urlTestDelay
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
-            }
-            parsedGroups.append(
-                RuntimeGroupSnapshot(
-                    tag: group.tag,
-                    type: group.type,
-                    selectable: group.selectable,
-                    selected: group.selected,
-                    members: members
+                parsedGroups.append(
+                    RuntimeGroupSnapshot(
+                        tag: group.tag,
+                        type: group.type,
+                        selectable: group.selectable,
+                        selected: group.selected,
+                        members: members
+                    )
                 )
-            )
+            }
         }
         let connID = connectionID
         Task { @MainActor [weak owner] in
@@ -561,31 +635,37 @@ private final class TailscaleHandlerAdapter: NSObject, LibboxTailscaleStatusHand
         guard let iter = status?.endpoints() else { return }
         var snapshots: [TailscaleRuntimeSnapshot] = []
         while iter.hasNext() {
-            guard let ep = iter.next() else { continue }
-            var peers: [TailscalePeerSnapshot] = []
-            if let groupIter = ep.userGroups() {
-                while groupIter.hasNext() {
-                    guard let group = groupIter.next(), let peerIter = group.peers() else { continue }
-                    while peerIter.hasNext() {
-                        if let peer = mapTailscalePeer(peerIter.next()) {
-                            peers.append(peer)
+            autoreleasepool {
+                guard let ep = iter.next() else { return }
+                var peers: [TailscalePeerSnapshot] = []
+                if let groupIter = ep.userGroups() {
+                    while groupIter.hasNext() {
+                        autoreleasepool {
+                            guard let group = groupIter.next(), let peerIter = group.peers() else { return }
+                            while peerIter.hasNext() {
+                                autoreleasepool {
+                                    if let peer = mapTailscalePeer(peerIter.next()) {
+                                        peers.append(peer)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            snapshots.append(
-                TailscaleRuntimeSnapshot(
-                    endpointTag: ep.endpointTag,
-                    backendState: ep.backendState,
-                    stateText: ep.stateText,
-                    authURL: ep.authURL.isEmpty ? nil : ep.authURL,
-                    networkName: ep.networkName.isEmpty ? nil : ep.networkName,
-                    magicDNSSuffix: ep.magicDNSSuffix.isEmpty ? nil : ep.magicDNSSuffix,
-                    selfPeer: mapTailscalePeer(ep.self_),
-                    exitNode: mapTailscalePeer(ep.exitNode),
-                    peers: peers
+                snapshots.append(
+                    TailscaleRuntimeSnapshot(
+                        endpointTag: ep.endpointTag,
+                        backendState: ep.backendState,
+                        stateText: ep.stateText,
+                        authURL: ep.authURL.isEmpty ? nil : ep.authURL,
+                        networkName: ep.networkName.isEmpty ? nil : ep.networkName,
+                        magicDNSSuffix: ep.magicDNSSuffix.isEmpty ? nil : ep.magicDNSSuffix,
+                        selfPeer: mapTailscalePeer(ep.self_),
+                        exitNode: mapTailscalePeer(ep.exitNode),
+                        peers: peers
+                    )
                 )
-            )
+            }
         }
         let connID = connectionID
         Task { @MainActor [weak owner] in
@@ -616,69 +696,75 @@ private final class OpenConnectHandlerAdapter: NSObject, LibboxOpenConnectStatus
         guard let iter = status?.endpoints() else { return }
         var snapshots: [OpenConnectRuntimeSnapshot] = []
         while iter.hasNext() {
-            guard let ep = iter.next() else { continue }
-            var challengeSnapshot: OpenConnectAuthChallengeSnapshot?
-            if let challenge = ep.authChallenge {
-                var fields: [OpenConnectAuthFormFieldSnapshot] = []
-                if let formFields = challenge.form?.fields() {
-                    while formFields.hasNext() {
-                        guard let field = formFields.next() else { continue }
-                        var choices: [OpenConnectAuthChoiceSnapshot] = []
-                        if let optIter = field.options() {
-                            while optIter.hasNext() {
-                                if let opt = optIter.next() {
-                                    choices.append(OpenConnectAuthChoiceSnapshot(value: opt.value, label: opt.label))
+            autoreleasepool {
+                guard let ep = iter.next() else { return }
+                var challengeSnapshot: OpenConnectAuthChallengeSnapshot?
+                if let challenge = ep.authChallenge {
+                    var fields: [OpenConnectAuthFormFieldSnapshot] = []
+                    if let formFields = challenge.form?.fields() {
+                        while formFields.hasNext() {
+                            autoreleasepool {
+                                guard let field = formFields.next() else { return }
+                                var choices: [OpenConnectAuthChoiceSnapshot] = []
+                                if let optIter = field.options() {
+                                    while optIter.hasNext() {
+                                        autoreleasepool {
+                                            if let opt = optIter.next() {
+                                                choices.append(OpenConnectAuthChoiceSnapshot(value: opt.value, label: opt.label))
+                                            }
+                                        }
+                                    }
                                 }
+                                fields.append(
+                                    OpenConnectAuthFormFieldSnapshot(
+                                        submissionKey: field.submissionKey,
+                                        name: field.name,
+                                        label: field.label,
+                                        kind: field.kind,
+                                        value: field.value,
+                                        options: choices
+                                    )
+                                )
                             }
                         }
-                        fields.append(
-                            OpenConnectAuthFormFieldSnapshot(
-                                submissionKey: field.submissionKey,
-                                name: field.name,
-                                label: field.label,
-                                kind: field.kind,
-                                value: field.value,
-                                options: choices
-                            )
+                    }
+                    var browserSnapshot: OpenConnectBrowserRequestSnapshot?
+                    if let browser = challenge.browser {
+                        browserSnapshot = OpenConnectBrowserRequestSnapshot(
+                            url: browser.url,
+                            finalURL: browser.finalURL,
+                            cacheID: browser.cacheID,
+                            cookieNames: drainStringIterator(browser.cookieNames()),
+                            earlyCookieNames: drainStringIterator(browser.earlyCookieNames()),
+                            headerNames: drainStringIterator(browser.headerNames()),
+                            callbackURLPrefixes: drainStringIterator(browser.callbackURLPrefixes())
                         )
                     }
-                }
-                var browserSnapshot: OpenConnectBrowserRequestSnapshot?
-                if let browser = challenge.browser {
-                    browserSnapshot = OpenConnectBrowserRequestSnapshot(
-                        url: browser.url,
-                        finalURL: browser.finalURL,
-                        cacheID: browser.cacheID,
-                        cookieNames: drainStringIterator(browser.cookieNames()),
-                        earlyCookieNames: drainStringIterator(browser.earlyCookieNames()),
-                        headerNames: drainStringIterator(browser.headerNames()),
-                        callbackURLPrefixes: drainStringIterator(browser.callbackURLPrefixes())
+                    challengeSnapshot = OpenConnectAuthChallengeSnapshot(
+                        id: challenge.id_,
+                        banner: challenge.banner,
+                        message: challenge.message,
+                        error: challenge.error.isEmpty ? nil : challenge.error,
+                        formFields: fields,
+                        browserRequest: browserSnapshot
                     )
                 }
-                challengeSnapshot = OpenConnectAuthChallengeSnapshot(
-                    id: challenge.id_,
-                    banner: challenge.banner,
-                    message: challenge.message,
-                    error: challenge.error.isEmpty ? nil : challenge.error,
-                    formFields: fields,
-                    browserRequest: browserSnapshot
+                let tunnelInfo = ep.tunnelInfo
+                snapshots.append(
+                    OpenConnectRuntimeSnapshot(
+                        endpointTag: ep.endpointTag,
+                        state: ep.state,
+                        stateText: ep.stateText,
+                        error: ep.error.isEmpty ? nil : ep.error,
+                        ipv4: drainStringIterator(tunnelInfo?.iPv4()),
+                        ipv6: drainStringIterator(tunnelInfo?.iPv6()),
+                        dns: drainStringIterator(tunnelInfo?.dns()),
+                        mtu: tunnelInfo?.mtu ?? 0,
+                        connectedSince: tunnelInfo?.connectedSince ?? 0,
+                        authChallenge: challengeSnapshot
+                    )
                 )
             }
-            let tunnelInfo = ep.tunnelInfo
-            snapshots.append(
-                OpenConnectRuntimeSnapshot(
-                    endpointTag: ep.endpointTag,
-                    state: ep.state,
-                    stateText: ep.stateText,
-                    error: ep.error.isEmpty ? nil : ep.error,
-                    ipv4: drainStringIterator(tunnelInfo?.iPv4()),
-                    ipv6: drainStringIterator(tunnelInfo?.iPv6()),
-                    dns: drainStringIterator(tunnelInfo?.dns()),
-                    mtu: tunnelInfo?.mtu ?? 0,
-                    connectedSince: tunnelInfo?.connectedSince ?? 0,
-                    authChallenge: challengeSnapshot
-                )
-            )
         }
         let connID = connectionID
         Task { @MainActor [weak owner] in

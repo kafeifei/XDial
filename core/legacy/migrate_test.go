@@ -84,6 +84,19 @@ func TestDecryptVaultRoundTripAndFailures(t *testing.T) {
 	if err != nil || !bytes.Equal(parsedRaw, key) {
 		t.Fatalf("ParseKeychainKey(raw) failed: %v", err)
 	}
+
+	// 32-byte binary key starting with 0x20 (' ') and ending with 0x0a ('\n') must NOT be corrupted by TrimSpace!
+	wsBinaryKey := make([]byte, KeySize)
+	wsBinaryKey[0] = 0x20
+	wsBinaryKey[1] = 0x00
+	for i := 2; i < KeySize-1; i++ {
+		wsBinaryKey[i] = byte(i)
+	}
+	wsBinaryKey[KeySize-1] = 0x0a
+	parsedWS, err := ParseKeychainKey(wsBinaryKey)
+	if err != nil || !bytes.Equal(parsedWS, wsBinaryKey) {
+		t.Fatalf("ParseKeychainKey(0x20...0x0a) corrupted binary key: got %x, want %x (err=%v)", parsedWS, wsBinaryKey, err)
+	}
 }
 
 func TestMigratePlaintextFullFeaturesAndGracefulDowngrade(t *testing.T) {
@@ -135,6 +148,7 @@ func TestMigratePlaintextFullFeaturesAndGracefulDowngrade(t *testing.T) {
                 "max_connections": 4,
                 "padding": true
               },
+              "tcp_multi_path": true,
               "packet_encoding": "xudp"
             }
           },
@@ -290,8 +304,11 @@ func TestMigratePlaintextFullFeaturesAndGracefulDowngrade(t *testing.T) {
 	if tr.Multiplex == nil || !tr.Multiplex.Enabled || tr.Multiplex.Protocol != "h2mux" || tr.Multiplex.MaxConnections != 4 {
 		t.Errorf("expected Trojan Multiplex from native_options, got %+v", tr.Multiplex)
 	}
-	if tr.Extra["packet_encoding"] != "xudp" {
-		t.Errorf("expected Trojan Extra.packet_encoding=xudp, got %v", tr.Extra)
+	if tr.Extra["tcp_multi_path"] != true {
+		t.Errorf("expected Trojan valid Extra.tcp_multi_path=true preserved, got %v", tr.Extra)
+	}
+	if _, hasInvalid := tr.Extra["packet_encoding"]; hasInvalid {
+		t.Errorf("expected unsupported Trojan Extra.packet_encoding stripped, got %v", tr.Extra)
 	}
 
 	oc, ok := byType[model.LineTypeOpenConnect]
@@ -665,19 +682,274 @@ func TestMigrateDetourCyclesEmptyCycleGroupsAndUnsupportedNativeRules(t *testing
 		t.Fatalf("expected only 'Cross Cycle Group' surviving after cycle pruning, got %+v", res.Library.Groups)
 	}
 
-	// Native invert=true rule must NOT be migrated into a positive rule set
+	// Top-level native invert=true rule must be migrated with ScenarioRule.Invert == true (never as a positive rule)
+	var invertRSID string
 	for _, rs := range res.Library.RuleSets {
 		if rs.Name == "Native Invert" {
-			t.Fatalf("expected inverted native_rule to be skipped, but got %+v", rs)
+			invertRSID = rs.ID
 		}
+	}
+	if invertRSID == "" {
+		t.Fatalf("expected top-level inverted native_rule to be migrated, got rule_sets=%+v", res.Library.RuleSets)
+	}
+	foundInvertedScenarioRule := false
+	for _, sr := range res.Library.Scenarios[0].Rules {
+		if sr.RuleSetID == invertRSID {
+			if !sr.Invert {
+				t.Fatalf("expected ScenarioRule.Invert=true for Native Invert, got %+v", sr)
+			}
+			foundInvertedScenarioRule = true
+		}
+	}
+	if !foundInvertedScenarioRule {
+		t.Fatalf("expected ScenarioRule referencing %q with Invert=true, got %+v", invertRSID, res.Library.Scenarios[0].Rules)
 	}
 
 	skippedBytes, _ := json.Marshal(res.Report.Skipped)
 	skippedStr := string(skippedBytes)
-	for _, want := range []string{"invert=true", "network", "source_ip_cidr", "ip_is_private"} {
+	for _, want := range []string{"network", "source_ip_cidr", "ip_is_private"} {
 		if !strings.Contains(skippedStr, want) {
 			t.Errorf("expected Skipped report to mention %q, got: %s", want, skippedStr)
 		}
 	}
 }
 
+func TestMigrateSchema2ScenariosEmbeddedSubscriptionsGroupSourcesLogicalRulesAndSingleProfileVault(t *testing.T) {
+	// 1. Schema 2 with multiple profiles sharing local IDs, embedded profile scenarios, embedded subscriptions,
+	// logical OR/AND native rules, and invalid native_outbound Extra fields sanitized during compile check.
+	schema2JSON := `{
+  "schemaVersion": 2,
+  "activeProfileID": "p2",
+  "groupSources": {
+    "g-follow": {
+      "profileID": "p2",
+      "groupID": "g-follow",
+      "followsMembers": true,
+      "sourceMembers": ["l1"]
+    }
+  },
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "Profile One",
+      "profile": {
+        "active_scenario_id": "sc-1",
+        "lines": [
+          { "id": "l1", "name": "P1 SS", "type": "shadowsocks", "ss_server": "p1.example.com", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "pw1" }
+        ],
+        "rule_sets": [
+          { "id": "r1", "name": "P1 Domain", "type": "manual", "domains": ["p1.internal"] }
+        ],
+        "scenarios": [
+          {
+            "id": "sc-1",
+            "name": "P1 Office",
+            "default_line_id": "direct",
+            "bindings": [{ "rule_set_id": "r1", "line_id": "l1" }]
+          }
+        ]
+      }
+    },
+    {
+      "id": "p2",
+      "name": "Profile Two",
+      "profile": {
+        "active_scenario_id": "sc-2",
+        "lines": [
+          {
+            "id": "l1",
+            "name": "P2 Trojan Sanitized",
+            "type": "trojan",
+            "trojan_server": "p2.example.com",
+            "trojan_port": 443,
+            "trojan_password": "pw2",
+            "native_outbound": {
+              "bogus_legacy_outbound_field": "must-be-sanitized"
+            }
+          },
+          {
+            "id": "g-follow",
+            "name": "Follow Group",
+            "type": "selector",
+            "group_members": ["l1"]
+          }
+        ],
+        "rule_sets": [
+          {
+            "id": "r-or",
+            "name": "Logical OR Rule",
+            "type": "native",
+            "native_rule": {
+              "type": "logical",
+              "mode": "or",
+              "rules": [
+                { "domain_suffix": ["alpha.example.com"] },
+                { "domain_suffix": ["beta.example.com"], "invert": true }
+              ]
+            }
+          },
+          {
+            "id": "r-and",
+            "name": "Logical AND Rule",
+            "type": "native",
+            "native_rule": {
+              "type": "logical",
+              "mode": "and",
+              "rules": [
+                { "domain_suffix": ["and.example.com"] },
+                { "port": [443] }
+              ]
+            }
+          }
+        ],
+        "subscriptions": [
+          {
+            "id": "sub-airport",
+            "name": "Airport Sub",
+            "url": "https://sub.example.com/clash",
+            "enabled": true,
+            "lines": [
+              { "id": "n-hk", "name": "HK-01", "type": "trojan", "trojan_server": "hk.sub.example.com", "trojan_port": 443, "trojan_password": "subpw" }
+            ],
+            "proxy_groups": [
+              { "name": "Proxy", "type": "select", "proxies": ["HK-01"], "selected": "HK-01" }
+            ],
+            "rules": [
+              { "type": "DOMAIN-SUFFIX", "value": "openai.com", "group": "Proxy" },
+              { "type": "FINAL", "value": "", "group": "Proxy" }
+            ]
+          }
+        ],
+        "scenarios": [
+          {
+            "id": "sc-2",
+            "name": "P2 Hybrid",
+            "default_subscription_id": "sub-airport",
+            "bindings": [
+              { "rule_set_id": "r-or", "line_id": "g-follow" },
+              { "rule_set_id": "r-and", "line_id": "g-follow" },
+              { "rule_set_id": "r-or", "subscription_id": "sub-airport" }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}`
+
+	res, err := MigratePlaintext([]byte(schema2JSON))
+	if err != nil {
+		t.Fatalf("MigratePlaintext schema 2 failed: %v", err)
+	}
+	if err := res.Library.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if len(res.Library.Scenarios) != 2 || res.Library.Scenarios[0].Name != "P2 Hybrid" {
+		t.Fatalf("expected activeProfileID=p2 scenario 'P2 Hybrid' first, got %+v", res.Library.Scenarios)
+	}
+	if res.Library.Settings.ActiveScenarioID != res.Library.Scenarios[0].ID {
+		t.Fatalf("ActiveScenarioID mismatch: %q vs %q", res.Library.Settings.ActiveScenarioID, res.Library.Scenarios[0].ID)
+	}
+
+	// Verify FollowSourceID populated from groupSources.followsMembers
+	foundFollow := false
+	for _, g := range res.Library.Groups {
+		if g.Name == "Follow Group" && g.FollowSourceID != "" {
+			foundFollow = true
+		}
+	}
+	if !foundFollow {
+		t.Fatalf("expected FollowSourceID populated on 'Follow Group', got %+v", res.Library.Groups)
+	}
+
+	// Verify Logical AND was NOT converted to OR, and invalid native_outbound field was sanitized
+	for _, rs := range res.Library.RuleSets {
+		if strings.Contains(rs.Name, "Logical AND Rule") {
+			t.Fatalf("Logical AND rule must not be converted to OR RuleSet: %+v", rs)
+		}
+	}
+	for _, ln := range res.Library.Lines {
+		if ln.Name == "P2 Trojan Sanitized" {
+			if _, hasBogus := ln.Extra["bogus_legacy_outbound_field"]; hasBogus {
+				t.Fatalf("expected invalid native_outbound field stripped, got Extra=%#v", ln.Extra)
+			}
+		}
+	}
+
+	// 2. Single-profile + Vault migration (iOS/tvOS ProfilePersistenceEnvelope + VaultEnvelope)
+	profileEnv := `{
+  "format": "xdial-profile",
+  "schema_version": 1,
+  "revision": "rev-1",
+  "profile": {
+    "profile_id": "ios-prof",
+    "active_scenario_id": "sc-mobile",
+    "lines": [
+      { "id": "direct", "name": "Direct", "type": "direct" },
+      { "id": "corp-vpn", "name": "Corp VPN", "type": "vpn", "vpn_server": "", "vpn_username": "", "vpn_password": "" },
+      { "id": "jp-node", "name": "JP Trojan", "type": "trojan", "trojan_server": "", "trojan_port": 443, "trojan_sni": "", "trojan_password": "" }
+    ],
+    "rule_sets": [
+      { "id": "r-remote", "name": "Remote List", "type": "url", "url": "", "format": "srs" }
+    ],
+    "subscriptions": [
+      {
+        "id": "sub1",
+        "name": "Mobile Sub",
+        "url": "",
+        "enabled": true,
+        "strategy": "selector",
+        "selected": "US-Node",
+        "lines": [
+          { "id": "us1", "name": "US-Node", "type": "ss", "ss_server": "", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "" }
+        ]
+      }
+    ],
+    "scenarios": [
+      {
+        "id": "sc-mobile",
+        "name": "Mobile Work",
+        "default_subscription_id": "sub1",
+        "bindings": [
+          { "rule_set_id": "r-remote", "line_id": "corp-vpn" },
+          { "rule_set_id": "r-remote", "line_id": "jp-node" }
+        ]
+      }
+    ]
+  }
+}`
+	vaultEnv := `{
+  "format": "xdial-secure-vault",
+  "schema_version": 1,
+  "revision": "rev-1",
+  "entries": {
+    "` + v2StructuredVaultKey("line", "corp-vpn", "vpn-server") + `": "vpn.corp.example.internal",
+    "` + v2StructuredVaultKey("line", "corp-vpn", "vpn-username") + `": "bob",
+    "` + v2StructuredVaultKey("line", "corp-vpn", "vpn-password") + `": "vpn-secret",
+    "xdial-line-jp-node-trojan-server": "jp.example.com",
+    "xdial-line-jp-node-trojan-sni": "cdn.jp.example.com",
+    "xdial-line-jp-node-trojan": "jp-secret",
+    "xdial-rule-r-remote-url": "https://rules.example.com/corp.srs",
+    "xdial-sub-sub1-url": "https://sub.example.com/mobile",
+    "xdial-sub-sub1-us1-ss-server": "us.sub.example.com",
+    "xdial-sub-sub1-us1-ss": "us-ss-secret"
+  }
+}`
+	singleRes, err := MigrateSingleProfileVault([]byte(profileEnv), []byte(vaultEnv))
+	if err != nil {
+		t.Fatalf("MigrateSingleProfileVault failed: %v", err)
+	}
+	if err := singleRes.Library.Validate(); err != nil {
+		t.Fatalf("single profile migrated Validate() failed: %v", err)
+	}
+	if len(singleRes.Library.Lines) != 3 || len(singleRes.Library.RuleSets) != 1 || len(singleRes.Library.Scenarios) != 1 {
+		t.Fatalf("unexpected migrated counts: lines=%d rulesets=%d scenarios=%d",
+			len(singleRes.Library.Lines), len(singleRes.Library.RuleSets), len(singleRes.Library.Scenarios))
+	}
+	if singleRes.Library.RuleSets[0].URL != "https://rules.example.com/corp.srs" {
+		t.Fatalf("expected rehydrated rule URL, got %q", singleRes.Library.RuleSets[0].URL)
+	}
+	if len(singleRes.Credentials) != 3 {
+		t.Fatalf("expected 3 rehydrated secrets in Credentials, got %d", len(singleRes.Credentials))
+	}
+}

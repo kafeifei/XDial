@@ -1019,3 +1019,157 @@ func TestDoctorSurfacesFailingHostChecks(t *testing.T) {
 		t.Fatalf("expected report.Hints to contain %q, got %v", wantHint, report.Hints)
 	}
 }
+
+func TestBinaryKeychainParsingEncWriteGuardFilePermsSyncKeychainAndDoctorLibraryPath(t *testing.T) {
+	// 1. Lossless binary secret parsing from `security find-generic-password -g` stderr
+	wantBinKey := make([]byte, legacy.KeySize)
+	wantBinKey[0] = 0x20 // leading space
+	wantBinKey[1] = 0x00 // embedded NUL
+	for i := 2; i < legacy.KeySize-1; i++ {
+		wantBinKey[i] = byte(0x80 + i)
+	}
+	wantBinKey[legacy.KeySize-1] = 0x0a // trailing newline
+	mockStderr := []byte("keychain: \"/Users/test/Library/Keychains/login.keychain-db\"\nversion: 512\npassword: 0x" + strings.ToUpper(hex.EncodeToString(wantBinKey)) + "  \" ...\"\n")
+	gotBin, err := parseSecurityGenericPasswordOutput(mockStderr)
+	if err != nil || !bytes.Equal(gotBin, wantBinKey) {
+		t.Fatalf("parseSecurityGenericPasswordOutput binary mismatch: got %x, want %x (err=%v)", gotBin, wantBinKey, err)
+	}
+	normBin, err := legacy.ParseKeychainKey(gotBin)
+	if err != nil || !bytes.Equal(normBin, wantBinKey) {
+		t.Fatalf("ParseKeychainKey after binary decode mismatch: got %x, want %x (err=%v)", normBin, wantBinKey, err)
+	}
+
+	asciiSpaces := "  0123456789012345678901234567  " // 32 ASCII bytes with leading & trailing spaces
+	gotASCII, err := parseSecurityGenericPasswordOutput([]byte("password: \"" + asciiSpaces + "\"\n"))
+	if err != nil || string(gotASCII) != asciiSpaces {
+		t.Fatalf("parseSecurityGenericPasswordOutput ASCII spaces mismatch: got %q, want %q (err=%v)", string(gotASCII), asciiSpaces, err)
+	}
+
+	// 2. Refuse writing plaintext JSON to .enc paths across init, sub import, and import-legacy
+	tmp := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "--output", filepath.Join(tmp, "library.enc"), "--json"},
+		{"sub", "import", filepath.Join(tmp, "library.enc"), filepath.Join(tmp, "sub.txt"), "--json"},
+		{"import-legacy", "--output", filepath.Join(tmp, "library-debug.enc"), "--json"},
+		{"import-legacy", "--credentials-out", filepath.Join(tmp, "creds.ENC"), "--json"},
+	} {
+		code, out, _ := runCLI(t, args...)
+		if code != ExitInvalidArg {
+			t.Fatalf("args=%v: expected ExitInvalidArg (%d), got %d out=%s", args, ExitInvalidArg, code, out)
+		}
+		env := mustDecodeEnvelope(t, out)
+		if env.OK || env.Error == nil || env.Error.Code != "ERR_INVALID_ARGS" {
+			t.Fatalf("args=%v: expected ERR_INVALID_ARGS, got %+v", args, env.Error)
+		}
+	}
+
+	// 3. Verify 0600 permissions on written library JSON from `xdial init`
+	initLibPath := filepath.Join(tmp, "init-lib.json")
+	if code, out, _ := runCLI(t, "init", "--output", initLibPath, "--json"); code != ExitOK {
+		t.Fatalf("init failed: %s", out)
+	}
+	if info, err := os.Stat(initLibPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on init library file, got info=%v err=%v", info, err)
+	}
+
+	// 4. Verify `import-legacy --sync-keychain` respects --identity and XDIAL_HOME, and writes 0600 --output
+	legacyPlain := []byte(`{"schemaVersion":3,"profiles":[{"id":"p1","name":"P","profile":{"lines":[{"id":"l1","name":"HK","type":"trojan","trojan_server":"hk.example.com","trojan_port":443,"trojan_password":"pw-sync"}]}}],"scenarios":[{"id":"s1","name":"Main","default_line_id":"l1"}]}`)
+	block, err := aes.NewCipher(wantBinKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	sealed := gcm.Seal(nonce, nonce, legacyPlain, []byte(legacy.LegacyVaultAAD))
+	vaultPath := filepath.Join(tmp, "profiles.enc")
+	if err := os.WriteFile(vaultPath, sealed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var syncedSvc, syncedAcct string
+	var syncedCreds model.Credentials
+	origSyncFn := keychainSyncFn
+	keychainSyncFn = func(service, account string, incoming model.Credentials) *cliError {
+		syncedSvc = service
+		syncedAcct = account
+		syncedCreds = incoming
+		return nil
+	}
+	t.Cleanup(func() { keychainSyncFn = origSyncFn })
+
+	migratedOut := filepath.Join(tmp, "migrated-out.json")
+	code, out, _ := runCLI(t, "--identity", "debug", "import-legacy", "--vault", vaultPath, "--key-hex", hex.EncodeToString(wantBinKey), "--output", migratedOut, "--sync-keychain", "--json")
+	if code != ExitOK {
+		t.Fatalf("import-legacy --sync-keychain failed: code=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "pw-sync") {
+		t.Fatal("import-legacy leaked secret to stdout")
+	}
+	if syncedSvc != "com.kafeifei.xdial.v3.credentials" || syncedAcct != "credentials-v3-debug" {
+		t.Fatalf("unexpected keychain target for --identity debug: service=%q account=%q", syncedSvc, syncedAcct)
+	}
+	if len(syncedCreds) != 1 {
+		t.Fatalf("expected 1 synced credential, got %+v", syncedCreds)
+	}
+	if info, err := os.Stat(migratedOut); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on migrated library JSON, got info=%v err=%v", info, err)
+	}
+
+	// 5. Verify `doctor` checks library-debug.enc for debug identity, library.enc for release, and library.enc under custom XDIAL_HOME
+	fakeHome := filepath.Join(tmp, "fake-home")
+	v3Dir := filepath.Join(fakeHome, ".xdial", "v3")
+	if err := os.MkdirAll(v3Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	debugLibEnc := filepath.Join(v3Dir, "library-debug.enc")
+	if err := os.WriteFile(debugLibEnc, []byte("encrypted-debug"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	debugChecks := collectLocalDoctorChecks("debug")
+	foundDebugVault := false
+	for _, chk := range debugChecks {
+		if chk.Name == "library_vault" {
+			if chk.Status != "ok" || !strings.Contains(chk.Detail, "library-debug.enc") {
+				t.Fatalf("expected debug doctor check to find library-debug.enc ok, got %+v", chk)
+			}
+			foundDebugVault = true
+		}
+	}
+	if !foundDebugVault {
+		t.Fatal("missing library_vault check")
+	}
+
+	releaseChecks := collectLocalDoctorChecks("release")
+	for _, chk := range releaseChecks {
+		if chk.Name == "library_vault" {
+			if chk.Status != "warn" || !strings.Contains(chk.Detail, filepath.Join(v3Dir, "library.enc")) {
+				t.Fatalf("expected release doctor check to look for library.enc and warn when absent, got %+v", chk)
+			}
+		}
+	}
+
+	customHome := filepath.Join(tmp, "custom-xdial-home")
+	if err := os.MkdirAll(customHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customHome, "library.enc"), []byte("custom-enc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDIAL_HOME", customHome)
+	customDebugChecks := collectLocalDoctorChecks("debug")
+	for _, chk := range customDebugChecks {
+		if chk.Name == "library_vault" {
+			if chk.Status != "ok" || !strings.Contains(chk.Detail, filepath.Join(customHome, "library.enc")) {
+				t.Fatalf("expected custom XDIAL_HOME debug check to use library.enc matching BuildIdentity.libraryFileURL, got %+v", chk)
+			}
+		}
+	}
+}

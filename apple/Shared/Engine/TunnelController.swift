@@ -30,13 +30,35 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
 public protocol TunnelBackendControlling: AnyObject {
     var phase: TunnelConnectionPhase { get }
     var activeScenarioID: String? { get }
+    var hasConfiguredProfile: Bool { get }
     var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)? { get set }
+    var onExternalUserDisconnect: (@MainActor () -> Void)? { get set }
 
     func prepare() async
     func startTunnel(singBoxJSON: String, scenarioID: String) async throws
+    func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws
     func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async
+    func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async
     func stopTunnel() async
     func sendMessage(_ message: TunnelIPCMessage) async throws -> Data?
+}
+
+public extension TunnelBackendControlling {
+    var hasConfiguredProfile: Bool { false }
+    var onExternalUserDisconnect: (@MainActor () -> Void)? {
+        get { nil }
+        set { _ = newValue }
+    }
+
+    func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws {
+        _ = runtimeFingerprint
+        try await startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+    }
+
+    func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async {
+        _ = runtimeFingerprint
+        await persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+    }
 }
 
 @MainActor
@@ -47,27 +69,42 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
         }
     }
     public private(set) var activeScenarioID: String?
+    public private(set) var activeRuntimeFingerprint: String?
     public private(set) var lastSingBoxJSON: String?
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
+    public var onExternalUserDisconnect: (@MainActor () -> Void)?
 
     public init() {}
 
     public func prepare() async {}
 
     public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
+        try await startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID, runtimeFingerprint: nil)
+    }
+
+    public func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws {
         phase = .connecting
         lastSingBoxJSON = singBoxJSON
         activeScenarioID = scenarioID
+        activeRuntimeFingerprint = runtimeFingerprint
         phase = .connected
     }
 
     public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
+        await persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID, runtimeFingerprint: nil)
+    }
+
+    public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async {
         lastSingBoxJSON = singBoxJSON
         activeScenarioID = scenarioID
+        if let runtimeFingerprint {
+            activeRuntimeFingerprint = runtimeFingerprint
+        }
     }
 
     public func stopTunnel() async {
         phase = .disconnecting
+        activeRuntimeFingerprint = nil
         phase = .disconnected
     }
 
@@ -78,12 +115,14 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
                 commandPort: 0,
                 commandSecret: "",
                 scenarioID: activeScenarioID ?? "",
+                runtimeFingerprint: activeRuntimeFingerprint,
                 lastError: nil
             )
             return try JSONEncoder().encode(response)
-        case .reloadConfig(let singBoxJSON, let scenarioID):
+        case .reloadConfig(let singBoxJSON, let scenarioID, let runtimeFingerprint):
             lastSingBoxJSON = singBoxJSON
             activeScenarioID = scenarioID
+            activeRuntimeFingerprint = runtimeFingerprint
             let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
             return try JSONEncoder().encode(response)
         case .status:
@@ -134,10 +173,14 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
     }
     public private(set) var activeScenarioID: String?
+    public var hasConfiguredProfile: Bool { manager != nil }
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
+    public var onExternalUserDisconnect: (@MainActor () -> Void)?
 
     private var manager: NETunnelProviderManager?
     private var startAttemptID: UInt64 = 0
+    private var isStartingInternally = false
+    private var isStoppingInternally = false
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
 
     public init() {}
@@ -170,8 +213,18 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
+        try await startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID, runtimeFingerprint: nil)
+    }
+
+    public func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws {
         startAttemptID &+= 1
         let attemptID = startAttemptID
+        isStartingInternally = true
+        defer {
+            if self.startAttemptID == attemptID {
+                self.isStartingInternally = false
+            }
+        }
         if case .failed = phase {
             phase = .disconnected
         }
@@ -185,17 +238,24 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             manager = try await updateAndSaveManager(ensured.manager, scenarioID: scenarioID)
         }
         guard self.startAttemptID == attemptID else { return }
-        persistStartEnvelopeIfSupported(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+        persistStartEnvelopeIfSupported(
+            singBoxJSON: singBoxJSON,
+            scenarioID: scenarioID,
+            runtimeFingerprint: runtimeFingerprint
+        )
 
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw TunnelControllerError.invalidProviderSession
         }
 
         activeScenarioID = scenarioID
-        let options: [String: NSObject] = [
+        var options: [String: NSObject] = [
             TunnelProviderOptionKey.singBoxJSON: singBoxJSON as NSString,
             TunnelProviderOptionKey.scenarioID: scenarioID as NSString
         ]
+        if let runtimeFingerprint, !runtimeFingerprint.isEmpty {
+            options[TunnelProviderOptionKey.runtimeFingerprint] = runtimeFingerprint as NSString
+        }
 
         do {
             try session.startTunnel(options: options)
@@ -247,23 +307,46 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             return
         }
 
+        isStoppingInternally = true
+        session.stopTunnel()
+        isStoppingInternally = false
         let timeoutMsg = "等待隧道连接就绪超时（15 秒）"
         phase = .failed(timeoutMsg)
         throw TunnelControllerError.startFailed(timeoutMsg)
     }
 
     public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
+        await persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID, runtimeFingerprint: nil)
+    }
+
+    public func persistConfigurationSnapshot(
+        singBoxJSON: String,
+        scenarioID: String,
+        runtimeFingerprint: String?
+    ) async {
         activeScenarioID = scenarioID
-        persistStartEnvelopeIfSupported(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+        persistStartEnvelopeIfSupported(
+            singBoxJSON: singBoxJSON,
+            scenarioID: scenarioID,
+            runtimeFingerprint: runtimeFingerprint
+        )
         guard let manager else { return }
         _ = try? await updateAndSaveManager(manager, scenarioID: scenarioID)
     }
 
-    private func persistStartEnvelopeIfSupported(singBoxJSON: String, scenarioID: String) {
+    private func persistStartEnvelopeIfSupported(
+        singBoxJSON: String,
+        scenarioID: String,
+        runtimeFingerprint: String? = nil
+    ) {
         #if !os(macOS)
-        try? TunnelEnvelopeStore.saveSharedEnvelope(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+        try? TunnelEnvelopeStore.saveSharedEnvelope(
+            singBoxJSON: singBoxJSON,
+            scenarioID: scenarioID,
+            runtimeFingerprint: runtimeFingerprint
+        )
         #else
-        _ = (singBoxJSON, scenarioID)
+        _ = (singBoxJSON, scenarioID, runtimeFingerprint)
         #endif
     }
 
@@ -278,6 +361,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     public func stopTunnel() async {
         startAttemptID &+= 1
         let stopAttemptID = startAttemptID
+        isStartingInternally = false
         guard let session = manager?.connection as? NETunnelProviderSession else {
             phase = .disconnected
             return
@@ -285,6 +369,12 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         if session.status == .disconnected || session.status == .invalid {
             phase = .disconnected
             return
+        }
+        isStoppingInternally = true
+        defer {
+            if self.startAttemptID == stopAttemptID {
+                self.isStoppingInternally = false
+            }
         }
         phase = .disconnecting
         session.stopTunnel()
@@ -449,6 +539,26 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             let status = connection.status
             Task { @MainActor [weak self] in
                 guard let self, let current = self.manager?.connection, ObjectIdentifier(current) == connectionID else { return }
+                if status == .disconnected,
+                   !self.isStartingInternally,
+                   !self.isStoppingInternally,
+                   (self.phase.isActive || self.phase == .disconnecting),
+                   let session = current as? NETunnelProviderSession {
+                    let disconnectError = await self.fetchDisconnectError(from: session)
+                    guard let latest = self.manager?.connection,
+                          ObjectIdentifier(latest) == connectionID,
+                          latest.status == .disconnected,
+                          !self.isStartingInternally,
+                          !self.isStoppingInternally else {
+                        return
+                    }
+                    if let disconnectError {
+                        self.phase = .failed(disconnectError.localizedDescription)
+                        return
+                    } else {
+                        self.onExternalUserDisconnect?()
+                    }
+                }
                 self.syncPhase(from: status)
             }
         }
@@ -486,7 +596,9 @@ public final class TunnelController {
     public private(set) var activeScenarioID: String?
     public private(set) var lastHandshake: TunnelHandshakeResponse?
     public private(set) var usingSimulatedBackend: Bool
+    public var hasConfiguredProfile: Bool { backend.hasConfiguredProfile }
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
+    public var onExternalUserDisconnect: (@MainActor () -> Void)?
 
     private var backend: any TunnelBackendControlling
 
@@ -513,16 +625,30 @@ public final class TunnelController {
         }
     }
 
-    public func connectOrReload(singBoxJSON: String, scenarioID: String) async throws -> TunnelHandshakeResponse? {
+    public func connectOrReload(
+        singBoxJSON: String,
+        scenarioID: String,
+        runtimeFingerprint: String? = nil
+    ) async throws -> TunnelHandshakeResponse? {
         if backend.phase.isConnected {
             do {
-                if let data = try await backend.sendMessage(.reloadConfig(singBoxJSON: singBoxJSON, scenarioID: scenarioID)),
+                if let data = try await backend.sendMessage(
+                    .reloadConfig(
+                        singBoxJSON: singBoxJSON,
+                        scenarioID: scenarioID,
+                        runtimeFingerprint: runtimeFingerprint
+                    )
+                ),
                    let response = try? JSONDecoder().decode(TunnelReloadResponse.self, from: data) {
                     if !response.ok {
                         throw TunnelControllerError.reloadFailed(response.error ?? "未知错误")
                     }
                     activeScenarioID = response.scenarioID.isEmpty ? scenarioID : response.scenarioID
-                    await backend.persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: activeScenarioID ?? scenarioID)
+                    await backend.persistConfigurationSnapshot(
+                        singBoxJSON: singBoxJSON,
+                        scenarioID: activeScenarioID ?? scenarioID,
+                        runtimeFingerprint: runtimeFingerprint
+                    )
                     return try await requestHandshake()
                 }
             } catch let error as TunnelControllerError {
@@ -536,7 +662,11 @@ public final class TunnelController {
         }
 
         do {
-            try await backend.startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+            try await backend.startTunnel(
+                singBoxJSON: singBoxJSON,
+                scenarioID: scenarioID,
+                runtimeFingerprint: runtimeFingerprint
+            )
         } catch {
             #if targetEnvironment(simulator)
             if !(backend is SimulatedTunnelBackend) {
@@ -544,7 +674,11 @@ public final class TunnelController {
                 self.backend = simulated
                 self.usingSimulatedBackend = true
                 bindBackendCallbacks()
-                try await simulated.startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
+                try await simulated.startTunnel(
+                    singBoxJSON: singBoxJSON,
+                    scenarioID: scenarioID,
+                    runtimeFingerprint: runtimeFingerprint
+                )
             } else {
                 throw error
             }
@@ -593,6 +727,18 @@ public final class TunnelController {
         }
     }
 
+    public func persistConfigurationSnapshot(
+        singBoxJSON: String,
+        scenarioID: String,
+        runtimeFingerprint: String? = nil
+    ) async {
+        await backend.persistConfigurationSnapshot(
+            singBoxJSON: singBoxJSON,
+            scenarioID: scenarioID,
+            runtimeFingerprint: runtimeFingerprint
+        )
+    }
+
     private func bindBackendCallbacks() {
         backend.onPhaseChanged = { [weak self] newPhase in
             guard let self else { return }
@@ -601,6 +747,9 @@ public final class TunnelController {
                 self.lastHandshake = nil
             }
             self.onPhaseChanged?(newPhase)
+        }
+        backend.onExternalUserDisconnect = { [weak self] in
+            self?.onExternalUserDisconnect?()
         }
     }
 }

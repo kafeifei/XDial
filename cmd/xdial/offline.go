@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -97,6 +99,9 @@ func (c *execContext) handleInit(args []string) int {
 			Hint:     "用法: xdial init [--output <file>] [--json]",
 		})
 	}
+	if cliErr := validatePlaintextJSONOutputPath("--output", *outputPath); cliErr != nil {
+		return c.fail("init", cliErr)
+	}
 
 	lib := model.DefaultLibrary()
 	raw, err := json.MarshalIndent(lib, "", "  ")
@@ -111,7 +116,7 @@ func (c *execContext) handleInit(args []string) int {
 
 	written := false
 	if *outputPath != "" {
-		if err := writeFileAtomic(*outputPath, raw, 0o644); err != nil {
+		if err := writeFileAtomic(*outputPath, raw, 0o600); err != nil {
 			return c.fail("init", &cliError{
 				ExitCode: ExitRuntime,
 				Code:     "ERR_IO",
@@ -581,6 +586,12 @@ func (c *execContext) handleSubImport(args []string) int {
 	}
 
 	libPath := pos[0]
+	if cliErr := validatePlaintextJSONOutputPath("library-file", libPath); cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if cliErr := validatePlaintextJSONOutputPath("--credentials-out", *credsOut); cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
 	lib, cliErr := loadLibraryFile(libPath)
 	if cliErr != nil {
 		return c.fail(cmdName, cliErr)
@@ -725,7 +736,7 @@ func (c *execContext) handleSubImport(args []string) int {
 		}
 	}
 
-	if err := writeFileAtomic(libPath, libRaw, 0o644); err != nil {
+	if err := writeFileAtomic(libPath, libRaw, 0o600); err != nil {
 		return c.fail(cmdName, &cliError{
 			ExitCode: ExitRuntime,
 			Code:     "ERR_IO",
@@ -785,6 +796,7 @@ func (c *execContext) handleImportLegacy(args []string) int {
 	keyHex := fs.String("key-hex", "", "64-char hex AES-256 key")
 	outputPath := fs.String("output", "", "output library JSON path")
 	credsOut := fs.String("credentials-out", "", "output credentials JSON path")
+	syncKeychain := fs.Bool("sync-keychain", false, "sync migrated credentials to macOS Keychain")
 	dryRun := fs.Bool("dry-run", false, "validate and report without writing files")
 	pos, cliErr := parseCommandArgs(fs, args)
 	if cliErr != nil {
@@ -795,8 +807,14 @@ func (c *execContext) handleImportLegacy(args []string) int {
 			ExitCode: ExitInvalidArg,
 			Code:     "ERR_INVALID_ARGS",
 			Message:  fmt.Sprintf("import-legacy 不接受多余位置参数: %v", pos),
-			Hint:     "用法: xdial import-legacy [--vault <profiles.enc>] [--key-hex <64-hex>] [--output <library.json>] [--credentials-out <creds.json>] [--dry-run] [--json]",
+			Hint:     "用法: xdial import-legacy [--vault <profiles.enc>] [--key-hex <64-hex>] [--output <library.json>] [--credentials-out <creds.json>] [--sync-keychain] [--dry-run] [--json]",
 		})
+	}
+	if cliErr := validatePlaintextJSONOutputPath("--output", *outputPath); cliErr != nil {
+		return c.fail(cmdName, cliErr)
+	}
+	if cliErr := validatePlaintextJSONOutputPath("--credentials-out", *credsOut); cliErr != nil {
+		return c.fail(cmdName, cliErr)
 	}
 
 	resolvedVault := strings.TrimSpace(*vaultPath)
@@ -847,26 +865,14 @@ func (c *execContext) handleImportLegacy(args []string) int {
 		})
 	}
 
-	var writtenLib, writtenCreds string
+	var writtenLib, writtenCreds, syncedKeychain string
 	if !*dryRun {
-		if *outputPath != "" {
-			raw, err := json.MarshalIndent(res.Library, "", "  ")
-			if err != nil {
-				return c.fail(cmdName, &cliError{
-					ExitCode: ExitRuntime,
-					Code:     "ERR_JSON_ENCODE",
-					Message:  err.Error(),
-				})
+		if *syncKeychain {
+			svc, acct := credentialKeychainTarget(c.Global.Identity)
+			if kErr := keychainSyncFn(svc, acct, res.Credentials); kErr != nil {
+				return c.fail(cmdName, kErr)
 			}
-			raw = append(raw, '\n')
-			if err := writeFileAtomic(*outputPath, raw, 0o644); err != nil {
-				return c.fail(cmdName, &cliError{
-					ExitCode: ExitRuntime,
-					Code:     "ERR_IO",
-					Message:  fmt.Sprintf("写入迁移配置库失败: %v", err),
-				})
-			}
-			writtenLib = *outputPath
+			syncedKeychain = svc + "/" + acct
 		}
 		if *credsOut != "" {
 			raw, err := json.MarshalIndent(res.Credentials, "", "  ")
@@ -887,6 +893,25 @@ func (c *execContext) handleImportLegacy(args []string) int {
 			}
 			writtenCreds = *credsOut
 		}
+		if *outputPath != "" {
+			raw, err := json.MarshalIndent(res.Library, "", "  ")
+			if err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_JSON_ENCODE",
+					Message:  err.Error(),
+				})
+			}
+			raw = append(raw, '\n')
+			if err := writeFileAtomic(*outputPath, raw, 0o600); err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_IO",
+					Message:  fmt.Sprintf("写入迁移配置库失败: %v", err),
+				})
+			}
+			writtenLib = *outputPath
+		}
 	}
 
 	credRefs := sortedCredentialKeys(res.Credentials)
@@ -896,6 +921,7 @@ func (c *execContext) handleImportLegacy(args []string) int {
 		Report         legacy.MigrationReport `json:"report"`
 		WrittenLibrary string                 `json:"written_library,omitempty"`
 		WrittenCreds   string                 `json:"written_creds,omitempty"`
+		SyncedKeychain string                 `json:"synced_keychain,omitempty"`
 		CredentialRefs []string               `json:"credential_refs"`
 	}{
 		VaultPath:      resolvedVault,
@@ -903,6 +929,7 @@ func (c *execContext) handleImportLegacy(args []string) int {
 		Report:         res.Report,
 		WrittenLibrary: writtenLib,
 		WrittenCreds:   writtenCreds,
+		SyncedKeychain: syncedKeychain,
 		CredentialRefs: credRefs,
 	}
 
@@ -915,10 +942,13 @@ func (c *execContext) handleImportLegacy(args []string) int {
 		fmt.Fprintf(w, "统计: sources=%d, lines=%d, groups=%d, rule_sets=%d, scenarios=%d, secrets=%d\n",
 			res.Report.Sources, res.Report.Lines, res.Report.Groups, res.Report.RuleSets, res.Report.Scenarios, res.Report.Secrets)
 		if writtenLib != "" {
-			fmt.Fprintf(w, "已写入配置库: %s\n", writtenLib)
+			fmt.Fprintf(w, "已写入配置库: %s (0600)\n", writtenLib)
 		}
 		if writtenCreds != "" {
 			fmt.Fprintf(w, "已写入凭据字典: %s (0600, 明文已保护)\n", writtenCreds)
+		}
+		if syncedKeychain != "" {
+			fmt.Fprintf(w, "已同步凭据至系统钥匙串: %s\n", syncedKeychain)
 		}
 		if len(res.Report.Skipped) > 0 {
 			fmt.Fprintf(w, "跳过项 (%d):\n", len(res.Report.Skipped))
@@ -930,6 +960,171 @@ func (c *execContext) handleImportLegacy(args []string) int {
 	})
 }
 
+var keychainSyncFn = syncCredentialsToKeychain
+
+func validatePlaintextJSONOutputPath(flagName, path string) *cliError {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), ".enc") {
+		return &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  fmt.Sprintf("%s 不能直接写入加密配置库路径 %q（.enc 由宿主以 AES-256-GCM 加密托管，离线命令仅输出明文 JSON）", flagName, path),
+			Hint:     "请改用 .json 文件路径输出明文配置或凭据，切勿直接覆盖 .enc 加密库",
+		}
+	}
+	return nil
+}
+
+func credentialKeychainTarget(identityFlag string) (service, account string) {
+	service = "com.kafeifei.xdial.v3.credentials"
+	if customHome := os.Getenv("XDIAL_HOME"); customHome != "" {
+		sum := sha256.Sum256([]byte(customHome))
+		service = "com.kafeifei.xdial.v3.credentials." + hex.EncodeToString(sum[:4])
+	}
+	effectiveID := identityFlag
+	if effectiveID == "" {
+		if _, resolvedID, _, err := resolveControlSocket(""); err == nil && resolvedID == "debug" {
+			effectiveID = "debug"
+		} else {
+			effectiveID = "release"
+		}
+	}
+	if effectiveID == "debug" {
+		account = "credentials-v3-debug"
+	} else {
+		account = "credentials-v3"
+	}
+	return service, account
+}
+
+func syncCredentialsToKeychain(service, account string, incoming model.Credentials) *cliError {
+	if runtime.GOOS != "darwin" {
+		return &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_KEYCHAIN_SYNC",
+			Message:  "非 macOS 环境不支持写入系统钥匙串",
+			Hint:     "请使用 --credentials-out <file.json> 将凭据写入权限 0600 的 JSON 文件",
+		}
+	}
+
+	merged := model.Credentials{}
+	if existingRaw, err := readKeychainRawSecret(service, account); err == nil && len(bytes.TrimSpace(existingRaw)) > 0 {
+		var existing model.Credentials
+		if json.Unmarshal(existingRaw, &existing) == nil {
+			for k, v := range existing {
+				merged[k] = v
+			}
+		}
+	}
+	for k, v := range incoming {
+		if v != "" {
+			merged[k] = v
+		}
+	}
+
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_JSON_ENCODE",
+			Message:  err.Error(),
+		}
+	}
+
+	if err := writeKeychainRawSecret(service, account, encoded); err != nil {
+		return &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_KEYCHAIN_SYNC",
+			Message:  fmt.Sprintf("同步凭据至钥匙串 (%s/%s) 失败: %v", service, account, err),
+			Hint:     "确认当前用户登录钥匙串已解锁，或改用 --credentials-out 导出 JSON 文件",
+		}
+	}
+	return nil
+}
+
+func writeKeychainRawSecret(service, account string, secret []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hexSecret := hex.EncodeToString(secret)
+	stdinLine := fmt.Sprintf("add-generic-password -U -s %q -a %q -X %s\n", service, account, hexSecret)
+	cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
+	cmd.Stdin = strings.NewReader(stdinLine)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return fmt.Errorf("%w: %s", err, detail)
+		}
+		return err
+	}
+	return nil
+}
+
+func readKeychainRawSecret(service, account string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/security",
+		"find-generic-password",
+		"-s", service,
+		"-a", account,
+		"-g",
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return parseSecurityGenericPasswordOutput(stderr.Bytes())
+}
+
+func parseSecurityGenericPasswordOutput(stderr []byte) ([]byte, error) {
+	const prefix = "password: "
+	for _, rawLine := range bytes.Split(stderr, []byte("\n")) {
+		line := bytes.TrimSuffix(rawLine, []byte("\r"))
+		if !bytes.HasPrefix(line, []byte(prefix)) {
+			continue
+		}
+		rest := line[len(prefix):]
+		if len(rest) == 0 {
+			return []byte{}, nil
+		}
+		if bytes.HasPrefix(rest, []byte("0x")) || bytes.HasPrefix(rest, []byte("0X")) {
+			hexPart := rest[2:]
+			end := 0
+			for end < len(hexPart) {
+				b := hexPart[end]
+				if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+					end++
+				} else {
+					break
+				}
+			}
+			if end == 0 || end%2 != 0 {
+				return nil, fmt.Errorf("钥匙串二进制输出十六进制长度异常 (%d)", end)
+			}
+			out := make([]byte, end/2)
+			if _, err := hex.Decode(out, hexPart[:end]); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+		if rest[0] == '"' && len(rest) >= 2 && rest[len(rest)-1] == '"' {
+			inner := rest[1 : len(rest)-1]
+			out := make([]byte, len(inner))
+			copy(out, inner)
+			return out, nil
+		}
+		out := make([]byte, len(rest))
+		copy(out, rest)
+		return out, nil
+	}
+	return nil, fmt.Errorf("未在 security 输出中找到 password 字段")
+}
+
 func readLegacyKeychainKey() ([]byte, *cliError) {
 	if runtime.GOOS != "darwin" {
 		return nil, &cliError{
@@ -939,15 +1134,7 @@ func readLegacyKeychainKey() ([]byte, *cliError) {
 			Hint:     "请通过 --key-hex 传入 64 位十六进制密钥",
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/security",
-		"find-generic-password",
-		"-s", legacy.LegacyKeychainService,
-		"-a", legacy.LegacyKeychainAccount,
-		"-w",
-	)
-	out, err := cmd.Output()
+	raw, err := readKeychainRawSecret(legacy.LegacyKeychainService, legacy.LegacyKeychainAccount)
 	if err != nil {
 		return nil, &cliError{
 			ExitCode: ExitRuntime,
@@ -956,10 +1143,7 @@ func readLegacyKeychainKey() ([]byte, *cliError) {
 			Hint:     "确认当前用户钥匙串存在该密钥，或显式传入 --key-hex",
 		}
 	}
-	key, parseErr := legacy.ParseKeychainKey(out)
-	if parseErr != nil && len(out) == 33 && out[32] == '\n' {
-		key, parseErr = legacy.ParseKeychainKey(out[:32])
-	}
+	key, parseErr := legacy.ParseKeychainKey(raw)
 	if parseErr != nil {
 		return nil, &cliError{
 			ExitCode: ExitRuntime,
@@ -1186,7 +1370,7 @@ func hasSourceID(lib *model.Library, id string) bool {
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 	}

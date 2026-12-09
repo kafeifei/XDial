@@ -143,6 +143,7 @@ struct LineEditorSheet: View {
     @State private var ocNoUDP: Bool
     @State private var ocDomainsText: String
     @State private var totpSecretInput: String
+    @State private var ocCookieInput: String
 
     // Tailscale
     @State private var tsControlURL: String
@@ -236,6 +237,7 @@ struct LineEditorSheet: View {
         _ocNoUDP = State(initialValue: line?.openconnect?.noUDP ?? false)
         _ocDomainsText = State(initialValue: (line?.openconnect?.domains ?? []).joined(separator: ", "))
         _totpSecretInput = State(initialValue: line?.openconnect?.totpCredentialRef.flatMap { store.credentials[$0] } ?? "")
+        _ocCookieInput = State(initialValue: line?.openconnect?.cookieRef.flatMap { store.credentials[$0] } ?? "")
 
         _tsControlURL = State(initialValue: line?.tailscale?.controlURL ?? "")
         _tsHostname = State(initialValue: line?.tailscale?.hostname ?? "")
@@ -358,6 +360,7 @@ struct LineEditorSheet: View {
             TextField("用户名（可选）", text: $username)
             SecureField("密码（可选，存于钥匙串）", text: $secretInput)
             SecureField("TOTP 密钥（可选，存于钥匙串）", text: $totpSecretInput)
+            SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
             TextField("Flavor（默认 anyconnect）", text: $ocFlavor)
             TextField("认证组 (auth_group)", text: $ocAuthGroup)
             TextField("Token 模式（totp / oidc 等）", text: $ocTokenMode)
@@ -499,6 +502,7 @@ struct LineEditorSheet: View {
 
         var extraSecretForKeychain: String? = secretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         var extraTOTP: String?
+        var extraOCCookie: String?
         var postSaveCredential: (ref: String, secret: String)?
 
         if type == XDialConstants.lineTypeVMess
@@ -523,6 +527,10 @@ struct LineEditorSheet: View {
             extraTOTP = totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             if extraTOTP == nil {
                 oc.totpCredentialRef = nil
+            }
+            extraOCCookie = ocCookieInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            if extraOCCookie == nil {
+                oc.cookieRef = nil
             }
             line.openconnect = oc
         } else {
@@ -599,7 +607,12 @@ struct LineEditorSheet: View {
         let previousRefs = existingLine?.credentialRefs ?? []
 
         do {
-            try store.upsertLine(line, secret: extraSecretForKeychain, totpSecret: extraTOTP)
+            try store.upsertLine(
+                line,
+                secret: extraSecretForKeychain,
+                totpSecret: extraTOTP,
+                openConnectCookie: extraOCCookie
+            )
             if let postSaveCredential {
                 try store.setCredential(postSaveCredential.secret, forRef: postSaveCredential.ref)
             }

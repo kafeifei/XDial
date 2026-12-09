@@ -36,6 +36,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kafeifei.xdial.ios.tunnel
         PRODUCT_NAME: XDialIOSTunnel
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: XDial Tunnel
         CODE_SIGN_ENTITLEMENTS: Entitlements/XDialIOSTunnel.entitlements
@@ -73,6 +75,7 @@ targets:
         PRODUCT_NAME: XDial
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: XDial
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
@@ -86,6 +89,7 @@ targets:
       properties:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         NSLocalNetworkUsageDescription: "XDial 需要访问本地网络以连接内网订阅源、企业网关与局域网设备。"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

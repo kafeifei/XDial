@@ -37,7 +37,7 @@
 - `ExtensionPlatformInterface.openTun` 根据 `TunOptions` 设置 `NEPacketTunnelNetworkSettings`（若物理网卡无公网 IPv6 则跳过下发 `ipv6Settings`）与 `NEDNSSettings`（`matchDomains = [""]`，DNS 地址未指定时回落为 `198.18.0.2`），所有系统流量与 DNS 请求原样进入 `sing-box`；扩展停止或异常退出时，系统内核自动回收虚拟网卡、路由与 DNS 设置，零残留。
 
 ### 3.2 同源三层 DNS 与路由裁决
-路由规则头固定为 `{"action": "sniff"}` 与 `{"protocol": "dns", "action": "hijack-dns"}`；`dns.servers` 固定包含 `dns-direct`（`type: "local"`）与 `dns-bootstrap`（`1.1.1.1:443/dns-query` DoH），且 `route.default_domain_resolver` 设为 `dns-bootstrap`。DNS 规则与路由规则从同一场景按以下三层严格生成，彻底杜绝 DNS 泄漏与规则倒置：
+路由规则头固定为 `{"action": "sniff"}` 与 `{"protocol": "dns", "action": "hijack-dns"}`（开启本地 `mixed` 端口时紧接自环阻断规则）；`dns.servers` 固定包含 `dns-direct`（`type: "local"`）与 `dns-bootstrap`（`1.1.1.1:443/dns-query` DoH，供域名形态的远端 DoH 服务器引导解析），`route.default_domain_resolver` 设为 `dns-direct` 以确保出口节点与企业网关自身域名在任意网络下优先经物理网卡本地解析。DNS 规则与路由规则从同一场景按以下三层严格生成，彻底杜绝 DNS 泄漏与规则倒置：
 
 1. **第一层（内网权威名字优先）**：
    - 若场景启用了 `tailscale` 端点，生成 `dns-ts-<id>`（`type: "tailscale"`，开启 `accept_search_domain: true`；当 `final_line_id` 指向该端点且配置了 `exit_node` 时开启 `accept_default_resolvers: true`）。DNS 规则通过 `domain_suffix`（`.ts.net` 及显式 `tailscale.domains`）和 `preferred_by: ["dns-ts-<id>"]` 路由至 `dns-ts-<id>`；显式后缀同时在第一层路由规则中直指该 `tailscale` 端点。
@@ -47,7 +47,7 @@
      - 目标为 `block`：DNS 规则与路由规则同步生成 `{"action": "reject"}`，绝不先发起上游解析。
      - 目标为 `direct`：DNS 走 `dns-direct`（`type: "local"`，经平台原生接口走物理网卡 DNS），路由走 `direct`。
      - 目标为代理线路、线路组或端点（`openconnect` / `tailscale`）：若规则包含域名或规则集条件，DNS 走绑定了 `detour: "<line_id>"` 的加密 DoH 服务器 `dns-via-<line_id>`（默认 `https://1.1.1.1/dns-query`，总超时 `5s` 快速失败；若远端 DoH 服务器填为域名，则其 `domain_resolver` 使用 `dns-bootstrap`），路由走 `<line_id>`；纯 IP CIDR 规则只生成路由规则，不生成无效 DNS 规则，也不截断后续域名规则。
-   - 在显式场景规则之后附加端点内网 IP 捕获规则（`preferred_by` 指向 `tsLine` / `ocLine`，非全隧道时限定 `100.64.0.0/10`、`fd7a:115c:a1e0::/48` 与 `10.0.0.0/8`、`172.16.0.0/12`），确保用户显式规则优先于自动内网路由。
+   - 在显式场景规则之后附加端点内网 IP 捕获规则（`preferred_by` 指向 `tsLine` / `ocLine`，非全隧道时限定 Tailnet 与 RFC1918 / CGNAT / ULA 企业私网段），并在默认出口非直连/非阻断（且非禁局域网的 Tailscale Exit Node）时为 `localhost` / `.local` 与其余未命中端点的私网地址（`ip_is_private`）回落本地直连，既确保用户显式规则与企业内网优先，又防止全局代理误把局域网或本地回环流量发往远端代理。
 3. **第三层（默认出口 `final` 严格对齐）**：
    - `final_line_id` 为 `direct`：`route.final` 设为 `direct`，`dns.final` 设为 `dns-direct`。
    - `final_line_id` 为 `block`：`route.rules` 末尾追加 `tcp/udp/icmp` `reject` 规则，`dns.rules` 末尾追加 `reject` 规则。

@@ -37,14 +37,14 @@ public struct MenuBarView: View {
                     localActionError = nil
                     store.clearError()
                 }
-            } else {
-                MenuBarEndpointAuthBannersView(
-                    store: store,
-                    onOpenWorkspace: openWorkspaceAndDismiss,
-                    onOpenOpenConnectAuth: openOpenConnectAndDismiss,
-                    onOpenTailscaleAuth: openTailscaleAndDismiss
-                )
             }
+
+            MenuBarEndpointAuthBannersView(
+                store: store,
+                onOpenWorkspace: openWorkspaceAndDismiss,
+                onOpenOpenConnectAuth: openOpenConnectAndDismiss,
+                onOpenTailscaleAuth: openTailscaleAndDismiss
+            )
 
             if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
                 PendingRuntimeChangesBanner(compact: true, isApplying: store.isBusy) {
@@ -161,6 +161,7 @@ public struct MenuBarView: View {
                 scenario: scenario,
                 finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
                 isSelected: isSelected,
+                appliedScenarioID: store.appliedScenarioID,
                 phase: store.connectionPhase
             ) {
                 Task { await handleScenarioTap(scenario, isSelected: isSelected) }
@@ -462,7 +463,8 @@ public struct MenuBarView: View {
 
     private func handleScenarioTap(_ scenario: XDialScenario, isSelected: Bool) async {
         localActionError = nil
-        guard !isSelected else { return }
+        let isAlreadyApplied = isSelected && (!store.connectionPhase.isConnected || store.appliedScenarioID == nil || store.appliedScenarioID == scenario.id)
+        guard !isAlreadyApplied else { return }
         do {
             if store.connectionPhase.isActive {
                 try await store.switchScenario(scenario.id)
@@ -538,7 +540,8 @@ private struct MenuBarEndpointAuthBannersView: View {
                 tint: XDialTheme.connecting,
                 action: onOpenOpenConnectAuth ?? onOpenWorkspace
             )
-        } else if let tsAuth = store.activeTailscaleAuthURL {
+        }
+        if let tsAuth = store.activeTailscaleAuthURL {
             MenuBarInteractivePromptButton(
                 title: "Tailscale 需要登录授权（\(tsAuth.endpointTag)）",
                 systemImage: "person.badge.key.fill",

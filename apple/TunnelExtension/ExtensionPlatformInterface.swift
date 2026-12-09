@@ -18,11 +18,33 @@ private final class LockedErrorBox: @unchecked Sendable {
 
 /// Shared `NEPacketTunnelProvider` platform bridge across macOS, iOS, and tvOS.
 public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
+    private struct UnderlayPathState: Equatable {
+        var name: String
+        var index: Int32
+        var primaryIPSetSummary: String
+        var physicalIPv6: Bool
+    }
+
     private weak var provider: NEPacketTunnelProvider?
     private let stateLock = NSLock()
     private var myInterfaces: Set<String> = []
     private var pathMonitor: NWPathMonitor?
+    private var lastUnderlayState: UnderlayPathState?
+    private var _onUnderlayAddressChanged: (() -> Void)?
     private let monitorQueue = DispatchQueue(label: "com.kafeifei.xdial.extension.path-monitor")
+
+    public var onUnderlayAddressChanged: (() -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onUnderlayAddressChanged
+        }
+        set {
+            stateLock.lock()
+            _onUnderlayAddressChanged = newValue
+            stateLock.unlock()
+        }
+    }
 
     #if canImport(Libbox)
     private var interfaceListener: (any LibboxInterfaceUpdateListenerProtocol)?
@@ -38,9 +60,17 @@ public final class ExtensionPlatformInterface: NSObject, @unchecked Sendable {
     }
 
     public func stopMonitoring() {
+        stopInterfaceMonitor()
+        stateLock.lock()
+        _onUnderlayAddressChanged = nil
+        stateLock.unlock()
+    }
+
+    private func stopInterfaceMonitor() {
         stateLock.lock()
         let monitor = pathMonitor
         pathMonitor = nil
+        lastUnderlayState = nil
         #if canImport(Libbox)
         interfaceListener = nil
         #endif
@@ -149,6 +179,7 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
         }
 
         let autoRoute = options.getAutoRoute()
+        let physicalIPv6 = hasPhysicalGlobalIPv6()
 
         let inet4Addresses = drainRoutePrefixes(options.getInet4Address())
         if !inet4Addresses.isEmpty {
@@ -168,17 +199,17 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
                     }
                 }
                 let excluded = drainRoutePrefixes(options.getInet4RouteExcludeAddress())
-                if !excluded.isEmpty {
-                    ipv4.excludedRoutes = excluded.map { prefix in
-                        NEIPv4Route(destinationAddress: prefix.address(), subnetMask: prefix.mask())
-                    }
+                var ipv4ExcludedRoutes = excluded.map { prefix in
+                    NEIPv4Route(destinationAddress: prefix.address(), subnetMask: prefix.mask())
                 }
+                Self.appendStandardIPv4Exclusions(&ipv4ExcludedRoutes)
+                ipv4.excludedRoutes = ipv4ExcludedRoutes
             }
             settings.ipv4Settings = ipv4
         }
 
         let inet6Addresses = drainRoutePrefixes(options.getInet6Address())
-        if !inet6Addresses.isEmpty && hasPhysicalGlobalIPv6() {
+        if !inet6Addresses.isEmpty && physicalIPv6 {
             let ipv6 = NEIPv6Settings(
                 addresses: inet6Addresses.map { $0.address() },
                 networkPrefixLengths: inet6Addresses.map { NSNumber(value: Int($0.prefix())) }
@@ -195,11 +226,39 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
                     }
                 }
                 let excluded = drainRoutePrefixes(options.getInet6RouteExcludeAddress())
-                if !excluded.isEmpty {
-                    ipv6.excludedRoutes = excluded.map { prefix in
-                        NEIPv6Route(destinationAddress: prefix.address(), networkPrefixLength: NSNumber(value: Int(prefix.prefix())))
-                    }
+                var ipv6ExcludedRoutes = excluded.map { prefix in
+                    NEIPv6Route(destinationAddress: prefix.address(), networkPrefixLength: NSNumber(value: Int(prefix.prefix())))
                 }
+                Self.appendStandardIPv6Exclusions(&ipv6ExcludedRoutes)
+                ipv6.excludedRoutes = ipv6ExcludedRoutes
+            }
+            settings.ipv6Settings = ipv6
+        } else if !inet6Addresses.isEmpty && !physicalIPv6 {
+            // Keep utun's ULA IPv6 address (e.g. fd00::1) assigned so sing-tun's dual-stack TCP6
+            // listener binds without EADDRNOTAVAIL, while omitting ::/0 default routing on IPv4-only networks.
+            let ipv6 = NEIPv6Settings(
+                addresses: inet6Addresses.map { $0.address() },
+                networkPrefixLengths: inet6Addresses.map { NSNumber(value: Int($0.prefix())) }
+            )
+            ipv6.includedRoutes = []
+            if autoRoute {
+                var ipv6ExcludedRoutes: [NEIPv6Route] = []
+                Self.appendStandardIPv6Exclusions(&ipv6ExcludedRoutes)
+                ipv6.excludedRoutes = ipv6ExcludedRoutes
+            }
+            settings.ipv6Settings = ipv6
+        } else if inet6Addresses.isEmpty && physicalIPv6 {
+            // Roamed from an IPv4-only cold start into a dual-stack network (e.g. 5G cellular)
+            // while the host app is suspended: capture ::/0 on utun to prevent cellular IPv6 bypass leaks.
+            let ipv6 = NEIPv6Settings(
+                addresses: ["fd00::1"],
+                networkPrefixLengths: [126]
+            )
+            if autoRoute {
+                ipv6.includedRoutes = [NEIPv6Route.default()]
+                var ipv6ExcludedRoutes: [NEIPv6Route] = []
+                Self.appendStandardIPv6Exclusions(&ipv6ExcludedRoutes)
+                ipv6.excludedRoutes = ipv6ExcludedRoutes
             }
             settings.ipv6Settings = ipv6
         }
@@ -207,6 +266,9 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
         var dnsServers: [String] = []
         if let dnsIter = try? options.getDNSServerAddress() {
             dnsServers = drainStrings(dnsIter)
+        }
+        if !physicalIPv6 {
+            dnsServers.removeAll { $0.contains(":") }
         }
         if dnsServers.isEmpty {
             dnsServers = ["198.18.0.2"]
@@ -252,7 +314,10 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             throw applyError
         }
 
-        let tunFD = LibboxGetTunnelFileDescriptor()
+        let tunFD = resolveActiveTunnelFileDescriptor(
+            expectedIPv4: inet4Addresses.first?.address(),
+            expectedIPv6: settings.ipv6Settings?.addresses.first
+        )
         guard tunFD >= 0 else {
             throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 3, userInfo: [
                 NSLocalizedDescriptionKey: "无法获取 utun 文件描述符"
@@ -301,7 +366,7 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
 
     public func closeDefaultInterfaceMonitor(_ listener: (any LibboxInterfaceUpdateListenerProtocol)?) throws {
         _ = listener
-        stopMonitoring()
+        stopInterfaceMonitor()
     }
 
     public func getInterfaces() throws -> any LibboxNetworkInterfaceIteratorProtocol {
@@ -509,6 +574,81 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
 
     // MARK: - Path & Socket Helpers
 
+    private static func appendStandardIPv4Exclusions(_ routes: inout [NEIPv4Route]) {
+        let mandatory: [(dest: String, mask: String)] = [
+            ("169.254.0.0", "255.255.0.0"),
+            ("224.0.0.0", "240.0.0.0"),
+            ("255.255.255.255", "255.255.255.255")
+        ]
+        for entry in mandatory where !routes.contains(where: {
+            $0.destinationAddress == entry.dest && $0.destinationSubnetMask == entry.mask
+        }) {
+            routes.append(NEIPv4Route(destinationAddress: entry.dest, subnetMask: entry.mask))
+        }
+    }
+
+    private static func appendStandardIPv6Exclusions(_ routes: inout [NEIPv6Route]) {
+        let mandatory: [(dest: String, prefix: Int)] = [
+            ("fe80::", 10),
+            ("ff00::", 8)
+        ]
+        for entry in mandatory where !routes.contains(where: {
+            $0.destinationAddress.lowercased() == entry.dest && $0.destinationNetworkPrefixLength.intValue == entry.prefix
+        }) {
+            routes.append(NEIPv6Route(destinationAddress: entry.dest, networkPrefixLength: NSNumber(value: entry.prefix)))
+        }
+    }
+
+    private func queryPrimaryIPSetSummaryAndPhysicalIPv6(primaryName: String) -> (summary: String, physicalIPv6: Bool) {
+        var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrsPtr) == 0, let firstAddr = ifaddrsPtr else {
+            return ("", false)
+        }
+        defer { freeifaddrs(firstAddr) }
+
+        var primaryAddresses: Set<String> = []
+        var hasGlobalV6 = false
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let cName = entry.pointee.ifa_name,
+                  let addr = entry.pointee.ifa_addr else {
+                continue
+            }
+            let name = String(cString: cName)
+            let lower = name.lowercased()
+            let flags = Int32(entry.pointee.ifa_flags)
+            if (flags & Int32(IFF_UP)) == 0 ||
+                (flags & Int32(IFF_LOOPBACK)) != 0 ||
+                ((flags & Int32(IFF_POINTOPOINT)) != 0 && !Self.isCellularPointToPointInterface(lower)) ||
+                isExcludedUnderlayInterfaceName(name) {
+                continue
+            }
+
+            let family = addr.pointee.sa_family
+            if family == UInt8(AF_INET6) {
+                let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let (firstByte, secondByte) = withUnsafeBytes(of: sin6.sin6_addr) { raw -> (UInt8, UInt8) in
+                    let b0 = raw.count > 0 ? raw[0] : 0
+                    let b1 = raw.count > 1 ? raw[1] : 0
+                    return (b0, b1)
+                }
+                if (firstByte & 0xE0) == 0x20 {
+                    hasGlobalV6 = true
+                }
+                let isLinkLocal = firstByte == 0xFE && (secondByte & 0xC0) == 0x80
+                if name == primaryName, !isLinkLocal, let cidr = formatIPv6CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
+                    primaryAddresses.insert(cidr)
+                }
+            } else if family == UInt8(AF_INET), name == primaryName {
+                if let cidr = formatIPv4CIDR(addr: addr, mask: entry.pointee.ifa_netmask) {
+                    primaryAddresses.insert(cidr)
+                }
+            }
+        }
+        return (primaryAddresses.sorted().joined(separator: ","), hasGlobalV6)
+    }
+
     private func handlePathUpdate(_ path: Network.NWPath, listener: any LibboxInterfaceUpdateListenerProtocol) {
         let candidates = path.availableInterfaces.filter { !isExcludedUnderlayInterfaceName($0.name) }
         let primary = candidates.first(where: { iface in
@@ -520,28 +660,55 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
             }
         }) ?? candidates.first
         guard path.status != .unsatisfied, let primary else {
+            stateLock.lock()
+            lastUnderlayState = nil
+            stateLock.unlock()
             listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
             listener.updateNetworkPath("unsatisfied")
             return
         }
 
         let ifIndex = Int32(if_nametoindex(primary.name))
+        let resolvedIndex: Int32 = ifIndex > 0 ? ifIndex : -1
+        let (primaryIPSetSummary, physicalIPv6) = queryPrimaryIPSetSummaryAndPhysicalIPv6(primaryName: primary.name)
+        let nextState = UnderlayPathState(
+            name: primary.name,
+            index: resolvedIndex,
+            primaryIPSetSummary: primaryIPSetSummary,
+            physicalIPv6: physicalIPv6
+        )
+
+        stateLock.lock()
+        let previousState = lastUnderlayState
+        lastUnderlayState = nextState
+        let addressChangedCallback = _onUnderlayAddressChanged
+        stateLock.unlock()
+
         listener.updateDefaultInterface(
             primary.name,
-            interfaceIndex: ifIndex > 0 ? ifIndex : -1,
+            interfaceIndex: resolvedIndex,
             isExpensive: path.isExpensive,
             isConstrained: path.isConstrained
         )
         listener.updateNetworkPath(
-            "\(primary.name):\(path.isExpensive ? "expensive" : "normal"):\(path.isConstrained ? "constrained" : "unconstrained")"
+            "\(primary.name):\(resolvedIndex):\(path.isExpensive ? "expensive" : "normal"):\(path.isConstrained ? "constrained" : "unconstrained"):\(physicalIPv6 ? "v6" : "v4"):\(primaryIPSetSummary)"
         )
+
+        if let previousState,
+           previousState.name == nextState.name,
+           previousState.index == nextState.index,
+           previousState.primaryIPSetSummary != nextState.primaryIPSetSummary {
+            addressChangedCallback?()
+        }
     }
 
     private func drainStrings(_ iterator: (any LibboxStringIteratorProtocol)?) -> [String] {
         guard let iterator else { return [] }
         var values: [String] = []
         while iterator.hasNext() {
-            values.append(iterator.next())
+            autoreleasepool {
+                values.append(iterator.next())
+            }
         }
         return values
     }
@@ -550,8 +717,10 @@ extension ExtensionPlatformInterface: LibboxPlatformInterfaceProtocol {
         guard let iterator else { return [] }
         var values: [LibboxRoutePrefix] = []
         while iterator.hasNext() {
-            if let prefix = iterator.next() {
-                values.append(prefix)
+            autoreleasepool {
+                if let prefix = iterator.next() {
+                    values.append(prefix)
+                }
             }
         }
         return values
@@ -598,6 +767,88 @@ private final class NetworkInterfaceIteratorAdapter: NSObject, LibboxNetworkInte
         defer { index += 1 }
         return values[index]
     }
+}
+
+private func resolveActiveTunnelFileDescriptor(expectedIPv4: String?, expectedIPv6: String?) -> Int32 {
+    let targetUtunName = findActiveUtunInterfaceName(expectedIPv4: expectedIPv4, expectedIPv6: expectedIPv6)
+    var newestCandidate: (unit: Int, fd: Int32)?
+
+    for rawFD: Int32 in 0..<1024 {
+        var peer = sockaddr_storage()
+        var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let peerOK = withUnsafeMutablePointer(to: &peer) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getpeername(rawFD, sa, &peerLen) == 0
+            }
+        }
+        // AF_SYSTEM = 32 on Darwin (macOS / iOS / tvOS kernel control socket)
+        guard peerOK, peer.ss_family == sa_family_t(AF_SYSTEM) else {
+            continue
+        }
+        guard let utunName = queryUtunInterfaceName(fd: rawFD), utunName.hasPrefix("utun") else {
+            continue
+        }
+        if let targetUtunName, utunName == targetUtunName {
+            return rawFD
+        }
+        if let unit = Int(utunName.dropFirst(4)) {
+            if newestCandidate == nil || unit > newestCandidate!.unit {
+                newestCandidate = (unit, rawFD)
+            }
+        }
+    }
+
+    if let newestCandidate {
+        return newestCandidate.fd
+    }
+    return LibboxGetTunnelFileDescriptor()
+}
+
+private func findActiveUtunInterfaceName(expectedIPv4: String?, expectedIPv6: String?) -> String? {
+    guard (expectedIPv4?.isEmpty == false) || (expectedIPv6?.isEmpty == false) else {
+        return nil
+    }
+    var ifaddrsPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrsPtr) == 0, let firstAddr = ifaddrsPtr else {
+        return nil
+    }
+    defer { freeifaddrs(firstAddr) }
+
+    var ipv6Match: String?
+    var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let entry = cursor {
+        defer { cursor = entry.pointee.ifa_next }
+        guard let cName = entry.pointee.ifa_name,
+              let addr = entry.pointee.ifa_addr else {
+            continue
+        }
+        let flags = Int32(entry.pointee.ifa_flags)
+        guard (flags & Int32(IFF_UP)) != 0 else { continue }
+        let name = String(cString: cName)
+        guard name.hasPrefix("utun") else { continue }
+
+        let family = addr.pointee.sa_family
+        if family == UInt8(AF_INET), let expectedIPv4, !expectedIPv4.isEmpty {
+            var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            var buffer = [UInt8](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &sin.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                let ip = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+                if ip == expectedIPv4 {
+                    return name
+                }
+            }
+        } else if family == UInt8(AF_INET6), let expectedIPv6, !expectedIPv6.isEmpty {
+            var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            var buffer = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            if inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                let ip = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+                if ip.caseInsensitiveCompare(expectedIPv6) == .orderedSame {
+                    ipv6Match = name
+                }
+            }
+        }
+    }
+    return ipv6Match
 }
 
 private func queryUtunInterfaceName(fd: Int32) -> String? {
