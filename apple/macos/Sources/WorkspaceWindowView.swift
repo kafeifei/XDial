@@ -171,271 +171,304 @@ public struct WorkspaceWindowView: View {
     }
 
     public var body: some View {
+        let withLifecycle = applyLifecycleModifiers(to: splitLayoutContent)
+        let withEditorSheets = applyEditorSheets(to: withLifecycle)
+        let withAuthSheets = applyEndpointSheets(to: withEditorSheets)
+        return applyDialogsAndImporter(to: withAuthSheets)
+    }
+
+    private var splitLayoutContent: some View {
         NavigationSplitView {
-            List(WorkspaceSection.allCases, selection: $selectedSection) { section in
-                Label(section.title, systemImage: section.systemImage)
-                    .tag(section)
-            }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 205, max: 240)
-            .safeAreaInset(edge: .bottom) {
-                sidebarStatusFooter
-            }
+            sidebarColumnContent
         } detail: {
-            VStack(spacing: 0) {
-                if !AppInstallLocationHelper.isInApplicationsFolder() {
-                    installLocationWarningBar
-                }
-
-                if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
-                    PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
-                        Task { await applyPendingChanges() }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                }
-
-                EndpointAuthBannersView(
-                    store: store,
-                    onOpenOpenConnectAuth: {
-                        showOpenConnectSheet = true
-                    },
-                    onOpenTailscaleAuth: { snapshot in
-                        inspectingTailscale = snapshot
-                    }
-                )
-
-                if let err = actionError ?? store.lastError {
-                    alertBar(message: err, tint: XDialTheme.failed) {
-                        actionError = nil
-                        store.clearError()
-                    }
-                } else if let notice = store.lastNotice {
-                    alertBar(message: notice, tint: XDialTheme.connected) {
-                        store.clearNotice()
-                    }
-                }
-
-                detailContent
-            }
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    LiveTrafficRateBadge(store: store, compact: true)
-                    Button {
-                        Task { await toggleConnection() }
-                    } label: {
-                        Label(
-                            store.connectionPhase.isActive ? "断开隧道" : "连接当前场景",
-                            systemImage: store.connectionPhase.isActive ? "stop.circle.fill" : "play.circle.fill"
-                        )
-                    }
-                    .tint(store.connectionPhase.isActive ? XDialTheme.failed : XDialTheme.accent)
-                }
-            }
+            detailColumnContent
         }
         .frame(minWidth: 860, minHeight: 580)
-        .onAppear {
-            syncSettingsFields(force: true)
-            if selectedScenarioID == nil {
-                selectedScenarioID = store.activeScenarioID
+    }
+
+    private var sidebarColumnContent: some View {
+        List(WorkspaceSection.allCases, selection: $selectedSection) { section in
+            Label(section.title, systemImage: section.systemImage)
+                .tag(section)
+        }
+        .navigationSplitViewColumnWidth(min: 180, ideal: 205, max: 240)
+        .safeAreaInset(edge: .bottom) {
+            sidebarStatusFooter
+        }
+    }
+
+    private var detailColumnContent: some View {
+        VStack(spacing: 0) {
+            if !AppInstallLocationHelper.isInApplicationsFolder() {
+                installLocationWarningBar
             }
-            scenarioNameDraft = currentEditingScenario?.name ?? ""
-            if newRuleSetID.isEmpty {
-                newRuleSetID = store.library.ruleSets.first?.id ?? ""
+
+            if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
+                PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
+                    Task { await applyPendingChanges() }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
-            if store.activeOpenConnectChallenge != nil {
-                showOpenConnectSheet = true
-            }
-            consumeDeepLinkIfNeeded()
-        }
-        .onChange(of: store.library.settings) { _, _ in
-            syncSettingsFields(force: false)
-        }
-        .onChange(of: store.library.scenarios) { _, scenarios in
-            if let sel = selectedScenarioID, !scenarios.contains(where: { $0.id == sel }) {
-                selectedScenarioID = store.activeScenarioID
-            }
-        }
-        .onChange(of: store.library.ruleSets) { _, ruleSets in
-            if newRuleSetID.isEmpty || !ruleSets.contains(where: { $0.id == newRuleSetID }) {
-                newRuleSetID = ruleSets.first?.id ?? ""
-            }
-        }
-        .onChange(of: selectedSection) { _, _ in
-            actionError = nil
-        }
-        .onChange(of: currentEditingScenario?.id) { _, _ in
-            scenarioNameDraft = currentEditingScenario?.name ?? ""
-        }
-        .onChange(of: deepLink) { _, _ in
-            consumeDeepLinkIfNeeded()
-        }
-        .onChange(of: store.activeOpenConnectChallenge?.challenge.id) { oldID, newID in
-            if let newID, !newID.isEmpty, newID != oldID {
-                showOpenConnectSheet = true
-            } else if newID == nil && showOpenConnectSheet {
-                showOpenConnectSheet = false
-            }
-        }
-        .sheet(isPresented: $showSubscriptionImport) {
-            SubscriptionImportSheet(store: store)
-        }
-        .sheet(item: $editingSource) { source in
-            SourceEditorSheet(store: store, existingSource: source)
-        }
-        .sheet(item: $editingLine) { target in
-            switch target {
-            case .create:
-                LineEditorSheet(store: store, existingLine: nil)
-            case .edit(let line):
-                LineEditorSheet(store: store, existingLine: line)
-            }
-        }
-        .sheet(item: $editingGroup) { target in
-            switch target {
-            case .create:
-                GroupEditorSheet(store: store, existingGroup: nil)
-            case .edit(let grp):
-                GroupEditorSheet(store: store, existingGroup: grp)
-            }
-        }
-        .sheet(item: $editingRuleSet) { target in
-            switch target {
-            case .create:
-                RuleSetEditorSheet(store: store, existingRuleSet: nil)
-            case .edit(let rs):
-                RuleSetEditorSheet(store: store, existingRuleSet: rs)
-            }
-        }
-        .sheet(item: $inspectingTailscale) { snapshot in
-            TailscaleStatusSheet(
-                initialSnapshot: snapshot,
-                liveSnapshot: {
-                    store.tailscaleEndpoints.first(where: { $0.endpointTag == snapshot.endpointTag })
+
+            EndpointAuthBannersView(
+                store: store,
+                onOpenOpenConnectAuth: {
+                    showOpenConnectSheet = true
                 },
-                onSelectExitNode: { stableID in
-                    try await store.setTailscaleExitNode(endpointTag: snapshot.endpointTag, stableID: stableID)
-                },
-                onLogout: {
-                    try await store.tailscaleLogout(endpointTag: snapshot.endpointTag)
+                onOpenTailscaleAuth: { snapshot in
+                    inspectingTailscale = snapshot
                 }
             )
+
+            if let err = actionError ?? store.lastError {
+                alertBar(message: err, tint: XDialTheme.failed) {
+                    actionError = nil
+                    store.clearError()
+                }
+            } else if let notice = store.lastNotice {
+                alertBar(message: notice, tint: XDialTheme.connected) {
+                    store.clearNotice()
+                }
+            }
+
+            detailContent
         }
-        .sheet(isPresented: $showOpenConnectSheet) {
-            if let challenge = store.activeOpenConnectChallenge {
-                OpenConnectAuthSheet(
-                    endpointTag: challenge.endpointTag,
-                    challenge: challenge.challenge,
-                    onSubmitForm: { values in
-                        try await store.submitOpenConnectForm(
-                            endpointTag: challenge.endpointTag,
-                            challengeID: challenge.challenge.id,
-                            values: values
-                        )
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                LiveTrafficRateBadge(store: store, compact: true)
+                Button {
+                    Task { await toggleConnection() }
+                } label: {
+                    Label(
+                        store.connectionPhase.isActive ? "断开隧道" : "连接当前场景",
+                        systemImage: store.connectionPhase.isActive ? "stop.circle.fill" : "play.circle.fill"
+                    )
+                }
+                .tint(store.connectionPhase.isActive ? XDialTheme.failed : XDialTheme.accent)
+            }
+        }
+    }
+
+    private func applyLifecycleModifiers<Content: View>(to content: Content) -> some View {
+        content
+            .onAppear {
+                syncSettingsFields(force: true)
+                if selectedScenarioID == nil {
+                    selectedScenarioID = store.activeScenarioID
+                }
+                scenarioNameDraft = currentEditingScenario?.name ?? ""
+                if newRuleSetID.isEmpty {
+                    newRuleSetID = store.library.ruleSets.first?.id ?? ""
+                }
+                if store.activeOpenConnectChallenge != nil {
+                    showOpenConnectSheet = true
+                }
+                consumeDeepLinkIfNeeded()
+            }
+            .onChange(of: store.library.settings) { _, _ in
+                syncSettingsFields(force: false)
+            }
+            .onChange(of: store.library.scenarios) { _, scenarios in
+                if let sel = selectedScenarioID, !scenarios.contains(where: { $0.id == sel }) {
+                    selectedScenarioID = store.activeScenarioID
+                }
+            }
+            .onChange(of: store.library.ruleSets) { _, ruleSets in
+                if newRuleSetID.isEmpty || !ruleSets.contains(where: { $0.id == newRuleSetID }) {
+                    newRuleSetID = ruleSets.first?.id ?? ""
+                }
+            }
+            .onChange(of: selectedSection) { _, _ in
+                actionError = nil
+            }
+            .onChange(of: currentEditingScenario?.id) { _, _ in
+                scenarioNameDraft = currentEditingScenario?.name ?? ""
+            }
+            .onChange(of: deepLink) { _, _ in
+                consumeDeepLinkIfNeeded()
+            }
+            .onChange(of: store.activeOpenConnectChallenge?.challenge.id) { oldID, newID in
+                if let newID, !newID.isEmpty, newID != oldID {
+                    showOpenConnectSheet = true
+                } else if newID == nil && showOpenConnectSheet {
+                    showOpenConnectSheet = false
+                }
+            }
+    }
+
+    private func applyEditorSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(isPresented: $showSubscriptionImport) {
+                SubscriptionImportSheet(store: store)
+            }
+            .sheet(item: $editingSource) { source in
+                SourceEditorSheet(store: store, existingSource: source)
+            }
+            .sheet(item: $editingLine) { target in
+                switch target {
+                case .create:
+                    LineEditorSheet(store: store, existingLine: nil)
+                case .edit(let line):
+                    LineEditorSheet(store: store, existingLine: line)
+                }
+            }
+            .sheet(item: $editingGroup) { target in
+                switch target {
+                case .create:
+                    GroupEditorSheet(store: store, existingGroup: nil)
+                case .edit(let grp):
+                    GroupEditorSheet(store: store, existingGroup: grp)
+                }
+            }
+            .sheet(item: $editingRuleSet) { target in
+                switch target {
+                case .create:
+                    RuleSetEditorSheet(store: store, existingRuleSet: nil)
+                case .edit(let rs):
+                    RuleSetEditorSheet(store: store, existingRuleSet: rs)
+                }
+            }
+    }
+
+    private func applyEndpointSheets<Content: View>(to content: Content) -> some View {
+        let base = content
+            .sheet(item: $inspectingTailscale) { snapshot in
+                TailscaleStatusSheet(
+                    initialSnapshot: snapshot,
+                    liveSnapshot: {
+                        store.tailscaleEndpoints.first(where: { $0.endpointTag == snapshot.endpointTag })
                     },
-                    onSubmitBrowserAuth: { finalURL, cookies, headers in
-                        try await store.submitOpenConnectBrowserResult(
-                            endpointTag: challenge.endpointTag,
-                            challengeID: challenge.challenge.id,
-                            finalURL: finalURL,
-                            cookies: cookies,
-                            headers: headers
-                        )
+                    onSelectExitNode: { stableID in
+                        try await store.setTailscaleExitNode(endpointTag: snapshot.endpointTag, stableID: stableID)
                     },
-                    onCancel: {
-                        try await store.cancelOpenConnectAuth(
-                            endpointTag: challenge.endpointTag,
-                            challengeID: challenge.challenge.id
-                        )
+                    onLogout: {
+                        try await store.tailscaleLogout(endpointTag: snapshot.endpointTag)
                     }
                 )
             }
-        }
-        .alert(
-            "确认级联删除订阅来源",
-            isPresented: Binding(
-                get: { pendingCascadeDeleteSource != nil },
-                set: { if !$0 { pendingCascadeDeleteSource = nil } }
-            ),
-            presenting: pendingCascadeDeleteSource
-        ) { item in
-            Button("取消", role: .cancel) {
-                pendingCascadeDeleteSource = nil
-            }
-            Button("强制删除并清理引用", role: .destructive) {
-                let source = item.source
-                pendingCascadeDeleteSource = nil
-                do {
-                    try store.deleteSource(id: source.id, forceCascade: true)
-                    if lineSourceFilter == source.id { lineSourceFilter = "" }
-                    if ruleSetSourceFilter == source.id { ruleSetSourceFilter = "" }
-                } catch {
-                    actionError = error.localizedDescription
+            .sheet(isPresented: $showOpenConnectSheet) {
+                if let challenge = store.activeOpenConnectChallenge {
+                    OpenConnectAuthSheet(
+                        endpointTag: challenge.endpointTag,
+                        challenge: challenge.challenge,
+                        onSubmitForm: { values in
+                            try await store.submitOpenConnectForm(
+                                endpointTag: challenge.endpointTag,
+                                challengeID: challenge.challenge.id,
+                                values: values
+                            )
+                        },
+                        onSubmitBrowserAuth: { finalURL, cookies, headers in
+                            try await store.submitOpenConnectBrowserResult(
+                                endpointTag: challenge.endpointTag,
+                                challengeID: challenge.challenge.id,
+                                finalURL: finalURL,
+                                cookies: cookies,
+                                headers: headers
+                            )
+                        },
+                        onCancel: {
+                            try await store.cancelOpenConnectAuth(
+                                endpointTag: challenge.endpointTag,
+                                challengeID: challenge.challenge.id
+                            )
+                        }
+                    )
                 }
             }
-        } message: { item in
-            Text(item.message)
-        }
-        .alert(
-            "确认删除规则集",
-            isPresented: Binding(
-                get: { pendingCascadeDeleteRuleSet != nil },
-                set: { if !$0 { pendingCascadeDeleteRuleSet = nil } }
-            ),
-            presenting: pendingCascadeDeleteRuleSet
-        ) { item in
-            Button("取消", role: .cancel) {
-                pendingCascadeDeleteRuleSet = nil
-            }
-            Button("移除规则并删除", role: .destructive) {
-                let rs = item.ruleSet
-                pendingCascadeDeleteRuleSet = nil
-                do {
-                    try store.deleteRuleSet(id: rs.id, removeReferencingRules: true)
-                } catch {
-                    actionError = error.localizedDescription
-                }
-            }
-        } message: { item in
-            Text("规则集「\(item.ruleSet.name)」正被 \(item.refs.joined(separator: "、")) 引用，是否同时移除这些场景中的对应规则并删除该规则集？")
-        }
         #if DEBUG
-        .sheet(isPresented: $showManifestTester) {
+        return base.sheet(isPresented: $showManifestTester) {
             manifestTesterSheet
         }
+        #else
+        return base
         #endif
-        .confirmationDialog(
-            pendingDeleteTarget?.title ?? "确认删除？",
-            isPresented: Binding(
-                get: { pendingDeleteTarget != nil },
-                set: { if !$0 { pendingDeleteTarget = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: pendingDeleteTarget
-        ) { target in
-            Button("删除", role: .destructive) {
-                pendingDeleteTarget = nil
-                switch target {
-                case .scenario(let s):
-                    deleteScenario(s.id)
-                case .line(let l):
-                    deleteLine(l.id)
-                case .group(let g):
-                    deleteGroup(g.id)
+    }
+
+    private func applyDialogsAndImporter<Content: View>(to content: Content) -> some View {
+        content
+            .alert(
+                "确认级联删除订阅来源",
+                isPresented: Binding(
+                    get: { pendingCascadeDeleteSource != nil },
+                    set: { if !$0 { pendingCascadeDeleteSource = nil } }
+                ),
+                presenting: pendingCascadeDeleteSource
+            ) { item in
+                Button("取消", role: .cancel) {
+                    pendingCascadeDeleteSource = nil
                 }
+                Button("强制删除并清理引用", role: .destructive) {
+                    let source = item.source
+                    pendingCascadeDeleteSource = nil
+                    do {
+                        try store.deleteSource(id: source.id, forceCascade: true)
+                        if lineSourceFilter == source.id { lineSourceFilter = "" }
+                        if ruleSetSourceFilter == source.id { ruleSetSourceFilter = "" }
+                    } catch {
+                        actionError = error.localizedDescription
+                    }
+                }
+            } message: { item in
+                Text(item.message)
             }
-            Button("取消", role: .cancel) {
-                pendingDeleteTarget = nil
+            .alert(
+                "确认删除规则集",
+                isPresented: Binding(
+                    get: { pendingCascadeDeleteRuleSet != nil },
+                    set: { if !$0 { pendingCascadeDeleteRuleSet = nil } }
+                ),
+                presenting: pendingCascadeDeleteRuleSet
+            ) { item in
+                Button("取消", role: .cancel) {
+                    pendingCascadeDeleteRuleSet = nil
+                }
+                Button("移除规则并删除", role: .destructive) {
+                    let rs = item.ruleSet
+                    pendingCascadeDeleteRuleSet = nil
+                    do {
+                        try store.deleteRuleSet(id: rs.id, removeReferencingRules: true)
+                    } catch {
+                        actionError = error.localizedDescription
+                    }
+                }
+            } message: { item in
+                Text("规则集「\(item.ruleSet.name)」正被 \(item.refs.joined(separator: "、")) 引用，是否同时移除这些场景中的对应规则并删除该规则集？")
             }
-        } message: { target in
-            Text(target.message)
-        }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.yaml, .plainText, .json],
-            allowsMultipleSelection: false
-        ) { result in
-            handleImportedFile(result)
-        }
+            .confirmationDialog(
+                pendingDeleteTarget?.title ?? "确认删除？",
+                isPresented: Binding(
+                    get: { pendingDeleteTarget != nil },
+                    set: { if !$0 { pendingDeleteTarget = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingDeleteTarget
+            ) { target in
+                Button("删除", role: .destructive) {
+                    pendingDeleteTarget = nil
+                    switch target {
+                    case .scenario(let s):
+                        deleteScenario(s.id)
+                    case .line(let l):
+                        deleteLine(l.id)
+                    case .group(let g):
+                        deleteGroup(g.id)
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeleteTarget = nil
+                }
+            } message: { target in
+                Text(target.message)
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.yaml, .plainText, .json],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImportedFile(result)
+            }
     }
 
     // MARK: - Sidebar Footer & Detail Switcher

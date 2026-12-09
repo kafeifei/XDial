@@ -1411,41 +1411,53 @@ private struct TVLiveLogsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("实时运行日志")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button("清空") {
-                    store.commandStreams.clearLogs()
-                }
-                .buttonStyle(.bordered)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                if store.logs.isEmpty {
-                    Text("暂无运行日志")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    ForEach(Array(store.logs.suffix(40).reversed())) { entry in
-                        TVLogRowView(text: "[\(XDialTheme.formatLogTime(entry.timestamp))] \(entry.message)")
-                    }
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(isLogsContainerFocused ? Color.white.opacity(0.08) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isLogsContainerFocused ? Color.white.opacity(0.6) : Color.clear, lineWidth: 2)
-            )
-            .focusable()
-            .focused($isLogsContainerFocused)
+            headerRow
+            logsListContainer
         }
         .padding(24)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var headerRow: some View {
+        HStack {
+            Text("实时运行日志")
+                .font(.title3.weight(.semibold))
+            Spacer()
+            Button("清空") {
+                store.commandStreams.clearLogs()
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+
+    private var logsListContainer: some View {
+        let recentEntries = Array(store.logs.suffix(40).reversed())
+        let fillColor: Color = isLogsContainerFocused ? Color.white.opacity(0.08) : Color.clear
+        let strokeColor: Color = isLogsContainerFocused ? Color.white.opacity(0.6) : Color.clear
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if recentEntries.isEmpty {
+                Text("暂无运行日志")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ForEach(recentEntries) { entry in
+                    TVLogRowView(text: "[\(XDialTheme.formatLogTime(entry.timestamp))] \(entry.message)")
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(fillColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(strokeColor, lineWidth: 2)
+        )
+        .focusable()
+        .focused($isLogsContainerFocused)
     }
 }
 
