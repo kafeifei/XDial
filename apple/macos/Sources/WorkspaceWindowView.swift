@@ -1527,7 +1527,7 @@ public struct WorkspaceWindowView: View {
                 }
             }
         }
-        .frame(minWidth: 500, minHeight: 340)
+        .frame(width: 540, height: 420)
     }
 
     // MARK: - Helpers & Actions

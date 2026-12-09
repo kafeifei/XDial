@@ -396,6 +396,7 @@ func (c *execContext) handleDoctor(args []string) int {
 			Status: "ok",
 			Detail: fmt.Sprintf("宿主控制服务在线 (%s)", sockPath),
 		})
+		appendHostDoctorChecks(&report, data)
 	} else if rpcErr.ExitCode == ExitHostUnavail {
 		report.HostRunning = false
 		report.Checks = append(report.Checks, doctorCheck{
@@ -497,6 +498,61 @@ func collectLocalDoctorChecks() []doctorCheck {
 	}
 
 	return checks
+}
+
+func appendHostDoctorChecks(report *doctorReport, hostData json.RawMessage) {
+	if len(hostData) == 0 {
+		return
+	}
+	var host struct {
+		Checks []struct {
+			Name   string `json:"name"`
+			OK     bool   `json:"ok"`
+			Detail string `json:"detail"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal(hostData, &host); err != nil {
+		return
+	}
+	for _, chk := range host.Checks {
+		if chk.OK {
+			continue
+		}
+		hint := hostCheckHint(chk.Name)
+		report.Checks = append(report.Checks, doctorCheck{
+			Name:   "host." + chk.Name,
+			Status: "warn",
+			Detail: chk.Detail,
+			Hint:   hint,
+		})
+		if hint != "" {
+			report.Hints = appendUniqueHint(report.Hints, hint)
+		}
+	}
+}
+
+func hostCheckHint(name string) string {
+	switch name {
+	case "tunnel_extension_identity":
+		return "请在“系统设置 → 通用 → 登录项与扩展 → 网络扩展”中启用 XDial 系统扩展"
+	case "last_error_clear":
+		return "请通过 xdial status 或 xdial logs 查看并排查最近一次运行错误"
+	case "library_bootstrapped":
+		return "宿主配置库尚未完成加载，请稍后重试或查看应用日志"
+	case "active_scenario_valid":
+		return "当前激活场景不存在，请通过 xdial switch <scenario-id> 切换到有效场景"
+	default:
+		return ""
+	}
+}
+
+func appendUniqueHint(hints []string, hint string) []string {
+	for _, existing := range hints {
+		if existing == hint {
+			return hints
+		}
+	}
+	return append(hints, hint)
 }
 
 func printRawDataHuman(w io.Writer, cmdName string, raw json.RawMessage) error {

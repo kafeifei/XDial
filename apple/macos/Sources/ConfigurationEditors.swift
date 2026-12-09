@@ -30,11 +30,21 @@ struct SubscriptionImportSheet: View {
                 }
                 .pickerStyle(.segmented)
 
-                TextField("来源名称（例如 公司节点 / 机场 A）", text: $sourceName)
+                LabeledContent("来源名称") {
+                    TextField("", text: $sourceName, prompt: Text("例如 公司节点 / 机场 A"))
+                        .labelsHidden()
+                        .multilineTextAlignment(.leading)
+                        .textFieldStyle(.roundedBorder)
+                }
 
                 if mode == .url {
-                    TextField("订阅 URL（https://...）", text: $urlString)
-                        .autocorrectionDisabled()
+                    LabeledContent("订阅 URL") {
+                        TextField("", text: $urlString, prompt: Text("https://..."))
+                            .labelsHidden()
+                            .multilineTextAlignment(.leading)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("粘贴 Clash YAML、Surge 配置或 URI / Base64 节点列表")
@@ -55,6 +65,7 @@ struct SubscriptionImportSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .textFieldStyle(.roundedBorder)
             .navigationTitle("导入订阅")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -68,7 +79,7 @@ struct SubscriptionImportSheet: View {
                 }
             }
         }
-        .frame(minWidth: 480, minHeight: 380)
+        .frame(width: 520, height: mode == .url ? 340 : 470)
     }
 
     private var canSubmit: Bool {
@@ -280,6 +291,7 @@ struct LineEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .textFieldStyle(.roundedBorder)
             .navigationTitle(existingLine == nil ? "新建线路" : "编辑线路")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -290,7 +302,7 @@ struct LineEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 520, minHeight: 480)
+        .frame(width: 560, height: 540)
     }
 
     @ViewBuilder
@@ -721,7 +733,6 @@ struct GroupEditorSheet: View {
 
                 Section("固定成员") {
                     TextField("搜索线路（名称、协议、服务器）", text: $memberSearchText)
-                        .textFieldStyle(.roundedBorder)
                     if mode == XDialConstants.groupModeSelector {
                         memberToggleRow(id: XDialConstants.lineDirect, title: "直连 (direct)")
                     }
@@ -738,6 +749,7 @@ struct GroupEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .textFieldStyle(.roundedBorder)
             .navigationTitle(existingGroup == nil ? "新建线路组" : "编辑线路组")
             .onChange(of: mode) { _, _ in
                 reconcileDefaultSelected()
@@ -757,7 +769,7 @@ struct GroupEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 460, minHeight: 460)
+        .frame(width: 520, height: 540)
     }
 
     private func reconcileDefaultSelected() {
@@ -931,6 +943,7 @@ struct RuleSetEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .textFieldStyle(.roundedBorder)
             .navigationTitle(existingRuleSet == nil ? "新建规则集" : "编辑规则集")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -941,7 +954,7 @@ struct RuleSetEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 500, minHeight: 500)
+        .frame(width: 540, height: 540)
     }
 
     private func multilineField(_ title: String, text: Binding<String>) -> some View {
@@ -1034,6 +1047,7 @@ struct SourceEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .textFieldStyle(.roundedBorder)
             .navigationTitle("编辑订阅来源")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1044,7 +1058,7 @@ struct SourceEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 460, minHeight: 300)
+        .frame(width: 500, height: 320)
     }
 
     private func save() {

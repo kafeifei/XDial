@@ -199,6 +199,82 @@ final class ControlSocketServerTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testDoctorReflectsExtensionApprovalAndStatusIncludesScenarios() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("library-ext.enc")
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: MockMacCoreBridge(),
+            tunnelController: TunnelController(backend: SimulatedTunnelBackend())
+        )
+        await store.bootstrap()
+        try store.upsertScenario(XDialScenario(
+            id: "work",
+            name: "办公",
+            icon: "briefcase",
+            finalLineID: XDialConstants.lineDirect
+        ))
+
+        let mockExt = MockSystemExtensionStatusProvider(summary: "等待系统设置审批", ready: false)
+        let server = ControlSocketServer(
+            socketURL: socketURL,
+            store: store,
+            extensionStatusProvider: mockExt
+        )
+        try server.start()
+        defer { server.stop() }
+
+        // 1. status lists scenarios (id and name)
+        let statusResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"status","params":{}}"#
+        )
+        XCTAssertEqual(statusResp["ok"] as? Bool, true)
+        let statusData = try XCTUnwrap(statusResp["data"] as? [String: Any])
+        let scenarios = try XCTUnwrap(statusData["scenarios"] as? [[String: Any]])
+        XCTAssertEqual(scenarios.count, store.library.scenarios.count)
+        XCTAssertTrue(scenarios.contains(where: { ($0["id"] as? String) == "default" && ($0["name"] as? String) != nil }))
+        XCTAssertTrue(scenarios.contains(where: { ($0["id"] as? String) == "work" && ($0["name"] as? String) == "办公" }))
+
+        // 2. doctor reports tunnel_extension_identity ok=false when extension is awaiting approval
+        let doctorUnreadyResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"doctor","params":{}}"#
+        )
+        XCTAssertEqual(doctorUnreadyResp["ok"] as? Bool, true)
+        XCTAssertEqual(mockExt.refreshCallCount, 1)
+        let unreadyData = try XCTUnwrap(doctorUnreadyResp["data"] as? [String: Any])
+        let unreadyChecks = try XCTUnwrap(unreadyData["checks"] as? [[String: Any]])
+        let unreadyExtCheck = try XCTUnwrap(unreadyChecks.first(where: { ($0["name"] as? String) == "tunnel_extension_identity" }))
+        XCTAssertEqual(unreadyExtCheck["ok"] as? Bool, false)
+        XCTAssertTrue((unreadyExtCheck["detail"] as? String)?.contains("等待系统设置审批") == true)
+
+        // 3. doctor refreshes status and reports ok=true once extension becomes ready
+        mockExt.onRefresh = { provider in
+            provider.statusSummaryForDoctor = "已激活"
+            provider.isExtensionReadyForDoctor = true
+        }
+        let doctorReadyResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"doctor","params":{}}"#
+        )
+        XCTAssertEqual(doctorReadyResp["ok"] as? Bool, true)
+        XCTAssertEqual(mockExt.refreshCallCount, 2)
+        let readyData = try XCTUnwrap(doctorReadyResp["data"] as? [String: Any])
+        let readyChecks = try XCTUnwrap(readyData["checks"] as? [[String: Any]])
+        let readyExtCheck = try XCTUnwrap(readyChecks.first(where: { ($0["name"] as? String) == "tunnel_extension_identity" }))
+        XCTAssertEqual(readyExtCheck["ok"] as? Bool, true)
+        XCTAssertTrue((readyExtCheck["detail"] as? String)?.contains("已激活") == true)
+    }
+
     private static func runCLICommand(binary: URL, socketPath: String, args: [String]) async throws -> [String: Any] {
         let outData = try await Task.detached(priority: .userInitiated) {
             let proc = Process()
@@ -762,6 +838,24 @@ final class BrandAndScenarioIconTests: XCTestCase {
 
     private func alpha(_ bitmap: NSBitmapImageRep, x: CGFloat, y: CGFloat) -> CGFloat {
         bitmap.colorAt(x: Int(x * unit), y: Int(y * unit))?.usingColorSpace(.sRGB)?.alphaComponent ?? 0
+    }
+}
+
+@MainActor
+private final class MockSystemExtensionStatusProvider: SystemExtensionStatusProviding {
+    var statusSummaryForDoctor: String
+    var isExtensionReadyForDoctor: Bool
+    var refreshCallCount: Int = 0
+    var onRefresh: (@MainActor (MockSystemExtensionStatusProvider) -> Void)?
+
+    init(summary: String, ready: Bool) {
+        self.statusSummaryForDoctor = summary
+        self.isExtensionReadyForDoctor = ready
+    }
+
+    func refreshStatusForDoctor() async {
+        refreshCallCount += 1
+        onRefresh?(self)
     }
 }
 

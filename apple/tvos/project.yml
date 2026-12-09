@@ -83,6 +83,9 @@ targets:
       properties:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSLocalNetworkUsageDescription: "XDial 需要访问本地网络以连接内网订阅源、企业网关与局域网设备。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
     dependencies:
       - target: XDialTVTunnel
         embed: true

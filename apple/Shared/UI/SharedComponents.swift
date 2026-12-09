@@ -28,6 +28,7 @@ private final class ThemeRenderCache: @unchecked Sendable {
         let bf = ByteCountFormatter()
         bf.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
         bf.countStyle = .binary
+        bf.allowsNonnumericFormatting = false
         self.byteFormatter = bf
 
         let df = DateFormatter()
@@ -37,9 +38,12 @@ private final class ThemeRenderCache: @unchecked Sendable {
     }
 
     func formatBytes(_ bytes: Int64) -> String {
+        if bytes <= 0 {
+            return "0 B"
+        }
         lock.lock()
         defer { lock.unlock() }
-        return byteFormatter.string(fromByteCount: max(0, bytes))
+        return byteFormatter.string(fromByteCount: bytes)
     }
 
     func formatLogTime(_ date: Date) -> String {
@@ -325,20 +329,18 @@ public struct TrafficRateBadge: View {
 
     public var body: some View {
         HStack(spacing: compact ? 8 : 14) {
-            Label {
-                Text(XDialTheme.formatRate(traffic.downlinkBytesPerSecond))
-                    .monospacedDigit()
-            } icon: {
+            HStack(spacing: 4) {
                 Image(systemName: "arrow.down")
                     .foregroundStyle(XDialTheme.connected)
+                Text(XDialTheme.formatRate(traffic.downlinkBytesPerSecond))
+                    .monospacedDigit()
             }
 
-            Label {
-                Text(XDialTheme.formatRate(traffic.uplinkBytesPerSecond))
-                    .monospacedDigit()
-            } icon: {
+            HStack(spacing: 4) {
                 Image(systemName: "arrow.up")
                     .foregroundStyle(XDialTheme.accent)
+                Text(XDialTheme.formatRate(traffic.uplinkBytesPerSecond))
+                    .monospacedDigit()
             }
 
             if !compact {
@@ -383,6 +385,7 @@ public struct LiveTrafficRateBadge: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 TrafficRateBadge(traffic: store.traffic, compact: compact)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         } else if let emptyHint {
             Text(emptyHint)

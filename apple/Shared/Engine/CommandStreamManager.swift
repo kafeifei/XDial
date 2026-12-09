@@ -41,7 +41,6 @@ public final class CommandStreamManager {
     public var onUnexpectedDisconnect: (@MainActor () -> Void)?
 
     private static let setupLock = NSLock()
-    private static nonisolated(unsafe) var didInitialLibboxSetup = false
 
     private let maxLogEntries = 500
     private var isManuallyDisconnecting = false
@@ -96,22 +95,16 @@ public final class CommandStreamManager {
             withIntermediateDirectories: true
         )
 
+        // Upstream LibboxReloadSetupOptions only updates OOM/Power fields and does NOT update
+        // sCommandServerListenPort or sCommandServerSecret; always call LibboxSetup on each
+        // handshake so reconnects and crash recoveries authenticate with the new port & secret.
         Self.setupLock.lock()
-        let shouldRunInitialSetup = !Self.didInitialLibboxSetup
-        if shouldRunInitialSetup {
-            Self.didInitialLibboxSetup = true
-        }
+        var setupErr: NSError?
+        _ = LibboxSetup(setupOptions, &setupErr)
         Self.setupLock.unlock()
-
-        if shouldRunInitialSetup {
-            var setupErr: NSError?
-            if !LibboxSetup(setupOptions, &setupErr), setupErr != nil {
-                Self.setupLock.lock()
-                Self.didInitialLibboxSetup = false
-                Self.setupLock.unlock()
-            }
-        } else {
-            LibboxReloadSetupOptions(setupOptions)
+        if let setupErr {
+            lastError = "初始化 Libbox 客户端配置失败：\(setupErr.localizedDescription)"
+            return
         }
 
         let clientOptions = LibboxCommandClientOptions()

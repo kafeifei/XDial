@@ -8,6 +8,7 @@ public struct MenuBarView: View {
     var onOpenOpenConnectAuth: (() -> Void)? = nil
     var onOpenTailscaleAuth: ((String) -> Void)? = nil
 
+    @Environment(\.dismiss) private var dismiss
     @State private var groupsExpanded = true
     @State private var isTestingGroup: String?
     @State private var localActionError: String?
@@ -39,9 +40,9 @@ public struct MenuBarView: View {
             } else {
                 MenuBarEndpointAuthBannersView(
                     store: store,
-                    onOpenWorkspace: onOpenWorkspace,
-                    onOpenOpenConnectAuth: onOpenOpenConnectAuth,
-                    onOpenTailscaleAuth: onOpenTailscaleAuth
+                    onOpenWorkspace: openWorkspaceAndDismiss,
+                    onOpenOpenConnectAuth: openOpenConnectAndDismiss,
+                    onOpenTailscaleAuth: openTailscaleAndDismiss
                 )
             }
 
@@ -56,7 +57,7 @@ public struct MenuBarView: View {
                     title: "未在 /Applications 运行（点击迁移并激活扩展）",
                     systemImage: "exclamationmark.triangle",
                     tint: XDialTheme.connecting,
-                    action: onOpenWorkspace
+                    action: openWorkspaceAndDismiss
                 )
             }
 
@@ -137,45 +138,89 @@ public struct MenuBarView: View {
                 }
             }
 
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(store.library.scenarios) { scenario in
-                        let isSelected = scenario.id == store.activeScenarioID
-                        ScenarioOrbCard(
-                            scenario: scenario,
-                            finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
-                            isSelected: isSelected,
-                            phase: store.connectionPhase
-                        ) {
-                            Task { await handleScenarioTap(scenario, isSelected: isSelected) }
-                        }
+            if store.library.scenarios.count <= 3 {
+                VStack(spacing: 6) {
+                    scenarioCards(targetNames: targetNames)
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        scenarioCards(targetNames: targetNames)
                     }
                 }
+                .frame(height: 210)
             }
-            .frame(maxHeight: 210)
+        }
+    }
+
+    @ViewBuilder
+    private func scenarioCards(targetNames: [String: String]) -> some View {
+        ForEach(store.library.scenarios) { scenario in
+            let isSelected = scenario.id == store.activeScenarioID
+            ScenarioOrbCard(
+                scenario: scenario,
+                finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
+                isSelected: isSelected,
+                phase: store.connectionPhase
+            ) {
+                Task { await handleScenarioTap(scenario, isSelected: isSelected) }
+            }
         }
     }
 
     // MARK: - Groups
 
     private func groupsSection(targetNames: [String: String]) -> some View {
-        DisclosureGroup(isExpanded: $groupsExpanded) {
-            VStack(alignment: .leading, spacing: 8) {
-                if !store.runtimeGroups.isEmpty {
-                    ForEach(store.runtimeGroups) { group in
-                        runtimeGroupRow(group, targetNames: targetNames)
+        let needsGroupScroll: Bool = {
+            if !store.runtimeGroups.isEmpty {
+                return store.runtimeGroups.count > 1 || (store.runtimeGroups.first?.members.count ?? 0) > 4
+            }
+            return store.library.groups.count > 2
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                groupsExpanded.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: groupsExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10)
+                    Text("线路组与测速")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if groupsExpanded {
+                if needsGroupScroll {
+                    ScrollView {
+                        groupRowsContent(targetNames: targetNames)
                     }
+                    .frame(height: 216)
                 } else {
-                    ForEach(store.library.groups) { group in
-                        configuredGroupRow(group, targetNames: targetNames)
-                    }
+                    groupRowsContent(targetNames: targetNames)
                 }
             }
-            .padding(.top, 6)
-        } label: {
-            Text("线路组与测速")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func groupRowsContent(targetNames: [String: String]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !store.runtimeGroups.isEmpty {
+                ForEach(store.runtimeGroups) { group in
+                    runtimeGroupRow(group, targetNames: targetNames)
+                }
+            } else {
+                ForEach(store.library.groups) { group in
+                    configuredGroupRow(group, targetNames: targetNames)
+                }
+            }
         }
     }
 
@@ -208,11 +253,15 @@ public struct MenuBarView: View {
 
             if group.members.count > 6 {
                 ScrollView {
+                    LazyVStack(spacing: 4) {
+                        runtimeMemberRows(group, targetNames: targetNames)
+                    }
+                }
+                .frame(height: 186)
+            } else {
+                VStack(spacing: 4) {
                     runtimeMemberRows(group, targetNames: targetNames)
                 }
-                .frame(maxHeight: 190)
-            } else {
-                runtimeMemberRows(group, targetNames: targetNames)
             }
         }
         .padding(8)
@@ -223,32 +272,31 @@ public struct MenuBarView: View {
         )
     }
 
+    @ViewBuilder
     private func runtimeMemberRows(_ group: RuntimeGroupSnapshot, targetNames: [String: String]) -> some View {
-        LazyVStack(spacing: 4) {
-            ForEach(group.members) { member in
-                Button {
-                    Task { await selectMember(groupTag: group.tag, outboundTag: member.tag) }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
-                            .font(.caption)
-                            .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                        Text(targetNames[member.tag] ?? member.tag)
-                            .font(.caption)
-                            .lineLimit(1)
-                        Spacer()
-                        LineLatencyBadge(delayMS: member.urlTestDelayMS)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(group.selected == member.tag ? XDialTheme.accent.opacity(0.1) : Color.clear)
-                    )
+        ForEach(group.members) { member in
+            Button {
+                Task { await selectMember(groupTag: group.tag, outboundTag: member.tag) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
+                        .font(.caption)
+                        .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
+                    Text(targetNames[member.tag] ?? member.tag)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    LineLatencyBadge(delayMS: member.urlTestDelayMS)
                 }
-                .buttonStyle(.plain)
-                .disabled(!group.selectable)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(group.selected == member.tag ? XDialTheme.accent.opacity(0.1) : Color.clear)
+                )
             }
+            .buttonStyle(.plain)
+            .disabled(!group.selectable)
         }
     }
 
@@ -305,7 +353,7 @@ public struct MenuBarView: View {
     private var footerSection: some View {
         VStack(spacing: 6) {
             HStack {
-                Button("打开配置与诊断…", action: onOpenWorkspace)
+                Button("打开配置与诊断…", action: openWorkspaceAndDismiss)
                     .buttonStyle(.link)
                 Spacer()
                 Button("检查系统扩展") {
@@ -373,6 +421,25 @@ public struct MenuBarView: View {
 
     private func interactivePromptButton(title: String, systemImage: String, tint: Color, action: @escaping () -> Void) -> some View {
         MenuBarInteractivePromptButton(title: title, systemImage: systemImage, tint: tint, action: action)
+    }
+
+    private func openWorkspaceAndDismiss() {
+        dismiss()
+        onOpenWorkspace()
+    }
+
+    private func openOpenConnectAndDismiss() {
+        dismiss()
+        (onOpenOpenConnectAuth ?? onOpenWorkspace)()
+    }
+
+    private func openTailscaleAndDismiss(_ tag: String) {
+        dismiss()
+        if let onOpenTailscaleAuth {
+            onOpenTailscaleAuth(tag)
+        } else {
+            onOpenWorkspace()
+        }
     }
 
     private func togglePrimaryConnection() async {

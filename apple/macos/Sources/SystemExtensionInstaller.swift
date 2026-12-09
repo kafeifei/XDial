@@ -80,6 +80,14 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         state.summaryLabel
     }
 
+    public var isExtensionReadyForDoctor: Bool {
+        state.isReady
+    }
+
+    public func refreshStatusForDoctor() async {
+        await refreshStatus()
+    }
+
     private enum PendingOperation {
         case activation
         case deactivation

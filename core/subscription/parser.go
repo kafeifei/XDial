@@ -248,11 +248,12 @@ func (t *stableIDTracker) scenarioID() string {
 
 // ruleAggregator merges adjacent inline rules with the same target into clean RuleSets.
 type ruleAggregator struct {
-	sourceID   string
-	tracker    *stableIDTracker
-	ruleSets   []model.RuleSet
-	scenRules  []model.ScenarioRule
-	remoteByID map[string]string // cacheKey (url) -> ruleSetID
+	sourceID    string
+	tracker     *stableIDTracker
+	ruleSets    []model.RuleSet
+	scenRules   []model.ScenarioRule
+	remoteByID  map[string]string // cacheKey (url) -> ruleSetID
+	targetNames map[string]string // target line/group ID -> human-readable display name
 
 	// Current inline buffer
 	curTarget string
@@ -264,10 +265,23 @@ type ruleAggregator struct {
 
 func newRuleAggregator(sourceID string, tracker *stableIDTracker) *ruleAggregator {
 	return &ruleAggregator{
-		sourceID:   sourceID,
-		tracker:    tracker,
-		remoteByID: map[string]string{},
+		sourceID:    sourceID,
+		tracker:     tracker,
+		remoteByID:  map[string]string{},
+		targetNames: map[string]string{},
 	}
+}
+
+func (a *ruleAggregator) registerTargetName(id, name string) {
+	id = strings.TrimSpace(id)
+	name = strings.TrimSpace(name)
+	if id == "" || name == "" {
+		return
+	}
+	if a.targetNames == nil {
+		a.targetNames = map[string]string{}
+	}
+	a.targetNames[id] = name
 }
 
 func (a *ruleAggregator) ensureInline(target string) *model.RuleSet {
@@ -278,9 +292,13 @@ func (a *ruleAggregator) ensureInline(target string) *model.RuleSet {
 	a.segCount++
 	a.curTarget = target
 	hint := fmt.Sprintf("%s-%d", target, a.segCount)
+	displayTarget := target
+	if n, ok := a.targetNames[target]; ok && strings.TrimSpace(n) != "" {
+		displayTarget = strings.TrimSpace(n)
+	}
 	a.curBuf = &model.RuleSet{
 		ID:       a.tracker.ruleSetID(hint),
-		Name:     fmt.Sprintf("订阅规则 -> %s (#%d)", target, a.segCount),
+		Name:     fmt.Sprintf("订阅规则 -> %s (#%d)", displayTarget, a.segCount),
 		SourceID: a.sourceID,
 		Kind:     model.RuleSetInline,
 	}

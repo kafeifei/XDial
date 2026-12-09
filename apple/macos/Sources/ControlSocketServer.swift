@@ -68,6 +68,13 @@ private struct ControlSocketRequest: Decodable {
 @MainActor
 public protocol SystemExtensionStatusProviding: AnyObject {
     var statusSummaryForDoctor: String { get }
+    var isExtensionReadyForDoctor: Bool { get }
+    func refreshStatusForDoctor() async
+}
+
+public extension SystemExtensionStatusProviding {
+    var isExtensionReadyForDoctor: Bool { true }
+    func refreshStatusForDoctor() async {}
 }
 
 /// Local Unix-domain JSON-Lines control server for `cmd/xdial` and local automation.
@@ -599,7 +606,7 @@ public final class ControlSocketServer: @unchecked Sendable {
             ]))
 
         case "doctor":
-            return .success(buildDoctorPayload())
+            return .success(await buildDoctorPayload())
 
         default:
             return .failure(
@@ -674,6 +681,12 @@ public final class ControlSocketServer: @unchecked Sendable {
             "phase": .string(phaseText),
             "active_scenario_id": .string(store.activeScenarioID),
             "active_scenario_name": .string(activeScenario?.name ?? ""),
+            "scenarios": .array(store.library.scenarios.map { sc in
+                .object([
+                    "id": .string(sc.id),
+                    "name": .string(sc.name)
+                ])
+            }),
             "has_pending_changes": .bool(store.hasPendingRuntimeChanges),
             "uplink_bps": .int(traffic.uplinkBytesPerSecond),
             "downlink_bps": .int(traffic.downlinkBytesPerSecond),
@@ -689,10 +702,12 @@ public final class ControlSocketServer: @unchecked Sendable {
     }
 
     @MainActor
-    private func buildDoctorPayload() -> AnyCodableValue {
+    private func buildDoctorPayload() async -> AnyCodableValue {
+        await extensionStatusProvider?.refreshStatusForDoctor()
         let phaseText = phaseCode(store.connectionPhase)
         let activeExists = store.library.scenarios.contains(where: { $0.id == store.activeScenarioID })
         let extStateLabel = extensionStatusProvider?.statusSummaryForDoctor ?? "unchecked"
+        let extReady = !BuildIdentity.tunnelBundleID.isEmpty && (extensionStatusProvider?.isExtensionReadyForDoctor ?? true)
 
         let checks: [AnyCodableValue] = [
             .object([
@@ -712,7 +727,7 @@ public final class ControlSocketServer: @unchecked Sendable {
             ]),
             .object([
                 "name": .string("tunnel_extension_identity"),
-                "ok": .bool(!BuildIdentity.tunnelBundleID.isEmpty),
+                "ok": .bool(extReady),
                 "detail": .string("\(BuildIdentity.tunnelBundleID) (\(extStateLabel))")
             ]),
             .object([

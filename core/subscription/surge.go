@@ -300,6 +300,12 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 
 	// Parse [Rule]
 	agg := newRuleAggregator(src.ID, tracker)
+	for _, ln := range lines {
+		agg.registerTargetName(ln.ID, ln.Name)
+	}
+	for _, g := range groups {
+		agg.registerTargetName(g.ID, g.Name)
+	}
 	finalLineID := model.LineDirect
 	if len(groups) > 0 {
 		finalLineID = groups[0].ID

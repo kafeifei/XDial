@@ -291,6 +291,12 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 
 	// Parse rules
 	agg := newRuleAggregator(src.ID, tracker)
+	for _, ln := range lines {
+		agg.registerTargetName(ln.ID, ln.Name)
+	}
+	for _, g := range groups {
+		agg.registerTargetName(g.ID, g.Name)
+	}
 	finalLineID := ""
 	if len(groups) > 0 {
 		finalLineID = groups[0].ID

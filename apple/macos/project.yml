@@ -116,6 +116,9 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSUIElement: true
         NSSystemExtensionUsageDescription: "XDial 使用网络扩展通过原生 Packet Tunnel 执行场景分流与防泄漏 DNS。"
+        NSLocalNetworkUsageDescription: "XDial 需要访问本地网络以连接内网订阅源、企业网关与局域网设备。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
     dependencies:
       - target: XDialTunnelExtension
         embed: false

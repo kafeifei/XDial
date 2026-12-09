@@ -176,13 +176,14 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             phase = .disconnected
         }
         registerStatusObserverIfNeeded()
-        let manager = try await ensureManager()
+        let ensured = try await ensureManager(scenarioID: scenarioID)
         guard self.startAttemptID == attemptID else { return }
-        if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
-            proto.providerConfiguration = Self.sanitizedProviderConfiguration(scenarioID: scenarioID)
+        let manager: NETunnelProviderManager
+        if ensured.freshlySaved {
+            manager = ensured.manager
+        } else {
+            manager = try await updateAndSaveManager(ensured.manager, scenarioID: scenarioID)
         }
-        manager.isEnabled = true
-        try await saveAndReload(manager)
         guard self.startAttemptID == attemptID else { return }
         persistStartEnvelopeIfSupported(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
 
@@ -255,10 +256,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         activeScenarioID = scenarioID
         persistStartEnvelopeIfSupported(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
         guard let manager else { return }
-        if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
-            proto.providerConfiguration = Self.sanitizedProviderConfiguration(scenarioID: scenarioID)
-            try? await saveAndReload(manager)
-        }
+        _ = try? await updateAndSaveManager(manager, scenarioID: scenarioID)
     }
 
     private func persistStartEnvelopeIfSupported(singBoxJSON: String, scenarioID: String) {
@@ -279,17 +277,38 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
 
     public func stopTunnel() async {
         startAttemptID &+= 1
+        let stopAttemptID = startAttemptID
         guard let session = manager?.connection as? NETunnelProviderSession else {
             phase = .disconnected
             return
         }
-        session.stopTunnel()
-        if case .failed = phase,
-           session.status == .disconnected || session.status == .invalid {
+        if session.status == .disconnected || session.status == .invalid {
             phase = .disconnected
             return
         }
-        syncPhase(from: session.status)
+        phase = .disconnecting
+        session.stopTunnel()
+
+        for _ in 0..<50 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard self.startAttemptID == stopAttemptID else { return }
+            let st = session.status
+            if st == .disconnected || st == .invalid {
+                phase = .disconnected
+                return
+            }
+            if st != .connected {
+                syncPhase(from: st)
+            }
+        }
+
+        guard self.startAttemptID == stopAttemptID else { return }
+        let finalStatus = session.status
+        if finalStatus == .disconnected || finalStatus == .invalid {
+            phase = .disconnected
+        } else {
+            syncPhase(from: finalStatus)
+        }
     }
 
     public func sendMessage(_ message: TunnelIPCMessage) async throws -> Data? {
@@ -325,27 +344,60 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
     }
 
-    private func ensureManager() async throws -> NETunnelProviderManager {
+    private func ensureManager(scenarioID: String) async throws -> (manager: NETunnelProviderManager, freshlySaved: Bool) {
         if let manager {
-            return manager
+            return (manager, false)
         }
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         if let existing = managers.first(where: { managerMatchesIdentity($0) }) {
             self.manager = existing
-            return existing
+            return (existing, false)
         }
 
         let created = NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = BuildIdentity.tunnelBundleID
         proto.serverAddress = "XDial"
+        proto.providerConfiguration = Self.sanitizedProviderConfiguration(scenarioID: scenarioID)
         created.protocolConfiguration = proto
         created.localizedDescription = BuildIdentity.tunnelDisplayName
         created.isEnabled = true
 
         try await saveAndReload(created)
         self.manager = created
-        return created
+        return (created, true)
+    }
+
+    private func updateAndSaveManager(
+        _ manager: NETunnelProviderManager,
+        scenarioID: String
+    ) async throws -> NETunnelProviderManager {
+        try await loadPreferences(manager)
+        applyConfiguration(to: manager, scenarioID: scenarioID)
+        do {
+            try await saveAndReload(manager)
+            return manager
+        } catch {
+            let nsError = error as NSError
+            guard nsError.domain == NEVPNErrorDomain,
+                  nsError.code == NEVPNError.Code.configurationStale.rawValue else {
+                throw error
+            }
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let target = managers.first(where: { managerMatchesIdentity($0) }) ?? manager
+            self.manager = target
+            try await loadPreferences(target)
+            applyConfiguration(to: target, scenarioID: scenarioID)
+            try await saveAndReload(target)
+            return target
+        }
+    }
+
+    private func applyConfiguration(to manager: NETunnelProviderManager, scenarioID: String) {
+        if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+            proto.providerConfiguration = Self.sanitizedProviderConfiguration(scenarioID: scenarioID)
+        }
+        manager.isEnabled = true
     }
 
     private func saveAndReload(_ manager: NETunnelProviderManager) async throws {
@@ -358,6 +410,10 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 }
             }
         }
+        try await loadPreferences(manager)
+    }
+
+    private func loadPreferences(_ manager: NETunnelProviderManager) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             manager.loadFromPreferences { error in
                 if let error {

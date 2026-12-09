@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -1306,6 +1307,112 @@ rules:
 	}
 	if err := partLib.Validate(); err != nil {
 		t.Fatalf("Library.Validate partial cycle failed: %v", err)
+	}
+}
+
+func TestInlineRuleSetNameUsesTargetDisplayName(t *testing.T) {
+	// 1. Clash: inline rules targeting a group and a direct line use display names in RuleSet.Name
+	// while preserving deterministic RuleSet.ID and ScenarioRule.LineID.
+	clashSrcID := "sub-1b02e58a"
+	clashYAML := `
+proxies:
+  - name: "HK Node 1"
+    type: ss
+    server: hk1.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw1
+proxy-groups:
+  - name: "AutoSelect"
+    type: url-test
+    proxies:
+      - "HK Node 1"
+rules:
+  - DOMAIN-SUFFIX,google.com,AutoSelect
+  - DOMAIN,hk.example.com,HK Node 1
+  - DOMAIN-SUFFIX,direct.example.com,DIRECT
+  - MATCH,AutoSelect
+`
+	clashRes, err := Parse([]byte(clashYAML), ParseOptions{
+		SourceID:   clashSrcID,
+		SourceName: "ClashNames",
+	})
+	if err != nil {
+		t.Fatalf("Parse Clash failed: %v", err)
+	}
+	if len(clashRes.Groups) != 1 || len(clashRes.Lines) != 1 {
+		t.Fatalf("expected 1 group and 1 line, got groups=%d lines=%d", len(clashRes.Groups), len(clashRes.Lines))
+	}
+	clashGroup := clashRes.Groups[0]
+	clashLine := clashRes.Lines[0]
+
+	expectedTracker := newStableIDTracker(clashSrcID)
+	_ = expectedTracker.lineID(clashLine.Name, string(clashLine.Type))
+	_ = expectedTracker.groupID(clashGroup.Name)
+	wantRS1ID := expectedTracker.ruleSetID(fmt.Sprintf("%s-1", clashGroup.ID))
+	wantRS2ID := expectedTracker.ruleSetID(fmt.Sprintf("%s-2", clashLine.ID))
+	wantRS3ID := expectedTracker.ruleSetID(fmt.Sprintf("%s-3", model.LineDirect))
+
+	if len(clashRes.RuleSets) != 3 || len(clashRes.Scenario.Rules) != 3 {
+		t.Fatalf("expected 3 inline rule sets and 3 scenario rules, got rs=%d rules=%d", len(clashRes.RuleSets), len(clashRes.Scenario.Rules))
+	}
+	if clashRes.RuleSets[0].Name != "订阅规则 -> AutoSelect (#1)" || clashRes.RuleSets[0].ID != wantRS1ID || clashRes.Scenario.Rules[0].LineID != clashGroup.ID {
+		t.Fatalf("unexpected Clash group rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
+			clashRes.RuleSets[0], clashRes.Scenario.Rules[0], wantRS1ID, clashGroup.ID)
+	}
+	if clashRes.RuleSets[1].Name != "订阅规则 -> HK Node 1 (#2)" || clashRes.RuleSets[1].ID != wantRS2ID || clashRes.Scenario.Rules[1].LineID != clashLine.ID {
+		t.Fatalf("unexpected Clash line rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
+			clashRes.RuleSets[1], clashRes.Scenario.Rules[1], wantRS2ID, clashLine.ID)
+	}
+	if clashRes.RuleSets[2].Name != "订阅规则 -> direct (#3)" || clashRes.RuleSets[2].ID != wantRS3ID || clashRes.Scenario.Rules[2].LineID != model.LineDirect {
+		t.Fatalf("unexpected Clash direct rule set: rs=%+v scenRule=%+v wantID=%s",
+			clashRes.RuleSets[2], clashRes.Scenario.Rules[2], wantRS3ID)
+	}
+
+	// 2. Surge: inline rules targeting a [Proxy Group] and a [Proxy] use display names in RuleSet.Name
+	// while preserving deterministic RuleSet.ID and ScenarioRule.LineID.
+	surgeSrcID := "sub-surge-names"
+	surgeConf := `
+[Proxy]
+US Edge = ss, us.example.com, 8388, encrypt-method=aes-256-gcm, password=pw2
+
+[Proxy Group]
+ProxyGroup = select, US Edge
+
+[Rule]
+DOMAIN-SUFFIX,openai.com,ProxyGroup
+DOMAIN,us.example.com,US Edge
+FINAL,ProxyGroup
+`
+	surgeRes, err := Parse([]byte(surgeConf), ParseOptions{
+		SourceID:   surgeSrcID,
+		SourceName: "SurgeNames",
+	})
+	if err != nil {
+		t.Fatalf("Parse Surge failed: %v", err)
+	}
+	if len(surgeRes.Groups) != 1 || len(surgeRes.Lines) != 1 {
+		t.Fatalf("expected 1 group and 1 line, got groups=%d lines=%d", len(surgeRes.Groups), len(surgeRes.Lines))
+	}
+	surgeGroup := surgeRes.Groups[0]
+	surgeLine := surgeRes.Lines[0]
+
+	surgeTracker := newStableIDTracker(surgeSrcID)
+	_ = surgeTracker.lineID(surgeLine.Name, string(surgeLine.Type))
+	_ = surgeTracker.groupID(surgeGroup.Name)
+	wantSurgeRS1ID := surgeTracker.ruleSetID(fmt.Sprintf("%s-1", surgeGroup.ID))
+	wantSurgeRS2ID := surgeTracker.ruleSetID(fmt.Sprintf("%s-2", surgeLine.ID))
+
+	if len(surgeRes.RuleSets) != 2 || len(surgeRes.Scenario.Rules) != 2 {
+		t.Fatalf("expected 2 inline rule sets and 2 scenario rules, got rs=%d rules=%d", len(surgeRes.RuleSets), len(surgeRes.Scenario.Rules))
+	}
+	if surgeRes.RuleSets[0].Name != "订阅规则 -> ProxyGroup (#1)" || surgeRes.RuleSets[0].ID != wantSurgeRS1ID || surgeRes.Scenario.Rules[0].LineID != surgeGroup.ID {
+		t.Fatalf("unexpected Surge group rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
+			surgeRes.RuleSets[0], surgeRes.Scenario.Rules[0], wantSurgeRS1ID, surgeGroup.ID)
+	}
+	if surgeRes.RuleSets[1].Name != "订阅规则 -> US Edge (#2)" || surgeRes.RuleSets[1].ID != wantSurgeRS2ID || surgeRes.Scenario.Rules[1].LineID != surgeLine.ID {
+		t.Fatalf("unexpected Surge line rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
+			surgeRes.RuleSets[1], surgeRes.Scenario.Rules[1], wantSurgeRS2ID, surgeLine.ID)
 	}
 }
 

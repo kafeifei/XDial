@@ -209,6 +209,9 @@ struct XDialMacApp: App {
     }
 
     private func openWorkspaceWindow() {
+        for window in NSApp.windows where NSStringFromClass(type(of: window)).contains("MenuBarExtra") {
+            window.orderOut(nil)
+        }
         NSApp.setActivationPolicy(.regular)
         AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
         openWindow(id: "workspace")

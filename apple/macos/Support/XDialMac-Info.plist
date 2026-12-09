@@ -20,6 +20,13 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>XDial 需要访问本地网络以连接内网订阅源、企业网关与局域网设备。</string>
 	<key>NSSystemExtensionUsageDescription</key>
 	<string>XDial 使用网络扩展通过原生 Packet Tunnel 执行场景分流与防泄漏 DNS。</string>
 </dict>

@@ -912,3 +912,110 @@ func TestSchemaDocCompleteness(t *testing.T) {
 		t.Errorf("explain missing scenario_name in DataFields")
 	}
 }
+
+func TestDoctorSurfacesFailingHostChecks(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "xd-doc-sock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "control.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix failed: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req controlRequest
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				if req.Method != "doctor" {
+					return
+				}
+				resp := map[string]any{
+					"ok": true,
+					"data": map[string]any{
+						"checks": []map[string]any{
+							{
+								"name":   "library_bootstrapped",
+								"ok":     true,
+								"detail": "ok",
+							},
+							{
+								"name":   "tunnel_extension_identity",
+								"ok":     false,
+								"detail": "com.kafeifei.xdial.app.transparent-proxy (等待系统设置审批)",
+							},
+						},
+					},
+				}
+				b, _ := json.Marshal(resp)
+				b = append(b, '\n')
+				_, _ = c.Write(b)
+			}(conn)
+		}
+	}()
+
+	t.Setenv("XDIAL_SOCKET", sockPath)
+
+	code, out, errOut := runCLI(t, "doctor", "--json")
+	if code != ExitOK || errOut != "" {
+		t.Fatalf("doctor --json failed: code=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	env := mustDecodeEnvelope(t, out)
+	if !env.OK {
+		t.Fatalf("expected ok=true, got error=%+v", env.Error)
+	}
+	var report doctorReport
+	if err := json.Unmarshal(env.Data, &report); err != nil {
+		t.Fatalf("unmarshal doctorReport failed: %v", err)
+	}
+	if !report.HostRunning {
+		t.Fatalf("expected HostRunning=true, got false")
+	}
+
+	wantDetail := "com.kafeifei.xdial.app.transparent-proxy (等待系统设置审批)"
+	wantHint := "请在“系统设置 → 通用 → 登录项与扩展 → 网络扩展”中启用 XDial 系统扩展"
+
+	var foundFailCheck *doctorCheck
+	for i := range report.Checks {
+		chk := &report.Checks[i]
+		if chk.Name == "host.library_bootstrapped" {
+			t.Fatalf("passing host check should not be surfaced as failing check: %+v", chk)
+		}
+		if chk.Name == "host.tunnel_extension_identity" {
+			foundFailCheck = chk
+		}
+	}
+	if foundFailCheck == nil {
+		t.Fatalf("expected host.tunnel_extension_identity in checks, got %+v", report.Checks)
+	}
+	if foundFailCheck.Status != "warn" || foundFailCheck.Detail != wantDetail || foundFailCheck.Hint != wantHint {
+		t.Fatalf("unexpected failing host check: %+v", *foundFailCheck)
+	}
+
+	foundHint := false
+	for _, h := range report.Hints {
+		if h == wantHint {
+			foundHint = true
+			break
+		}
+	}
+	if !foundHint {
+		t.Fatalf("expected report.Hints to contain %q, got %v", wantHint, report.Hints)
+	}
+}
