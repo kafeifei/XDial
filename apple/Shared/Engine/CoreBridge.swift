@@ -1,6 +1,6 @@
 import Foundation
 #if canImport(Libbox)
-import Libbox
+@preconcurrency import Libbox
 #endif
 
 public enum CoreBridgeError: Error, LocalizedError, Sendable {

@@ -87,7 +87,7 @@ release-macos: xcframework-macos icons cli
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-macos-release \
 		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) build
 
-test-macos: xcframework-macos icons
+test-macos: xcframework-macos icons cli
 	cd apple/macos && xcodegen generate
 	xcodebuild -project apple/macos/XDialMac.xcodeproj -scheme XDialMacTests \
 		-configuration Debug -destination 'platform=macOS,arch=arm64' \

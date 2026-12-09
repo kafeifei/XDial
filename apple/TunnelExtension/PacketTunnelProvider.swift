@@ -1,7 +1,7 @@
 import Foundation
 import NetworkExtension
 #if canImport(Libbox)
-import Libbox
+@preconcurrency import Libbox
 #endif
 
 private struct UnsafeSendableBox<T>: @unchecked Sendable {

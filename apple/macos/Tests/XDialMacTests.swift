@@ -292,6 +292,7 @@ final class ControlSocketServerTests: XCTestCase {
         XCTAssertTrue((readyExtCheck["detail"] as? String)?.contains("已激活") == true)
     }
 
+    @MainActor
     private static func runCLICommand(binary: URL, socketPath: String, args: [String]) async throws -> [String: Any] {
         let outData = try await Task.detached(priority: .userInitiated) {
             let proc = Process()
@@ -314,6 +315,7 @@ final class ControlSocketServerTests: XCTestCase {
         return try XCTUnwrap(obj as? [String: Any])
     }
 
+    @MainActor
     private static func sendSocketRequest(socketPath: String, line: String) async throws -> [String: Any] {
         let jsonSlice = try await Task.detached(priority: .userInitiated) {
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
