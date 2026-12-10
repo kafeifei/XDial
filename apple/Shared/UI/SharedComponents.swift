@@ -126,6 +126,44 @@ public enum XDialTheme {
     )
     public static let muted = Color.secondary
 
+    // Opaque surface hierarchy (alpha = 1.0) preventing background window / wallpaper bleed-through.
+    public static let windowCanvas = adaptiveColor(
+        light: (0.937, 0.949, 0.957),
+        dark: (0.106, 0.118, 0.125)
+    )
+    public static let sidebarSurface = adaptiveColor(
+        light: (0.957, 0.965, 0.973),
+        dark: (0.129, 0.145, 0.161)
+    )
+    public static let cardSurface = adaptiveColor(
+        light: (0.973, 0.976, 0.980),
+        dark: (0.145, 0.165, 0.180)
+    )
+    public static let elevatedSurface = adaptiveColor(
+        light: (1.000, 1.000, 1.000),
+        dark: (0.169, 0.188, 0.204)
+    )
+    public static let subtleSurface = adaptiveColor(
+        light: (0.918, 0.933, 0.945),
+        dark: (0.196, 0.220, 0.243)
+    )
+
+    #if canImport(AppKit)
+    public static let windowCanvasNSColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.106, green: 0.118, blue: 0.125, alpha: 1)
+            : NSColor(srgbRed: 0.937, green: 0.949, blue: 0.957, alpha: 1)
+    }
+
+    public static let elevatedSurfaceNSColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.169, green: 0.188, blue: 0.204, alpha: 1)
+            : NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 1)
+    }
+    #endif
+
     public static func phaseColor(_ phase: TunnelConnectionPhase) -> Color {
         switch phase {
         case .connected:
@@ -349,7 +387,7 @@ public struct ScenarioOrbCard: View {
             .padding(12)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(.regularMaterial)
+                    .fill(XDialTheme.cardSurface)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -398,7 +436,7 @@ public struct TrafficRateBadge: View {
         .font(.caption.weight(.medium))
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background(XDialTheme.subtleSurface, in: Capsule())
     }
 }
 
@@ -716,6 +754,7 @@ public struct OpenConnectAuthSheet: View {
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 380)
         #endif
+        .xdialOpaqueSheetSurface()
     }
 
     @ViewBuilder
@@ -869,7 +908,7 @@ private struct OpenConnectEmbeddedWebAuthSheet: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(.bar)
+                    .background(XDialTheme.cardSurface)
                     Divider()
                 }
 
@@ -919,6 +958,7 @@ private struct OpenConnectEmbeddedWebAuthSheet: View {
         #if os(macOS)
         .frame(minWidth: 560, minHeight: 640)
         #endif
+        .xdialOpaqueSheetSurface()
     }
 }
 
@@ -1416,6 +1456,7 @@ public struct TailscaleStatusSheet: View {
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 420)
         #endif
+        .xdialOpaqueSheetSurface()
     }
 
     private func selectExitNode(_ stableID: String) async {
@@ -1556,7 +1597,11 @@ public struct ExplainInspectorView: View {
                     }
                 }
                 .padding(14)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
             }
         }
     }
@@ -1582,5 +1627,107 @@ public struct ExplainInspectorView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+// MARK: - Opaque Window & Sheet Surface Helpers
+
+#if os(macOS)
+private struct OpaqueMacWindowChrome: NSViewRepresentable {
+    enum SurfaceRole {
+        case popover
+        case workspace
+        case sheet
+    }
+
+    let role: SurfaceRole
+
+    func makeNSView(context: Context) -> NSView {
+        let view = ChromeObserverView()
+        view.role = role
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let view = nsView as? ChromeObserverView {
+            view.role = role
+            view.applyOpaqueChromeIfNeeded()
+        }
+    }
+
+    private final class ChromeObserverView: NSView {
+        var role: SurfaceRole = .workspace
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in
+                self?.applyOpaqueChromeIfNeeded()
+            }
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            applyOpaqueChromeIfNeeded()
+        }
+
+        func applyOpaqueChromeIfNeeded() {
+            guard let window else { return }
+            switch role {
+            case .workspace:
+                window.isOpaque = true
+                window.backgroundColor = XDialTheme.windowCanvasNSColor
+            case .sheet:
+                window.isOpaque = true
+                window.backgroundColor = XDialTheme.elevatedSurfaceNSColor
+            case .popover:
+                // Keep borderless rounded popover window corner mask intact while disabling behind-window sampling.
+                break
+            }
+            if let rootView = window.contentView?.superview ?? window.contentView {
+                Self.disableBehindWindowSampling(in: rootView)
+            }
+        }
+
+        private static func disableBehindWindowSampling(in view: NSView) {
+            if let effectView = view as? NSVisualEffectView {
+                if effectView.blendingMode == .behindWindow {
+                    effectView.blendingMode = .withinWindow
+                }
+                if effectView.state != .inactive {
+                    effectView.state = .inactive
+                }
+            }
+            for subview in view.subviews {
+                disableBehindWindowSampling(in: subview)
+            }
+        }
+    }
+}
+#endif
+
+public extension View {
+    func xdialOpaquePopoverSurface() -> some View {
+        self
+            .background(XDialTheme.elevatedSurface)
+            #if os(macOS)
+            .background(OpaqueMacWindowChrome(role: .popover))
+            #endif
+    }
+
+    func xdialOpaqueWorkspaceSurface() -> some View {
+        self
+            .background(XDialTheme.windowCanvas)
+            #if os(macOS)
+            .background(OpaqueMacWindowChrome(role: .workspace))
+            #endif
+    }
+
+    func xdialOpaqueSheetSurface() -> some View {
+        self
+            .background(XDialTheme.elevatedSurface)
+            .presentationBackground(XDialTheme.elevatedSurface)
+            #if os(macOS)
+            .background(OpaqueMacWindowChrome(role: .sheet))
+            #endif
     }
 }

@@ -226,6 +226,7 @@ private struct IOSHomeTabView: View {
 
     var body: some View {
         let targetNames = store.library.targetDisplayNameMap()
+        let scenarioGroups = store.activeScenarioReferencedGroups
         return NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
@@ -292,7 +293,7 @@ private struct IOSHomeTabView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 .padding()
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -319,12 +320,13 @@ private struct IOSHomeTabView: View {
                         }
                     }
 
-                    if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
-                        quickGroupsSection(targetNames: targetNames)
+                    if !store.runtimeGroups.isEmpty || !scenarioGroups.isEmpty {
+                        quickGroupsSection(targetNames: targetNames, scenarioGroups: scenarioGroups)
                     }
                 }
                 .padding()
             }
+            .background(XDialTheme.windowCanvas)
             .navigationTitle("XDial")
         }
     }
@@ -362,14 +364,14 @@ private struct IOSHomeTabView: View {
             LiveTrafficRateBadge(store: store, compact: false, fillsLeadingWidth: true)
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(phaseColor.opacity(store.connectionPhase.isActive ? 0.5 : 0.15), lineWidth: 1.5)
         )
     }
 
-    private func quickGroupsSection(targetNames: [String: String]) -> some View {
+    private func quickGroupsSection(targetNames: [String: String], scenarioGroups: [XDialLineGroup]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("线路组")
                 .font(.headline)
@@ -424,18 +426,27 @@ private struct IOSHomeTabView: View {
                         }
                     }
                     .padding(14)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
             } else {
-                ForEach(store.library.groups) { group in
+                ForEach(scenarioGroups) { group in
                     let members = store.library.effectiveGroupMembers(group)
                     let isSelector = group.mode == XDialConstants.groupModeSelector
+                    let statusHint: String = {
+                        if store.connectionPhase.isConnected {
+                            return "同步中…"
+                        }
+                        if store.connectionPhase.isActive {
+                            return store.connectionPhase.localizedLabel
+                        }
+                        return isSelector ? "手动选择 · 待连接可预设" : "自动测速 · 连接后可用"
+                    }()
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("\(group.name) (\(members.count))")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Text(isSelector ? "手动选择 · 未连接可预设" : "自动测速 · 连接后可用")
+                            Text(statusHint)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -486,7 +497,7 @@ private struct IOSHomeTabView: View {
                         }
                     }
                     .padding(14)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
             }
         }

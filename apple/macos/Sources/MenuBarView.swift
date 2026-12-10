@@ -29,6 +29,7 @@ public struct MenuBarView: View {
 
     public var body: some View {
         let targetNames = store.library.targetDisplayNameMap()
+        let scenarioGroups = store.activeScenarioReferencedGroups
         return VStack(alignment: .leading, spacing: 12) {
             headerSection
 
@@ -65,9 +66,9 @@ public struct MenuBarView: View {
 
             scenariosSection(targetNames: targetNames)
 
-            if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
+            if !store.runtimeGroups.isEmpty || !scenarioGroups.isEmpty {
                 Divider()
-                groupsSection(targetNames: targetNames)
+                groupsSection(targetNames: targetNames, scenarioGroups: scenarioGroups)
             }
 
             Divider()
@@ -76,6 +77,7 @@ public struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 340)
+        .xdialOpaquePopoverSurface()
     }
 
     // MARK: - Header
@@ -171,12 +173,12 @@ public struct MenuBarView: View {
 
     // MARK: - Groups
 
-    private func groupsSection(targetNames: [String: String]) -> some View {
+    private func groupsSection(targetNames: [String: String], scenarioGroups: [XDialLineGroup]) -> some View {
         let needsGroupScroll: Bool = {
             if !store.runtimeGroups.isEmpty {
                 return store.runtimeGroups.count > 1 || (store.runtimeGroups.first?.members.count ?? 0) > 4
             }
-            return store.library.groups.count > 2
+            return scenarioGroups.count > 2
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -200,25 +202,25 @@ public struct MenuBarView: View {
             if groupsExpanded {
                 if needsGroupScroll {
                     ScrollView {
-                        groupRowsContent(targetNames: targetNames)
+                        groupRowsContent(targetNames: targetNames, scenarioGroups: scenarioGroups)
                     }
                     .frame(height: 216)
                 } else {
-                    groupRowsContent(targetNames: targetNames)
+                    groupRowsContent(targetNames: targetNames, scenarioGroups: scenarioGroups)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func groupRowsContent(targetNames: [String: String]) -> some View {
+    private func groupRowsContent(targetNames: [String: String], scenarioGroups: [XDialLineGroup]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !store.runtimeGroups.isEmpty {
                 ForEach(store.runtimeGroups) { group in
                     runtimeGroupRow(group, targetNames: targetNames)
                 }
             } else {
-                ForEach(store.library.groups) { group in
+                ForEach(scenarioGroups) { group in
                     configuredGroupRow(group, targetNames: targetNames)
                 }
             }
@@ -266,7 +268,7 @@ public struct MenuBarView: View {
             }
         }
         .padding(8)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
@@ -304,6 +306,15 @@ public struct MenuBarView: View {
     private func configuredGroupRow(_ group: XDialLineGroup, targetNames: [String: String]) -> some View {
         let members = store.library.effectiveGroupMembers(group)
         let currentTarget = group.selected.flatMap { members.contains($0) ? $0 : nil }
+        let statusLabel: String = {
+            if store.connectionPhase.isConnected {
+                return "同步中…"
+            }
+            if store.connectionPhase.isActive {
+                return store.connectionPhase.localizedLabel
+            }
+            return "待连接"
+        }()
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -315,7 +326,7 @@ public struct MenuBarView: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Text("未连接")
+                Text(statusLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -342,7 +353,7 @@ public struct MenuBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)

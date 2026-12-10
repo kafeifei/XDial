@@ -272,6 +272,68 @@ public struct XDialLibrary: Codable, Sendable, Hashable {
             return "场景「\(scenario.name)」规则"
         }
     }
+
+    /// Returns the ordered closure of `XDialLineGroup`s actually referenced by the given scenario
+    /// (matching `core/compiler`'s `collectClosure` traversal across enabled rules, `download_detour`,
+    /// `final_line_id`, nested group members, and line `detour` chains).
+    public func referencedGroups(forScenarioID scenarioID: String? = nil) -> [XDialLineGroup] {
+        let resolvedID = scenarioID ?? settings.activeScenarioID
+        guard let scenario = scenarios.first(where: { $0.id == resolvedID }) ?? activeScenario() else {
+            return []
+        }
+
+        let lineMap = Dictionary(uniqueKeysWithValues: lines.map { ($0.id, $0) })
+        let groupMap = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+        let ruleSetMap = Dictionary(uniqueKeysWithValues: ruleSets.map { ($0.id, $0) })
+
+        var visitedTargets: Set<String> = []
+        var orderedGroups: [XDialLineGroup] = []
+
+        func visitTarget(_ targetID: String) {
+            guard !targetID.isEmpty,
+                  targetID != XDialConstants.lineDirect,
+                  targetID != XDialConstants.lineBlock,
+                  visitedTargets.insert(targetID).inserted else {
+                return
+            }
+
+            if let line = lineMap[targetID] {
+                guard line.isEnabled else { return }
+                if let detour = line.detourTargetID {
+                    visitTarget(detour)
+                }
+                return
+            }
+
+            if let group = groupMap[targetID] {
+                let enabledMembers = effectiveGroupMembers(group).filter { memberID in
+                    if let line = lineMap[memberID] {
+                        return line.isEnabled
+                    }
+                    return true
+                }
+                guard !enabledMembers.isEmpty else { return }
+                orderedGroups.append(group)
+                for memberID in enabledMembers {
+                    visitTarget(memberID)
+                }
+            }
+        }
+
+        for rule in scenario.rules where rule.isEnabled {
+            visitTarget(rule.lineID)
+            if let rs = ruleSetMap[rule.ruleSetID],
+               rs.kind == XDialConstants.ruleSetRemote,
+               let detour = rs.downloadDetour,
+               !detour.isEmpty {
+                visitTarget(detour)
+            }
+        }
+        let finalTarget = scenario.finalLineID.isEmpty ? XDialConstants.lineDirect : scenario.finalLineID
+        visitTarget(finalTarget)
+
+        return orderedGroups
+    }
 }
 
 public struct XDialSource: Codable, Sendable, Hashable, Identifiable {

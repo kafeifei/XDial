@@ -1067,6 +1067,71 @@ final class XDialSharedTests: XCTestCase {
         XCTAssertTrue(coordinator.explicitDisconnect)
         XCTAssertEqual(reconnectTriggered, 0)
     }
+
+    func testScenarioReferencedGroupsClosureExcludesUnrelatedGroups() {
+        let twNode = XDialLine(id: "tw-1", name: "TW 1", type: XDialConstants.lineTypeSOCKS, server: "198.51.100.10", serverPort: 1080)
+        let usNode = XDialLine(id: "us-1", name: "US 1", type: XDialConstants.lineTypeSOCKS, server: "198.51.100.11", serverPort: 1080)
+        let detourLeaf = XDialLine(
+            id: "corp-jump",
+            name: "Corp Jump",
+            type: XDialConstants.lineTypeSOCKS,
+            server: "198.51.100.12",
+            serverPort: 1080,
+            extra: ["detour": .string("grp-us")]
+        )
+        let tsEndpoint = XDialLine(id: "us-ts", name: "US Tailscale", type: XDialConstants.lineTypeTailscale)
+
+        let grpTW = XDialLineGroup(id: "grp-tw", name: "Taiwan", mode: XDialConstants.groupModeURLTest, members: ["tw-1"])
+        let grpUS = XDialLineGroup(id: "grp-us", name: "Proxies US", mode: XDialConstants.groupModeSelector, members: ["us-1"])
+        let grpNested = XDialLineGroup(id: "grp-nested", name: "Nested", mode: XDialConstants.groupModeSelector, members: ["grp-tw"])
+
+        let rsCorp = XDialRuleSet(id: "rs-corp", name: "Corp", kind: XDialConstants.ruleSetInline, domainSuffixes: ["corp.example"])
+        let rsRemote = XDialRuleSet(
+            id: "rs-remote",
+            name: "Remote",
+            kind: XDialConstants.ruleSetRemote,
+            url: "https://rules.example/set.srs",
+            format: "binary",
+            downloadDetour: "grp-tw"
+        )
+
+        let lib = XDialLibrary(
+            lines: [twNode, usNode, detourLeaf, tsEndpoint],
+            groups: [grpTW, grpUS, grpNested],
+            ruleSets: [rsCorp, rsRemote],
+            scenarios: [
+                // Endpoint + direct only (like US Tailscale/OpenConnect scenario): references ZERO groups
+                XDialScenario(
+                    id: "us-direct-ts",
+                    name: "US",
+                    rules: [XDialScenarioRule(ruleSetID: "rs-corp", lineID: "us-ts")],
+                    finalLineID: XDialConstants.lineDirect
+                ),
+                // References grp-nested (which pulls in grp-tw) and detourLeaf (which detours via grp-us)
+                XDialScenario(
+                    id: "chained",
+                    name: "Chained",
+                    rules: [
+                        XDialScenarioRule(ruleSetID: "rs-corp", lineID: "corp-jump"),
+                        XDialScenarioRule(ruleSetID: "rs-corp", lineID: "grp-nested", enabled: false)
+                    ],
+                    finalLineID: "grp-nested"
+                ),
+                // Remote rule-set download_detour pulls in grp-tw even when finalLineID is direct
+                XDialScenario(
+                    id: "remote-detour",
+                    name: "Remote Detour",
+                    rules: [XDialScenarioRule(ruleSetID: "rs-remote", lineID: XDialConstants.lineDirect)],
+                    finalLineID: XDialConstants.lineDirect
+                )
+            ],
+            settings: XDialSettings(activeScenarioID: "us-direct-ts")
+        )
+
+        XCTAssertTrue(lib.referencedGroups(forScenarioID: "us-direct-ts").isEmpty)
+        XCTAssertEqual(lib.referencedGroups(forScenarioID: "chained").map(\.id), ["grp-us", "grp-nested", "grp-tw"])
+        XCTAssertEqual(lib.referencedGroups(forScenarioID: "remote-detour").map(\.id), ["grp-tw"])
+    }
 }
 
 @MainActor

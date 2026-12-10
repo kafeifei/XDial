@@ -184,6 +184,7 @@ public struct WorkspaceWindowView: View {
             detailColumnContent
         }
         .frame(minWidth: 860, minHeight: 580)
+        .xdialOpaqueWorkspaceSurface()
     }
 
     private var sidebarColumnContent: some View {
@@ -191,9 +192,12 @@ public struct WorkspaceWindowView: View {
             Label(section.title, systemImage: section.systemImage)
                 .tag(section)
         }
+        .scrollContentBackground(.hidden)
+        .background(XDialTheme.sidebarSurface)
         .navigationSplitViewColumnWidth(min: 180, ideal: 205, max: 240)
         .safeAreaInset(edge: .bottom) {
             sidebarStatusFooter
+                .background(XDialTheme.sidebarSurface)
         }
     }
 
@@ -234,6 +238,7 @@ public struct WorkspaceWindowView: View {
 
             detailContent
         }
+        .background(XDialTheme.windowCanvas)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 LiveTrafficRateBadge(store: store, compact: true)
@@ -1600,6 +1605,7 @@ public struct WorkspaceWindowView: View {
             }
         }
         .frame(width: 540, height: 420)
+        .xdialOpaqueSheetSurface()
     }
 
     // MARK: - Helpers & Actions

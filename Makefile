@@ -7,7 +7,7 @@ BUILD_NUMBER ?= $(shell date +%s)
 
 .PHONY: all purity test test-go cli icons \
 	xcframework-macos xcframework-ios xcframework-tvos \
-	build-macos build-macos-signed release-macos test-macos \
+	build-macos build-macos-signed install-debug release-macos test-macos \
 	build-ios build-ios-signed build-tvos clean
 
 all: test cli build-macos
@@ -79,6 +79,9 @@ build-macos-signed: xcframework-macos icons cli
 		-configuration Debug -destination 'platform=macOS,arch=arm64' \
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-macos-debug \
 		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) -allowProvisioningUpdates build
+
+install-debug: build-macos-signed
+	bash scripts/install-debug.sh
 
 release-macos: xcframework-macos icons cli
 	cd apple/macos && xcodegen generate

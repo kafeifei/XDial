@@ -336,8 +336,9 @@ private struct TVDashboardTabView: View {
                     .focusSection()
 
                     // Groups & Latency
-                    if !store.runtimeGroups.isEmpty || !store.library.groups.isEmpty {
-                        tvGroupsSection(targetNames: targetNames)
+                    let scenarioGroups = store.activeScenarioReferencedGroups
+                    if !store.runtimeGroups.isEmpty || !scenarioGroups.isEmpty {
+                        tvGroupsSection(targetNames: targetNames, scenarioGroups: scenarioGroups)
                             .focusSection()
                     }
                 }
@@ -516,7 +517,7 @@ private struct TVDashboardTabView: View {
         .focusSection()
     }
 
-    private func tvGroupsSection(targetNames: [String: String]) -> some View {
+    private func tvGroupsSection(targetNames: [String: String], scenarioGroups: [XDialLineGroup]) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("线路组选线与测速")
                 .font(.title3.weight(.semibold))
@@ -565,7 +566,7 @@ private struct TVDashboardTabView: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 }
             } else {
-                ForEach(store.library.groups) { group in
+                ForEach(scenarioGroups) { group in
                     let members = store.library.effectiveGroupMembers(group)
                     let isSelector = group.mode == XDialConstants.groupModeSelector
                     let effectiveSelected = (group.selected?.isEmpty == false) ? group.selected : members.first

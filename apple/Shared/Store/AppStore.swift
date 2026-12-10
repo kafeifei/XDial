@@ -263,6 +263,18 @@ public final class AppStore {
         commandStreams.groups
     }
 
+    /// Returns only the static `XDialLineGroup`s belonging to the currently running scenario (when connected)
+    /// or the currently selected scenario (when disconnected), preventing unrelated groups from cluttering quick UIs.
+    public var activeScenarioReferencedGroups: [XDialLineGroup] {
+        let targetScenarioID: String
+        if connectionPhase.isConnected, let applied = appliedScenarioID, !applied.isEmpty {
+            targetScenarioID = applied
+        } else {
+            targetScenarioID = activeScenarioID
+        }
+        return library.referencedGroups(forScenarioID: targetScenarioID)
+    }
+
     public var logs: [RuntimeLogEntry] {
         commandStreams.logs
     }

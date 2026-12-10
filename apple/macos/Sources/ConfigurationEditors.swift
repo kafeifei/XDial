@@ -65,6 +65,7 @@ struct SubscriptionImportSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .navigationTitle("导入订阅")
             .toolbar {
@@ -80,6 +81,7 @@ struct SubscriptionImportSheet: View {
             }
         }
         .frame(width: 520, height: mode == .url ? 340 : 470)
+        .xdialOpaqueSheetSurface()
     }
 
     private var canSubmit: Bool {
@@ -293,6 +295,7 @@ struct LineEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .navigationTitle(existingLine == nil ? "新建线路" : "编辑线路")
             .toolbar {
@@ -305,6 +308,7 @@ struct LineEditorSheet: View {
             }
         }
         .frame(width: 560, height: 540)
+        .xdialOpaqueSheetSurface()
     }
 
     @ViewBuilder
@@ -762,6 +766,7 @@ struct GroupEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .navigationTitle(existingGroup == nil ? "新建线路组" : "编辑线路组")
             .onChange(of: mode) { _, _ in
@@ -783,6 +788,7 @@ struct GroupEditorSheet: View {
             }
         }
         .frame(width: 520, height: 540)
+        .xdialOpaqueSheetSurface()
     }
 
     private func reconcileDefaultSelected() {
@@ -956,6 +962,7 @@ struct RuleSetEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .navigationTitle(existingRuleSet == nil ? "新建规则集" : "编辑规则集")
             .toolbar {
@@ -968,6 +975,7 @@ struct RuleSetEditorSheet: View {
             }
         }
         .frame(width: 540, height: 540)
+        .xdialOpaqueSheetSurface()
     }
 
     private func multilineField(_ title: String, text: Binding<String>) -> some View {
@@ -1060,6 +1068,7 @@ struct SourceEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .navigationTitle("编辑订阅来源")
             .toolbar {
@@ -1072,6 +1081,7 @@ struct SourceEditorSheet: View {
             }
         }
         .frame(width: 500, height: 320)
+        .xdialOpaqueSheetSurface()
     }
 
     private func save() {
