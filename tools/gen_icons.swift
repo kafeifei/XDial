@@ -52,6 +52,32 @@ struct GenIcons {
         """
         try Data(macContents.utf8).write(to: macAppIcon.appendingPathComponent("Contents.json"))
 
+        // 1b. macOS SettingsDockAssets.xcassets/SettingsDockIcon.appiconset (static gear-badged Dock carrier icon)
+        let dockAssets = root.appendingPathComponent("apple/macos/Resources/SettingsDockAssets.xcassets", isDirectory: true)
+        let dockAppIcon = dockAssets.appendingPathComponent("SettingsDockIcon.appiconset", isDirectory: true)
+        try? fm.removeItem(at: dockAppIcon)
+        try fm.createDirectory(at: dockAppIcon, withIntermediateDirectories: true)
+        try Data(xcodeInfoJSON.utf8).write(to: dockAssets.appendingPathComponent("Contents.json"))
+
+        var dockEntries: [String] = []
+        for sz in macSizes {
+            let f1 = "dock_\(sz)x\(sz).png"
+            let f2 = "dock_\(sz)x\(sz)@2x.png"
+            try writeMacPNG(AppIcon.dock(size: CGFloat(sz), connected: true), pixels: sz, to: dockAppIcon.appendingPathComponent(f1))
+            try writeMacPNG(AppIcon.dock(size: CGFloat(sz * 2), connected: true), pixels: sz * 2, to: dockAppIcon.appendingPathComponent(f2))
+            dockEntries.append("{\"filename\":\"\(f1)\",\"idiom\":\"mac\",\"scale\":\"1x\",\"size\":\"\(sz)x\(sz)\"}")
+            dockEntries.append("{\"filename\":\"\(f2)\",\"idiom\":\"mac\",\"scale\":\"2x\",\"size\":\"\(sz)x\(sz)\"}")
+        }
+        let dockContents = """
+        {
+          "images" : [
+            \(dockEntries.joined(separator: ",\n    "))
+          ],
+          "info" : { "author" : "xcode", "version" : 1 }
+        }
+        """
+        try Data(dockContents.utf8).write(to: dockAppIcon.appendingPathComponent("Contents.json"))
+
         // 2. iOS Assets.xcassets/AppIcon.appiconset (1024x1024 opaque full-bleed)
         let iosAssets = root.appendingPathComponent("apple/ios/Resources/Assets.xcassets", isDirectory: true)
         let iosAppIcon = iosAssets.appendingPathComponent("AppIcon.appiconset", isDirectory: true)

@@ -1326,3 +1326,98 @@ final class ExtensionPlatformSockaddrSafetyTests: XCTestCase {
         #endif
     }
 }
+
+final class MacHostPolishInvariantsTests: XCTestCase {
+    @MainActor
+    func testDockCarrierProtocolLaunchPolicyAndSpuriousQuitSuppression() {
+        let config = NSWorkspace.OpenConfiguration()
+        ApplicationLaunchPolicy.configure(config)
+        XCTAssertFalse(config.addsToRecentItems)
+        XCTAssertFalse(config.activates)
+        XCTAssertTrue(config.createsNewApplicationInstance)
+
+        XCTAssertEqual(
+            SettingsDockProxyProtocol.hostPID(in: ["app", "--settings-dock-host-pid=4242"]),
+            4242
+        )
+        XCTAssertNil(SettingsDockProxyProtocol.hostPID(in: ["app", "--other"]))
+
+        // Build-number downgrade guard blocks older builds unless explicitly overridden.
+        let rejected = AppInstallLocationHelper.shouldRejectDowngrade(
+            installedBuildString: "1796865711",
+            candidateBuildString: "1796757845",
+            allowOverride: false
+        )
+        XCTAssertEqual(rejected?.installed, 1796865711)
+        XCTAssertEqual(rejected?.candidate, 1796757845)
+        XCTAssertNil(AppInstallLocationHelper.shouldRejectDowngrade(
+            installedBuildString: "1796757845",
+            candidateBuildString: "1796865711",
+            allowOverride: false
+        ))
+        XCTAssertNil(AppInstallLocationHelper.shouldRejectDowngrade(
+            installedBuildString: "1796865711",
+            candidateBuildString: "1796757845",
+            allowOverride: true
+        ))
+
+        // Spurious MenuBarExtra scene-removal termination is cancelled when user did not request quit.
+        MacHostTerminationPolicy.shared.resetForTesting()
+        defer { MacHostTerminationPolicy.shared.resetForTesting() }
+        let delegate = MacHostAppDelegate()
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+    }
+
+    func testDiagnosticRedactorAndWrappedReleaseManifest() throws {
+        let rawLog = "fetch https://sub.example.com/api?token=sec123&flag=1 authkey=tskey-auth-999 password: \"hunter2\""
+        let scrubbed = DiagnosticRedactor.redact(rawLog)
+        XCTAssertFalse(scrubbed.contains("sec123"))
+        XCTAssertFalse(scrubbed.contains("tskey-auth-999"))
+        XCTAssertFalse(scrubbed.contains("hunter2"))
+        XCTAssertTrue(scrubbed.contains("flag=1"))
+
+        let nullBetaJSON = Data("""
+        {
+          "schemaVersion": 1,
+          "channel": "beta",
+          "release": null
+        }
+        """.utf8)
+        let nullBetaManifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: nullBetaJSON)
+        XCTAssertEqual(
+            nullBetaManifest.evaluate(
+                currentVersion: "3.0.0",
+                channel: .beta,
+                appBundleID: "com.kafeifei.xdial.app",
+                isDevelopmentIdentity: false
+            ),
+            .channelUnavailable(.beta)
+        )
+
+        let wrappedStableJSON = Data("""
+        {
+          "schemaVersion": 1,
+          "channel": "stable",
+          "release": {
+            "version": "3.1.0",
+            "buildNumber": 1800000000,
+            "downloadURL": "https://updates.xdial.app/XDial-3.1.0.zip",
+            "releaseNotes": "Dock carrier polish"
+          }
+        }
+        """.utf8)
+        let wrappedManifest = try JSONDecoder().decode(UpdateReleaseManifest.self, from: wrappedStableJSON)
+        let decision = wrappedManifest.evaluate(
+            currentVersion: "3.0.0",
+            channel: .stable,
+            appBundleID: "com.kafeifei.xdial.app",
+            isDevelopmentIdentity: false,
+            currentBuildNumber: 1790000000
+        )
+        if case .updateAvailable(_, let target, _, _, _, _) = decision {
+            XCTAssertEqual(target, "3.1.0")
+        } else {
+            XCTFail("Expected updateAvailable from wrapped release feed, got \(decision)")
+        }
+    }
+}

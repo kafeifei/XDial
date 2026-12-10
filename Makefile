@@ -5,7 +5,7 @@ SINGBOX_TAGS := with_gvisor,with_quic,with_wireguard,with_utls,with_tailscale,wi
 MACOS_MIN_VERSION := 15.0
 BUILD_NUMBER ?= $(shell date +%s)
 
-.PHONY: all purity test test-go cli icons \
+.PHONY: all purity test test-go cli icons launcher \
 	xcframework-macos xcframework-ios xcframework-tvos \
 	build-macos build-macos-signed install-debug release-macos test-macos \
 	build-ios build-ios-signed build-tvos clean
@@ -29,6 +29,10 @@ icons:
 	@mkdir -p $(BUILD_DIR)/module-cache
 	xcrun swiftc -O -module-cache-path $(BUILD_DIR)/module-cache tools/gen_icons.swift apple/macos/Sources/BrandIcons.swift -o $(BUILD_DIR)/gen_icons
 	./$(BUILD_DIR)/gen_icons "$(CURDIR)"
+
+launcher:
+	@mkdir -p $(BUILD_DIR)/module-cache
+	xcrun swiftc -O -module-cache-path $(BUILD_DIR)/module-cache tools/launch_app.swift -o $(BUILD_DIR)/launch_app
 
 GO_CORE_SOURCES := $(shell find core -name '*.go') go.mod go.sum
 
@@ -80,7 +84,7 @@ build-macos-signed: xcframework-macos icons cli
 		-derivedDataPath $(CURDIR)/$(BUILD_DIR)/signed-macos-debug \
 		CURRENT_PROJECT_VERSION=$(BUILD_NUMBER) -allowProvisioningUpdates build
 
-install-debug: build-macos-signed
+install-debug: build-macos-signed launcher
 	bash scripts/install-debug.sh
 
 release-macos: xcframework-macos icons cli

@@ -331,6 +331,28 @@ public final class NetworkRecoveryCoordinator {
             }
         }
         observationBag.addObserver(wakeToken, center: wsCenter)
+
+        let screenWakeToken = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSimulatedScreenOrSessionWake()
+            }
+        }
+        observationBag.addObserver(screenWakeToken, center: wsCenter)
+
+        let sessionActiveToken = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSimulatedScreenOrSessionWake()
+            }
+        }
+        observationBag.addObserver(sessionActiveToken, center: wsCenter)
         #elseif canImport(UIKit)
         let defaultCenter = NotificationCenter.default
         let foregroundToken = defaultCenter.addObserver(
@@ -422,6 +444,14 @@ public final class NetworkRecoveryCoordinator {
         }
         lastForegroundResumeUptime = now
         onForegroundResume?()
+    }
+
+    public func handleSimulatedScreenOrSessionWake() {
+        if isSleeping {
+            handleSimulatedDidWake()
+        } else {
+            handleSimulatedForegroundResume()
+        }
     }
 
     // MARK: - Physical IPv6 Detection

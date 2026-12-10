@@ -235,6 +235,7 @@ public struct UpdateReleaseManifest: Codable, Sendable, Equatable {
         case publishedAt
         case publishedAtSnake = "published_at"
         case channel
+        case release
         case withdrawnVersionsCamel = "withdrawnVersions"
     }
 
@@ -320,23 +321,39 @@ public struct UpdateReleaseManifest: Codable, Sendable, Equatable {
             self.bundleID = "com.kafeifei.xdial.app"
         }
 
-        let feed = try UpdateChannelFeed(from: decoder)
         var resolvedGeneratedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
         if resolvedGeneratedAt == nil { resolvedGeneratedAt = try single.decodeIfPresent(String.self, forKey: .generatedAtCamel) }
         if resolvedGeneratedAt == nil { resolvedGeneratedAt = try single.decodeIfPresent(String.self, forKey: .publishedAt) }
         if resolvedGeneratedAt == nil { resolvedGeneratedAt = try single.decodeIfPresent(String.self, forKey: .publishedAtSnake) }
         self.generatedAt = resolvedGeneratedAt
 
-        if let rawChannel = try single.decodeIfPresent(String.self, forKey: .channel)?
+        let rawChannel = try single.decodeIfPresent(String.self, forKey: .channel)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           !rawChannel.isEmpty {
-            self.channels = [rawChannel: feed]
+            .lowercased()
+
+        if single.contains(.release) {
+            if let wrappedFeed = try single.decodeIfPresent(UpdateChannelFeed.self, forKey: .release) {
+                if let rawChannel, !rawChannel.isEmpty {
+                    self.channels = [rawChannel: wrappedFeed]
+                } else {
+                    self.channels = [
+                        UpdateChannel.stable.rawValue: wrappedFeed,
+                        UpdateChannel.beta.rawValue: wrappedFeed
+                    ]
+                }
+            } else {
+                self.channels = [:]
+            }
         } else {
-            self.channels = [
-                UpdateChannel.stable.rawValue: feed,
-                UpdateChannel.beta.rawValue: feed
-            ]
+            let feed = try UpdateChannelFeed(from: decoder)
+            if let rawChannel, !rawChannel.isEmpty {
+                self.channels = [rawChannel: feed]
+            } else {
+                self.channels = [
+                    UpdateChannel.stable.rawValue: feed,
+                    UpdateChannel.beta.rawValue: feed
+                ]
+            }
         }
         if let withdrawn = try container.decodeIfPresent([WithdrawnVersionRecord].self, forKey: .withdrawnVersions) {
             self.withdrawnVersions = withdrawn
@@ -684,13 +701,25 @@ public final class UpdateReleaseManager {
     private let urlSession: URLSession
 
     public init(
-        currentVersion: String = BuildIdentity.appMarketingVersion,
+        currentVersion: String? = nil,
         urlSession: URLSession = .shared,
         currentBuildNumber: Int? = nil
     ) {
-        self.currentVersion = currentVersion
+        self.currentVersion = currentVersion ?? Self.defaultInstalledReleaseVersion()
         self.urlSession = urlSession
         self.currentBuildNumber = currentBuildNumber ?? Self.defaultAppBuildNumber()
+    }
+
+    private static func defaultInstalledReleaseVersion() -> String {
+        if let rawTag = (Bundle.main.infoDictionary?["XDialReleaseTag"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTag.isEmpty,
+           SemanticVersion(parsing: rawTag) != nil {
+            return rawTag.hasPrefix("v") || rawTag.hasPrefix("V")
+                ? String(rawTag.dropFirst())
+                : rawTag
+        }
+        return BuildIdentity.appMarketingVersion
     }
 
     private static func defaultAppBuildNumber() -> Int? {

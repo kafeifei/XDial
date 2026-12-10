@@ -9,7 +9,7 @@ public struct MenuBarView: View {
     var onOpenTailscaleAuth: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
-    @State private var groupsExpanded = true
+    @AppStorage("com.kafeifei.xdial.menubar.groupsExpanded") private var groupsExpanded = true
     @State private var isTestingGroup: String?
     @State private var localActionError: String?
 
@@ -33,7 +33,7 @@ public struct MenuBarView: View {
         return VStack(alignment: .leading, spacing: 12) {
             headerSection
 
-            if let errorText = localActionError ?? store.lastError {
+            if let errorText = localActionError ?? store.runtimeLastError {
                 bannerView(text: errorText, tint: XDialTheme.failed, systemImage: "exclamationmark.triangle.fill") {
                     localActionError = nil
                     store.clearError()
@@ -146,7 +146,7 @@ public struct MenuBarView: View {
                 }
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 6) {
+                    VStack(spacing: 6) {
                         scenarioCards(targetNames: targetNames)
                     }
                 }
@@ -174,9 +174,11 @@ public struct MenuBarView: View {
     // MARK: - Groups
 
     private func groupsSection(targetNames: [String: String], scenarioGroups: [XDialLineGroup]) -> some View {
+        // When there is only 1 runtime group, `runtimeGroupRow` manages its own member scroll view
+        // so we never nest two competing vertical ScrollViews inside the popover.
         let needsGroupScroll: Bool = {
             if !store.runtimeGroups.isEmpty {
-                return store.runtimeGroups.count > 1 || (store.runtimeGroups.first?.members.count ?? 0) > 4
+                return store.runtimeGroups.count > 1
             }
             return scenarioGroups.count > 2
         }()
@@ -390,6 +392,7 @@ public struct MenuBarView: View {
                     .lineLimit(1)
                 Spacer()
                 Button("退出") {
+                    MacHostTerminationPolicy.shared.markExplicitQuitRequested()
                     NSApplication.shared.terminate(nil)
                 }
                 .buttonStyle(.plain)

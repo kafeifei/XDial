@@ -124,6 +124,8 @@ public enum LaunchAtLoginController {
 
 public enum AppInstallLocationError: LocalizedError, Sendable {
     case codesignVerificationFailed(String)
+    case identityMismatch(String)
+    case downgradeRejected(installed: Int64, candidate: Int64)
     case stagingCopyFailed(String)
     case quarantineRemovalFailed(String)
     case replaceFailed(String)
@@ -132,6 +134,10 @@ public enum AppInstallLocationError: LocalizedError, Sendable {
         switch self {
         case .codesignVerificationFailed(let detail):
             return "应用签名校验失败，已中止迁移：\(detail)"
+        case .identityMismatch(let detail):
+            return "目标应用签名或身份不匹配，已中止覆盖：\(detail)"
+        case .downgradeRejected(let installed, let candidate):
+            return "已安装的应用构建号 (\(installed)) 高于当前版本 (\(candidate))，已阻止降级覆盖"
         case .stagingCopyFailed(let detail):
             return "暂存复制到应用程序目录失败：\(detail)"
         case .quarantineRemovalFailed(let detail):
@@ -169,7 +175,8 @@ public enum AppInstallLocationHelper: Sendable {
         return URL(fileURLWithPath: "/Applications/\(appName)", isDirectory: true)
     }
 
-    /// Verifies the current bundle signature, stages a copy into `/Applications`, strips `com.apple.quarantine`,
+    /// Verifies the current bundle signature, checks downgrade and identity gates against any existing `/Applications`
+    /// installation, terminates any outgoing host at `targetInstallURL`, stages a copy, strips `com.apple.quarantine`,
     /// and atomically replaces `targetInstallURL`, returning the installed bundle URL.
     public static func installBundleToApplications() throws -> URL {
         let sourceURL = canonicalBundleURL()
@@ -181,6 +188,11 @@ public enum AppInstallLocationHelper: Sendable {
                 try runTool("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", sourceURL.path])
             } catch {
                 throw AppInstallLocationError.codesignVerificationFailed(error.localizedDescription)
+            }
+
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                try validateReplacementCompatibility(sourceURL: sourceURL, existingTargetURL: targetURL)
+                terminateRunningInstances(at: canonicalTargetURL)
             }
 
             let applicationsDir = targetURL.deletingLastPathComponent()
@@ -228,8 +240,69 @@ public enum AppInstallLocationHelper: Sendable {
         return targetURL
     }
 
+    public static func shouldRejectDowngrade(
+        installedBuildString: String?,
+        candidateBuildString: String?,
+        allowOverride: Bool = ProcessInfo.processInfo.environment["XDIAL_ALLOW_DOWNGRADE"] == "1"
+    ) -> (installed: Int64, candidate: Int64)? {
+        guard !allowOverride,
+              let installedRaw = installedBuildString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let candidateRaw = candidateBuildString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let installed = Int64(installedRaw),
+              let candidate = Int64(candidateRaw),
+              candidate < installed else {
+            return nil
+        }
+        return (installed, candidate)
+    }
+
+    private static func validateReplacementCompatibility(sourceURL: URL, existingTargetURL: URL) throws {
+        let sourceBundle = Bundle(url: sourceURL)
+        let targetBundle = Bundle(url: existingTargetURL)
+
+        let sourceID = sourceBundle?.bundleIdentifier
+        let targetID = targetBundle?.bundleIdentifier
+        if let sourceID, let targetID, sourceID != targetID {
+            throw AppInstallLocationError.identityMismatch("Bundle ID 不一致（当前 \(sourceID)，目标 \(targetID)）")
+        }
+
+        let sourceBuild = sourceBundle?.infoDictionary?["CFBundleVersion"] as? String
+        let targetBuild = targetBundle?.infoDictionary?["CFBundleVersion"] as? String
+        if let rejected = shouldRejectDowngrade(installedBuildString: targetBuild, candidateBuildString: sourceBuild) {
+            throw AppInstallLocationError.downgradeRejected(installed: rejected.installed, candidate: rejected.candidate)
+        }
+    }
+
+    private static func terminateRunningInstances(at canonicalTargetURL: URL) {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let matching = NSWorkspace.shared.runningApplications.filter { app in
+            guard app.processIdentifier != selfPID,
+                  let bundleURL = app.bundleURL else {
+                return false
+            }
+            let canonicalAppURL = bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+            return canonicalAppURL == canonicalTargetURL
+                || canonicalAppURL.path.hasPrefix(canonicalTargetURL.path + "/")
+        }
+        guard !matching.isEmpty else { return }
+        for app in matching {
+            _ = app.terminate()
+        }
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if matching.allSatisfy({ $0.isTerminated }) {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        for app in matching where !app.isTerminated {
+            _ = app.forceTerminate()
+        }
+    }
+
     /// Runs optional pre-launch cleanup (such as stopping the control socket and releasing the single-instance lock),
-    /// launches the installed bundle at `targetURL`, awaits its launch completion, and terminates the current process.
+    /// launches the installed bundle at `targetURL` without creating a sticky Dock Recent-Apps tile, awaits its launch,
+    /// and terminates the current process.
     @MainActor
     public static func launchInstalledBundleAndTerminate(
         at targetURL: URL,
@@ -238,13 +311,14 @@ public enum AppInstallLocationHelper: Sendable {
         await beforeLaunchCleanup?()
 
         let openConfig = NSWorkspace.OpenConfiguration()
-        openConfig.createsNewApplicationInstance = true
+        ApplicationLaunchPolicy.configure(openConfig)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             NSWorkspace.shared.openApplication(at: targetURL, configuration: openConfig) { _, _ in
                 continuation.resume()
             }
         }
 
+        MacHostTerminationPolicy.shared.markExplicitQuitRequested()
         NSApp?.terminate(nil)
     }
 
@@ -321,15 +395,50 @@ public enum AppInstallLocationHelper: Sendable {
     }
 }
 
-/// Application delegate for the macOS menu-bar host supporting non-blocking async tunnel drain on quit.
+/// Tracks explicit user/system quit intent so spurious SwiftUI `MenuBarExtra` scene removals
+/// never kill the background menu-bar agent.
+@MainActor
+public final class MacHostTerminationPolicy {
+    public static let shared = MacHostTerminationPolicy()
+
+    public private(set) var explicitlyQuitting = false
+
+    private init() {}
+
+    public func markExplicitQuitRequested() {
+        explicitlyQuitting = true
+    }
+
+    public func resetForTesting() {
+        explicitlyQuitting = false
+    }
+
+    public var isCurrentAppleEventQuit: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else {
+            return false
+        }
+        // kCoreEventClass ('aevt') = 0x61657674, kAEQuitApplication ('quit') = 0x71756974
+        return event.eventClass == AEEventClass(0x61657674) && event.eventID == AEEventID(0x71756974)
+    }
+}
+
+/// Application delegate for the macOS menu-bar host supporting spurious-quit suppression,
+/// Finder/Spotlight reopen recovery, and non-modal async teardown on quit.
 @MainActor
 public final class MacHostAppDelegate: NSObject, NSApplicationDelegate {
     public var onBeforeTerminate: (@MainActor () async -> Void)?
-    private var isDrainingTermination = false
-    private var didReplyToTermination = false
+    public var onReopenRequested: (@MainActor () -> Void)?
+
+    private var terminationApproved = false
+    private var drainTask: Task<Void, Never>?
 
     public override init() {
         super.init()
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = notification
+        _ = NSApp?.setActivationPolicy(.accessory)
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -337,30 +446,50 @@ public final class MacHostAppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        _ = (sender, flag)
+        onReopenRequested?()
+        return false
+    }
+
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if isDrainingTermination {
-            return didReplyToTermination ? .terminateNow : .terminateLater
+        _ = sender
+        if terminationApproved {
+            return .terminateNow
         }
+        if drainTask != nil {
+            return .terminateCancel
+        }
+
+        let policy = MacHostTerminationPolicy.shared
+        guard policy.explicitlyQuitting || policy.isCurrentAppleEventQuit else {
+            // Spurious termination triggered by SwiftUI MenuBarExtra scene removal/rebuild; keep host alive.
+            return .terminateCancel
+        }
+
         guard let drain = onBeforeTerminate else {
+            terminationApproved = true
             return .terminateNow
         }
 
-        isDrainingTermination = true
-        let timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            self?.finishTerminationDrain()
-        }
-        Task { @MainActor [weak self] in
+        // Use .terminateCancel + normal main-runloop async drain + re-issue terminate(nil)
+        // instead of .terminateLater, avoiding AppKit's modal termination runloop stall.
+        drainTask = Task { @MainActor [weak self] in
+            let timeout = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                self?.completeDrainAndTerminate()
+            }
             await drain()
-            timeoutTask.cancel()
-            self?.finishTerminationDrain()
+            timeout.cancel()
+            self?.completeDrainAndTerminate()
         }
-        return .terminateLater
+        return .terminateCancel
     }
 
-    private func finishTerminationDrain() {
-        guard !didReplyToTermination else { return }
-        didReplyToTermination = true
-        NSApplication.shared.reply(toApplicationShouldTerminate: true)
+    private func completeDrainAndTerminate() {
+        guard !terminationApproved else { return }
+        terminationApproved = true
+        drainTask = nil
+        NSApplication.shared.terminate(nil)
     }
 }

@@ -63,6 +63,18 @@ public enum BuildIdentity: Sendable {
         #endif
     }
 
+    public static var settingsUIBundleID: String {
+        "\(appBundleID).settings-ui"
+    }
+
+    public static var settingsDockActivationNotificationName: String {
+        "\(appBundleID).settings-dock.activate"
+    }
+
+    public static var settingsDockDismissalNotificationName: String {
+        "\(appBundleID).settings-dock.dismiss"
+    }
+
     public static var appMarketingVersion: String {
         let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)

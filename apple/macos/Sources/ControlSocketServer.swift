@@ -599,7 +599,7 @@ public final class ControlSocketServer: @unchecked Sendable {
                 .object([
                     "timestamp": .string(formatter.string(from: entry.timestamp)),
                     "level": .int(Int64(entry.level)),
-                    "message": .string(entry.message)
+                    "message": .string(DiagnosticRedactor.redact(entry.message))
                 ])
             }
             return .success(.object([
@@ -659,7 +659,7 @@ public final class ControlSocketServer: @unchecked Sendable {
                 "endpoint_tag": .string(ts.endpointTag),
                 "backend_state": .string(ts.backendState),
                 "state_text": .string(ts.stateText),
-                "auth_url": ts.authURL.map { .string($0) } ?? .null,
+                "auth_url": ts.authURL.map { .string(DiagnosticRedactor.redact($0)) } ?? .null,
                 "network_name": ts.networkName.map { .string($0) } ?? .null,
                 "magic_dns_suffix": ts.magicDNSSuffix.map { .string($0) } ?? .null,
                 "self_ips": .array((ts.selfPeer?.tailscaleIPs ?? []).map { .string($0) }),
@@ -673,7 +673,7 @@ public final class ControlSocketServer: @unchecked Sendable {
                 "endpoint_tag": .string(oc.endpointTag),
                 "state": .string(oc.state),
                 "state_text": .string(oc.stateText),
-                "error": oc.error.map { .string($0) } ?? .null,
+                "error": oc.error.map { .string(DiagnosticRedactor.redact($0)) } ?? .null,
                 "ipv4": .array(oc.ipv4.map { .string($0) }),
                 "ipv6": .array(oc.ipv6.map { .string($0) }),
                 "dns": .array(oc.dns.map { .string($0) }),
@@ -682,12 +682,12 @@ public final class ControlSocketServer: @unchecked Sendable {
             ])
         }
 
-        let lastErr = store.lastError ?? {
+        let lastErr = (store.runtimeLastError ?? {
             if case .failed(let msg) = store.connectionPhase {
                 return msg
             }
             return nil
-        }()
+        }()).map(DiagnosticRedactor.redact)
 
         return .object([
             "app_version": .string(BuildIdentity.appMarketingVersion),
@@ -746,8 +746,8 @@ public final class ControlSocketServer: @unchecked Sendable {
             ]),
             .object([
                 "name": .string("last_error_clear"),
-                "ok": .bool(store.lastError == nil),
-                "detail": .string(store.lastError ?? "无错误")
+                "ok": .bool(store.runtimeLastError == nil),
+                "detail": .string(store.runtimeLastError.map(DiagnosticRedactor.redact) ?? "无错误")
             ])
         ]
 
@@ -797,5 +797,22 @@ public final class ControlSocketServer: @unchecked Sendable {
             return nil
         }
         return Int(intValue)
+    }
+}
+
+/// Scrubs sensitive query parameters and key-value credentials from diagnostic RPC logs and errors.
+public enum DiagnosticRedactor {
+    private static let pattern: NSRegularExpression? = {
+        let keys = "auth_?key|password|passwd|secret|access_?token|token|private_?key|preshared_?key|webvpn|cookie"
+        return try? NSRegularExpression(
+            pattern: "(?i)\\b(\(keys))(\\s*[:=]\\s*\"?)([^\"&\\s,;]+)",
+            options: []
+        )
+    }()
+
+    public static func redact(_ text: String) -> String {
+        guard !text.isEmpty, let regex = pattern else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1$2[REDACTED]")
     }
 }

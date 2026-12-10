@@ -550,6 +550,7 @@ final class XDialSharedTests: XCTestCase {
             XCTAssertTrue(message.contains("无法删除线路"))
         }
         XCTAssertNotNil(store.lastError)
+        XCTAssertNil(store.runtimeLastError)
         XCTAssertTrue(store.library.lines.contains(where: { $0.id == "hk-1" }))
 
         XCTAssertThrowsError(try store.deleteGroup(id: "group-hk")) { error in

@@ -2,6 +2,121 @@ import AppKit
 import Observation
 import SwiftUI
 
+extension Notification.Name {
+    static let xdialRequestOpenWorkspace = Notification.Name("com.kafeifei.xdial.open-workspace")
+}
+
+/// Self-heals `MenuBarExtra(isInserted:)` if macOS drops the status item across display/notch changes,
+/// while guarding against redundant `Binding` writes that could trigger SwiftUI scene invalidation loops.
+@MainActor
+@Observable
+final class MenuBarPresenceController {
+    private(set) var isInserted = true
+    @ObservationIgnored private var consecutiveMissingSamples = 0
+    @ObservationIgnored private var rebuildAttempts = 0
+    @ObservationIgnored private let maxRebuildAttempts = 3
+    @ObservationIgnored private var sessionActive = true
+    @ObservationIgnored private var monitorTask: Task<Void, Never>?
+    @ObservationIgnored private var rebuildTask: Task<Void, Never>?
+    @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
+
+    var insertionBinding: Binding<Bool> {
+        Binding(
+            get: { self.isInserted },
+            set: { next in
+                guard self.isInserted != next else { return }
+                self.isInserted = next
+            }
+        )
+    }
+
+    func start() {
+        guard monitorTask == nil else { return }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.sessionActive = false
+                    self?.consecutiveMissingSamples = 0
+                }
+            }
+        )
+        workspaceObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.sessionActive = true
+                    self?.consecutiveMissingSamples = 0
+                }
+            }
+        )
+        monitorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                self?.checkPresence()
+            }
+        }
+    }
+
+    func stop() {
+        monitorTask?.cancel()
+        monitorTask = nil
+        rebuildTask?.cancel()
+        rebuildTask = nil
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    func recoverOnReopen() {
+        guard !MacHostTerminationPolicy.shared.explicitlyQuitting else { return }
+        rebuildAttempts = 0
+        consecutiveMissingSamples = 0
+        if !isInserted {
+            isInserted = true
+        }
+    }
+
+    private func checkPresence() {
+        guard !MacHostTerminationPolicy.shared.explicitlyQuitting,
+              rebuildTask == nil,
+              sessionActive,
+              !NSScreen.screens.isEmpty,
+              NSMenu.menuBarVisible() else {
+            consecutiveMissingSamples = 0
+            return
+        }
+
+        guard let app = NSApp else {
+            consecutiveMissingSamples = 0
+            return
+        }
+        let hasStatusWindow = app.windows.contains { window in
+            window.level == .statusBar && window.isVisible
+        }
+        if hasStatusWindow {
+            consecutiveMissingSamples = 0
+            rebuildAttempts = 0
+            return
+        }
+
+        consecutiveMissingSamples += 1
+        guard consecutiveMissingSamples >= 3, rebuildAttempts < maxRebuildAttempts else {
+            return
+        }
+        consecutiveMissingSamples = 0
+        rebuildAttempts += 1
+        isInserted = false
+        rebuildTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled, !MacHostTerminationPolicy.shared.explicitlyQuitting else { return }
+            self.isInserted = true
+            self.rebuildTask = nil
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class MacAppRuntimeCoordinator {
@@ -10,6 +125,8 @@ final class MacAppRuntimeCoordinator {
     @ObservationIgnored let updateManager: UpdateReleaseManager
     @ObservationIgnored let controlServer: ControlSocketServer
     @ObservationIgnored let singleInstanceLock = HostSingleInstanceLock()
+    @ObservationIgnored let windowLifecycle = WorkspaceWindowLifecycleController()
+    let menuBarPresence = MenuBarPresenceController()
     var pendingDeepLink: WorkspaceDeepLink?
     @ObservationIgnored private var didStart = false
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
@@ -35,10 +152,17 @@ final class MacAppRuntimeCoordinator {
         guard !didStart else { return }
         guard singleInstanceLock.tryAcquire() else {
             HostSingleInstanceLock.activateExistingInstance()
-            NSApplication.shared.terminate(nil)
+            MacHostTerminationPolicy.shared.markExplicitQuitRequested()
+            if let app = NSApp {
+                app.terminate(nil)
+            } else {
+                Darwin.exit(0)
+            }
             return
         }
         didStart = true
+        windowLifecycle.start()
+        menuBarPresence.start()
 
         appActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -69,6 +193,8 @@ final class MacAppRuntimeCoordinator {
             NotificationCenter.default.removeObserver(observer)
             appActiveObserver = nil
         }
+        menuBarPresence.stop()
+        windowLifecycle.stop()
         store.prepareForHostExit()
         controlServer.stop()
         singleInstanceLock.release()
@@ -79,6 +205,8 @@ final class MacAppRuntimeCoordinator {
             NotificationCenter.default.removeObserver(observer)
             appActiveObserver = nil
         }
+        menuBarPresence.stop()
+        windowLifecycle.stop()
         store.prepareForHostExit()
         controlServer.stop()
         singleInstanceLock.release()
@@ -91,6 +219,7 @@ private struct MenuBarLabel: View {
 
     let store: AppStore
     let updateManager: UpdateReleaseManager
+    let onRequestOpenWorkspace: () -> Void
     @State private var animationFrame = 0
 
     private var connection: MenuBarStatusIcon.ConnectionState {
@@ -108,7 +237,7 @@ private struct MenuBarLabel: View {
         if case .failed = store.connectionPhase {
             return true
         }
-        return store.lastError != nil
+        return store.runtimeLastError != nil
     }
 
     private var updateAvailable: Bool {
@@ -120,7 +249,6 @@ private struct MenuBarLabel: View {
     }
 
     var body: some View {
-        let isConnected = store.connectionPhase.isConnected
         Image(nsImage: MenuBarStatusIcon.image(
             connection: connection,
             badge: .resolve(hasError: hasError, updateAvailable: updateAvailable),
@@ -145,15 +273,8 @@ private struct MenuBarLabel: View {
                 animationFrame = (animationFrame + 1) % MenuBarStatusIcon.animationFramesPerCycle
             }
         }
-        .onAppear {
-            if NSApp.activationPolicy() == .regular {
-                AppIcon.applyDockState(connected: isConnected)
-            }
-        }
-        .onChange(of: isConnected) { _, nextConnected in
-            if NSApp.activationPolicy() == .regular {
-                AppIcon.applyDockState(connected: nextConnected)
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .xdialRequestOpenWorkspace)) { _ in
+            onRequestOpenWorkspace()
         }
     }
 }
@@ -171,10 +292,22 @@ struct XDialMacApp: App {
         appDelegate.onBeforeTerminate = { @MainActor [weak coord] in
             await coord?.gracefulShutdown()
         }
+        appDelegate.onReopenRequested = { @MainActor [weak coord] in
+            let wasInserted = coord?.menuBarPresence.isInserted ?? true
+            coord?.menuBarPresence.recoverOnReopen()
+            if wasInserted {
+                NotificationCenter.default.post(name: .xdialRequestOpenWorkspace, object: nil)
+            } else {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(100))
+                    NotificationCenter.default.post(name: .xdialRequestOpenWorkspace, object: nil)
+                }
+            }
+        }
     }
 
     var body: some Scene {
-        MenuBarExtra {
+        MenuBarExtra(isInserted: coordinator.menuBarPresence.insertionBinding) {
             MenuBarView(
                 store: coordinator.store,
                 extensionInstaller: coordinator.extensionInstaller,
@@ -191,7 +324,8 @@ struct XDialMacApp: App {
         } label: {
             MenuBarLabel(
                 store: coordinator.store,
-                updateManager: coordinator.updateManager
+                updateManager: coordinator.updateManager,
+                onRequestOpenWorkspace: openWorkspaceWindow
             )
         }
         .menuBarExtraStyle(.window)
@@ -206,26 +340,10 @@ struct XDialMacApp: App {
                     coordinator.prepareForRelaunch()
                 }
             )
+            .background(WorkspaceWindowTagAccessor())
             .onAppear {
-                NSApp.setActivationPolicy(.regular)
-                AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            .onDisappear {
-                Task { @MainActor in
-                    let hasOtherRegularWindow = NSApp.windows.contains { window in
-                        let className = NSStringFromClass(type(of: window))
-                        guard !className.contains("MenuBarExtra"),
-                              !className.contains("StatusBar"),
-                              !className.contains("Popup") else {
-                            return false
-                        }
-                        return window.isVisible && (window.canBecomeMain || window.isSheet || window.attachedSheet != nil)
-                    }
-                    if !hasOtherRegularWindow {
-                        NSApp.setActivationPolicy(.accessory)
-                    }
-                }
+                coordinator.windowLifecycle.prepareToPresentWorkspaceWindow()
+                NSApp?.activate(ignoringOtherApps: true)
             }
         }
         .defaultSize(width: 1040, height: 680)
@@ -236,28 +354,24 @@ struct XDialMacApp: App {
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
+            CommandGroup(replacing: .appTermination) {
+                Button("退出 \(BuildIdentity.tunnelDisplayName)") {
+                    MacHostTerminationPolicy.shared.markExplicitQuitRequested()
+                    NSApplication.shared.terminate(nil)
+                }
+                .keyboardShortcut("q", modifiers: .command)
+            }
         }
     }
 
     private func openWorkspaceWindow() {
-        for window in NSApp.windows where NSStringFromClass(type(of: window)).contains("MenuBarExtra") {
+        for window in (NSApp?.windows ?? []) where NSStringFromClass(type(of: window)).contains("MenuBarExtra") {
             window.orderOut(nil)
         }
-        NSApp.setActivationPolicy(.regular)
-        AppIcon.applyDockState(connected: coordinator.store.connectionPhase.isConnected)
+        coordinator.windowLifecycle.prepareToPresentWorkspaceWindow()
         openWindow(id: "workspace")
         Task { @MainActor in
-            NSApp.activate(ignoringOtherApps: true)
-            for window in NSApp.windows where
-                window.identifier?.rawValue == "workspace"
-                || window.identifier?.rawValue.hasPrefix("workspace-") == true
-                || window.title == BuildIdentity.tunnelDisplayName
-            {
-                if window.isMiniaturized {
-                    window.deminiaturize(nil)
-                }
-                window.makeKeyAndOrderFront(nil)
-            }
+            coordinator.windowLifecycle.bringWorkspaceWindowForward()
         }
     }
 }

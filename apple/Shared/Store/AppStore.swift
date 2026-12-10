@@ -9,6 +9,9 @@ public final class AppStore {
     public private(set) var isBootstrapped = false
     public private(set) var isBusy = false
     public private(set) var lastError: String?
+    /// Tracks only lifecycle / tunnel / runtime failures (excluding synchronous Workspace CRUD validation rejections)
+    /// so routine configuration validation checks never turn the Menu Bar icon into an active runtime failure badge.
+    public private(set) var runtimeLastError: String?
     public private(set) var lastNotice: String?
     public private(set) var migrationSummary: MigrationSummary?
     public private(set) var lastCompiledPayload: CompiledScenarioPayload?
@@ -93,6 +96,7 @@ public final class AppStore {
             case .connected:
                 self.wasTunnelActive = true
                 self.lastError = nil
+                self.runtimeLastError = nil
                 self.streamReconnectAttempt = 0
                 self.recoveryCoordinator.recordTunnelConnected()
                 if !self.isConnecting && !self.isDisconnecting {
@@ -122,6 +126,7 @@ public final class AppStore {
                 self.clearAppliedRuntimeState()
                 if !message.isEmpty {
                     self.lastError = message
+                    self.runtimeLastError = message
                 }
                 if wasActive, !self.isConnecting, !self.isDisconnecting, !self.recoveryCoordinator.explicitDisconnect {
                     let dropMessage = message.isEmpty ? self.lastError : message
@@ -307,6 +312,7 @@ public final class AppStore {
 
     public func clearError() {
         lastError = nil
+        runtimeLastError = nil
     }
 
     public func clearNotice() {
@@ -330,8 +336,10 @@ public final class AppStore {
             }
             self.isBootstrapped = true
             self.lastError = nil
+            self.runtimeLastError = nil
         } catch {
             self.lastError = error.localizedDescription
+            self.runtimeLastError = error.localizedDescription
         }
 
         await tunnelController.prepare()
@@ -481,6 +489,7 @@ public final class AppStore {
         self.credentials = reloadedCredentials
         self.isBootstrapped = true
         self.lastError = nil
+        self.runtimeLastError = nil
         if connectionPhase.isConnected {
             refreshPendingRuntimeChangesState()
         } else {
@@ -1354,10 +1363,12 @@ public final class AppStore {
                 self.refreshPendingRuntimeChangesState()
                 self.wasTunnelActive = true
                 self.lastError = nil
+                self.runtimeLastError = nil
                 self.recoveryCoordinator.recordTunnelConnected()
             } catch {
                 guard self.tunnelOpGeneration == opGen else { return }
                 self.lastError = error.localizedDescription
+                self.runtimeLastError = error.localizedDescription
                 if currentIsAutomaticRetry {
                     self.recoveryCoordinator.handleUnexpectedTunnelDrop(
                         lastError: error.localizedDescription,
