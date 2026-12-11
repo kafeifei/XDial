@@ -1151,18 +1151,32 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		}
 	}
 	// reselect points a selector group whose selection is no longer among its usable members at
-	// its first usable member (or at nothing), and tells the user which node was given up and why.
+	// its first usable member (or at nothing). Both passes below may move a selection, possibly
+	// twice; reportReselections tells the user once per group, from the selection before the merge
+	// (selectedBefore) to the one it ends up with.
+	selectedBefore := make(map[string]string, len(lib.Groups))
+	for _, g := range lib.Groups {
+		selectedBefore[g.ID] = g.Selected
+	}
 	reselect := func(grp *model.LineGroup, effective []string) {
 		if grp.Selected == "" || slices.Contains(effective, grp.Selected) {
 			return
 		}
-		old := grp.Selected
 		grp.Selected = ""
 		if len(effective) > 0 {
 			grp.Selected = effective[0]
-			warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，已改选「%s」", grp.Name, names.target(old), unusableReason(old), names.target(grp.Selected)))
-		} else {
-			warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，组里已没有可选的节点", grp.Name, names.target(old), unusableReason(old)))
+		}
+	}
+	reportReselections := func() {
+		for _, grp := range lib.Groups {
+			old := selectedBefore[grp.ID]
+			switch {
+			case old == "" || old == grp.Selected:
+			case grp.Selected == "":
+				warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，组里已没有可选的节点", grp.Name, names.target(old), unusableReason(old)))
+			default:
+				warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，已改选「%s」", grp.Name, names.target(old), unusableReason(old), names.target(grp.Selected)))
+			}
 		}
 	}
 	// A line that loses its front proxy connects to its server directly from then on; that is only
@@ -1367,6 +1381,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		reselect(grp, effectiveGroupMembersFromIndex(*grp, enabledBySource))
 		groupByID[grp.ID] = *grp
 	}
+	reportReselections()
 
 	// Clean any line extra.detour pointing to an unusable/empty group.
 	for i := range lib.Lines {
