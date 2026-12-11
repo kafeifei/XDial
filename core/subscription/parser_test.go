@@ -972,8 +972,11 @@ proxies:
 	if !strings.Contains(joined, "原兜底出口") || !strings.Contains(joined, "已自动切换至") {
 		t.Errorf("expected explicit FinalLineID switch warning, got:\n%s", joined)
 	}
-	if !strings.Contains(joined, "规则 \"rs-jp\" 原出口") {
-		t.Errorf("expected explicit rule fallback warning, got:\n%s", joined)
+	if !strings.Contains(joined, "规则「JP Rules」原出口「日本 01」在订阅里已不存在") {
+		t.Errorf("expected explicit rule fallback warning by name, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "rs-jp") || strings.Contains(joined, res1.Groups[0].ID) {
+		t.Errorf("warnings must name objects, not show their IDs:\n%s", joined)
 	}
 
 	// Case 2: No FollowSourceID group and another source has no fallback for sourceID -> fallback to direct
@@ -1021,8 +1024,8 @@ proxies:
 				FinalLineID: "deleted-node",
 			},
 		},
-	}, "sub-empty", nil, nil)
-	if len(pruneWarns) != 1 || !strings.Contains(pruneWarns[0], "已回退为直连 (direct)") {
+	}, &mergeState{sourceID: "sub-empty"})
+	if len(pruneWarns) != 1 || !strings.Contains(pruneWarns[0], "已回退为直连") || strings.Contains(pruneWarns[0], "(direct)") {
 		t.Errorf("expected direct fallback warning, got %v", pruneWarns)
 	}
 	_ = libDirectFallback
@@ -1163,7 +1166,7 @@ Surge SOCKS TLS = socks5-tls, 1.2.3.4, 1080, username=u, password=p
 		},
 		Scenarios: []model.Scenario{{ID: "s1", Name: "S1", FinalLineID: model.LineDirect}},
 	}
-	pruneStaleReferences(libDetour, "sub-x", nil, nil)
+	pruneStaleReferences(libDetour, &mergeState{sourceID: "sub-x"})
 	for _, ln := range libDetour.Lines {
 		_, hasDetour := ln.Extra["detour"]
 		if ln.ID == "l-ok-detour" {

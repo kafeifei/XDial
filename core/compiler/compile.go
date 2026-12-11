@@ -180,7 +180,7 @@ func (c *compilerState) visitTarget(id string) error {
 
 	if ln, ok := c.lineMap[id]; ok {
 		if !ln.IsEnabled() {
-			return fmt.Errorf("引用的线路 %q 已禁用", id)
+			return fmt.Errorf("引用的线路 %q 已停用", id)
 		}
 		if detour, ok := ln.Extra["detour"].(string); ok && detour != "" {
 			if err := c.visitTarget(detour); err != nil {
@@ -358,6 +358,10 @@ func (c *compilerState) buildOutboundsAndEndpoints() ([]map[string]any, []map[st
 			}
 			if grp.Interval != "" {
 				g["interval"] = grp.Interval
+				if needsIdleTimeout(grp.Interval) {
+					// idle_timeout = max(30m, interval): see urlTestIdleTimeoutDefault.
+					g["idle_timeout"] = grp.Interval
+				}
 			}
 			if grp.ToleranceMS > 0 {
 				g["tolerance"] = grp.ToleranceMS
@@ -399,8 +403,8 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 
 	switch ln.Type {
 	case model.LineTypeShadowsocks:
-		if ln.Method != "" {
-			out["method"] = ln.Method
+		if method := NormalizeShadowsocksMethod(ln.Method); method != "" {
+			out["method"] = method
 		}
 		if cred != "" {
 			out["password"] = cred
@@ -533,8 +537,8 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 		if ln.CongestionControl != "" {
 			out["congestion_control"] = ln.CongestionControl
 		}
-		if ln.UDPRelayMode != "" {
-			out["udp_relay_mode"] = ln.UDPRelayMode
+		if mode := NormalizeTUICUDPRelayMode(ln.UDPRelayMode); mode != "" {
+			out["udp_relay_mode"] = mode
 		}
 		if ln.ZeroRTTHandshake {
 			out["zero_rtt_handshake"] = true
@@ -738,7 +742,7 @@ func (c *compilerState) compileEndpoint(ln model.Line) (map[string]any, error) {
 		if wg == nil {
 			return nil, fmt.Errorf("WireGuard 线路 %s 缺少 wireguard 配置", ln.ID)
 		}
-		ep["address"] = wg.LocalAddress
+		ep["address"] = NormalizeWireGuardPrefixes(wg.LocalAddress)
 		privKey, err := c.resolveCredential(wg.PrivateKeyRef, fmt.Sprintf("WireGuard 私钥 %s", ln.ID))
 		if err != nil {
 			return nil, err
@@ -764,7 +768,7 @@ func (c *compilerState) compileEndpoint(ln model.Line) (map[string]any, error) {
 				peer["pre_shared_key"] = psk
 			}
 			if len(p.AllowedIPs) > 0 {
-				peer["allowed_ips"] = p.AllowedIPs
+				peer["allowed_ips"] = NormalizeWireGuardPrefixes(p.AllowedIPs)
 			}
 			if len(p.Reserved) > 0 {
 				peer["reserved"] = p.Reserved
@@ -1166,6 +1170,14 @@ func compileRuleSet(rs model.RuleSet, ruleSetCacheDir string) map[string]any {
 	}
 }
 
+// defaultRealityUTLSFingerprint is the uTLS fingerprint a REALITY client without one uses. sing-box
+// refuses to start a REALITY client without uTLS ("uTLS is required by reality client"), while
+// subscriptions and share links often leave the fingerprint out. Xray-core treats an empty
+// fingerprint as Chrome (transport/internet/tls/tls.go: GetFingerprint("") returns
+// utls.HelloChrome_Auto), and subscription generators such as 3x-ui fill in "chrome" for Mihomo
+// REALITY nodes that set none; XDial does the same, so libraries that already hold such nodes work.
+const defaultRealityUTLSFingerprint = "chrome"
+
 func buildTLS(t *model.TLSOptions, forceEnabled bool) map[string]any {
 	if t == nil && !forceEnabled {
 		return nil
@@ -1193,10 +1205,14 @@ func buildTLS(t *model.TLSOptions, forceEnabled bool) map[string]any {
 	if t.CertificatePEM != "" {
 		m["certificate"] = t.CertificatePEM
 	}
-	if t.UTLSFingerprint != "" {
+	fingerprint := strings.TrimSpace(t.UTLSFingerprint)
+	if fingerprint == "" && t.Reality != nil && t.Reality.Enabled {
+		fingerprint = defaultRealityUTLSFingerprint
+	}
+	if fingerprint != "" {
 		m["utls"] = map[string]any{
 			"enabled":     true,
-			"fingerprint": t.UTLSFingerprint,
+			"fingerprint": fingerprint,
 		}
 	}
 	if t.Reality != nil && t.Reality.Enabled {

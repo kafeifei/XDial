@@ -508,10 +508,27 @@ var hostReloadFn = requestHostReload
 
 // requestHostReload asks the host of the given identity to re-read library.enc and the keychain.
 // A host that is not running is a normal outcome, not an error.
-func requestHostReload(identity string) (state string, detail string) {
-	sockPath, _, _, sockErr := resolveControlSocket(identity)
+//
+// verifyIdentity is set when identity was given explicitly (--identity) rather than reported by the
+// host. XDIAL_SOCKET names a socket, not an install, so the host behind it is then asked which
+// install it is first: reloading another install's host would be reported as done while the host
+// that holds the synced credentials in memory keeps the old ones and writes them back on its next
+// save.
+func requestHostReload(identity string, verifyIdentity bool) (state string, detail string) {
+	sockPath, _, isEnvOverride, sockErr := resolveControlSocket(identity)
 	if sockErr != nil {
 		return hostReloadFailed, sockErr.Message
+	}
+	if isEnvOverride && verifyIdentity && identity != "" {
+		hostIdentity, queryErr := queryHostIdentity(sockPath)
+		switch {
+		case queryErr != nil && queryErr.Code == "ERR_HOST_UNAVAILABLE":
+			return hostReloadNotRunning, ""
+		case queryErr != nil:
+			return hostReloadFailed, fmt.Sprintf("无法确认 XDIAL_SOCKET (%s) 背后的宿主是 release 还是 debug（%s），没有发送重载；请取消 XDIAL_SOCKET 后执行 `xdial --identity %s reload`", sockPath, queryErr.Message, identity)
+		case hostIdentity != identity:
+			return hostReloadFailed, fmt.Sprintf("XDIAL_SOCKET (%s) 背后是 %s 宿主，而凭据同步到的是 %s 的钥匙串项，没有向它发送重载；请取消 XDIAL_SOCKET 后执行 `xdial --identity %s reload`", sockPath, hostIdentity, identity, identity)
+		}
 	}
 	if _, rpcErr := callControlSocket(sockPath, "reload", nil); rpcErr != nil {
 		if rpcErr.Code == "ERR_HOST_UNAVAILABLE" {
@@ -527,6 +544,8 @@ type doctorCheck struct {
 	Status string `json:"status"` // "ok", "warn", "error"
 	Detail string `json:"detail"`
 	Hint   string `json:"hint,omitempty"`
+	// Code is the CLI error code behind a failed control_socket check (ERR_HOST_TIMEOUT, ...).
+	Code string `json:"code,omitempty"`
 }
 
 type doctorReport struct {
@@ -597,6 +616,7 @@ func (c *execContext) handleDoctor(args []string) int {
 			Status: "error",
 			Detail: fmt.Sprintf("宿主控制服务已连接但通信中断 (%s): %s", sockPath, rpcErr.Message),
 			Hint:   "宿主在运行但没有答复（可能正在退出或重启）：请稍后再执行 `xdial doctor`，持续出现时退出并重新打开 XDial 应用",
+			Code:   rpcErr.Code,
 		})
 		report.Hints = append(report.Hints,
 			"宿主进程在运行但没有答复：可能正在退出或重启，请稍后重试；持续出现时退出并重新打开 XDial 应用。",
@@ -613,6 +633,7 @@ func (c *execContext) handleDoctor(args []string) int {
 			Status: "error",
 			Detail: fmt.Sprintf("宿主控制服务已连接但没有响应 (%s): %s", sockPath, rpcErr.Message),
 			Hint:   "宿主在运行但可能卡住：请查看 XDial 应用是否无响应，必要时退出并重新打开应用后再执行 `xdial doctor`",
+			Code:   rpcErr.Code,
 		})
 		report.Hints = append(report.Hints,
 			"宿主进程在运行但没有响应：请查看 XDial 应用是否卡住，必要时退出并重新打开应用。",
@@ -636,8 +657,32 @@ func (c *execContext) handleDoctor(args []string) int {
 			report.Hints = append(report.Hints, fmt.Sprintf("当前通过 XDIAL_SOCKET=%s 指定了自定义 socket 路径。", sockPath))
 		}
 	} else {
-		// Host responded with an RPC error on doctor method itself
-		return c.fail("doctor", rpcErr)
+		// The host answered, but not with a usable doctor report: a garbled reply
+		// (ERR_PROTOCOL_INVALID) or a business error (ERR_REMOTE_ERROR, e.g. an older or broken
+		// host). A host is there and did not answer the question, so report it as running but not
+		// responsive and still collect the local checks; doctor is the command people run exactly
+		// when something like this happens.
+		report.HostRunning = true
+		report.HostResponsive = false
+		detail := fmt.Sprintf("宿主控制服务已连接，但没有给出可用的诊断答复 (%s): %s", sockPath, rpcErr.Message)
+		if details, ok := rpcErr.Details.(map[string]any); ok {
+			if remoteCode, ok := details["remote_code"].(string); ok && remoteCode != "" {
+				detail += fmt.Sprintf("（宿主错误码 %s）", remoteCode)
+			}
+		}
+		report.Checks = append(report.Checks, doctorCheck{
+			Name:   "control_socket",
+			Status: "error",
+			Detail: detail,
+			Hint:   "宿主在运行但答复无法使用：确认运行中的 XDial 应用与命令行版本一致，必要时退出并重新打开应用后再执行 `xdial doctor`",
+			Code:   rpcErr.Code,
+		})
+		report.Hints = append(report.Hints,
+			"宿主进程在运行但没有给出可用答复：可能是应用版本与命令行不一致，或宿主内部出错；退出并重新打开 XDial 应用后重试。",
+		)
+		if isEnvOverride {
+			report.Hints = append(report.Hints, fmt.Sprintf("当前通过 XDIAL_SOCKET=%s 指定了自定义 socket 路径。", sockPath))
+		}
 	}
 
 	// Local environment checks (always run so doctor provides complete diagnostics)

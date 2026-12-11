@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kafeifei/xdial/core/compiler"
 	"github.com/kafeifei/xdial/core/model"
 )
 
@@ -356,7 +357,7 @@ func parseSSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Cred
 		Type:       model.LineTypeShadowsocks,
 		Server:     host,
 		ServerPort: port,
-		Method:     strings.TrimSpace(method),
+		Method:     compiler.NormalizeShadowsocksMethod(method),
 		UDPOverTCP: u.query.Get("uot") == "1" || strings.EqualFold(u.query.Get("udp-over-tcp"), "true"),
 	}
 	if password != "" {
@@ -653,7 +654,7 @@ func parseTUICURI(raw, sourceID string, tracker *stableIDTracker, creds model.Cr
 		ServerPort:        u.port,
 		UUID:              uuid,
 		CongestionControl: firstNonEmptyStr(u.query.Get("congestion_control"), u.query.Get("congestion-control")),
-		UDPRelayMode:      firstNonEmptyStr(u.query.Get("udp_relay_mode"), u.query.Get("udp-relay-mode")),
+		UDPRelayMode:      compiler.NormalizeTUICUDPRelayMode(firstNonEmptyStr(u.query.Get("udp_relay_mode"), u.query.Get("udp-relay-mode"))),
 		ZeroRTTHandshake:  u.query.Get("reduce_rtt") == "1" || strings.EqualFold(u.query.Get("reduce_rtt"), "true"),
 		TLS:               extractURITLS(u.query, u.host, true),
 	}

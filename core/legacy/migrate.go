@@ -473,6 +473,48 @@ func makeUniqueID(kind, name string, used map[string]bool) string {
 	return id
 }
 
+// claimID reserves id in used; an ID that is taken already (only possible by coincidence, generated
+// IDs carry a hash) gets the first free "-<n>" suffix instead.
+func claimID(id string, used map[string]bool) string {
+	out := id
+	for n := 2; used[out]; n++ {
+		out = fmt.Sprintf("%s-%d", id, n)
+	}
+	used[out] = true
+	return out
+}
+
+// legacyModelLineType is the model line type convertLine gives a legacy line of type t, or "" when
+// the type is not supported (the line will be skipped).
+func legacyModelLineType(t string) string {
+	switch t {
+	case "shadowsocks", "ss":
+		return model.LineTypeShadowsocks
+	case "trojan":
+		return model.LineTypeTrojan
+	case "vmess":
+		return model.LineTypeVMess
+	case "vless":
+		return model.LineTypeVLESS
+	case "anytls":
+		return model.LineTypeAnyTLS
+	case "hysteria2":
+		return model.LineTypeHysteria2
+	case "tuic":
+		return model.LineTypeTUIC
+	case "socks", "socks5":
+		return model.LineTypeSOCKS
+	case "http":
+		return model.LineTypeHTTP
+	case "vpn", "openconnect":
+		return model.LineTypeOpenConnect
+	case "tailscale":
+		return model.LineTypeTailscale
+	default:
+		return ""
+	}
+}
+
 func sanitizeLegacyRuleEntry(s string) string {
 	return strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
@@ -637,6 +679,11 @@ func (m *migrator) migrateEmbeddedSubscription(profileIdx, subIdx int, rec legac
 		},
 	}
 
+	// The subscription's nodes and proxy groups get the IDs a parse of the subscription gives them
+	// (lines first, in subscription order, then groups in declaration order), so refreshing the
+	// migrated source later recognizes them instead of replacing them.
+	stableIDs := subscription.NewStableIDs(subSrcID)
+
 	var allSubLineIDs []string
 	var enabledSubLineIDs []string
 	for _, l := range sub.Lines {
@@ -667,10 +714,20 @@ func (m *migrator) migrateEmbeddedSubscription(profileIdx, subIdx int, rec legac
 		if lineName == "" {
 			lineName = l.Type + " 节点"
 		}
-		newID := makeUniqueID("line", lineName, m.usedTargets)
+		stableID := ""
+		var newID string
+		if lineType := legacyModelLineType(l.Type); lineType != "" {
+			stableID = stableIDs.LineID(lineName, lineType)
+			newID = claimID(stableID, m.usedTargets)
+		} else {
+			newID = makeUniqueID("line", lineName, m.usedTargets)
+		}
 		ln, skipReason := m.convertLine(l, rec, subSrcID, newID, lineName)
 		if skipReason != "" {
 			delete(m.usedTargets, newID)
+			if stableID != "" {
+				stableIDs.Release(stableID)
+			}
 			m.addSkipped("订阅 "+subName+" 线路 "+lineName, skipReason)
 			continue
 		}
@@ -734,7 +791,7 @@ func (m *migrator) migrateEmbeddedSubscription(profileIdx, subIdx int, rec legac
 				mSub.groupTargets[gName] = model.LineBlock
 				continue
 			}
-			newGrpID := makeUniqueID("group", gName, m.usedTargets)
+			newGrpID := claimID(stableIDs.GroupID(gName), m.usedTargets)
 			rawGroupIDs[gName] = newGrpID
 			mSub.groupTargets[gName] = newGrpID
 		}
@@ -838,7 +895,12 @@ func (m *migrator) migrateEmbeddedSubscription(profileIdx, subIdx int, rec legac
 			members = append(members, activeMemberPool...)
 		}
 		if len(members) > 0 {
-			grpID := makeUniqueID("group", subName, m.usedTargets)
+			// The ID of the matching default group a lines-only parse of the source builds.
+			selectorID, urlTestID := stableIDs.DefaultGroupIDs(subName)
+			grpID := claimID(selectorID, m.usedTargets)
+			if mode == model.GroupModeURLTest {
+				grpID = claimID(urlTestID, m.usedTargets)
+			}
 			grp := model.LineGroup{
 				ID:             grpID,
 				Name:           subName,
@@ -899,7 +961,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 		ln.Type = model.LineTypeShadowsocks
 		ln.Server = firstNonEmpty(l.SSServer, l.Server)
 		ln.ServerPort = portOrZero(l.SSPort, l.ServerPort)
-		ln.Method = firstNonEmpty(l.SSMethod, l.Method)
+		ln.Method = compiler.NormalizeShadowsocksMethod(firstNonEmpty(l.SSMethod, l.Method))
 		ln.Plugin = l.SSPlugin
 		ln.PluginOpts = l.SSPluginOpts
 		if pw := firstNonEmpty(l.SSPassword, l.Password); pw != "" {
@@ -1010,7 +1072,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 		ln.ServerPort = portOrZero(l.TUICPort, l.ServerPort)
 		ln.UUID = firstNonEmpty(l.TUICUUID, l.UUID)
 		ln.CongestionControl = l.TUICCongestionControl
-		ln.UDPRelayMode = l.TUICUDPRelayMode
+		ln.UDPRelayMode = compiler.NormalizeTUICUDPRelayMode(l.TUICUDPRelayMode)
 		if pw := firstNonEmpty(l.TUICPassword, l.Password); pw != "" {
 			ref := "cred:" + newID
 			m.setCred(ref, pw)
@@ -1201,7 +1263,7 @@ func (m *migrator) applyNativeOptions(ln *model.Line, newID string, raw json.Raw
 			}
 		case "udp_relay_mode":
 			if s, ok := v.(string); ok && s != "" && ln.UDPRelayMode == "" {
-				ln.UDPRelayMode = s
+				ln.UDPRelayMode = compiler.NormalizeTUICUDPRelayMode(s)
 			}
 		case "zero_rtt_handshake":
 			if b, ok := v.(bool); ok && b {
@@ -1209,7 +1271,7 @@ func (m *migrator) applyNativeOptions(ln *model.Line, newID string, raw json.Raw
 			}
 		case "method":
 			if s, ok := v.(string); ok && ln.Method == "" {
-				ln.Method = s
+				ln.Method = compiler.NormalizeShadowsocksMethod(s)
 			}
 		case "security":
 			if s, ok := v.(string); ok && ln.Security == "" {
@@ -1445,7 +1507,7 @@ func (m *migrator) migrateGroups() {
 				}
 				lt := m.lineTypes[target]
 				if lt == model.LineTypeOpenConnect || lt == model.LineTypeTailscale {
-					m.addSkipped("自动测速组 "+g.Name+" 成员 "+target, "urltest 组不能包含 VPN/Tailscale 端点")
+					m.addSkipped("自动测速组 "+g.Name+" 成员 "+m.targetLabel(target), "urltest 组不能包含 VPN/Tailscale 端点")
 					continue
 				}
 			}
@@ -1541,7 +1603,7 @@ func (m *migrator) breakGroupCycles() {
 		for _, mem := range m.lib.Groups[idx].Members {
 			if _, isGrp := groupIdx[mem]; isGrp {
 				if state[mem] == 1 {
-					m.addSkipped("线路组循环引用 "+id+" -> "+mem, "已自动移除循环引用成员")
+					m.addSkipped("线路组循环引用 "+m.targetLabel(id)+" -> "+m.targetLabel(mem), "已自动移除循环引用成员")
 					continue
 				}
 				if state[mem] == 0 {
@@ -2588,7 +2650,7 @@ func (m *migrator) enforceEndpointLimit(sc *model.Scenario) {
 	}
 
 	if ok, reason := checkTarget(sc.FinalLineID); !ok {
-		m.addSkipped("场景 "+sc.Name+" 兜底出口 "+sc.FinalLineID, reason+"，已回退为直连")
+		m.addSkipped("场景 "+sc.Name+" 兜底出口 "+m.targetLabel(sc.FinalLineID), reason+"，已回退为直连")
 		sc.FinalLineID = model.LineDirect
 		seenOC, seenTS = "", ""
 	}
@@ -2596,7 +2658,7 @@ func (m *migrator) enforceEndpointLimit(sc *model.Scenario) {
 	var kept []model.ScenarioRule
 	for _, r := range sc.Rules {
 		if ok, reason := checkTarget(r.LineID); !ok {
-			m.addSkipped("场景 "+sc.Name+" 规则出口 "+r.LineID, reason+"，已跳过该规则")
+			m.addSkipped("场景 "+sc.Name+" 规则出口 "+m.targetLabel(r.LineID), reason+"，已跳过该规则")
 			continue
 		}
 		kept = append(kept, r)
@@ -3193,7 +3255,7 @@ func (m *migrator) repairUnusableReferences() {
 			var kept []string
 			for _, mem := range grp.Members {
 				if _, isGroup := m.groupByID[mem]; isGroup && !m.isTargetActiveForRouting(mem) {
-					m.addSkipped("线路组 "+grp.Name+" 成员 "+mem, "该子线路组已没有可用成员，已自动移除")
+					m.addSkipped("线路组 "+grp.Name+" 成员 "+m.targetLabel(mem), "该子线路组已没有可用成员，已自动移除")
 					changed = true
 					continue
 				}
@@ -3237,13 +3299,13 @@ func (m *migrator) repairUnusableReferences() {
 	for i := range m.lib.Scenarios {
 		sc := &m.lib.Scenarios[i]
 		if sc.FinalLineID != "" && !m.isTargetActiveForRouting(sc.FinalLineID) {
-			m.addSkipped("场景 "+sc.Name+" 兜底出口 "+sc.FinalLineID, "原兜底出口不可用或已停用，已回退为直连")
+			m.addSkipped("场景 "+sc.Name+" 兜底出口 "+m.targetLabel(sc.FinalLineID), "原兜底出口不可用或已停用，已回退为直连")
 			sc.FinalLineID = model.LineDirect
 		}
 		var kept []model.ScenarioRule
 		for _, r := range sc.Rules {
 			if !m.isTargetActiveForRouting(r.LineID) {
-				m.addSkipped("场景 "+sc.Name+" 规则 "+m.ruleSetLabel(r.RuleSetID), fmt.Sprintf("出口 %s 不可用或已停用，已跳过该规则", r.LineID))
+				m.addSkipped("场景 "+sc.Name+" 规则 "+m.ruleSetLabel(r.RuleSetID), fmt.Sprintf("出口「%s」不可用或已停用，已跳过该规则", m.targetLabel(r.LineID)))
 				continue
 			}
 			kept = append(kept, r)
@@ -3253,6 +3315,27 @@ func (m *migrator) repairUnusableReferences() {
 }
 
 // ruleSetLabel returns the rule-set's display name for report entries, falling back to its ID.
+// targetLabel names a line, a group or a built-in exit of the migrated library for the report.
+func (m *migrator) targetLabel(id string) string {
+	switch id {
+	case model.LineDirect:
+		return "直连"
+	case model.LineBlock:
+		return "阻断"
+	}
+	for _, ln := range m.lib.Lines {
+		if ln.ID == id && strings.TrimSpace(ln.Name) != "" {
+			return ln.Name
+		}
+	}
+	for _, g := range m.lib.Groups {
+		if g.ID == id && strings.TrimSpace(g.Name) != "" {
+			return g.Name
+		}
+	}
+	return id
+}
+
 func (m *migrator) ruleSetLabel(ruleSetID string) string {
 	for _, rs := range m.lib.RuleSets {
 		if rs.ID == ruleSetID && strings.TrimSpace(rs.Name) != "" {

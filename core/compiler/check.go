@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
@@ -42,6 +44,9 @@ func CheckSingBoxConfig(rawJSON []byte) error {
 	if err != nil {
 		return fmt.Errorf("decode sing-box config: %w", err)
 	}
+	if err := checkStartTimeConstraints(options); err != nil {
+		return fmt.Errorf("validate sing-box instance: %w", err)
+	}
 
 	ctx, cancel := context.WithCancel(service.ExtendContext(baseCtx))
 	defer cancel()
@@ -64,6 +69,33 @@ func CheckSingBoxConfig(rawJSON []byte) error {
 	}
 	_ = initScope.Close()
 	return instance.Close()
+}
+
+// checkStartTimeConstraints checks what sing-box itself only checks when the box starts, which a
+// configuration check (box.New without Start) never reaches: a urltest group whose interval exceeds
+// its idle_timeout (protocol/group/urltest.go NewURLTestGroup, defaults 3m and 30m).
+func checkStartTimeConstraints(options option.Options) error {
+	for _, ob := range options.Outbounds {
+		if ob.Type != C.TypeURLTest {
+			continue
+		}
+		opts, ok := ob.Options.(*option.URLTestOutboundOptions)
+		if !ok || opts == nil {
+			continue
+		}
+		interval := time.Duration(opts.Interval)
+		if interval == 0 {
+			interval = urlTestIntervalDefault
+		}
+		idle := time.Duration(opts.IdleTimeout)
+		if idle == 0 {
+			idle = urlTestIdleTimeoutDefault
+		}
+		if interval > idle {
+			return fmt.Errorf("outbound/urltest[%s]: interval must be less or equal than idle_timeout (测速间隔 %s 超过 idle_timeout %s，引擎启动时会拒绝)", ob.Tag, interval, idle)
+		}
+	}
+	return nil
 }
 
 type checkPlatformStub struct{}

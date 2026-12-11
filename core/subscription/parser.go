@@ -231,82 +231,157 @@ func newStableIDTracker(sourceID string) *stableIDTracker {
 	}
 }
 
-func (t *stableIDTracker) lineID(name, proto string) string {
-	srcSlug := sanitizeSlug(t.sourceID, 20)
+// sourceIDSlug is the source part every generated line, group and rule-set ID starts with.
+func sourceIDSlug(sourceID string) string {
+	srcSlug := sanitizeSlug(sourceID, 20)
 	if srcSlug == "" {
 		srcSlug = "sub"
 	}
+	return srcSlug
+}
+
+func capGeneratedID(base string) string {
+	if len(base) > 120 {
+		base = strings.TrimRight(base[:120], "-")
+	}
+	return base
+}
+
+// lineIDBase is the ID of a node before any collision suffix: the source slug, the name and protocol
+// slugs, and a hash of all three in full.
+func lineIDBase(sourceID, name, proto string) string {
 	nameSlug := sanitizeSlug(name, 32)
 	protoSlug := sanitizeSlug(proto, 16)
 	if protoSlug == "" {
 		protoSlug = "node"
 	}
-	h := shortHash(t.sourceID+"\x00"+name+"\x00"+proto, 6)
-
-	var base string
+	h := shortHash(sourceID+"\x00"+name+"\x00"+proto, 6)
 	if nameSlug != "" {
-		base = fmt.Sprintf("%s-%s-%s-%s", srcSlug, nameSlug, protoSlug, h)
-	} else {
-		base = fmt.Sprintf("%s-%s-%s", srcSlug, protoSlug, h)
+		return capGeneratedID(fmt.Sprintf("%s-%s-%s-%s", sourceIDSlug(sourceID), nameSlug, protoSlug, h))
 	}
-	if len(base) > 120 {
-		base = strings.TrimRight(base[:120], "-")
+	return capGeneratedID(fmt.Sprintf("%s-%s-%s", sourceIDSlug(sourceID), protoSlug, h))
+}
+
+// groupIDBase is the ID of a proxy group before any collision suffix. The trailing hash covers the
+// full source ID and the group name, so it tells apart sources whose IDs share the 20-character slug.
+func groupIDBase(sourceID, name string) string {
+	nameSlug := sanitizeSlug(name, 32)
+	h := shortHash(sourceID+"\x00group\x00"+name, 6)
+	if nameSlug != "" {
+		return capGeneratedID(fmt.Sprintf("%s-grp-%s-%s", sourceIDSlug(sourceID), nameSlug, h))
 	}
+	return capGeneratedID(fmt.Sprintf("%s-grp-%s", sourceIDSlug(sourceID), h))
+}
+
+func ruleSetIDBase(sourceID, hint string) string {
+	hintSlug := sanitizeSlug(hint, 32)
+	h := shortHash(sourceID+"\x00rs\x00"+hint, 6)
+	if hintSlug != "" {
+		return capGeneratedID(fmt.Sprintf("%s-rs-%s-%s", sourceIDSlug(sourceID), hintSlug, h))
+	}
+	return capGeneratedID(fmt.Sprintf("%s-rs-%s", sourceIDSlug(sourceID), h))
+}
+
+// claim hands out base, or base with the first free "-<n>" suffix.
+func (t *stableIDTracker) claim(base string) string {
 	id := base
 	for n := 2; t.used[id]; n++ {
 		id = fmt.Sprintf("%s-%d", base, n)
 	}
 	t.used[id] = true
 	return id
+}
+
+func (t *stableIDTracker) lineID(name, proto string) string {
+	return t.claim(lineIDBase(t.sourceID, name, proto))
 }
 
 func (t *stableIDTracker) groupID(name string) string {
-	srcSlug := sanitizeSlug(t.sourceID, 20)
-	if srcSlug == "" {
-		srcSlug = "sub"
-	}
-	nameSlug := sanitizeSlug(name, 32)
-	h := shortHash(t.sourceID+"\x00group\x00"+name, 6)
-	var base string
-	if nameSlug != "" {
-		base = fmt.Sprintf("%s-grp-%s-%s", srcSlug, nameSlug, h)
-	} else {
-		base = fmt.Sprintf("%s-grp-%s", srcSlug, h)
-	}
-	if len(base) > 120 {
-		base = strings.TrimRight(base[:120], "-")
-	}
-	id := base
-	for n := 2; t.used[id]; n++ {
-		id = fmt.Sprintf("%s-%d", base, n)
-	}
-	t.used[id] = true
-	return id
+	return t.claim(groupIDBase(t.sourceID, name))
 }
 
 func (t *stableIDTracker) ruleSetID(hint string) string {
-	srcSlug := sanitizeSlug(t.sourceID, 20)
-	if srcSlug == "" {
-		srcSlug = "sub"
-	}
-	hintSlug := sanitizeSlug(hint, 32)
-	h := shortHash(t.sourceID+"\x00rs\x00"+hint, 6)
-	var base string
-	if hintSlug != "" {
-		base = fmt.Sprintf("%s-rs-%s-%s", srcSlug, hintSlug, h)
-	} else {
-		base = fmt.Sprintf("%s-rs-%s", srcSlug, h)
-	}
-	if len(base) > 120 {
-		base = strings.TrimRight(base[:120], "-")
-	}
-	id := base
-	for n := 2; t.used[id]; n++ {
-		id = fmt.Sprintf("%s-%d", base, n)
-	}
-	t.used[id] = true
-	return id
+	return t.claim(ruleSetIDBase(t.sourceID, hint))
 }
+
+// isGeneratedIDFrom reports whether id is base itself or base with a collision suffix "-<n>".
+func isGeneratedIDFrom(id, base string) bool {
+	if id == base {
+		return true
+	}
+	rest, ok := strings.CutPrefix(id, base+"-")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// generatedIDTail matches the end of every generated line, group and rule-set ID: the 6-character
+// hash, optionally followed by a collision suffix.
+var generatedIDTail = regexp.MustCompile(`-[0-9a-f]{6}(-[0-9]+)?$`)
+
+// looksGeneratedFor reports whether id has the shape of an ID a parse of sourceID generates for the
+// given kind infix ("" for lines, "grp-" for groups, "rs-" for rule sets). It does not need the
+// object's name, so it still holds after the user renamed the object.
+func looksGeneratedFor(sourceID, kindInfix, id string) bool {
+	return strings.HasPrefix(id, sourceIDSlug(sourceID)+"-"+kindInfix) && generatedIDTail.MatchString(id)
+}
+
+// StableIDs hands out the IDs a subscription parse gives the lines and groups of one source: the
+// same formula and the same collision handling, in the order they are asked for. Code that builds a
+// source's lines or groups outside of Parse (the legacy migration) uses it, so that a later refresh
+// or repeated import of that source recognizes them as its own instead of replacing them. To get the
+// IDs a parse would give, ask for every line first (in subscription order) and then for the groups
+// (in declaration order), like the parsers do.
+type StableIDs struct {
+	tracker *stableIDTracker
+}
+
+// NewStableIDs starts the allocation for the source with the given (already final) ID.
+func NewStableIDs(sourceID string) *StableIDs {
+	return &StableIDs{tracker: newStableIDTracker(sourceID)}
+}
+
+// LineID returns the ID a parse gives the node called name whose model line type is lineType.
+func (s *StableIDs) LineID(name, lineType string) string {
+	return s.tracker.lineID(strings.TrimSpace(name), lineType)
+}
+
+// Release gives back an ID handed out for a node that turned out not to be importable after all, the
+// way a parse never allocates one for a node it skips.
+func (s *StableIDs) Release(id string) {
+	delete(s.tracker.used, id)
+}
+
+// GroupID returns the ID a parse gives the proxy group called name.
+func (s *StableIDs) GroupID(name string) string {
+	return s.tracker.groupID(strings.TrimSpace(name))
+}
+
+// DefaultGroupIDs returns the IDs of the generic groups a lines-only parse builds for a source
+// called sourceName: the selector (named like the source) and the urltest group.
+func (s *StableIDs) DefaultGroupIDs(sourceName string) (selectorID, urlTestID string) {
+	urlTestID = s.tracker.groupID(defaultURLTestGroupName(sourceName))
+	selectorID = s.tracker.groupID(defaultSelectorGroupHashName(sourceName))
+	return selectorID, urlTestID
+}
+
+// NormalizeSourceID returns the ID a new source asked to be called raw actually gets: raw itself
+// when it is a valid source ID, otherwise its normalized form (the same rule Parse applies).
+func NormalizeSourceID(raw string) string {
+	return normalizeSourceID(ParseOptions{SourceID: raw})
+}
+
+func defaultURLTestGroupName(sourceName string) string { return sourceName + " 自动选优" }
+
+// defaultSelectorGroupHashName is what the default selector's ID is derived from; the group itself
+// is named like the source.
+func defaultSelectorGroupHashName(sourceName string) string { return sourceName + " 节点选择" }
 
 // clone returns an independent tracker with the same allocation state, for dry runs that must not
 // influence the IDs handed out afterwards.
@@ -830,10 +905,10 @@ func buildDefaultGroups(source model.Source, lines []model.Line, tracker *stable
 	var groups []model.LineGroup
 	autoID := ""
 	if len(proxyIDs) > 0 {
-		autoID = tracker.groupID(source.Name + " 自动选优")
+		autoID = tracker.groupID(defaultURLTestGroupName(source.Name))
 		groups = append(groups, model.LineGroup{
 			ID:             autoID,
-			Name:           source.Name + " 自动选优",
+			Name:           defaultURLTestGroupName(source.Name),
 			Mode:           model.GroupModeURLTest,
 			FollowSourceID: source.ID,
 			TestURL:        "https://www.gstatic.com/generate_204",
@@ -842,7 +917,7 @@ func buildDefaultGroups(source model.Source, lines []model.Line, tracker *stable
 		})
 	}
 
-	selID := tracker.groupID(source.Name + " 节点选择")
+	selID := tracker.groupID(defaultSelectorGroupHashName(source.Name))
 	sel := model.LineGroup{
 		ID:             selID,
 		Name:           source.Name,

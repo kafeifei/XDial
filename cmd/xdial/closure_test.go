@@ -91,7 +91,7 @@ func TestBrokenConnectionIsNotReportedAsHostNotRunning(t *testing.T) {
 		t.Fatalf("doctor must not call a host that broke the connection 'not running', got:\n%s", human)
 	}
 	// The keychain sync must not read it as "nothing to reload" either.
-	if state, _ := requestHostReload(""); state != hostReloadFailed {
+	if state, _ := requestHostReload("", false); state != hostReloadFailed {
 		t.Fatalf("a broken connection is a failed reload, not %q", state)
 	}
 
@@ -107,7 +107,7 @@ func TestBrokenConnectionIsNotReportedAsHostNotRunning(t *testing.T) {
 	if chk := doctorCheckNamed(report, "control_socket"); chk == nil || chk.Status != "warn" {
 		t.Fatalf("expected a control_socket warning for a missing host, got %+v", report.Checks)
 	}
-	if state, _ := requestHostReload(""); state != hostReloadNotRunning {
+	if state, _ := requestHostReload("", false); state != hostReloadNotRunning {
 		t.Fatalf("a missing host is %q, got %q", hostReloadNotRunning, state)
 	}
 
@@ -148,7 +148,7 @@ func TestImportLegacyTouchesTheKeychainLastAndReportsPartialProgress(t *testing.
 	}
 	t.Cleanup(func() { keychainSyncFn = origSync })
 	origReload := hostReloadFn
-	hostReloadFn = func(string) (string, string) {
+	hostReloadFn = func(string, bool) (string, string) {
 		reloads++
 		return hostReloadNotRunning, ""
 	}
@@ -302,14 +302,36 @@ func TestSyncKeychainNeverGuessesTheIdentityBehindACustomSocket(t *testing.T) {
 		t.Fatalf("a release host must get the release Keychain item, got code=%d accounts=%v", code, accounts)
 	}
 
-	// An explicit --identity wins and the host is not asked.
+	// An explicit --identity decides the Keychain item as given. The host behind the socket is still
+	// asked which install it is before it is told to reload: this one is release, so the debug
+	// credentials just synced are not its business and no reload is sent.
 	accounts = nil
 	before := len(host.recorded())
-	if code, env = run("--identity", "debug"); code != ExitOK || !slices.Equal(accounts, []string{"credentials-v3-debug"}) {
+	code, env = run("--identity", "debug")
+	if code != ExitOK || !slices.Equal(accounts, []string{"credentials-v3-debug"}) {
 		t.Fatalf("--identity debug must be used as given, got code=%d accounts=%v", code, accounts)
 	}
-	if got := host.methods()[before:]; !slices.Equal(got, []string{"reload"}) {
-		t.Fatalf("an explicit --identity must not be double-checked with the host, got %v", got)
+	if got := host.methods()[before:]; !slices.Equal(got, []string{"doctor"}) {
+		t.Fatalf("a host of another install must be asked but not reloaded, got %v", got)
+	}
+	var payload struct {
+		HostReload       string `json:"host_reload"`
+		HostReloadDetail string `json:"host_reload_detail"`
+	}
+	if err := json.Unmarshal(env.Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.HostReload != hostReloadFailed || !strings.Contains(payload.HostReloadDetail, "背后是 release 宿主") || !strings.Contains(payload.HostReloadDetail, "xdial --identity debug reload") {
+		t.Fatalf("a mismatched host must be reported as a failed reload with the reason, got %+v", payload)
+	}
+
+	// The same install: asked, then reloaded.
+	before = len(host.recorded())
+	if code, env = run("--identity", "release"); code != ExitOK {
+		t.Fatalf("import-legacy --identity release failed: %+v", env.Error)
+	}
+	if got := host.methods()[before:]; !slices.Equal(got, []string{"doctor", "reload"}) {
+		t.Fatalf("a matching host must be asked and then reloaded, got %v", got)
 	}
 
 	// A host too old to report its identity cannot answer the question either.
@@ -326,6 +348,24 @@ func TestSyncKeychainNeverGuessesTheIdentityBehindACustomSocket(t *testing.T) {
 	}
 	if chk := doctorCheckNamed(report, "library_vault"); chk == nil || chk.Status != "warn" || !strings.Contains(chk.Hint, "--identity") {
 		t.Fatalf("doctor must say it cannot pick a library file without an identity, got %+v", chk)
+	}
+
+	// With --identity the sync goes ahead, but a host that cannot say which install it is is not
+	// reloaded on a guess.
+	before = len(host.recorded())
+	code, env = run("--identity", "release")
+	if code != ExitOK {
+		t.Fatalf("import-legacy --identity release failed: %+v", env.Error)
+	}
+	if got := host.methods()[before:]; !slices.Equal(got, []string{"doctor"}) {
+		t.Fatalf("a host without an identity must not be reloaded, got %v", got)
+	}
+	payload.HostReload, payload.HostReloadDetail = "", ""
+	if err := json.Unmarshal(env.Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.HostReload != hostReloadFailed || !strings.Contains(payload.HostReloadDetail, "无法确认") {
+		t.Fatalf("expected a failed reload explaining the unknown identity, got %+v", payload)
 	}
 }
 

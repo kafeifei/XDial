@@ -437,19 +437,42 @@ func (c *execContext) handleExplain(args []string) int {
 		}
 		fmt.Fprintf(w, "目标: %s\n", res.Target)
 		fmt.Fprintf(w, "场景: %s (%s)\n", res.ScenarioName, res.ScenarioID)
-		fmt.Fprintf(w, "%s: %s (%s)\n", lineLabel, res.SelectedLineID, res.SelectedLineType)
+		fmt.Fprintf(w, "%s: %s (%s)\n", lineLabel, labelWithID(res.SelectedLineName, res.SelectedLineID), res.SelectedLineType)
 		fmt.Fprintf(w, "命中原因: %s\n", res.MatchedReason)
 		if res.MatchedRuleSetID != "" {
-			fmt.Fprintf(w, "命中规则集: %s (rule #%d)\n", res.MatchedRuleSetID, res.MatchedRuleIndex)
+			fmt.Fprintf(w, "命中规则集: %s (rule #%d)\n", labelWithID(res.MatchedRuleSetName, res.MatchedRuleSetID), res.MatchedRuleIndex)
 		}
 		fmt.Fprintf(w, "DNS 服务器: %s\n", res.DNSServerTag)
 		fmt.Fprintf(w, "DNS 视角: %s\n", res.DNSPerspective)
 		if uncertain {
-			fmt.Fprintf(w, "不确定: 远程规则集 %s 排在这个结论之前，离线无法判定；运行时其中任何一个先命中，都会改走它绑定的出口（DNS 视角随之改变）\n",
-				strings.Join(res.CandidateRemoteRuleSets, ", "))
+			names := res.CandidateRemoteRuleSetNames
+			if len(names) != len(res.CandidateRemoteRuleSets) {
+				names = res.CandidateRemoteRuleSets
+			}
+			fmt.Fprintf(w, "不确定: 远程规则集「%s」排在这个结论之前，离线无法判定；运行时其中任何一个先命中，都会改走它绑定的出口（DNS 视角随之改变）\n",
+				strings.Join(names, "」、「"))
 		}
 		return nil
 	})
+}
+
+// sourceDisplayName returns the name of a source (its ID when it has none).
+func sourceDisplayName(lib *model.Library, id string) string {
+	for _, src := range lib.Sources {
+		if src.ID == id && strings.TrimSpace(src.Name) != "" {
+			return src.Name
+		}
+	}
+	return id
+}
+
+// labelWithID shows a name with its ID for people who also need the ID ("Proxy [grp-1]"); an
+// object without a name of its own shows its ID once.
+func labelWithID(name, id string) string {
+	if name == "" || name == id {
+		return id
+	}
+	return name + " [" + id + "]"
 }
 
 func (c *execContext) handleSub(args []string) int {
@@ -638,8 +661,21 @@ func (c *execContext) handleSubImport(args []string) int {
 	var mergedWarnings []string
 	refreshed := false
 
+	// A new source asked to be called --id gets the ID Parse derives from it ("My Sub" becomes
+	// "my-sub-…"); whether the source already exists is decided on that ID, so importing with the
+	// same --id twice refreshes the source instead of adding a second one.
+	var notes []string
+	if requested := strings.TrimSpace(*sourceID); requested != "" {
+		normalized := subscription.NormalizeSourceID(requested)
+		if normalized != requested {
+			notes = append(notes, fmt.Sprintf("来源 ID %q 不是合法 ID，已规范化为 %q", requested, normalized))
+		}
+		*sourceID = normalized
+	}
+
 	if *sourceID != "" && hasSourceID(lib, *sourceID) {
 		refreshed = true
+		notes = append(notes, fmt.Sprintf("来源「%s」（%s）已存在，已按增量刷新更新它，没有新建来源", sourceDisplayName(lib, *sourceID), *sourceID))
 		var err error
 		updatedLib, updatedCreds, mergedWarnings, err = subscription.RefreshWithWarnings(lib, existingCreds, *sourceID, content)
 		if err != nil {
@@ -791,6 +827,7 @@ func (c *execContext) handleSubImport(args []string) int {
 		CredentialsSaved       bool     `json:"credentials_saved"`
 		UnsavedCredentialCount int      `json:"unsaved_credential_count"`
 		Warnings               []string `json:"warnings,omitempty"`
+		Notes                  []string `json:"notes,omitempty"`
 	}{
 		LibraryFile:            libPath,
 		CredentialsFile:        *credsOut,
@@ -805,9 +842,13 @@ func (c *execContext) handleSubImport(args []string) int {
 		CredentialsSaved:       unsavedCount == 0,
 		UnsavedCredentialCount: unsavedCount,
 		Warnings:               warnings,
+		Notes:                  notes,
 	}
 
 	return c.success(cmdName, payload, func(w io.Writer) error {
+		for _, note := range notes {
+			fmt.Fprintf(w, "说明: %s\n", note)
+		}
 		action := "导入"
 		if refreshed {
 			action = "刷新"
@@ -1009,7 +1050,7 @@ func (c *execContext) handleImportLegacy(args []string) int {
 			syncedKeychain = svc + "/" + acct
 			// A running host keeps credentials in memory and writes that whole set back on its next
 			// save, which would silently undo this sync. Make it reload right away.
-			hostReload, hostReloadDetail = hostReloadFn(keychainIdentity)
+			hostReload, hostReloadDetail = hostReloadFn(keychainIdentity, c.Global.Identity != "")
 		}
 	}
 

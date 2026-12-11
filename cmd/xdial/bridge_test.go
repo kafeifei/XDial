@@ -582,7 +582,8 @@ func TestRemoteErrorsAreWrappedAsRemoteError(t *testing.T) {
 		if cmd.Mode == "offline" {
 			continue
 		}
-		if !slices.Contains(cmd.ErrorCodes, "ERR_REMOTE_ERROR") {
+		// doctor reports host failures inside its result (host_responsive=false) and never fails on them.
+		if cmd.Name != "doctor" && !slices.Contains(cmd.ErrorCodes, "ERR_REMOTE_ERROR") {
 			t.Errorf("command %q does not declare ERR_REMOTE_ERROR", cmd.Name)
 		}
 		if cmd.Mode == "online" && !slices.Contains(cmd.ErrorCodes, "ERR_HOST_TIMEOUT") {
@@ -1094,9 +1095,13 @@ func TestImportLegacySyncKeychainReloadsRunningHost(t *testing.T) {
 		t.Fatalf("human output must explain the reload outcome and the credentials-only scope, got:\n%s", human)
 	}
 
-	// Host running: it gets a reload request.
+	// Host running: it is asked which install it is (--identity is explicit and XDIAL_SOCKET does not
+	// say), then gets a reload request.
 	var failReload atomic.Bool
 	host := startFakeHost(t, func(req controlRequest) map[string]any {
+		if req.Method == "doctor" {
+			return okResponse(map[string]any{"identity": "release", "phase": "connected"})
+		}
 		if failReload.Load() {
 			return failResponse("reload_failed", "配置库文件已损坏", "请检查配置库文件与钥匙串权限状态")
 		}
@@ -1106,8 +1111,8 @@ func TestImportLegacySyncKeychainReloadsRunningHost(t *testing.T) {
 	if data.HostReload != hostReloadDone {
 		t.Fatalf("expected host_reload=%q with a running host, got %+v", hostReloadDone, data)
 	}
-	if got := host.methods(); !slices.Equal(got, []string{"reload"}) {
-		t.Fatalf("expected exactly one reload RPC, got %v", got)
+	if got := host.methods(); !slices.Equal(got, []string{"doctor", "reload"}) {
+		t.Fatalf("expected an identity check and exactly one reload RPC, got %v", got)
 	}
 	if _, human := run(); !strings.Contains(human, "已通知运行中的宿主重新加载凭据") {
 		t.Fatalf("human output must confirm the reload, got:\n%s", human)

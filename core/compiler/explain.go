@@ -26,8 +26,13 @@ type ExplainResult struct {
 	// did: first-layer intranet suffixes, the built-in subnet capture / LAN protection, or no match.
 	MatchedRuleIndex int    `json:"matched_rule_index"`
 	MatchedRuleSetID string `json:"matched_rule_set_id,omitempty"`
+	// MatchedRuleSetName is the name of the matched rule set (its ID when it has no name).
+	MatchedRuleSetName string `json:"matched_rule_set_name,omitempty"`
+	// MatchedReason and DNSPerspective are prose for people: they name lines, groups and rule sets
+	// by their names, never by their IDs (the ID fields carry those).
 	MatchedReason    string `json:"matched_reason"`
 	SelectedLineID   string `json:"selected_line_id"`
+	SelectedLineName string `json:"selected_line_name"`
 	SelectedLineType string `json:"selected_line_type"`
 	// IsFallback is true only when the target certainly ends at the scenario's final exit: nothing
 	// matched and no remote rule set stood in the way. It is always emitted, including false.
@@ -38,6 +43,63 @@ type ExplainResult struct {
 	// content is only known to the running engine, so a non-empty list means the verdict is not
 	// certain: any of them may match first and send the target to its own exit.
 	CandidateRemoteRuleSets []string `json:"candidate_remote_rule_sets,omitempty"`
+	// CandidateRemoteRuleSetNames holds the names of CandidateRemoteRuleSets, index for index.
+	CandidateRemoteRuleSetNames []string `json:"candidate_remote_rule_set_names,omitempty"`
+}
+
+// explainNames names the objects an explanation talks about.
+type explainNames struct {
+	targets  map[string]string
+	ruleSets map[string]string
+}
+
+func newExplainNames(lib *model.Library) explainNames {
+	n := explainNames{
+		targets: map[string]string{
+			model.LineDirect: "直连",
+			model.LineBlock:  "阻断",
+		},
+		ruleSets: make(map[string]string, len(lib.RuleSets)),
+	}
+	for _, ln := range lib.Lines {
+		if name := strings.TrimSpace(ln.Name); name != "" {
+			n.targets[ln.ID] = name
+		}
+	}
+	for _, grp := range lib.Groups {
+		if name := strings.TrimSpace(grp.Name); name != "" {
+			n.targets[grp.ID] = name
+		}
+	}
+	for _, rs := range lib.RuleSets {
+		if name := strings.TrimSpace(rs.Name); name != "" {
+			n.ruleSets[rs.ID] = name
+		}
+	}
+	return n
+}
+
+// target names a line, a group or a built-in exit; one without a name is called by its ID.
+func (n explainNames) target(id string) string {
+	if name, ok := n.targets[id]; ok {
+		return name
+	}
+	return id
+}
+
+func (n explainNames) ruleSet(id string) string {
+	if name, ok := n.ruleSets[id]; ok {
+		return name
+	}
+	return id
+}
+
+// ruleSetLabel is how a rule set appears in prose.
+func ruleSetLabel(rs model.RuleSet) string {
+	if name := strings.TrimSpace(rs.Name); name != "" {
+		return "「" + name + "」"
+	}
+	return "「" + rs.ID + "」"
 }
 
 // Explain simulates the compiled 3-layer DNS and routing rules for target within scenarioID.
@@ -87,8 +149,10 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 		}
 	}
 
+	names := newExplainNames(lib)
+
 	buildResult := func(ruleIdx int, ruleSetID, reason, lineID string, candidates []string) *ExplainResult {
-		dnsTag, dnsPerspective := resolveExplainDNS(sc, ruleSetMap, parsedHost, parsedAddr, lineID, finalLineID, ocLine, tsLine)
+		dnsTag, dnsPerspective := resolveExplainDNS(sc, ruleSetMap, parsedHost, parsedAddr, lineID, finalLineID, ocLine, tsLine, names)
 		res := &ExplainResult{
 			Target:                  target,
 			ParsedHost:              parsedHost,
@@ -99,10 +163,17 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 			MatchedRuleSetID:        ruleSetID,
 			MatchedReason:           reason,
 			SelectedLineID:          lineID,
+			SelectedLineName:        names.target(lineID),
 			SelectedLineType:        lineTypes[lineID],
 			DNSServerTag:            dnsTag,
 			DNSPerspective:          dnsPerspective,
 			CandidateRemoteRuleSets: candidates,
+		}
+		if ruleSetID != "" {
+			res.MatchedRuleSetName = names.ruleSet(ruleSetID)
+		}
+		for _, id := range candidates {
+			res.CandidateRemoteRuleSetNames = append(res.CandidateRemoteRuleSetNames, names.ruleSet(id))
 		}
 		if parsedAddr.IsValid() {
 			res.ParsedIP = parsedAddr.String()
@@ -208,7 +279,11 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 	// Layer 3: nothing that can be decided offline matched. With remote rule sets in the way that is
 	// not a verdict: the final exit is only where the target ends up if none of them matches either.
 	if len(candidates) > 0 {
-		reason := fmt.Sprintf("未命中本地可判定的规则；运行时可能命中远程规则集 %s，否则走兜底出口", strings.Join(candidates, "、"))
+		labels := make([]string, len(candidates))
+		for i, id := range candidates {
+			labels[i] = "「" + names.ruleSet(id) + "」"
+		}
+		reason := fmt.Sprintf("未命中本地可判定的规则；运行时可能命中远程规则集%s，否则走兜底出口", strings.Join(labels, "、"))
 		return buildResult(-1, "", reason, finalLineID, candidates), nil
 	}
 	res := buildResult(-1, "", "未命中任何规则，走场景兜底出口 final", finalLineID, nil)
@@ -237,14 +312,17 @@ func matchInvertedInlineRule(rs model.RuleSet, host string, addr netip.Addr, por
 	if _, rawMatched, _ := matchInlineRuleSet(rs, host, addr, port); rawMatched {
 		return false, ""
 	}
-	reason := fmt.Sprintf("取反命中规则集 %s（未命中其正向条件）", rs.ID)
+	reason := fmt.Sprintf("取反命中规则集%s（未命中其正向条件）", ruleSetLabel(rs))
 	if port == 0 && (len(rs.Ports) > 0 || len(rs.PortRanges) > 0) {
-		reason = fmt.Sprintf("取反命中规则集 %s（未命中其正向条件；目标未指定端口，端口条件按未命中推演）", rs.ID)
+		reason = fmt.Sprintf("取反命中规则集%s（未命中其正向条件；目标未指定端口，端口条件按未命中推演）", ruleSetLabel(rs))
 	}
 	return true, reason
 }
 
-func resolveExplainDNS(sc *model.Scenario, ruleSetMap map[string]model.RuleSet, parsedHost string, parsedAddr netip.Addr, routeLineID string, finalLineID string, ocLine, tsLine *model.Line) (string, string) {
+func resolveExplainDNS(sc *model.Scenario, ruleSetMap map[string]model.RuleSet, parsedHost string, parsedAddr netip.Addr, routeLineID string, finalLineID string, ocLine, tsLine *model.Line, names explainNames) (string, string) {
+	explainDNS := func(lineID string, ocLine, tsLine *model.Line, layer1TS, layer1OC, isIPOnly bool) (string, string) {
+		return explainDNSFor(lineID, ocLine, tsLine, layer1TS, layer1OC, isIPOnly, names)
+	}
 	if parsedHost == "" {
 		return explainDNS(routeLineID, ocLine, tsLine, false, false, parsedAddr.IsValid())
 	}
@@ -309,7 +387,7 @@ func resolveExplainDNS(sc *model.Scenario, ruleSetMap map[string]model.RuleSet, 
 	return explainDNS(finalLineID, ocLine, tsLine, false, false, false)
 }
 
-func explainDNS(lineID string, ocLine, tsLine *model.Line, layer1TS, layer1OC, isIPOnly bool) (string, string) {
+func explainDNSFor(lineID string, ocLine, tsLine *model.Line, layer1TS, layer1OC, isIPOnly bool, names explainNames) (string, string) {
 	var tag, perspective string
 	switch {
 	case lineID == model.LineBlock:
@@ -321,22 +399,22 @@ func explainDNS(lineID string, ocLine, tsLine *model.Line, layer1TS, layer1OC, i
 	case ocLine != nil && lineID == ocLine.ID:
 		if layer1OC {
 			tag = "dns-oc-" + ocLine.ID
-			perspective = fmt.Sprintf("经 OpenConnect 端点 %s 内网 DNS 解析", ocLine.ID)
+			perspective = fmt.Sprintf("经 OpenConnect 端点「%s」内网 DNS 解析", names.target(ocLine.ID))
 		} else {
 			tag = "dns-via-" + ocLine.ID
-			perspective = fmt.Sprintf("经 OpenConnect 端点 %s 隧道远端 DoH 解析", ocLine.ID)
+			perspective = fmt.Sprintf("经 OpenConnect 端点「%s」隧道远端 DoH 解析", names.target(ocLine.ID))
 		}
 	case tsLine != nil && lineID == tsLine.ID:
 		if layer1TS {
 			tag = "dns-ts-" + tsLine.ID
-			perspective = fmt.Sprintf("经 Tailscale 端点 %s MagicDNS 解析", tsLine.ID)
+			perspective = fmt.Sprintf("经 Tailscale 端点「%s」MagicDNS 解析", names.target(tsLine.ID))
 		} else {
 			tag = "dns-via-" + tsLine.ID
-			perspective = fmt.Sprintf("经 Tailscale 端点 %s 隧道远端 DoH 解析", tsLine.ID)
+			perspective = fmt.Sprintf("经 Tailscale 端点「%s」隧道远端 DoH 解析", names.target(tsLine.ID))
 		}
 	default:
 		tag = "dns-via-" + lineID
-		perspective = fmt.Sprintf("经出口 %s 隧道加密 DoH 解析", lineID)
+		perspective = fmt.Sprintf("经出口「%s」隧道加密 DoH 解析", names.target(lineID))
 	}
 	if isIPOnly && lineID != model.LineBlock {
 		perspective += "（目标为字面 IP，连接时无需 DNS 解析）"
@@ -425,23 +503,23 @@ func matchInlineRuleSet(rs model.RuleSet, host string, addr netip.Addr, port uin
 	if hasDomain {
 		for _, d := range normalizeDomains(rs.Domains) {
 			if host == d {
-				return true, true, fmt.Sprintf("命中规则集 %s 精确域名 %s", rs.ID, d)
+				return true, true, fmt.Sprintf("命中规则集%s精确域名 %s", ruleSetLabel(rs), d)
 			}
 		}
 		for _, suf := range normalizeDomains(rs.DomainSuffixes) {
 			if matchDomainSuffix(host, suf) {
-				return true, true, fmt.Sprintf("命中规则集 %s 域名后缀 %s", rs.ID, suf)
+				return true, true, fmt.Sprintf("命中规则集%s域名后缀 %s", ruleSetLabel(rs), suf)
 			}
 		}
 		for _, kw := range normalizeStrings(rs.DomainKeywords) {
 			if strings.Contains(host, kw) {
-				return true, true, fmt.Sprintf("命中规则集 %s 域名关键词 %s", rs.ID, kw)
+				return true, true, fmt.Sprintf("命中规则集%s域名关键词 %s", ruleSetLabel(rs), kw)
 			}
 		}
 		for _, expr := range normalizeRawStrings(rs.DomainRegexes) {
 			re, err := regexp.Compile(expr)
 			if err == nil && re.MatchString(host) {
-				return true, true, fmt.Sprintf("命中规则集 %s 域名正则 %s", rs.ID, expr)
+				return true, true, fmt.Sprintf("命中规则集%s域名正则 %s", ruleSetLabel(rs), expr)
 			}
 		}
 	}
@@ -450,11 +528,11 @@ func matchInlineRuleSet(rs model.RuleSet, host string, addr netip.Addr, port uin
 		for _, rawCIDR := range normalizeRawStrings(rs.IPCIDRs) {
 			if prefix, err := netip.ParsePrefix(rawCIDR); err == nil {
 				if prefix.Contains(addr) {
-					return true, true, fmt.Sprintf("命中规则集 %s IP CIDR %s", rs.ID, rawCIDR)
+					return true, true, fmt.Sprintf("命中规则集%sIP CIDR %s", ruleSetLabel(rs), rawCIDR)
 				}
 			} else if ip, ipErr := netip.ParseAddr(rawCIDR); ipErr == nil {
 				if ip == addr {
-					return true, true, fmt.Sprintf("命中规则集 %s IP %s", rs.ID, rawCIDR)
+					return true, true, fmt.Sprintf("命中规则集%sIP %s", ruleSetLabel(rs), rawCIDR)
 				}
 			}
 		}
@@ -462,11 +540,11 @@ func matchInlineRuleSet(rs model.RuleSet, host string, addr netip.Addr, port uin
 
 	if hasPort {
 		if slices.Contains(rs.Ports, port) {
-			return true, true, fmt.Sprintf("命中规则集 %s 目标端口 %d", rs.ID, port)
+			return true, true, fmt.Sprintf("命中规则集%s目标端口 %d", ruleSetLabel(rs), port)
 		}
 		for _, pr := range normalizePortRanges(rs.PortRanges) {
 			if matchPortRange(port, pr) {
-				return true, true, fmt.Sprintf("命中规则集 %s 端口范围 %s", rs.ID, pr)
+				return true, true, fmt.Sprintf("命中规则集%s端口范围 %s", ruleSetLabel(rs), pr)
 			}
 		}
 	}

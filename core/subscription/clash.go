@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kafeifei/xdial/core/compiler"
 	"github.com/kafeifei/xdial/core/model"
 	"gopkg.in/yaml.v3"
 )
@@ -879,7 +880,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			Type:       model.LineTypeShadowsocks,
 			Server:     server,
 			ServerPort: port,
-			Method:     mapStr(pm, "cipher"),
+			Method:     compiler.NormalizeShadowsocksMethod(mapStr(pm, "cipher")),
 			UDPOverTCP: mapBool(pm, "udp-over-tcp"),
 			Multiplex:  extractClashMultiplex(pm),
 		}
@@ -1039,7 +1040,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			ServerPort:        port,
 			UUID:              uuid,
 			CongestionControl: mapStr(pm, "congestion-controller"),
-			UDPRelayMode:      mapStr(pm, "udp-relay-mode"),
+			UDPRelayMode:      compiler.NormalizeTUICUDPRelayMode(mapStr(pm, "udp-relay-mode")),
 			ZeroRTTHandshake:  mapBool(pm, "reduce-rtt"),
 			TLS:               extractClashTLS(pm, true),
 		}

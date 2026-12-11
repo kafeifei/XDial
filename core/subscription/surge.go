@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kafeifei/xdial/core/compiler"
 	"github.com/kafeifei/xdial/core/model"
 )
 
@@ -36,6 +37,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 
 	tracker := newStableIDTracker(src.ID)
 	creds := model.Credentials{}
+	profile := surgeProfile{sections: sections}
 	addWarning := func(msg string) {
 		src.ImportWarnings = append(src.ImportWarnings, msg)
 	}
@@ -67,7 +69,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			continue
 		}
 
-		ln, ok, warn := convertSurgeProxy(name, typ, parts[1:], src.ID, tracker, creds)
+		ln, ok, warn := convertSurgeProxy(name, typ, parts[1:], src.ID, tracker, creds, profile)
 		if !ok {
 			var rawSrv string
 			var rawPort uint16
@@ -90,7 +92,12 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		if warn != "" {
 			addWarning(warn)
 		}
-		if isInformationalNode(ln.Name, ln.Server, ln.ServerPort) {
+		checkSrv, checkPort := ln.Server, ln.ServerPort
+		if ln.Type == model.LineTypeWireGuard && checkSrv == "" && ln.WireGuard != nil && len(ln.WireGuard.Peers) > 0 {
+			checkSrv = ln.WireGuard.Peers[0].Server
+			checkPort = ln.WireGuard.Peers[0].ServerPort
+		}
+		if isInformationalNode(ln.Name, checkSrv, checkPort) {
 			deleteLineCredentials(ln, creds)
 			filteredNodeNames[name] = true
 			addWarning("已过滤订阅提示项: " + ln.Name)
@@ -480,7 +487,11 @@ func surgeProxyOption(args []string, key string) string {
 	return ""
 }
 
-func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, string) {
+func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker *stableIDTracker, creds model.Credentials, profile surgeProfile) (model.Line, bool, string) {
+	if typ == "wireguard" {
+		// A WireGuard policy names a [WireGuard <section-name>] section instead of a server.
+		return convertSurgeWireGuard(name, args, sourceID, tracker, creds, profile)
+	}
 	if len(args) < 2 {
 		return model.Line{}, false, fmt.Sprintf("Surge 节点 %q 参数不足，已跳过", name)
 	}
@@ -527,7 +538,7 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			Type:       model.LineTypeShadowsocks,
 			Server:     server,
 			ServerPort: port,
-			Method:     method,
+			Method:     compiler.NormalizeShadowsocksMethod(method),
 		}
 		// Surge's udp-relay only says whether this proxy may carry UDP; it is not sing-box's
 		// UDP-over-TCP (which needs a sing-box compatible server). An explicit false turns UDP off.
@@ -641,11 +652,23 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		}
 		return ln, true, ""
 
-	case "tuic":
-		uuid := kv["uuid"]
-		pw := firstNonEmptyStr(kv["password"], kv["token"])
-		if uuid == "" && pw == "" {
-			return model.Line{}, false, fmt.Sprintf("Surge TUIC 节点 %q 缺少 uuid/password，已跳过", name)
+	case "tuic", "tuic-v5":
+		// Surge's `tuic` is TUIC v4, authenticated with a token; a `tuic` proxy with a uuid and no
+		// token is read as TUIC v5, and `tuic-v5` is always v5 (uuid + password). sing-box implements
+		// TUIC v5 only, so a v4 proxy is skipped with the reason instead of being imported as a v5
+		// line whose token the engine then rejects as a UUID.
+		uuid := strings.TrimSpace(kv["uuid"])
+		token := strings.TrimSpace(kv["token"])
+		if typ == "tuic" && token != "" {
+			return model.Line{}, false, fmt.Sprintf("Surge 节点 %q 是 TUIC v4（token 认证），sing-box 只支持 TUIC v5（uuid + password），已跳过", name)
+		}
+		if uuid == "" {
+			return model.Line{}, false, fmt.Sprintf("Surge TUIC 节点 %q 缺少 uuid，已跳过", name)
+		}
+		pw := kv["password"]
+		if len(alpn) == 0 {
+			// Surge's TUIC ALPN defaults to h3; sing-box sends none unless told.
+			alpn = []string{"h3"}
 		}
 		lineID := tracker.lineID(name, model.LineTypeTUIC)
 		ln := model.Line{
@@ -657,7 +680,7 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			ServerPort:        port,
 			UUID:              uuid,
 			CongestionControl: kv["congestion-control"],
-			UDPRelayMode:      kv["udp-relay-mode"],
+			UDPRelayMode:      compiler.NormalizeTUICUDPRelayMode(kv["udp-relay-mode"]),
 			TLS: &model.TLSOptions{
 				Enabled:    true,
 				ServerName: sni,
@@ -676,6 +699,36 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			ln.UUID = ""
 		}
 		return ln, true, ""
+
+	case "anytls":
+		lineID := tracker.lineID(name, model.LineTypeAnyTLS)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeAnyTLS,
+			Server:     server,
+			ServerPort: port,
+			TLS: &model.TLSOptions{
+				Enabled:    true,
+				ServerName: sni,
+				Insecure:   insecure,
+				ALPN:       alpn,
+			},
+		}
+		if pw := kv["password"]; pw != "" {
+			ref := "cred:" + lineID
+			creds[ref] = pw
+			ln.CredentialRef = ref
+		}
+		var warn string
+		if surgeExplicitFalse(kv, "reuse") {
+			warn = fmt.Sprintf("Surge AnyTLS 节点 %q 设置了 reuse=false，sing-box 不支持关闭连接复用，已忽略该项", name)
+		}
+		return ln, true, warn
+
+	case "ssh":
+		return convertSurgeSSH(name, server, port, kv, sourceID, tracker, creds, profile)
 
 	case "http", "https":
 		lineID := tracker.lineID(name, model.LineTypeHTTP)

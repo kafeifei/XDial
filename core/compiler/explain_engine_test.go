@@ -472,9 +472,18 @@ func TestExplainRemoteRuleSetsMakeTheFallbackUncertain(t *testing.T) {
 	if !slices.Equal(res.CandidateRemoteRuleSets, []string{"rs-geo-a", "rs-geo-b"}) {
 		t.Errorf("candidates = %v, want each remote rule set once, in rule order", res.CandidateRemoteRuleSets)
 	}
-	const wantReason = "未命中本地可判定的规则；运行时可能命中远程规则集 rs-geo-a、rs-geo-b，否则走兜底出口"
+	const wantReason = "未命中本地可判定的规则；运行时可能命中远程规则集「Geo A」、「Geo B」，否则走兜底出口"
 	if res.MatchedReason != wantReason {
 		t.Errorf("matched_reason = %q, want %q", res.MatchedReason, wantReason)
+	}
+	if !slices.Equal(res.CandidateRemoteRuleSetNames, []string{"Geo A", "Geo B"}) {
+		t.Errorf("candidate names = %v, want [Geo A Geo B]", res.CandidateRemoteRuleSetNames)
+	}
+	if res.SelectedLineName != "Proxy" {
+		t.Errorf("selected_line_name = %q, want Proxy", res.SelectedLineName)
+	}
+	if res.DNSPerspective != "经出口「Proxy」隧道加密 DoH 解析" {
+		t.Errorf("dns_perspective = %q, want the exit named", res.DNSPerspective)
 	}
 
 	// A local rule that matches keeps its verdict; only the remote rule sets before it are listed.
@@ -484,6 +493,15 @@ func TestExplainRemoteRuleSetsMakeTheFallbackUncertain(t *testing.T) {
 	}
 	if res.SelectedLineID != model.LineDirect || res.MatchedRuleIndex != 1 || res.IsFallback {
 		t.Errorf("unexpected verdict for the local rule: %+v", res)
+	}
+	if res.MatchedRuleSetName != "Local" || res.SelectedLineName != "直连" {
+		t.Errorf("names: rule set %q, exit %q; want Local / 直连", res.MatchedRuleSetName, res.SelectedLineName)
+	}
+	if want := "命中规则集「Local」域名后缀 local.example"; res.MatchedReason != want {
+		t.Errorf("matched_reason = %q, want %q", res.MatchedReason, want)
+	}
+	if strings.Contains(res.MatchedReason, "rs-local") {
+		t.Errorf("matched_reason must not show IDs: %q", res.MatchedReason)
 	}
 	if !slices.Equal(res.CandidateRemoteRuleSets, []string{"rs-geo-a"}) {
 		t.Errorf("candidates = %v, want [rs-geo-a]", res.CandidateRemoteRuleSets)

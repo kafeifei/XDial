@@ -1139,7 +1139,7 @@ func TestBinaryKeychainParsingEncWriteGuardFilePermsSyncKeychainAndDoctorLibrary
 
 	var reloadedIdentity string
 	origReloadFn := hostReloadFn
-	hostReloadFn = func(identity string) (string, string) {
+	hostReloadFn = func(identity string, _ bool) (string, string) {
 		reloadedIdentity = identity
 		return hostReloadDone, ""
 	}
