@@ -214,14 +214,15 @@ func TestRefreshMatchesRenamedLegacyNodeByEndpoint(t *testing.T) {
 	if len(pick.Members) != 2 || pick.Members[0] != hk.ID || pick.Members[1] != jp.ID || pick.Selected != jp.ID {
 		t.Errorf("the user's group must keep both nodes: %+v", pick)
 	}
-	if !anyContains(p.Notes, "从旧版迁移来的 2 个节点已对应到订阅里的节点") || !anyContains(p.Notes, "1 个你改过名的节点按服务器和端口对应") {
+	if !anyContains(p.Notes, "从旧版迁移来的 2 个节点已对应到订阅里的节点") {
 		t.Errorf("expected the remap note, got notes=%v", p.Notes)
 	}
-	if anyContains(p.Notes, "0 个") || anyContains(p.Notes, "个线路组") {
+	if anyContains(p.Notes, "0 个") || anyContains(p.Notes, "个线路组") || anyContains(p.Notes, "改过名") {
 		t.Errorf("the note must only count what was matched: %v", p.Notes)
 	}
-	if anyContains(p.Warnings, "从旧版迁移来的") || anyContains(p.Warnings, "我的香港") {
-		t.Errorf("nothing here needs the user's attention: %v", p.Warnings)
+	// Only its server, port and transport tie 我的香港 to HK-01: the user is asked to check.
+	if len(p.Warnings) != 1 || !anyContains(p.Warnings, "「我的香港」在订阅里没有同名节点，已按类型、服务器、端口（1.1.1.1:8388）和传输设置对应到订阅里的「HK-01」") || anyContains(p.Warnings, "改过名") {
+		t.Errorf("the pair matched by endpoint must be a warning: %v", p.Warnings)
 	}
 }
 

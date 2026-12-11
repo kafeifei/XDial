@@ -29,7 +29,7 @@ func TestLegacyLineRemapByEndpointOnlyWhenUnique(t *testing.T) {
 		{ID: "src-jp", Name: "JP-01", Type: ss, Server: "jp.example.com", ServerPort: 1},
 	}
 	plan := planLegacyLineRemap("src", old, fresh)
-	if !plan.legacy || plan.byEndpoint != 1 || len(plan.lines) != 1 || plan.lines["mine"] != "src-hk" {
+	if !plan.legacy || len(plan.lines) != 1 || plan.lines["mine"] != "src-hk" {
 		t.Fatalf("only the unique renamed node may be matched: %+v", plan)
 	}
 	for _, name := range []string{"甲", "乙", "丙"} {
@@ -37,8 +37,12 @@ func TestLegacyLineRemapByEndpointOnlyWhenUnique(t *testing.T) {
 			t.Errorf("expected a warning for %s, got %v", name, plan.warnings)
 		}
 	}
-	if containsWarning(plan.warnings, "丁") || containsWarning(plan.warnings, "我的香港") {
-		t.Errorf("a node that is gone or matched is not a problem: %v", plan.warnings)
+	if containsWarning(plan.warnings, "丁") {
+		t.Errorf("a node that is gone is not a problem: %v", plan.warnings)
+	}
+	// A pair found by server and port only is for the user to check.
+	if !containsWarning(plan.warnings, "从旧版迁移来的节点「我的香港」在订阅里没有同名节点，已按类型、服务器、端口（hk.example.com:1）和传输设置对应到订阅里的「HK-01」") {
+		t.Errorf("the pair matched by endpoint must be reported: %v", plan.warnings)
 	}
 }
 

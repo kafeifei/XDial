@@ -145,9 +145,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 			declared = append(append([]model.LineGroup(nil), res.Groups...), groupHints...)
 		}
 		remap = remapLegacySourceIDs(outLib, src, oldSourceLines, newLines, declared)
-		for _, to := range remap.lines {
-			oldSourceLineIDs[to] = true
-		}
+		remap.settleOldLineIDs(oldSourceLineIDs)
 		keepUserLineNames(newLines, oldSourceLines, remap)
 	}
 	var keptLines []model.Line
@@ -462,9 +460,7 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 	// A source migrated by an earlier build gets its nodes and groups renamed to the stable IDs
 	// first, so that everything below matches them like any other source's.
 	remap := remapLegacySourceIDs(outLib, *existingSrc, oldSourceLines, newLines, declaredGroups)
-	for _, to := range remap.lines {
-		oldSourceLineIDs[to] = true
-	}
+	remap.settleOldLineIDs(oldSourceLineIDs)
 	keepUserLineNames(newLines, oldSourceLines, remap)
 
 	state := &mergeState{
@@ -529,12 +525,17 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 }
 
 // keepUserLineNames gives each new line that continues an old line of the source (same stable ID,
-// or the ID a migrated line was matched to) the name the old line had. A line's stable ID is derived
-// from the name the subscription gives it, so the two can only differ when the user renamed the line
-// in XDial (or a migrated node was matched by its server and port); that name stays.
+// the ID a migrated line was matched to, or the ID one of several same-named nodes shifted to) the
+// name the old line had. A line's stable ID is derived from the name the subscription gives it, so
+// the two can only differ when the user renamed the line in XDial (or a migrated node was matched by
+// its server and port); that name stays. A node that left while another one took its ID
+// (remap.replaced) passes nothing on.
 func keepUserLineNames(newLines, oldSourceLines []model.Line, remap legacyRemap) {
 	oldName := make(map[string]string, len(oldSourceLines))
 	for _, old := range oldSourceLines {
+		if !remap.continuesOldLine(old) {
+			continue
+		}
 		if name := strings.TrimSpace(old.Name); name != "" {
 			oldName[remap.mappedLineID(old.ID)] = old.Name
 		}
@@ -1002,7 +1003,7 @@ func inheritUserDisabledLines(oldLib *model.Library, src model.Source, newLines 
 	}
 	var disabledOld []model.Line
 	for _, old := range oldSourceLines {
-		if old.IsEnabled() {
+		if old.IsEnabled() || !remap.continuesOldLine(old) {
 			continue
 		}
 		if _, stillPresent := newIndexOf(old.ID); !stillPresent {
