@@ -715,19 +715,13 @@ func TestSchemaMatchesHostControlServerSource(t *testing.T) {
 
 // B4: a host that accepts the connection but never answers is "running but stuck", not "not running".
 func TestHostTimeoutIsNotReportedAsHostUnavailable(t *testing.T) {
-	if defaultControlTimeout <= hostProcessingTimeout || longControlTimeout <= hostProcessingTimeout {
-		t.Fatalf("CLI deadlines (%s/%s) must exceed the host's %s processing timeout",
-			defaultControlTimeout, longControlTimeout, hostProcessingTimeout)
-	}
-	for _, method := range []string{"status", "connect", "switch", "urltest", "library_import"} {
-		if got := controlMethodTimeout(method); got <= hostProcessingTimeout {
-			t.Fatalf("timeout for %q (%s) must exceed the host's %s", method, got, hostProcessingTimeout)
-		}
+	if controlTimeout <= hostProcessingTimeout {
+		t.Fatalf("the CLI deadline (%s) must exceed the host's %s processing timeout", controlTimeout, hostProcessingTimeout)
 	}
 
-	origDefault, origLong := defaultControlTimeout, longControlTimeout
-	defaultControlTimeout, longControlTimeout = 200*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { defaultControlTimeout, longControlTimeout = origDefault, origLong })
+	origTimeout := controlTimeout
+	controlTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { controlTimeout = origTimeout })
 
 	var hung atomic.Bool
 	hung.Store(true)
@@ -1070,7 +1064,9 @@ func TestImportLegacySyncKeychainReloadsRunningHost(t *testing.T) {
 	}
 	run := func(args ...string) (syncData, string) {
 		t.Helper()
-		code, out, _ := runCLI(t, append([]string{"import-legacy", "--vault", vaultPath, "--key-hex", keyHex, "--sync-keychain"}, args...)...)
+		// --identity is explicit: the tests reach the host through XDIAL_SOCKET, which does not say
+		// which install is behind it (TestSyncKeychainNeverGuessesTheIdentityBehindACustomSocket).
+		code, out, _ := runCLI(t, append([]string{"--identity", "release", "import-legacy", "--vault", vaultPath, "--key-hex", keyHex, "--sync-keychain"}, args...)...)
 		if code != ExitOK {
 			t.Fatalf("import-legacy --sync-keychain failed: code=%d out=%s", code, out)
 		}

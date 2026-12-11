@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -220,7 +219,7 @@ func (c *execContext) handleConfigCheck(args []string) int {
 		}
 		creds = loaded
 	} else {
-		creds = buildPlaceholderCredentials(lib)
+		creds = compiler.PlaceholderCredentials(lib)
 		usedPlaceholder = len(requiredCreds) > 0
 	}
 
@@ -241,7 +240,9 @@ func (c *execContext) handleConfigCheck(args []string) int {
 				Hint:     "检查场景引用线路、规则集与凭据引用是否完整",
 			})
 		}
-		if err := compiler.CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+		// Isolated: instantiating a Tailscale endpoint creates its state directories, and a check
+		// must not leave those behind in whatever directory it was run from.
+		if err := compiler.CheckCompiledConfigIsolated(res); err != nil {
 			return c.fail(cmdName, &cliError{
 				ExitCode: ExitValidation,
 				Code:     "ERR_SINGBOX_CHECK_FAILED",
@@ -342,7 +343,10 @@ func (c *execContext) handleConfigCompile(args []string) int {
 		})
 	}
 
-	if err := compiler.CheckSingBoxConfig(res.SingBoxJSON); err != nil {
+	// Isolated for the same reason as `config check`: compiling must not create Tailscale state
+	// directories, neither in the current directory nor under --working-dir. The emitted
+	// configuration keeps the real paths.
+	if err := compiler.CheckCompiledConfigIsolated(res); err != nil {
 		return c.fail(cmdName, &cliError{
 			ExitCode: ExitValidation,
 			Code:     "ERR_SINGBOX_CHECK_FAILED",
@@ -424,17 +428,25 @@ func (c *execContext) handleExplain(args []string) int {
 	}
 
 	return c.success(cmdName, res, func(w io.Writer) error {
+		// Remote rule sets ordered before the verdict can only be evaluated by the running engine,
+		// so everything below is what happens if none of them matches first.
+		uncertain := len(res.CandidateRemoteRuleSets) > 0
+		lineLabel := "出口线路"
+		if uncertain {
+			lineLabel = "出口线路（不确定）"
+		}
 		fmt.Fprintf(w, "目标: %s\n", res.Target)
 		fmt.Fprintf(w, "场景: %s (%s)\n", res.ScenarioName, res.ScenarioID)
-		fmt.Fprintf(w, "出口线路: %s (%s)\n", res.SelectedLineID, res.SelectedLineType)
+		fmt.Fprintf(w, "%s: %s (%s)\n", lineLabel, res.SelectedLineID, res.SelectedLineType)
 		fmt.Fprintf(w, "命中原因: %s\n", res.MatchedReason)
 		if res.MatchedRuleSetID != "" {
 			fmt.Fprintf(w, "命中规则集: %s (rule #%d)\n", res.MatchedRuleSetID, res.MatchedRuleIndex)
 		}
 		fmt.Fprintf(w, "DNS 服务器: %s\n", res.DNSServerTag)
 		fmt.Fprintf(w, "DNS 视角: %s\n", res.DNSPerspective)
-		if len(res.CandidateRemoteRuleSets) > 0 {
-			fmt.Fprintf(w, "前置远程规则集 (需运行时匹配): %s\n", strings.Join(res.CandidateRemoteRuleSets, ", "))
+		if uncertain {
+			fmt.Fprintf(w, "不确定: 远程规则集 %s 排在这个结论之前，离线无法判定；运行时其中任何一个先命中，都会改走它绑定的出口（DNS 视角随之改变）\n",
+				strings.Join(res.CandidateRemoteRuleSets, ", "))
 		}
 		return nil
 	})
@@ -904,16 +916,17 @@ func (c *execContext) handleImportLegacy(args []string) int {
 
 	var writtenLib, writtenCreds, syncedKeychain, hostReload, hostReloadDetail string
 	if !*dryRun {
+		// Everything that can fail without leaving a trace comes first: which Keychain item to write
+		// (never guessed for a custom socket) and the encoding of both documents.
+		keychainIdentity := ""
 		if *syncKeychain {
-			svc, acct := credentialKeychainTarget(c.Global.Identity)
-			if kErr := keychainSyncFn(svc, acct, res.Credentials); kErr != nil {
-				return c.fail(cmdName, kErr)
+			identity, idErr := resolveHostIdentity(c.Global.Identity)
+			if idErr != nil {
+				return c.fail(cmdName, idErr)
 			}
-			syncedKeychain = svc + "/" + acct
-			// A running host keeps credentials in memory and writes that whole set back on its next
-			// save, which would silently undo this sync. Make it reload right away.
-			hostReload, hostReloadDetail = hostReloadFn(effectiveCredentialIdentity(c.Global.Identity))
+			keychainIdentity = identity
 		}
+		var credsRaw, libRaw []byte
 		if *credsOut != "" {
 			raw, err := json.MarshalIndent(res.Credentials, "", "  ")
 			if err != nil {
@@ -923,15 +936,7 @@ func (c *execContext) handleImportLegacy(args []string) int {
 					Message:  err.Error(),
 				})
 			}
-			raw = append(raw, '\n')
-			if err := writeFileAtomic(*credsOut, raw, 0o600); err != nil {
-				return c.fail(cmdName, &cliError{
-					ExitCode: ExitRuntime,
-					Code:     "ERR_IO",
-					Message:  fmt.Sprintf("写入迁移凭据文件失败: %v", err),
-				})
-			}
-			writtenCreds = *credsOut
+			credsRaw = append(raw, '\n')
 		}
 		if *outputPath != "" {
 			raw, err := json.MarshalIndent(res.Library, "", "  ")
@@ -942,15 +947,69 @@ func (c *execContext) handleImportLegacy(args []string) int {
 					Message:  err.Error(),
 				})
 			}
-			raw = append(raw, '\n')
-			if err := writeFileAtomic(*outputPath, raw, 0o600); err != nil {
-				return c.fail(cmdName, &cliError{
+			libRaw = append(raw, '\n')
+		}
+
+		// failPartway reports a failing step together with what the earlier steps already did:
+		// nothing is rolled back, so the caller has to know what is on disk and in the Keychain.
+		failPartway := func(stepErr *cliError) int {
+			details := map[string]any{}
+			if existing, ok := stepErr.Details.(map[string]any); ok {
+				for k, v := range existing {
+					details[k] = v
+				}
+			}
+			details["written_creds"] = writtenCreds
+			details["written_library"] = writtenLib
+			details["synced_keychain"] = syncedKeychain
+			stepErr.Details = details
+			var done []string
+			if writtenCreds != "" {
+				done = append(done, "已写入凭据文件 "+writtenCreds)
+			}
+			if writtenLib != "" {
+				done = append(done, "已写入配置库 "+writtenLib)
+			}
+			if syncedKeychain != "" {
+				done = append(done, "已同步钥匙串 "+syncedKeychain)
+			}
+			if len(done) > 0 {
+				stepErr.Hint = strings.TrimSpace("此前的步骤已完成且不会回滚：" + strings.Join(done, "；") + "。" + stepErr.Hint)
+			}
+			return c.fail(cmdName, stepErr)
+		}
+
+		// Files first, the Keychain last. A file can be written again or deleted; the Keychain item
+		// is what the installed app reads, so it is only touched once everything else has worked.
+		if credsRaw != nil {
+			if err := writeFileAtomic(*credsOut, credsRaw, 0o600); err != nil {
+				return failPartway(&cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_IO",
+					Message:  fmt.Sprintf("写入迁移凭据文件失败: %v", err),
+				})
+			}
+			writtenCreds = *credsOut
+		}
+		if libRaw != nil {
+			if err := writeFileAtomic(*outputPath, libRaw, 0o600); err != nil {
+				return failPartway(&cliError{
 					ExitCode: ExitRuntime,
 					Code:     "ERR_IO",
 					Message:  fmt.Sprintf("写入迁移配置库失败: %v", err),
 				})
 			}
 			writtenLib = *outputPath
+		}
+		if *syncKeychain {
+			svc, acct := credentialKeychainTarget(keychainIdentity)
+			if kErr := keychainSyncFn(svc, acct, res.Credentials); kErr != nil {
+				return failPartway(kErr)
+			}
+			syncedKeychain = svc + "/" + acct
+			// A running host keeps credentials in memory and writes that whole set back on its next
+			// save, which would silently undo this sync. Make it reload right away.
+			hostReload, hostReloadDetail = hostReloadFn(keychainIdentity)
 		}
 	}
 
@@ -1049,30 +1108,20 @@ func validatePlaintextJSONOutputPath(flagName, path string) *cliError {
 	return nil
 }
 
-func credentialKeychainTarget(identityFlag string) (service, account string) {
+// credentialKeychainTarget names the Keychain item that holds the credentials of the given host
+// install ("release" or "debug", as resolved by resolveHostIdentity).
+func credentialKeychainTarget(identity string) (service, account string) {
 	service = "com.kafeifei.xdial.v3.credentials"
 	if customHome := os.Getenv("XDIAL_HOME"); customHome != "" {
 		sum := sha256.Sum256([]byte(customHome))
 		service = "com.kafeifei.xdial.v3.credentials." + hex.EncodeToString(sum[:4])
 	}
-	if effectiveCredentialIdentity(identityFlag) == "debug" {
+	if identity == "debug" {
 		account = "credentials-v3-debug"
 	} else {
 		account = "credentials-v3"
 	}
 	return service, account
-}
-
-// effectiveCredentialIdentity resolves which host install ("release" or "debug") owns the
-// credentials: the explicit --identity, else whichever host is detected, else release.
-func effectiveCredentialIdentity(identityFlag string) string {
-	if identityFlag != "" {
-		return identityFlag
-	}
-	if _, resolvedID, _, err := resolveControlSocket(""); err == nil && resolvedID == "debug" {
-		return "debug"
-	}
-	return "release"
 }
 
 func syncCredentialsToKeychain(service, account string, incoming model.Credentials) *cliError {
@@ -1448,64 +1497,6 @@ func collectCredentialRefs(lib *model.Library, include func(model.Line) bool) []
 	}
 	slices.Sort(out)
 	return out
-}
-
-func buildPlaceholderCredentials(lib *model.Library) model.Credentials {
-	creds := model.Credentials{}
-	wgPlaceholderKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
-	ss128Key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 16))
-	ss256Key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
-	uuidPlaceholder := "00000000-0000-4000-8000-000000000000"
-
-	for _, ln := range lib.Lines {
-		if ln.CredentialRef != "" {
-			switch ln.Type {
-			case model.LineTypeVMess, model.LineTypeVLESS, model.LineTypeTUIC:
-				if ln.UUID == "" {
-					creds[ln.CredentialRef] = uuidPlaceholder
-				} else {
-					creds[ln.CredentialRef] = "placeholder-secret"
-				}
-			case model.LineTypeShadowsocks:
-				if strings.HasPrefix(ln.Method, "2022-") {
-					if strings.Contains(ln.Method, "128") {
-						creds[ln.CredentialRef] = ss128Key
-					} else {
-						creds[ln.CredentialRef] = ss256Key
-					}
-				} else {
-					creds[ln.CredentialRef] = "placeholder-secret"
-				}
-			default:
-				creds[ln.CredentialRef] = "placeholder-secret"
-			}
-		}
-		if ln.ObfsPasswordRef != "" {
-			creds[ln.ObfsPasswordRef] = "placeholder-obfs"
-		}
-		if ln.OpenConnect != nil {
-			if ln.OpenConnect.TOTPCredentialRef != "" {
-				creds[ln.OpenConnect.TOTPCredentialRef] = "JBSWY3DPEHPK3PXP"
-			}
-			if ln.OpenConnect.CookieRef != "" {
-				creds[ln.OpenConnect.CookieRef] = "placeholder-cookie"
-			}
-		}
-		if ln.Tailscale != nil && ln.Tailscale.AuthKeyRef != "" {
-			creds[ln.Tailscale.AuthKeyRef] = "tskey-auth-placeholder"
-		}
-		if ln.WireGuard != nil {
-			if ln.WireGuard.PrivateKeyRef != "" {
-				creds[ln.WireGuard.PrivateKeyRef] = wgPlaceholderKey
-			}
-			for _, p := range ln.WireGuard.Peers {
-				if p.PreSharedKeyRef != "" {
-					creds[p.PreSharedKeyRef] = wgPlaceholderKey
-				}
-			}
-		}
-	}
-	return creds
 }
 
 func sortedCredentialKeys(creds model.Credentials) []string {

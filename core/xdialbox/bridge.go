@@ -206,9 +206,16 @@ func ImportSubscriptionToLibrary(libraryJSON string, credentialsJSON string, con
 	if err != nil {
 		return "", err
 	}
+	// Only a scenario that is really in the library is reported: a generated scenario the user
+	// deleted earlier is not rebuilt by a repeated import.
 	scenarioID := ""
 	if parsed.Scenario != nil {
-		scenarioID = parsed.Scenario.ID
+		for _, sc := range updatedLib.Scenarios {
+			if sc.ID == parsed.Scenario.ID {
+				scenarioID = sc.ID
+				break
+			}
+		}
 	}
 	var src model.Source
 	for _, s := range updatedLib.Sources {

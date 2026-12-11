@@ -2395,16 +2395,16 @@ func (m *migrator) migrateScenarios() {
 				if target != "" && m.isTargetActiveForRouting(target) {
 					finalID = target
 				} else {
-					m.addSkipped("场景 "+scenName+" 默认出口订阅", "原默认订阅无可用节点，已回退为直连")
+					m.addSkipped("场景 "+scenName+" 兜底出口订阅", "原兜底出口订阅无可用节点，已回退为直连")
 				}
 			} else {
-				m.addSkipped("场景 "+scenName+" 默认出口订阅", "原默认出口订阅不存在或已停用，已回退为直连")
+				m.addSkipped("场景 "+scenName+" 兜底出口订阅", "原兜底出口订阅不存在或已停用，已回退为直连")
 			}
 		} else if s.DefaultLineID != "" {
 			if target, ok := m.resolveTargetInProfile(pIdx, s.DefaultLineID); ok && target != "" && m.isTargetActiveForRouting(target) {
 				finalID = target
 			} else {
-				m.addSkipped("场景 "+scenName+" 默认线路", "原默认线路不可用或已停用，已回退为直连")
+				m.addSkipped("场景 "+scenName+" 兜底出口", "原兜底出口线路不可用或已停用，已回退为直连")
 			}
 		}
 
@@ -2588,7 +2588,7 @@ func (m *migrator) enforceEndpointLimit(sc *model.Scenario) {
 	}
 
 	if ok, reason := checkTarget(sc.FinalLineID); !ok {
-		m.addSkipped("场景 "+sc.Name+" 默认出口 "+sc.FinalLineID, reason+"，已回退为直连")
+		m.addSkipped("场景 "+sc.Name+" 兜底出口 "+sc.FinalLineID, reason+"，已回退为直连")
 		sc.FinalLineID = model.LineDirect
 		seenOC, seenTS = "", ""
 	}
@@ -2821,10 +2821,18 @@ func (m *migrator) checkScenarioCompile(scID string) error {
 	if err != nil {
 		return err
 	}
-	return compiler.ValidateSingBoxOptions(res.SingBoxJSON)
+	// The host instantiates the engine (box.New) before it connects, so the migration has to ask
+	// the same question; decoding the options alone accepts ciphers, flows and keys the engine refuses.
+	return compiler.CheckCompiledConfigIsolated(res)
 }
 
+// checkSingleLineCompile compiles a probe scenario whose default exit is the line and instantiates it
+// with the real engine, using the migrated credentials.
 func (m *migrator) checkSingleLineCompile(lineIdx int) error {
+	return m.checkSingleLineCompileWith(lineIdx, m.creds)
+}
+
+func (m *migrator) checkSingleLineCompileWith(lineIdx int, creds model.Credentials) error {
 	probeLib := &model.Library{
 		SchemaVersion: m.lib.SchemaVersion,
 		Sources:       m.lib.Sources,
@@ -2843,62 +2851,69 @@ func (m *migrator) checkSingleLineCompile(lineIdx int) error {
 	noV6 := false
 	res, err := compiler.Compile(probeLib, compiler.CompileOptions{
 		ScenarioID:        "probe-line-check",
-		Credentials:       m.creds,
+		Credentials:       creds,
 		EnableTUN:         true,
 		HostHasGlobalIPv6: &noV6,
 	})
 	if err != nil {
 		return err
 	}
-	return compiler.ValidateSingBoxOptions(res.SingBoxJSON)
+	return compiler.CheckCompiledConfigIsolated(res)
 }
 
-func (m *migrator) sanitizeLineExtra(lineIdx int) {
+// sanitizeLineExtra drops the extra (native passthrough) fields that keep the line's own definition
+// from being accepted by the engine and reports whether the line is accepted afterwards.
+//
+// extra.detour is left alone: a front proxy that cannot be used is handled where the front proxy
+// itself is judged, so it is reported on that line instead of as an "incompatible field" here. A line
+// that is rejected even without any extra field is broken by itself; its extras are kept untouched.
+func (m *migrator) sanitizeLineExtra(lineIdx int, creds model.Credentials) bool {
 	ln := &m.lib.Lines[lineIdx]
-	if !ln.IsEnabled() || len(ln.Extra) == 0 {
-		return
+	origExtra := ln.Extra
+	detourVal, hasDetour := origExtra["detour"]
+	keys := make([]string, 0, len(origExtra))
+	for k := range origExtra {
+		if k != "detour" {
+			keys = append(keys, k)
+		}
 	}
-	if err := m.checkSingleLineCompile(lineIdx); err == nil {
-		return
-	}
-
-	origExtra := make(map[string]any, len(ln.Extra))
-	keys := make([]string, 0, len(ln.Extra))
-	for k, v := range ln.Extra {
-		origExtra[k] = v
-		keys = append(keys, k)
+	if len(keys) == 0 {
+		return false
 	}
 	slices.Sort(keys)
 
-	kept := map[string]any{}
-	var removed []string
-	// Preserve valid detour first if present.
-	if detourVal, hasDetour := origExtra["detour"]; hasDetour {
-		ln.Extra = map[string]any{"detour": detourVal}
-		if err := m.checkSingleLineCompile(lineIdx); err == nil {
-			kept["detour"] = detourVal
+	// checkOwn evaluates the line with exactly the given extras (and without its detour).
+	checkOwn := func(own map[string]any) error {
+		if len(own) == 0 {
+			ln.Extra = nil
 		} else {
-			removed = append(removed, "detour")
+			ln.Extra = own
 		}
+		return m.checkSingleLineCompileWith(lineIdx, creds)
+	}
+	if err := checkOwn(nil); err != nil {
+		ln.Extra = origExtra
+		return false
 	}
 
+	kept := map[string]any{}
+	var removed []string
 	for _, k := range keys {
-		if k == "detour" {
-			continue
-		}
 		candidate := make(map[string]any, len(kept)+1)
 		for ck, cv := range kept {
 			candidate[ck] = cv
 		}
 		candidate[k] = origExtra[k]
-		ln.Extra = candidate
-		if err := m.checkSingleLineCompile(lineIdx); err == nil {
+		if err := checkOwn(candidate); err == nil {
 			kept[k] = origExtra[k]
 		} else {
 			removed = append(removed, k)
 		}
 	}
 
+	if hasDetour {
+		kept["detour"] = detourVal
+	}
 	if len(kept) == 0 {
 		ln.Extra = nil
 	} else {
@@ -2910,23 +2925,95 @@ func (m *migrator) sanitizeLineExtra(lineIdx int) {
 			fmt.Sprintf("原生附加参数 (%s) 与 sing-box 引擎不兼容，已自动清理", strings.Join(removed, ", ")),
 		)
 	}
+	return true
+}
+
+// disableEngineRejectedLines asks the real sing-box engine about the own definition of every enabled
+// line (not only the ones a scenario happens to reach) and disables the lines it refuses to
+// instantiate, e.g. a removed Shadowsocks cipher or an unknown VLESS flow. Without this pass such a
+// line migrates untouched and only fails when the user connects.
+//
+// Lines are judged without their extra.detour, so a broken front proxy is reported on that line and
+// the lines chained through it merely lose the detour. Credentials missing from the old library are
+// replaced by placeholders for this verdict: a missing secret is something the user can still fill
+// in, it is not an engine rejection. A line that is only rejected because of incompatible extra
+// fields keeps running without those fields instead of being disabled.
+func (m *migrator) disableEngineRejectedLines() {
+	creds := compiler.FillMissingCredentials(m.lib, m.creds)
+	rejected := m.findEngineRejectedOwnDefinitions(creds)
+	if len(rejected) == 0 {
+		return
+	}
+	disabled := false
+	for i := range m.lib.Lines {
+		rejectErr, bad := rejected[m.lib.Lines[i].ID]
+		if !bad || !m.lib.Lines[i].IsEnabled() {
+			continue
+		}
+		if m.sanitizeLineExtra(i, creds) {
+			continue
+		}
+		ln := &m.lib.Lines[i]
+		ln.Enabled = model.BoolPtr(false)
+		m.addSkipped("线路 "+ln.Name, fmt.Sprintf("无法通过引擎校验（%s），已自动停用", compileFailureReason(rejectErr)))
+		disabled = true
+	}
+	if disabled {
+		m.repairUnusableReferences()
+	}
+}
+
+// findEngineRejectedOwnDefinitions runs compiler.FindEngineRejectedLines (bounded by its own time
+// budget, bisecting while rejections are rare) over a copy of the library whose lines carry no
+// extra.detour, so each verdict is about the line itself.
+func (m *migrator) findEngineRejectedOwnDefinitions(creds model.Credentials) map[string]error {
+	probeLines := make([]model.Line, len(m.lib.Lines))
+	var ids []string
+	for i, ln := range m.lib.Lines {
+		if _, hasDetour := ln.Extra["detour"]; hasDetour {
+			var own map[string]any
+			for k, v := range ln.Extra {
+				if k == "detour" {
+					continue
+				}
+				if own == nil {
+					own = map[string]any{}
+				}
+				own[k] = v
+			}
+			ln.Extra = own
+		}
+		probeLines[i] = ln
+		if ln.IsEnabled() {
+			ids = append(ids, ln.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	probeLib := &model.Library{
+		SchemaVersion: m.lib.SchemaVersion,
+		Sources:       m.lib.Sources,
+		Lines:         probeLines,
+		Groups:        m.lib.Groups,
+		Settings:      m.lib.Settings,
+	}
+	return compiler.FindEngineRejectedLines(probeLib, creds, ids)
 }
 
 // validateAndSanitizeCompiledScenarios makes every migrated scenario compile into a configuration
-// the sing-box engine accepts. A legacy library must never fail to migrate as a whole because of one
-// bad node or rule, so a scenario that does not compile is degraded step by step and every step is
-// recorded in the report:
+// the sing-box engine really instantiates (the same box.New check the host runs before connecting).
+// A legacy library must never fail to migrate as a whole because of one bad node or rule, so what
+// the engine refuses is degraded step by step and every step is recorded in the report:
 //
-//  1. lines in the scenario closure that do not compile on their own are disabled, and whatever
-//     referenced them falls back;
+//  0. every enabled line the engine rejects on its own is disabled up front (incompatible extra
+//     fields are dropped first), and whatever referenced it falls back;
+//  1. lines in a scenario closure that still do not compile on their own (e.g. a missing credential)
+//     are disabled, and whatever referenced them falls back;
 //  2. rules that still keep the scenario from compiling are removed;
 //  3. as a last resort the scenario becomes "no rules, default exit direct".
 func (m *migrator) validateAndSanitizeCompiledScenarios() error {
-	for i := range m.lib.Lines {
-		if m.lib.Lines[i].IsEnabled() && len(m.lib.Lines[i].Extra) > 0 {
-			m.sanitizeLineExtra(i)
-		}
-	}
+	m.disableEngineRejectedLines()
 	for i := range m.lib.Scenarios {
 		m.ensureScenarioCompiles(i)
 	}
@@ -3150,7 +3237,7 @@ func (m *migrator) repairUnusableReferences() {
 	for i := range m.lib.Scenarios {
 		sc := &m.lib.Scenarios[i]
 		if sc.FinalLineID != "" && !m.isTargetActiveForRouting(sc.FinalLineID) {
-			m.addSkipped("场景 "+sc.Name+" 默认出口 "+sc.FinalLineID, "原默认出口不可用或已停用，已回退为直连")
+			m.addSkipped("场景 "+sc.Name+" 兜底出口 "+sc.FinalLineID, "原兜底出口不可用或已停用，已回退为直连")
 			sc.FinalLineID = model.LineDirect
 		}
 		var kept []model.ScenarioRule
@@ -3201,7 +3288,7 @@ func (m *migrator) dropUncompilableRules(scIdx int) {
 			sc.Rules = rules
 			return
 		}
-		m.addSkipped("场景 "+sc.Name+" 默认出口 "+origFinal, fmt.Sprintf("无法通过引擎校验（%s），已回退为直连", compileFailureReason(baseErr)))
+		m.addSkipped("场景 "+sc.Name+" 兜底出口 "+origFinal, fmt.Sprintf("无法通过引擎校验（%s），已回退为直连", compileFailureReason(baseErr)))
 	}
 
 	skip := func(r model.ScenarioRule, err error) {

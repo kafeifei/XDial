@@ -969,7 +969,7 @@ proxies:
 	if !strings.Contains(joined, "已过滤订阅提示项: 剩余流量：50 GB") {
 		t.Errorf("expected filtered info warning, got:\n%s", joined)
 	}
-	if !strings.Contains(joined, "原默认出口") || !strings.Contains(joined, "已自动切换至") {
+	if !strings.Contains(joined, "原兜底出口") || !strings.Contains(joined, "已自动切换至") {
 		t.Errorf("expected explicit FinalLineID switch warning, got:\n%s", joined)
 	}
 	if !strings.Contains(joined, "规则 \"rs-jp\" 原出口") {
@@ -1021,7 +1021,7 @@ proxies:
 				FinalLineID: "deleted-node",
 			},
 		},
-	}, "sub-empty", nil)
+	}, "sub-empty", nil, nil)
 	if len(pruneWarns) != 1 || !strings.Contains(pruneWarns[0], "已回退为直连 (direct)") {
 		t.Errorf("expected direct fallback warning, got %v", pruneWarns)
 	}
@@ -1163,7 +1163,7 @@ Surge SOCKS TLS = socks5-tls, 1.2.3.4, 1080, username=u, password=p
 		},
 		Scenarios: []model.Scenario{{ID: "s1", Name: "S1", FinalLineID: model.LineDirect}},
 	}
-	pruneStaleReferences(libDetour, "sub-x", nil)
+	pruneStaleReferences(libDetour, "sub-x", nil, nil)
 	for _, ln := range libDetour.Lines {
 		_, hasDetour := ln.Extra["detour"]
 		if ln.ID == "l-ok-detour" {

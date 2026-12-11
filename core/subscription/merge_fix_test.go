@@ -639,7 +639,8 @@ func TestImportAndApplyExistingSourceOnlyFillsGaps(t *testing.T) {
 		t.Errorf("scenario count changed from %d to %d", len(lib.Scenarios), len(lib2.Scenarios))
 	}
 
-	// --- once the user deleted the generated scenario, a re-import brings it back with its rules --
+	// --- the user deleted the generated scenario: a re-import neither rebuilds it nor touches the
+	// source's rule sets, which the user's own scenarios may be using ----------------------------
 	lib3 := cloneLibForTest(t, lib2)
 	var keptScenarios []model.Scenario
 	for _, s := range lib3.Scenarios {
@@ -647,32 +648,57 @@ func TestImportAndApplyExistingSourceOnlyFillsGaps(t *testing.T) {
 			keptScenarios = append(keptScenarios, s)
 		}
 	}
+	keptScenarios = append(keptScenarios, model.Scenario{
+		ID:          "mine",
+		Name:        "我的场景",
+		Rules:       []model.ScenarioRule{{RuleSetID: googleRuleSetID, LineID: sg.ID}},
+		FinalLineID: model.LineDirect,
+	})
 	lib3.Scenarios = keptScenarios
-	lib3.Settings.ActiveScenarioID = keptScenarios[0].ID
+	lib3.Settings.ActiveScenarioID = "mine"
 	if err := lib3.Validate(); err != nil {
 		t.Fatalf("library without the generated scenario invalid: %v", err)
 	}
-	lib4, _, _, warnings, err := ImportAndApply(lib3, creds2, []byte(fillGapsSubV2), ParseOptions{SourceURL: subURL})
+	ruleSetsBefore, err = json.Marshal(sourceRuleSets(lib3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib4, _, res4, warnings, err := ImportAndApply(lib3, creds2, []byte(fillGapsSubV2), ParseOptions{SourceURL: subURL})
 	if err != nil {
 		t.Fatalf("re-import after deleting the scenario failed: %v", err)
 	}
-	restored := scenarioOf(lib4)
-	if restored == nil || len(restored.Rules) != 3 {
-		t.Fatalf("expected the generated scenario to be added back with 3 rules, got %+v", restored)
+	if got := scenarioOf(lib4); got != nil {
+		t.Fatalf("a generated scenario the user deleted must not be rebuilt, got %+v", got)
 	}
-	foundOpenAI := false
-	for _, rs := range sourceRuleSets(lib4) {
-		if strings.Contains(strings.Join(rs.DomainSuffixes, ","), "openai.com") {
-			foundOpenAI = true
+	if len(lib4.Scenarios) != len(lib3.Scenarios) {
+		t.Errorf("scenario count changed from %d to %d", len(lib3.Scenarios), len(lib4.Scenarios))
+	}
+	if lib4.Settings.ActiveScenarioID != "mine" {
+		t.Errorf("active scenario changed to %q", lib4.Settings.ActiveScenarioID)
+	}
+	if ruleSetsAfter, _ := json.Marshal(sourceRuleSets(lib4)); string(ruleSetsAfter) != string(ruleSetsBefore) {
+		t.Errorf("rule sets must stay exactly as they were:\n before %s\n after  %s", ruleSetsBefore, ruleSetsAfter)
+	}
+	var mine *model.Scenario
+	for i := range lib4.Scenarios {
+		if lib4.Scenarios[i].ID == "mine" {
+			mine = &lib4.Scenarios[i]
 		}
-		if strings.Contains(strings.Join(rs.DomainSuffixes, ","), "youtube.com") {
-			t.Errorf("rule sets must be rewritten from the subscription when the scenario is added back, got %+v", rs)
-		}
 	}
-	if !foundOpenAI {
-		t.Errorf("expected the subscription's rule sets to be written, got %+v", sourceRuleSets(lib4))
+	if mine == nil || len(mine.Rules) != 1 || mine.Rules[0].RuleSetID != googleRuleSetID {
+		t.Errorf("the user's scenario must keep its rule on the source's rule set, got %+v", mine)
 	}
-	// Groups are still the user's.
+	const deletedNotice = "来源「机场」自带的场景已被删除，本次未重建；如需恢复请删除来源后重新导入"
+	if !containsWarning(warnings, deletedNotice) {
+		t.Errorf("expected the not-rebuilt notice, got %v", warnings)
+	}
+	if containsWarning(warnings, "已清理对应规则") {
+		t.Errorf("no rule of another scenario may be cleaned up, got %v", warnings)
+	}
+	if res4.Scenario == nil || res4.Scenario.ID != scenarioID {
+		t.Errorf("the parse result still describes the subscription's scenario, got %+v", res4.Scenario)
+	}
+	// Groups are still the user's, and lines are updated as usual.
 	if got := mustGroup(t, lib4, "Proxy").Selected; got != sg.ID {
 		t.Errorf("Proxy selection changed to %q", got)
 	}

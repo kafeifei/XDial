@@ -30,7 +30,29 @@ type ParseResult struct {
 	RuleSets    []model.RuleSet   `json:"rule_sets,omitempty"`
 	Scenario    *model.Scenario   `json:"scenario,omitempty"`
 	Credentials model.Credentials `json:"credentials"`
+
+	// defaultGroups marks Groups as the generic selector / urltest pair built by buildDefaultGroups
+	// (lines-only parse, or a subscription without usable proxy groups) rather than groups the
+	// subscription itself defines. A repeated import never adds them to a source that already has groups.
+	defaultGroups bool
+
+	// pendingGroupDetours lists front proxies that name a proxy group the subscription declares but
+	// this (lines-only) parse did not import. The merge points those lines at the group when the
+	// library already holds it; Parse itself turns what is left into import warnings.
+	pendingGroupDetours []pendingGroupDetour
 }
+
+// pendingGroupDetour is a front proxy (Clash dialer-proxy / Surge underlying-proxy) whose target is
+// a declared proxy group that is not part of the parse result.
+type pendingGroupDetour struct {
+	lineID    string
+	lineName  string
+	groupID   string
+	groupName string
+}
+
+// maxSourceIDLen is the longest source ID the model accepts (see model.Library.Validate).
+const maxSourceIDLen = 128
 
 var lanCIDRs = []string{
 	"10.0.0.0/8",
@@ -54,14 +76,50 @@ func LANCIDRs() []string {
 
 // Parse auto-detects Clash/Mihomo YAML, Surge configuration, or URI/Base64 subscription
 // content and converts it into canonical XDial v3 structures.
+//
+// opts.SourceID names a NEW source: a value that is not a valid ID is normalized (and an empty one
+// is derived from the URL or the name). Callers that update a source which is already in the library
+// must go through ImportAndApply / RefreshWithWarnings, which keep the existing ID verbatim.
 func Parse(content []byte, opts ParseOptions) (*ParseResult, error) {
+	res, err := parseWithSourceID(content, opts, normalizeSourceID(opts))
+	if err != nil {
+		return nil, err
+	}
+	res.flushPendingGroupDetours()
+	return res, nil
+}
+
+// parseForMerge is Parse for the callers that merge the result into lib themselves. A source that is
+// already in lib keeps its ID exactly as stored: re-normalizing it (let alone truncating it) would
+// attach the parsed lines to a different source ID than the one being updated. Front proxies that
+// point at a group the parse did not import stay pending, for the merge to resolve against lib.
+func parseForMerge(lib *model.Library, content []byte, opts ParseOptions) (*ParseResult, error) {
+	if id := opts.SourceID; id != "" && lib != nil {
+		for _, existing := range lib.Sources {
+			if existing.ID == id {
+				return parseWithSourceID(content, opts, id)
+			}
+		}
+	}
+	return parseWithSourceID(content, opts, normalizeSourceID(opts))
+}
+
+// flushPendingGroupDetours gives up on the front proxies that are still pending and reports them.
+func (res *ParseResult) flushPendingGroupDetours() {
+	for _, p := range res.pendingGroupDetours {
+		res.Source.ImportWarnings = append(res.Source.ImportWarnings, fmt.Sprintf(
+			"节点「%s」的前置代理是线路组「%s」，仅导入节点时不会导入线路组，已忽略前置代理，该节点将直接连接", p.lineName, p.groupName))
+	}
+	res.pendingGroupDetours = nil
+}
+
+func parseWithSourceID(content []byte, opts ParseOptions, sourceID string) (*ParseResult, error) {
 	trimmed := bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
 	trimmed = bytes.TrimSpace(trimmed)
 	if len(trimmed) == 0 {
 		return nil, errors.New("订阅内容为空")
 	}
 
-	sourceID := normalizeSourceID(opts)
 	sourceName := strings.TrimSpace(opts.SourceName)
 	if sourceName == "" {
 		sourceName = "订阅导入"
@@ -99,9 +157,11 @@ func Parse(content []byte, opts ParseOptions) (*ParseResult, error) {
 	return parseURISubscription(text, src, opts)
 }
 
+// normalizeSourceID derives the ID of a new source. A caller-supplied ID that the model accepts is
+// kept as it is (the model allows up to maxSourceIDLen characters).
 func normalizeSourceID(opts ParseOptions) string {
 	if s := strings.TrimSpace(opts.SourceID); s != "" {
-		return sanitizeID(s, "sub", 48)
+		return sanitizeID(s, "sub", maxSourceIDLen)
 	}
 	if u := strings.TrimSpace(opts.SourceURL); u != "" {
 		return "sub-" + shortHash(u, 8)
@@ -248,8 +308,38 @@ func (t *stableIDTracker) ruleSetID(hint string) string {
 	return id
 }
 
+// clone returns an independent tracker with the same allocation state, for dry runs that must not
+// influence the IDs handed out afterwards.
+func (t *stableIDTracker) clone() *stableIDTracker {
+	used := make(map[string]bool, len(t.used))
+	for id := range t.used {
+		used[id] = true
+	}
+	return &stableIDTracker{sourceID: t.sourceID, used: used}
+}
+
+// scenarioIDSlugLen is how much of the source slug the generated scenario ID carries.
+const scenarioIDSlugLen = 32
+
 func (t *stableIDTracker) scenarioID() string {
-	srcSlug := sanitizeSlug(t.sourceID, 32)
+	return generatedScenarioID(t.sourceID)
+}
+
+// generatedScenarioID is the ID of the scenario generated for sourceID. Source IDs whose slug fits
+// into scenarioIDSlugLen keep the plain "<slug>-scenario" form; a longer one would be cut to a prefix
+// it may share with another source, so those carry a short hash of the full source ID as well.
+func generatedScenarioID(sourceID string) string {
+	fullSlug := sanitizeSlug(sourceID, 0)
+	if len(fullSlug) <= scenarioIDSlugLen {
+		return legacyGeneratedScenarioID(sourceID)
+	}
+	return sanitizeSlug(sourceID, scenarioIDSlugLen) + "-" + shortHash(sourceID, 6) + "-scenario"
+}
+
+// legacyGeneratedScenarioID is the form every source used before long source IDs got their hash; it
+// is still looked up so a scenario generated by an earlier build is recognized as the source's own.
+func legacyGeneratedScenarioID(sourceID string) string {
+	srcSlug := sanitizeSlug(sourceID, scenarioIDSlugLen)
 	if srcSlug == "" {
 		srcSlug = "sub"
 	}
@@ -565,6 +655,162 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 		}
 	}
 	return nil, errors.New("invalid base64 payload")
+}
+
+// detourRequest is a front proxy one node of a subscription asks for (Clash dialer-proxy, Surge
+// underlying-proxy): the node connects to its server through the proxy or proxy group named target.
+type detourRequest struct {
+	lineID string
+	field  string // the subscription field, quoted in warnings
+	target string // proxy or group name as written in the subscription
+}
+
+// detourScope is what a subscription's front-proxy names can resolve to.
+type detourScope struct {
+	lineIDByName  map[string]string // imported nodes
+	groupIDByName map[string]string // every declared, non-reject group with its stable ID
+	// importedGroups holds the IDs of the groups that made it into the parse result. It is nil for a
+	// lines-only parse, where declared groups are not imported at all.
+	importedGroups map[string]bool
+	// builtin resolves the format's built-in policies (DIRECT, REJECT ...), if the name is one.
+	builtin func(name string) (string, bool)
+}
+
+// applyDetourRequests turns front-proxy requests into extra.detour. A target that was not imported
+// is never guessed: the front proxy is left out and the node's warning says it will connect directly.
+// Requests for a declared group that a lines-only parse did not import are returned as pending.
+func applyDetourRequests(lines []model.Line, reqs []detourRequest, scope detourScope, addWarning func(string)) []pendingGroupDetour {
+	if len(reqs) == 0 {
+		return nil
+	}
+	lineIdx := make(map[string]int, len(lines))
+	for i, ln := range lines {
+		lineIdx[ln.ID] = i
+	}
+	groupNameByID := make(map[string]string, len(scope.groupIDByName))
+	for name, id := range scope.groupIDByName {
+		groupNameByID[id] = name
+	}
+	var pending []pendingGroupDetour
+	for _, req := range reqs {
+		idx, ok := lineIdx[req.lineID]
+		if !ok {
+			continue
+		}
+		ln := &lines[idx]
+		target := strings.TrimSpace(req.target)
+		if target == "" {
+			continue
+		}
+		ignored := func(why string) {
+			addWarning(fmt.Sprintf("节点「%s」的前置代理（%s）「%s」%s，已忽略前置代理，该节点将直接连接", ln.Name, req.field, target, why))
+		}
+		if scope.builtin != nil {
+			if id, isBuiltin := scope.builtin(target); isBuiltin {
+				// A direct front proxy is no front proxy; anything else built in cannot carry a node.
+				if id != model.LineDirect {
+					ignored("不是可用的代理")
+				}
+				continue
+			}
+		}
+		if gid, isGroup := scope.groupIDByName[target]; isGroup {
+			switch {
+			case scope.importedGroups == nil:
+				pending = append(pending, pendingGroupDetour{lineID: ln.ID, lineName: ln.Name, groupID: gid, groupName: groupNameByID[gid]})
+			case scope.importedGroups[gid]:
+				setLineDetour(ln, gid)
+			default:
+				ignored("是未被导入的线路组")
+			}
+			continue
+		}
+		targetID, isLine := scope.lineIDByName[target]
+		switch {
+		case !isLine:
+			ignored("不存在或未被导入")
+		case targetID == ln.ID:
+			ignored("指向节点自身")
+		default:
+			setLineDetour(ln, targetID)
+		}
+	}
+	return pending
+}
+
+func setLineDetour(ln *model.Line, target string) {
+	if ln.Extra == nil {
+		ln.Extra = map[string]any{}
+	}
+	ln.Extra["detour"] = target
+}
+
+func lineDetour(ln model.Line) string {
+	d, _ := ln.Extra["detour"].(string)
+	return strings.TrimSpace(d)
+}
+
+// dropCyclicDetours removes extra.detour from every candidate line whose front-proxy chain leads back
+// to the line itself (through other lines' front proxies and through group membership, including
+// groups that follow a source). Such a chain can never be dialed and fails library validation.
+func dropCyclicDetours(lines []model.Line, groups []model.LineGroup, candidates map[string]bool, addWarning func(string)) {
+	lineIdx := make(map[string]int, len(lines))
+	linesBySource := map[string][]string{}
+	for i, ln := range lines {
+		lineIdx[ln.ID] = i
+		if ln.SourceID != "" {
+			linesBySource[ln.SourceID] = append(linesBySource[ln.SourceID], ln.ID)
+		}
+	}
+	groupByID := make(map[string]model.LineGroup, len(groups))
+	for _, g := range groups {
+		groupByID[g.ID] = g
+	}
+	for i := range lines {
+		start := lines[i].ID
+		first := lineDetour(lines[i])
+		if first == "" || (candidates != nil && !candidates[start]) {
+			continue
+		}
+		visited := map[string]bool{}
+		var reaches func(id string) bool
+		reaches = func(id string) bool {
+			if id == start {
+				return true
+			}
+			if id == "" || visited[id] {
+				return false
+			}
+			visited[id] = true
+			if idx, isLine := lineIdx[id]; isLine {
+				return reaches(lineDetour(lines[idx]))
+			}
+			grp, isGroup := groupByID[id]
+			if !isGroup {
+				return false
+			}
+			for _, m := range grp.Members {
+				if reaches(m) {
+					return true
+				}
+			}
+			if grp.FollowSourceID != "" {
+				for _, m := range linesBySource[grp.FollowSourceID] {
+					if reaches(m) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if reaches(first) {
+			delete(lines[i].Extra, "detour")
+			if len(lines[i].Extra) == 0 {
+				lines[i].Extra = nil
+			}
+			addWarning(fmt.Sprintf("节点「%s」的前置代理链会绕回它自己，已忽略前置代理，该节点将直接连接", lines[i].Name))
+		}
+	}
 }
 
 // buildDefaultGroups builds a selector and (if proxy lines exist) a urltest group for lines-only or URI imports.

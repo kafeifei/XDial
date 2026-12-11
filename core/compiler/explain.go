@@ -16,20 +16,27 @@ import (
 
 // ExplainResult describes which rule, exit line, and DNS perspective apply to a target in a scenario.
 type ExplainResult struct {
-	Target                  string   `json:"target"`
-	ParsedHost              string   `json:"parsed_host,omitempty"`
-	ParsedIP                string   `json:"parsed_ip,omitempty"`
-	ParsedPort              uint16   `json:"parsed_port,omitempty"`
-	ScenarioID              string   `json:"scenario_id"`
-	ScenarioName            string   `json:"scenario_name"`
-	MatchedRuleIndex        int      `json:"matched_rule_index"` // -1 表示命中 final、第一层内网权威规则或内置捕获/保护
-	MatchedRuleSetID        string   `json:"matched_rule_set_id,omitempty"`
-	MatchedReason           string   `json:"matched_reason"`
-	SelectedLineID          string   `json:"selected_line_id"`
-	SelectedLineType        string   `json:"selected_line_type"`
-	IsFallback              bool     `json:"is_fallback"` // 仅当真正落到场景默认出口 final 时为 true；始终输出（含 false）
-	DNSServerTag            string   `json:"dns_server_tag"`
-	DNSPerspective          string   `json:"dns_perspective"`
+	Target       string `json:"target"`
+	ParsedHost   string `json:"parsed_host,omitempty"`
+	ParsedIP     string `json:"parsed_ip,omitempty"`
+	ParsedPort   uint16 `json:"parsed_port,omitempty"`
+	ScenarioID   string `json:"scenario_id"`
+	ScenarioName string `json:"scenario_name"`
+	// MatchedRuleIndex is the index of the scenario rule that matched, or -1 when no scenario rule
+	// did: first-layer intranet suffixes, the built-in subnet capture / LAN protection, or no match.
+	MatchedRuleIndex int    `json:"matched_rule_index"`
+	MatchedRuleSetID string `json:"matched_rule_set_id,omitempty"`
+	MatchedReason    string `json:"matched_reason"`
+	SelectedLineID   string `json:"selected_line_id"`
+	SelectedLineType string `json:"selected_line_type"`
+	// IsFallback is true only when the target certainly ends at the scenario's final exit: nothing
+	// matched and no remote rule set stood in the way. It is always emitted, including false.
+	IsFallback     bool   `json:"is_fallback"`
+	DNSServerTag   string `json:"dns_server_tag"`
+	DNSPerspective string `json:"dns_perspective"`
+	// CandidateRemoteRuleSets lists the remote rule sets that are ordered before the verdict. Their
+	// content is only known to the running engine, so a non-empty list means the verdict is not
+	// certain: any of them may match first and send the target to its own exit.
 	CandidateRemoteRuleSets []string `json:"candidate_remote_rule_sets,omitempty"`
 }
 
@@ -137,7 +144,9 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 			continue
 		}
 		if rs.Kind == model.RuleSetRemote {
-			candidates = append(candidates, rs.ID)
+			if !slices.Contains(candidates, rs.ID) {
+				candidates = append(candidates, rs.ID)
+			}
 			continue
 		}
 
@@ -196,8 +205,13 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 		}
 	}
 
-	// Layer 3: Final fallback
-	res := buildResult(-1, "", "未命中前置规则，回落到场景默认出口 final", finalLineID, candidates)
+	// Layer 3: nothing that can be decided offline matched. With remote rule sets in the way that is
+	// not a verdict: the final exit is only where the target ends up if none of them matches either.
+	if len(candidates) > 0 {
+		reason := fmt.Sprintf("未命中本地可判定的规则；运行时可能命中远程规则集 %s，否则走兜底出口", strings.Join(candidates, "、"))
+		return buildResult(-1, "", reason, finalLineID, candidates), nil
+	}
+	res := buildResult(-1, "", "未命中任何规则，走场景兜底出口 final", finalLineID, nil)
 	res.IsFallback = true
 	return res, nil
 }

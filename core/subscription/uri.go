@@ -100,10 +100,11 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 
 	groups := buildDefaultGroups(src, lines, tracker)
 	res := &ParseResult{
-		Source:      src,
-		Lines:       lines,
-		Groups:      groups,
-		Credentials: creds,
+		Source:        src,
+		Lines:         lines,
+		Groups:        groups,
+		Credentials:   creds,
+		defaultGroups: true,
 	}
 
 	if !opts.LinesOnly && len(groups) > 0 {

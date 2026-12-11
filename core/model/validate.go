@@ -425,9 +425,9 @@ func (lib *Library) Validate() error {
 			finalID = LineDirect
 		}
 		if _, ok := targetIDs[finalID]; !ok {
-			add(p+".final_line_id", fmt.Sprintf("默认出口 %q 不存在", finalID))
+			add(p+".final_line_id", fmt.Sprintf("兜底出口 %q 不存在", finalID))
 		} else if ln, isLine := lineByID[finalID]; isLine && !ln.IsEnabled() {
-			add(p+".final_line_id", fmt.Sprintf("默认出口线路 %q 已停用", finalID))
+			add(p+".final_line_id", fmt.Sprintf("兜底出口线路 %q 已停用", finalID))
 		}
 
 		for j, r := range sc.Rules {

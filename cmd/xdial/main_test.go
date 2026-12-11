@@ -829,10 +829,11 @@ func TestControlSocketOversizeAndPartialReadErrors(t *testing.T) {
 
 	t.Setenv("XDIAL_SOCKET", sockPath)
 
-	// 1. Empty close on Unix socket -> ERR_SOCKET_READ
+	// 1. Empty close on Unix socket -> ERR_SOCKET_READ. The connection was accepted, so this is a
+	// host that is running, not exit code 4 ("host not running").
 	code, out, _ := runCLI(t, "status", "--json")
-	if code != ExitHostUnavail {
-		t.Fatalf("expected ExitHostUnavail (%d) for empty response, got %d out=%s", ExitHostUnavail, code, out)
+	if code != ExitRuntime {
+		t.Fatalf("expected ExitRuntime (%d) for a connection that broke after it was accepted, got %d out=%s", ExitRuntime, code, out)
 	}
 	env := mustDecodeEnvelope(t, out)
 	if env.OK || env.Error == nil || env.Error.Code != "ERR_SOCKET_READ" {
@@ -911,9 +912,22 @@ func TestSchemaDocCompleteness(t *testing.T) {
 	if hostSeconds != 30 {
 		t.Errorf("expected HostProcessingTimeoutSeconds=30 (ControlSocketServer.processLineBlocking), got %d", hostSeconds)
 	}
-	if doc.ControlProtocol.DefaultTimeoutSeconds <= hostSeconds || doc.ControlProtocol.LongOperationTimeoutSeconds <= hostSeconds {
-		t.Errorf("CLI timeouts (%ds/%ds) must exceed the host processing timeout (%ds)",
-			doc.ControlProtocol.DefaultTimeoutSeconds, doc.ControlProtocol.LongOperationTimeoutSeconds, hostSeconds)
+	if doc.ControlProtocol.DefaultTimeoutSeconds <= hostSeconds {
+		t.Errorf("the CLI timeout (%ds) must exceed the host processing timeout (%ds)", doc.ControlProtocol.DefaultTimeoutSeconds, hostSeconds)
+	}
+	// One waiting time for every method: the per-method "long operation" class said nothing (both
+	// values were the same) and must not come back in the self-description.
+	rawDoc, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"long_operation_timeout_seconds", "long_operation_methods"} {
+		if strings.Contains(string(rawDoc), gone) {
+			t.Errorf("schema still documents %q", gone)
+		}
+	}
+	if !strings.Contains(doc.ControlProtocol.TimeoutBehavior, "所有方法共用同一个等待时间") {
+		t.Errorf("timeout_behavior must say that every method shares one timeout, got %q", doc.ControlProtocol.TimeoutBehavior)
 	}
 	byName := map[string]commandSchema{}
 	for _, cmd := range doc.Commands {

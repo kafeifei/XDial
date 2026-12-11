@@ -51,8 +51,6 @@ type controlProtoDoc struct {
 	Methods                      []string `json:"methods"`
 	HostProcessingTimeoutSeconds int      `json:"host_processing_timeout_seconds"`
 	DefaultTimeoutSeconds        int      `json:"default_timeout_seconds"`
-	LongOperationTimeoutSeconds  int      `json:"long_operation_timeout_seconds"`
-	LongOperationMethods         []string `json:"long_operation_methods"`
 	TimeoutBehavior              string   `json:"timeout_behavior"`
 	RemoteErrorMapping           string   `json:"remote_error_mapping"`
 	MaxRequestBytes              int      `json:"max_request_bytes"`
@@ -87,6 +85,8 @@ func statusDataFields() map[string]string {
 	return map[string]string{
 		"app_version":          "string，宿主应用版本号",
 		"build_number":         "string，宿主应用构建号",
+		"library_loaded":       "bool，宿主是否已加载配置库。为 false 时，下面由配置库得出的字段（active_scenario_*、scenarios、library_groups 等）只是占位内容，不是用户的配置；并且除 status / doctor / logs / reload / disconnect 外的方法一律返回 library_not_loaded，需先 xdial reload 或在 App 里恢复配置库。旧版宿主不返回这个字段，按已加载处理",
+		"library_error":        "string 或 null，配置库未加载的原因（仍在加载中，或加载失败的具体原因，已脱敏）；已加载时为 null。旧版宿主不返回这个字段",
 		"phase":                "string，隧道连接阶段：disconnected / connecting / connected / reasserting / disconnecting / failed",
 		"active_scenario_id":   "string，用户【选中】的场景 ID（下次连接/应用时使用）；不代表隧道正在运行它，正在运行的见 applied_scenario_id",
 		"active_scenario_name": "string，选中场景的名称",
@@ -138,7 +138,7 @@ func buildSchemaDoc() schemaDoc {
 				Name:        "--identity",
 				Type:        "string",
 				Default:     "auto (release if present, else debug, fallback release)",
-				Description: "宿主安装身份（release 或 debug）；支持环境变量 XDIAL_SOCKET 直接覆盖控制 socket 路径",
+				Description: "宿主安装身份（release 或 debug）；支持环境变量 XDIAL_SOCKET 直接覆盖控制 socket 路径。XDIAL_SOCKET 只决定连哪个 socket，不说明对面是哪种安装：需要区分身份的操作（如 import-legacy --sync-keychain 写哪个钥匙串条目）在没给 --identity 时会向该 socket 的宿主询问（doctor 返回的 identity），问不到就报错要求显式指定",
 			},
 			{
 				Name:        "-h, --help",
@@ -151,8 +151,8 @@ func buildSchemaDoc() schemaDoc {
 			{Code: ExitOK, Name: "EXIT_OK", Meaning: "执行成功"},
 			{Code: ExitInvalidArg, Name: "EXIT_INVALID_ARGS", Meaning: "命令行参数或用法错误"},
 			{Code: ExitValidation, Name: "EXIT_VALIDATION", Meaning: "配置、订阅或 sing-box 实例校验错误"},
-			{Code: ExitHostUnavail, Name: "EXIT_HOST_UNAVAILABLE", Meaning: "宿主应用未运行或控制 socket 连接失败/中断（ERR_HOST_UNAVAILABLE、ERR_SOCKET_WRITE、ERR_SOCKET_READ）"},
-			{Code: ExitRuntime, Name: "EXIT_RUNTIME", Meaning: "运行时操作、IO、网络或迁移错误；也包括宿主在运行但超时未响应（ERR_HOST_TIMEOUT）与宿主返回的业务错误（ERR_REMOTE_ERROR）"},
+			{Code: ExitHostUnavail, Name: "EXIT_HOST_UNAVAILABLE", Meaning: "宿主应用未运行：控制 socket 连不上（只有 ERR_HOST_UNAVAILABLE 用这个退出码）"},
+			{Code: ExitRuntime, Name: "EXIT_RUNTIME", Meaning: "运行时操作、IO、网络或迁移错误；也包括宿主在运行但没有给出可用答复的情况：超时未响应（ERR_HOST_TIMEOUT）、连接建立后通信中断或响应过大（ERR_SOCKET_WRITE、ERR_SOCKET_READ）、响应无法解析（ERR_PROTOCOL_INVALID），以及宿主返回的业务错误（ERR_REMOTE_ERROR）"},
 		},
 		ControlProtocol: controlProtoDoc{
 			DefaultSocketTemplate: "~/.xdial/v3/run/<release|debug>/control.sock",
@@ -166,11 +166,9 @@ func buildSchemaDoc() schemaDoc {
 				"library_export", "library_import",
 			},
 			HostProcessingTimeoutSeconds: int(hostProcessingTimeout / time.Second),
-			DefaultTimeoutSeconds:        int(defaultControlTimeout / time.Second),
-			LongOperationTimeoutSeconds:  int(longControlTimeout / time.Second),
-			LongOperationMethods:         []string{"connect", "switch", "urltest"},
-			TimeoutBehavior:              "宿主单个请求最多处理 30 秒；CLI 的等待时间更长（35 秒），因此不会抢在宿主之前放弃。超时一律报 ERR_HOST_TIMEOUT（退出码 5，表示宿主在运行但可能卡住），与宿主未运行的 ERR_HOST_UNAVAILABLE（退出码 4）区分",
-			RemoteErrorMapping:           "宿主返回的业务错误在 CLI 信封里统一为 error.code = \"ERR_REMOTE_ERROR\"，宿主原始小写码（如 scenario_not_found、connect_failed、switch_failed、group_not_found、select_failed、no_urltest_group、urltest_failed、reload_failed、library_not_loaded、replace_required、invalid_library、import_failed、missing_param、invalid_param、unknown_method）放在 error.details.remote_code，message 与 hint 原样透传；唯一例外是宿主自己的处理超时 request_timeout，映射为 ERR_HOST_TIMEOUT",
+			DefaultTimeoutSeconds:        int(controlTimeout / time.Second),
+			TimeoutBehavior:              "所有方法共用同一个等待时间 default_timeout_seconds（35 秒），不按方法区分。宿主自己把单个请求的处理限制在 host_processing_timeout_seconds（30 秒），到时返回 request_timeout；CLI 等得更久，因此不会抢在宿主之前放弃。两种超时都报 ERR_HOST_TIMEOUT（退出码 5，表示宿主在运行但可能卡住），与连不上控制 socket 的 ERR_HOST_UNAVAILABLE（退出码 4，宿主未运行）区分",
+			RemoteErrorMapping:           "宿主返回的业务错误在 CLI 信封里统一为 error.code = \"ERR_REMOTE_ERROR\"，宿主原始小写码（如 scenario_not_found、connect_failed、switch_failed、group_not_found、select_failed、no_urltest_group、urltest_failed、reload_failed、library_not_loaded、replace_required、invalid_library、import_failed、missing_param、invalid_param、unknown_method）放在 error.details.remote_code，message 与 hint 原样透传；唯一例外是宿主自己的处理超时 request_timeout，映射为 ERR_HOST_TIMEOUT。library_not_loaded 表示宿主还没加载配置库（status 的 library_loaded 为 false，原因见 library_error）：此时除 status / doctor / logs / reload / disconnect 外的方法一律返回它，先 xdial reload 或在 App 里恢复配置库",
 			MaxRequestBytes:              maxControlReqBytes,
 			MaxResponseBytes:             maxControlRespBytes,
 		},
@@ -270,7 +268,7 @@ func buildSchemaDoc() schemaDoc {
 				Name:    "explain",
 				Mode:    "offline",
 				Usage:   "explain <file> <target> [--scenario <id>] [--json]",
-				Summary: "模拟三层 DNS 与路由规则，解释目标域名/IP/URL 命中的规则集、出口线路与 DNS 视角",
+				Summary: "模拟三层 DNS 与路由规则，解释目标域名/IP/URL 命中的规则集、出口线路与 DNS 视角。远程规则集的内容离线拿不到：结论之前有远程规则集时结果是不确定的（见 candidate_remote_rule_sets）",
 				Args: []argSchema{
 					{Name: "file", Required: true, Description: "XDial Library JSON 文件路径"},
 					{Name: "target", Required: true, Description: "目标域名、IP、host:port 或 URL"},
@@ -285,15 +283,15 @@ func buildSchemaDoc() schemaDoc {
 					"parsed_port":                "解析出的端口",
 					"scenario_id":                "评估的场景 ID",
 					"scenario_name":              "评估的场景名称",
-					"matched_rule_index":         "命中规则序号（-1 表示命中第一层内网后缀或回落 final）",
+					"matched_rule_index":         "命中的场景规则序号（从 0 起）；-1 表示不是场景规则命中：第一层内网权威后缀（Tailscale / OpenConnect 域名）、Tailscale / OpenConnect 内网网段自动捕获、本地域名与局域网/私网地址的直连保护，或没有任何规则命中（走兜底出口，含 candidate_remote_rule_sets 非空的不确定情况）",
 					"matched_rule_set_id":        "命中的规则集 ID",
-					"matched_reason":             "命中原因说明",
-					"is_fallback":                "是否落到场景默认出口（没有任何规则命中时为 true）",
-					"selected_line_id":           "最终选定的出口线路或组 ID",
+					"matched_reason":             "命中原因说明；结论不确定时会写明运行时可能命中哪些远程规则集",
+					"is_fallback":                "bool，始终输出。是否【确定】落到场景兜底出口 final：没有任何规则命中、且前面没有需要运行时判定的远程规则集时为 true；candidate_remote_rule_sets 非空时一律为 false",
+					"selected_line_id":           "选定的出口线路或组 ID。candidate_remote_rule_sets 非空时，这是这些远程规则集都没命中时的出口，不是确定结论",
 					"selected_line_type":         "出口类型",
 					"dns_server_tag":             "对应的 sing-box DNS 服务器 tag",
 					"dns_perspective":            "DNS 解析视角说明",
-					"candidate_remote_rule_sets": "此前经过的远程规则集 ID（需运行时 .srs 匹配）",
+					"candidate_remote_rule_sets": "[string]，排在结论之前、离线无法判定的远程规则集 ID（按规则顺序，去重；没有时省略）。非空表示结论不确定：运行时其中任何一个先命中，都会改走它绑定的出口",
 				},
 				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_EXPLAIN_FAILED"},
 			},
@@ -360,13 +358,13 @@ func buildSchemaDoc() schemaDoc {
 				Name:    "import-legacy",
 				Mode:    "offline",
 				Usage:   "import-legacy [--vault <profiles.enc>] [--key-hex <64-hex>] [--output <library.json>] [--credentials-out <creds.json>] [--sync-keychain] [--dry-run] [--json]",
-				Summary: "只读解密并迁移旧版 profiles.enc（绝不回写或删除旧库，绝不打印明文凭据）。不带 --output / --credentials-out / --sync-keychain 时只是预览，不写任何东西；写出的文件要进 App 需再执行 library import",
+				Summary: "只读解密并迁移旧版 profiles.enc（绝不回写或删除旧库，绝不打印明文凭据）。不带 --output / --credentials-out / --sync-keychain 时只是预览，不写任何东西；写出的文件要进 App 需再执行 library import。写出顺序固定为 凭据文件 → 配置库文件 → 钥匙串，任何一步失败时已完成的步骤不会回滚，失败信封的 error.details 带 written_creds / written_library / synced_keychain 三个键说明失败前做到了哪一步（未完成为空字符串）",
 				Flags: []flagSchema{
 					{Name: "--vault", Type: "string", Default: "~/.xdial/configuration/profiles.enc（设置了 XDIAL_HOME 时为 <XDIAL_HOME>/configuration/profiles.enc，与 App 一致）", Description: "旧版加密配置库路径"},
 					{Name: "--key-hex", Type: "string", Description: "64 位十六进制 AES-256 密钥（未传时在 macOS 自动从系统钥匙串只读获取）"},
 					{Name: "--output", Type: "string", Description: "写出迁移后的 Library JSON 文件路径（权限 0600，禁止直接写入 .enc）"},
 					{Name: "--credentials-out", Type: "string", Description: "写出迁移后的凭据字典 JSON 文件路径（权限 0600，禁止直接写入 .enc）"},
-					{Name: "--sync-keychain", Type: "bool", Default: "false", Description: "【只同步凭据】把迁移出的凭据合并写入 macOS 系统钥匙串（按 --identity 区分 release/debug）；配置库本身不会进 App，要用 xdial library import。读取现有钥匙串条目失败时中止、不覆盖；同步后自动通知运行中的宿主重新加载凭据"},
+					{Name: "--sync-keychain", Type: "bool", Default: "false", Description: "【只同步凭据】把迁移出的凭据合并写入 macOS 系统钥匙串（按 --identity 区分 release/debug；设置了 XDIAL_SOCKET 又没给 --identity 时向该 socket 的宿主询问身份，问不到就报 ERR_IDENTITY_REQUIRED，不猜）；配置库本身不会进 App，要用 xdial library import。钥匙串是最后一步：先写 --credentials-out / --output 的文件，都成功后才同步。读取现有钥匙串条目失败时中止、不覆盖；同步后自动通知运行中的宿主重新加载凭据"},
 					{Name: "--dry-run", Type: "bool", Default: "false", Description: "仅输出迁移统计报告，绝不写盘、绝不写入钥匙串、绝不印出明文密码"},
 				},
 				DataFields: map[string]string{
@@ -381,7 +379,7 @@ func buildSchemaDoc() schemaDoc {
 					"host_reload_detail": "host_reload 为 failed 时的原因",
 					"credential_refs":    "迁移出的凭据引用键名列表（不含明文）",
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_INVALID_KEY", "ERR_LEGACY_KEYCHAIN", "ERR_LEGACY_MIGRATION", "ERR_KEYCHAIN_SYNC", "ERR_IO", "ERR_JSON_ENCODE"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_INVALID_KEY", "ERR_LEGACY_KEYCHAIN", "ERR_LEGACY_MIGRATION", "ERR_KEYCHAIN_SYNC", "ERR_IDENTITY_REQUIRED", "ERR_IO", "ERR_JSON_ENCODE"},
 			},
 			{
 				Name:       "status",
@@ -527,14 +525,16 @@ func buildSchemaDoc() schemaDoc {
 				Name:      "doctor",
 				Mode:      "hybrid",
 				Usage:     "doctor [--json]",
-				Summary:   "运行宿主与本地环境诊断；宿主未启动或无响应时也会返回本地诊断条目与提示（退出码 0）",
+				Summary:   "运行宿主与本地环境诊断；宿主未启动、无响应或通信中断时也会返回本地诊断条目与提示（退出码 0）",
 				RPCMethod: "doctor",
 				DataFields: map[string]string{
-					"host_running":    "bool，宿主进程是否在运行（连得上控制 socket）",
-					"host_responsive": "bool，宿主是否在超时内答复；host_running=true 且 host_responsive=false 表示宿主在运行但卡住",
-					"identity":        "string，解析使用的宿主身份 (release/debug/custom)",
+					"host_running":    "bool，宿主进程是否在运行：只有控制 socket 连不上（ERR_HOST_UNAVAILABLE）才是 false",
+					"host_responsive": "bool，宿主是否给出了答复；host_running=true 且 host_responsive=false 表示宿主在运行但没答复：超时卡住，或连接建立后通信中断（ERR_SOCKET_WRITE / ERR_SOCKET_READ，多半正在退出或重启）",
+					"identity":        "string，宿主身份 release / debug。设置了 XDIAL_SOCKET 又没给 --identity 时取宿主自己报告的身份；宿主没答复或版本过旧报不出来时为 custom（此时不检查本地加密配置库文件）",
 					"socket_path":     "string，检查的控制 socket 路径",
-					"checks":          "array，诊断检查项，每项 {name: string, status: \"ok\"|\"warn\"|\"error\", detail: string, hint: string（可缺省）}；宿主未通过的检查以 host.<name> 出现",
+					"library_loaded":  "bool，仅在宿主报告配置库未加载时出现且为 false（此时宿主只接受 status / doctor / logs / reload / disconnect）；宿主没答复或配置库已加载时省略",
+					"library_error":   "string，配置库未加载的原因；仅与 library_loaded=false 一起出现",
+					"checks":          "array，诊断检查项，每项 {name: string, status: \"ok\"|\"warn\"|\"error\", detail: string, hint: string（可缺省）}；宿主未通过的检查以 host.<name> 出现，其中配置库未加载是 host.library_bootstrapped（status=error，detail 以“配置库未加载：”开头）",
 					"host":            "object，宿主在线时返回的诊断数据 {identity: string, app_version: string, build_number: string, app_bundle_id: string, tunnel_bundle_id: string, phase: string, has_pending_changes: bool, scenario_count: int, line_count: int, group_count: int, rule_set_count: int, control_socket_path: string, checks: [{name: string, ok: bool, detail: string}]}",
 					"hints":           "array of string，建议操作提示",
 				},

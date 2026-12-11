@@ -323,3 +323,41 @@ func TestFindEngineRejectedLinesWireGuard(t *testing.T) {
 		t.Fatalf("rejected = %v, want [wg-bad]", got)
 	}
 }
+
+// The isolated check keeps a Tailscale endpoint's state out of the working directory, and the
+// redirect it uses for that never shows up in the caller's compiled configuration.
+func TestCheckCompiledConfigIsolatedLeavesNoTraceAndKeepsTheConfig(t *testing.T) {
+	t.Chdir(t.TempDir())
+	lib := probeTestLibrary(model.Line{ID: "ts-isolated", Type: model.LineTypeTailscale})
+	lib.Scenarios[0].FinalLineID = "ts-isolated"
+	res, err := Compile(lib, CompileOptions{ScenarioID: "default", DisableLocalRuleSetMaterialization: true})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	before, err := json.Marshal(res.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(before), `"state_directory":"tailscale/ts-isolated"`) {
+		t.Fatalf("expected the compiled endpoint to carry its own state directory, got %s", before)
+	}
+
+	if err := CheckCompiledConfigIsolated(res); err != nil {
+		t.Fatalf("CheckCompiledConfigIsolated: %v", err)
+	}
+
+	after, err := json.Marshal(res.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("the check must not change the compiled configuration\nbefore: %s\nafter:  %s", before, after)
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("the check left %d entries in the working directory, first: %s", len(entries), entries[0].Name())
+	}
+}

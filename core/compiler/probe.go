@@ -232,6 +232,31 @@ func (p *engineProbe) check(ids []string) (engineStage bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	return checkCompiledConfigIsolated(res)
+}
+
+// CheckCompiledConfigIsolated instantiates a compiled configuration with the real sing-box engine
+// (CheckSingBoxConfig, i.e. box.New) the way the host does before connecting, except that endpoint
+// state directories (Tailscale state / Taildrop) are redirected into a throwaway directory, so the
+// check never writes into the process working directory. Use it for configurations that were
+// compiled without a WorkingDir, e.g. while migrating or probing.
+//
+// When the host cannot provide that scratch directory the configuration is only decoded strictly
+// (ValidateSingBoxOptions): a missing temp directory must never be reported as an engine rejection.
+func CheckCompiledConfigIsolated(res *CompileResult) error {
+	engineStage, err := checkCompiledConfigIsolated(res)
+	if err != nil && !engineStage && res != nil {
+		return ValidateSingBoxOptions(res.SingBoxJSON)
+	}
+	return err
+}
+
+// checkCompiledConfigIsolated additionally reports whether a returned error was raised by the
+// engine (true) or before the engine saw the configuration (false).
+func checkCompiledConfigIsolated(res *CompileResult) (engineStage bool, err error) {
+	if res == nil {
+		return false, fmt.Errorf("编译结果为空")
+	}
 	raw, cleanup, err := isolateProbeEndpointState(res)
 	if err != nil {
 		// The host cannot provide scratch space for endpoint state: unknown, not a rejection.
@@ -264,16 +289,33 @@ func isolateProbeEndpointState(res *CompileResult) (raw []byte, cleanup func(), 
 		return nil, cleanup, err
 	}
 	cleanup = func() { _ = os.RemoveAll(tmpDir) }
+	// The redirect only exists in the bytes handed to the engine: the caller's res.Config is put
+	// back as it was, since it may still be shown or written out (`xdial config compile`).
+	var restore []func()
+	redirect := func(ep map[string]any, key, dir string) {
+		original, wasSet := ep[key]
+		ep[key] = dir
+		restore = append(restore, func() {
+			if wasSet {
+				ep[key] = original
+			} else {
+				delete(ep, key)
+			}
+		})
+	}
 	for i, ep := range endpoints {
 		if ep["type"] != model.LineTypeTailscale {
 			continue
 		}
-		ep["state_directory"] = filepath.Join(tmpDir, fmt.Sprintf("state-%d", i))
+		redirect(ep, "state_directory", filepath.Join(tmpDir, fmt.Sprintf("state-%d", i)))
 		if _, set := ep["taildrop_directory"]; !set {
-			ep["taildrop_directory"] = filepath.Join(tmpDir, fmt.Sprintf("taildrop-%d", i))
+			redirect(ep, "taildrop_directory", filepath.Join(tmpDir, fmt.Sprintf("taildrop-%d", i)))
 		}
 	}
 	raw, err = json.Marshal(res.Config)
+	for _, undo := range restore {
+		undo()
+	}
 	if err != nil {
 		cleanup()
 		return nil, func() {}, err

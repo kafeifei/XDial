@@ -26,20 +26,10 @@ const (
 	maxControlReqBytes = 8 << 20 // 8 MiB
 )
 
-// Deadlines for one request/response round trip. Variables (not constants) so tests can shorten them.
-var (
-	defaultControlTimeout = 35 * time.Second
-	longControlTimeout    = 35 * time.Second
-)
-
-func controlMethodTimeout(method string) time.Duration {
-	switch method {
-	case "connect", "switch", "urltest":
-		return longControlTimeout
-	default:
-		return defaultControlTimeout
-	}
-}
+// controlTimeout is how long the CLI waits for one request/response round trip, whatever the method:
+// the host bounds every request by hostProcessingTimeout itself, so all the CLI has to do is outlast
+// that. A variable (not a constant) so tests can shorten it.
+var controlTimeout = 35 * time.Second
 
 func isTimeoutError(err error) bool {
 	if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -135,6 +125,68 @@ func isUnixSocketAlive(sockPath string) bool {
 	return true
 }
 
+// hostIdentityFromDoctor reads the install identity ("release" or "debug") a host reports in its
+// doctor payload. Hosts that predate the field, or report anything else, yield "".
+func hostIdentityFromDoctor(doctorData json.RawMessage) string {
+	var host struct {
+		Identity string `json:"identity"`
+	}
+	if err := json.Unmarshal(doctorData, &host); err != nil {
+		return ""
+	}
+	switch host.Identity {
+	case "release", "debug":
+		return host.Identity
+	}
+	return ""
+}
+
+// queryHostIdentity asks the host behind sockPath which install it is.
+func queryHostIdentity(sockPath string) (string, *cliError) {
+	data, rpcErr := callControlSocket(sockPath, "doctor", nil)
+	if rpcErr != nil {
+		return "", rpcErr
+	}
+	identity := hostIdentityFromDoctor(data)
+	if identity == "" {
+		return "", &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_PROTOCOL_INVALID",
+			Message:  "宿主的 doctor 响应里没有 identity（运行中的 XDial 应用版本过旧）",
+		}
+	}
+	return identity, nil
+}
+
+// resolveHostIdentity resolves which host install ("release" or "debug") the CLI is acting on for
+// things that differ per install, such as the credentials Keychain item: the explicit --identity,
+// else whichever host is detected, else release. A socket given through XDIAL_SOCKET says nothing
+// about the install behind it, so its host is asked; when it cannot answer nothing is guessed and
+// the caller has to pass --identity.
+func resolveHostIdentity(identityFlag string) (string, *cliError) {
+	if identityFlag != "" {
+		return identityFlag, nil
+	}
+	sockPath, resolvedID, isEnvOverride, sockErr := resolveControlSocket("")
+	if sockErr != nil {
+		return "", sockErr
+	}
+	if !isEnvOverride {
+		return resolvedID, nil
+	}
+	identity, queryErr := queryHostIdentity(sockPath)
+	if queryErr != nil {
+		return "", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_IDENTITY_REQUIRED",
+			Message:  fmt.Sprintf("XDIAL_SOCKET 指定了自定义控制 socket (%s)，但无法向它的宿主确认安装身份（release / debug）: %s", sockPath, queryErr.Message),
+			Hint:     "请显式加 --identity release 或 --identity debug 后重试",
+			Details:  map[string]any{"socket_path": sockPath, "cause_code": queryErr.Code},
+		}
+	}
+	return identity, nil
+}
+
 func callControlSocket(sockPath string, method string, params map[string]any) (json.RawMessage, *cliError) {
 	reqBytes, mErr := json.Marshal(controlRequest{
 		Method: method,
@@ -168,18 +220,19 @@ func callControlSocket(sockPath string, method string, params map[string]any) (j
 	}
 	defer conn.Close()
 
-	timeout := controlMethodTimeout(method)
+	timeout := controlTimeout
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	if _, wErr := conn.Write(reqBytes); wErr != nil {
 		if isTimeoutError(wErr) {
 			return nil, hostTimeoutError(timeout, nil)
 		}
+		// The connection was accepted, so a host is there: this is not "host not running".
 		return nil, &cliError{
-			ExitCode: ExitHostUnavail,
+			ExitCode: ExitRuntime,
 			Code:     "ERR_SOCKET_WRITE",
 			Message:  fmt.Sprintf("向宿主发送请求失败: %v", wErr),
-			Hint:     "确认宿主控制服务正在监听且连接未中断",
+			Hint:     "宿主接受了连接但在收到请求前断开（可能正在退出或重启），请稍后重试",
 		}
 	}
 
@@ -191,7 +244,7 @@ func parseControlResponse(r io.Reader, timeout time.Duration) (json.RawMessage, 
 	line, rErr := reader.ReadBytes('\n')
 	if len(line) > maxControlRespBytes {
 		return nil, &cliError{
-			ExitCode: ExitHostUnavail,
+			ExitCode: ExitRuntime,
 			Code:     "ERR_SOCKET_READ",
 			Message:  "控制端响应超过 16 MiB 上限",
 			Hint:     "请减少单次查询返回量（例如使用 logs --limit 限制条数）",
@@ -202,7 +255,7 @@ func parseControlResponse(r io.Reader, timeout time.Duration) (json.RawMessage, 
 			return nil, hostTimeoutError(timeout, nil)
 		}
 		return nil, &cliError{
-			ExitCode: ExitHostUnavail,
+			ExitCode: ExitRuntime,
 			Code:     "ERR_SOCKET_READ",
 			Message:  fmt.Sprintf("读取宿主响应失败: %v", rErr),
 			Hint:     "宿主在返回响应前关闭了连接（可能正在退出或重启），请稍后重试",
@@ -261,6 +314,9 @@ func remoteCLIError(remote *errorBody) *cliError {
 	out.Hint = remote.Hint
 	if remote.Code == "unknown_method" {
 		out.Hint = "运行中的 XDial 应用版本不支持该命令，请更新应用后重试"
+	}
+	if remote.Code == "library_not_loaded" && out.Hint == "" {
+		out.Hint = libraryNotLoadedHint
 	}
 	out.Details = details
 	return out
@@ -474,14 +530,20 @@ type doctorCheck struct {
 }
 
 type doctorReport struct {
+	// HostRunning is false only when the control socket could not be connected to at all.
 	HostRunning bool `json:"host_running"`
-	// HostResponsive is false when the host accepted the connection but did not answer in time.
-	HostResponsive bool            `json:"host_responsive"`
-	Identity       string          `json:"identity"`
-	SocketPath     string          `json:"socket_path"`
-	Checks         []doctorCheck   `json:"checks"`
-	Host           json.RawMessage `json:"host,omitempty"`
-	Hints          []string        `json:"hints,omitempty"`
+	// HostResponsive is false when the host accepted the connection but gave no usable answer
+	// (it timed out, or the connection broke before the response arrived).
+	HostResponsive bool   `json:"host_responsive"`
+	Identity       string `json:"identity"`
+	SocketPath     string `json:"socket_path"`
+	// LibraryLoaded is false when the host reports that its library is not loaded, with the reason
+	// in LibraryError. It is omitted when the host did not answer or says the library is loaded.
+	LibraryLoaded *bool           `json:"library_loaded,omitempty"`
+	LibraryError  string          `json:"library_error,omitempty"`
+	Checks        []doctorCheck   `json:"checks"`
+	Host          json.RawMessage `json:"host,omitempty"`
+	Hints         []string        `json:"hints,omitempty"`
 }
 
 func (c *execContext) handleDoctor(args []string) int {
@@ -514,12 +576,34 @@ func (c *execContext) handleDoctor(args []string) int {
 		report.HostRunning = true
 		report.HostResponsive = true
 		report.Host = data
+		// A socket given through XDIAL_SOCKET does not say which install is behind it; the host does.
+		if isEnvOverride && c.Global.Identity == "" {
+			if hostIdentity := hostIdentityFromDoctor(data); hostIdentity != "" {
+				report.Identity = hostIdentity
+			}
+		}
 		report.Checks = append(report.Checks, doctorCheck{
 			Name:   "control_socket",
 			Status: "ok",
 			Detail: fmt.Sprintf("宿主控制服务在线 (%s)", sockPath),
 		})
 		appendHostDoctorChecks(&report, data)
+	} else if rpcErr.Code == "ERR_SOCKET_WRITE" || rpcErr.Code == "ERR_SOCKET_READ" {
+		// The connection was accepted and then broke: a host is there, it just did not answer.
+		report.HostRunning = true
+		report.HostResponsive = false
+		report.Checks = append(report.Checks, doctorCheck{
+			Name:   "control_socket",
+			Status: "error",
+			Detail: fmt.Sprintf("宿主控制服务已连接但通信中断 (%s): %s", sockPath, rpcErr.Message),
+			Hint:   "宿主在运行但没有答复（可能正在退出或重启）：请稍后再执行 `xdial doctor`，持续出现时退出并重新打开 XDial 应用",
+		})
+		report.Hints = append(report.Hints,
+			"宿主进程在运行但没有答复：可能正在退出或重启，请稍后重试；持续出现时退出并重新打开 XDial 应用。",
+		)
+		if isEnvOverride {
+			report.Hints = append(report.Hints, fmt.Sprintf("当前通过 XDIAL_SOCKET=%s 指定了自定义 socket 路径。", sockPath))
+		}
 	} else if rpcErr.Code == "ERR_HOST_TIMEOUT" {
 		// Connected but no answer: the host process is alive, so do not report it as "not running".
 		report.HostRunning = true
@@ -536,7 +620,8 @@ func (c *execContext) handleDoctor(args []string) int {
 		if isEnvOverride {
 			report.Hints = append(report.Hints, fmt.Sprintf("当前通过 XDIAL_SOCKET=%s 指定了自定义 socket 路径。", sockPath))
 		}
-	} else if rpcErr.ExitCode == ExitHostUnavail {
+	} else if rpcErr.Code == "ERR_HOST_UNAVAILABLE" {
+		// Only a connection that could not be made at all means nothing is listening.
 		report.HostRunning = false
 		report.Checks = append(report.Checks, doctorCheck{
 			Name:   "control_socket",
@@ -564,6 +649,9 @@ func (c *execContext) handleDoctor(args []string) int {
 			statusLabel = "在线"
 		} else if report.HostRunning {
 			statusLabel = "在运行但无响应"
+		}
+		if report.LibraryLoaded != nil && !*report.LibraryLoaded {
+			fmt.Fprintf(w, "!! %s\n   %s\n\n", libraryNotLoadedHeadline(report.LibraryError), libraryNotLoadedHint)
 		}
 		fmt.Fprintf(w, "XDial Doctor 诊断 [宿主: %s | 身份: %s]\n", statusLabel, report.Identity)
 		fmt.Fprintf(w, "控制 Socket: %s\n\n", report.SocketPath)
@@ -632,7 +720,15 @@ func collectLocalDoctorChecks(identity string) []doctorCheck {
 	}
 
 	libEnc := resolveExpectedLibraryVaultPath(home, identity)
-	if info, err := os.Stat(libEnc); err == nil {
+	if identity != "release" && identity != "debug" && os.Getenv("XDIAL_HOME") == "" {
+		// Which file to look at depends on the install, and a custom socket does not reveal it.
+		checks = append(checks, doctorCheck{
+			Name:   "library_vault",
+			Status: "warn",
+			Detail: "通过 XDIAL_SOCKET 指定了自定义控制 socket，且未能向宿主确认安装身份，无法判断该检查哪一份加密配置库",
+			Hint:   "请加 --identity release 或 --identity debug 后重新执行 `xdial doctor`",
+		})
+	} else if info, err := os.Stat(libEnc); err == nil {
 		checks = append(checks, doctorCheck{
 			Name:   "library_vault",
 			Status: "ok",
@@ -679,16 +775,43 @@ func appendHostDoctorChecks(report *doctorReport, hostData json.RawMessage) {
 			continue
 		}
 		hint := hostCheckHint(chk.Name)
-		report.Checks = append(report.Checks, doctorCheck{
+		check := doctorCheck{
 			Name:   "host." + chk.Name,
 			Status: "warn",
 			Detail: chk.Detail,
 			Hint:   hint,
-		})
+		}
+		if chk.Name == hostCheckLibraryLoaded {
+			// Without its library the host refuses everything but status / doctor / logs / reload /
+			// disconnect, so this is the finding that explains all the others.
+			check.Status = "error"
+			check.Detail = libraryNotLoadedHeadline(chk.Detail)
+			report.LibraryLoaded = boolPtr(false)
+			report.LibraryError = chk.Detail
+		}
+		report.Checks = append(report.Checks, check)
 		if hint != "" {
 			report.Hints = appendUniqueHint(report.Hints, hint)
 		}
 	}
+}
+
+// hostCheckLibraryLoaded is the host doctor check that reports whether the library is loaded.
+const hostCheckLibraryLoaded = "library_bootstrapped"
+
+// libraryNotLoadedHint is what to do about a host that has not loaded its library.
+const libraryNotLoadedHint = "执行 `xdial reload` 让宿主重新加载，或在 XDial 应用里按提示恢复配置库"
+
+func libraryNotLoadedHeadline(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "宿主没有给出原因"
+	}
+	return "配置库未加载：" + reason
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 func hostCheckHint(name string) string {
@@ -697,8 +820,8 @@ func hostCheckHint(name string) string {
 		return "请在“系统设置 → 通用 → 登录项与扩展 → 网络扩展”中启用 XDial 系统扩展"
 	case "last_error_clear":
 		return "请通过 xdial status 或 xdial logs 查看并排查最近一次运行错误"
-	case "library_bootstrapped":
-		return "宿主配置库尚未完成加载，请稍后重试或查看应用日志"
+	case hostCheckLibraryLoaded:
+		return libraryNotLoadedHint
 	case "active_scenario_valid":
 		return "当前激活场景不存在，请通过 xdial switch <scenario-id> 切换到有效场景"
 	default:
@@ -730,9 +853,26 @@ func statusSummaryLines(raw json.RawMessage) []string {
 		ActiveName string  `json:"active_scenario_name"`
 		AppliedID  *string `json:"applied_scenario_id"`
 		Pending    bool    `json:"has_pending_changes"`
+		// Hosts that predate library_loaded do not send it; they count as loaded.
+		LibraryLoaded *bool   `json:"library_loaded"`
+		LibraryError  *string `json:"library_error"`
 	}
 	if err := json.Unmarshal(raw, &st); err != nil || st.Phase == nil || st.ActiveID == nil {
 		return nil
+	}
+
+	// While the library is not loaded the scenarios and groups below describe a placeholder, so this
+	// has to be the first thing the reader sees.
+	var lines []string
+	if st.LibraryLoaded != nil && !*st.LibraryLoaded {
+		reason := ""
+		if st.LibraryError != nil {
+			reason = *st.LibraryError
+		}
+		lines = append(lines,
+			"!! "+libraryNotLoadedHeadline(reason),
+			"   "+libraryNotLoadedHint+"；在此之前下面的场景与线路组只是占位内容，不是你的配置",
+		)
 	}
 
 	selected := *st.ActiveID
@@ -746,11 +886,11 @@ func statusSummaryLines(raw json.RawMessage) []string {
 		applied = *st.AppliedID
 	}
 
-	lines := []string{
+	lines = append(lines,
 		fmt.Sprintf("连接状态: %s", *st.Phase),
 		fmt.Sprintf("选中场景 (active_scenario_id): %s", selected),
 		fmt.Sprintf("已生效场景 (applied_scenario_id): %s", applied),
-	}
+	)
 	if st.Pending {
 		lines = append(lines, "注意: 选中的场景或配置尚未生效，隧道仍在运行旧配置；执行 `xdial connect` 应用")
 	}

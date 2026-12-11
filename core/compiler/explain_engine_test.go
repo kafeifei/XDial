@@ -3,6 +3,7 @@ package compiler
 import (
 	"encoding/json"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -419,5 +420,81 @@ func TestExplainIsFallbackOnlyForScenarioFinal(t *testing.T) {
 		if got != tc.wantFallback {
 			t.Errorf("%s: JSON is_fallback=%v, want %v", tc.target, got, tc.wantFallback)
 		}
+	}
+}
+
+// A remote rule set can only be evaluated by the running engine. When one is ordered before the
+// point where the offline simulation stops, landing on the final exit is not a verdict: explain must
+// not claim a fallback, and has to name the rule sets that may still match.
+func TestExplainRemoteRuleSetsMakeTheFallbackUncertain(t *testing.T) {
+	lib := &model.Library{
+		SchemaVersion: model.CurrentSchemaVersion,
+		Lines: []model.Line{
+			{ID: "proxy", Name: "Proxy", Type: model.LineTypeSOCKS, Server: "198.51.100.10", ServerPort: 1080},
+			{ID: "media", Name: "Media", Type: model.LineTypeSOCKS, Server: "198.51.100.11", ServerPort: 1080},
+		},
+		RuleSets: []model.RuleSet{
+			{ID: "rs-geo-a", Name: "Geo A", Kind: model.RuleSetRemote, URL: "https://example.com/a.srs", Format: "binary"},
+			{ID: "rs-local", Name: "Local", Kind: model.RuleSetInline, DomainSuffixes: []string{"local.example"}},
+			{ID: "rs-geo-b", Name: "Geo B", Kind: model.RuleSetRemote, URL: "https://example.com/b.srs", Format: "binary"},
+		},
+		Scenarios: []model.Scenario{
+			{
+				ID: "remote", Name: "Remote", FinalLineID: "proxy",
+				Rules: []model.ScenarioRule{
+					{RuleSetID: "rs-geo-a", LineID: "media"},
+					{RuleSetID: "rs-local", LineID: model.LineDirect},
+					{RuleSetID: "rs-geo-b", LineID: "media"},
+					{RuleSetID: "rs-geo-a", LineID: model.LineBlock},
+				},
+			},
+			{
+				ID: "plain", Name: "Plain", FinalLineID: "proxy",
+				Rules: []model.ScenarioRule{{RuleSetID: "rs-local", LineID: model.LineDirect}},
+			},
+		},
+		Settings: model.Settings{ActiveScenarioID: "remote"},
+	}
+	if err := lib.Validate(); err != nil {
+		t.Fatalf("fixture library invalid: %v", err)
+	}
+
+	res, err := Explain(lib, "remote", "unmatched.example.org:443")
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.IsFallback {
+		t.Errorf("is_fallback must be false while remote rule sets may still match: %+v", res)
+	}
+	if res.SelectedLineID != "proxy" || res.MatchedRuleIndex != -1 || res.MatchedRuleSetID != "" {
+		t.Errorf("the final exit must still be reported as where the target ends up otherwise: %+v", res)
+	}
+	if !slices.Equal(res.CandidateRemoteRuleSets, []string{"rs-geo-a", "rs-geo-b"}) {
+		t.Errorf("candidates = %v, want each remote rule set once, in rule order", res.CandidateRemoteRuleSets)
+	}
+	const wantReason = "未命中本地可判定的规则；运行时可能命中远程规则集 rs-geo-a、rs-geo-b，否则走兜底出口"
+	if res.MatchedReason != wantReason {
+		t.Errorf("matched_reason = %q, want %q", res.MatchedReason, wantReason)
+	}
+
+	// A local rule that matches keeps its verdict; only the remote rule sets before it are listed.
+	res, err = Explain(lib, "remote", "www.local.example:443")
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.SelectedLineID != model.LineDirect || res.MatchedRuleIndex != 1 || res.IsFallback {
+		t.Errorf("unexpected verdict for the local rule: %+v", res)
+	}
+	if !slices.Equal(res.CandidateRemoteRuleSets, []string{"rs-geo-a"}) {
+		t.Errorf("candidates = %v, want [rs-geo-a]", res.CandidateRemoteRuleSets)
+	}
+
+	// Without remote rule sets nothing is uncertain.
+	res, err = Explain(lib, "plain", "unmatched.example.org:443")
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if !res.IsFallback || len(res.CandidateRemoteRuleSets) != 0 || res.MatchedReason != "未命中任何规则，走场景兜底出口 final" {
+		t.Errorf("a scenario without remote rule sets must report a plain fallback: %+v", res)
 	}
 }

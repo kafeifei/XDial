@@ -121,7 +121,7 @@ func TestMigratePlaintextFullFeaturesAndGracefulDowngrade(t *testing.T) {
             "ss_server": "hk.example.com",
             "ss_port": 8388,
             "ss_method": "2022-blake3-aes-128-gcm",
-            "ss_password": "secret-ss-password"
+            "ss_password": "MDEyMzQ1Njc4OWFiY2RlZg=="
           },
           {
             "id": "l-trojan",
@@ -290,8 +290,12 @@ func TestMigratePlaintextFullFeaturesAndGracefulDowngrade(t *testing.T) {
 	if ss.Extra["tcp_fast_open"] != true {
 		t.Errorf("expected Extra.tcp_fast_open=true, got %v", ss.Extra)
 	}
-	if res.Credentials[ss.CredentialRef] != "secret-ss-password" {
+	if res.Credentials[ss.CredentialRef] != "MDEyMzQ1Njc4OWFiY2RlZg==" {
 		t.Errorf("SS password credential mismatch: got %q", res.Credentials[ss.CredentialRef])
+	}
+	// The fixture carries a real Shadowsocks 2022 key, so the engine check must leave the line alone.
+	if !ss.IsEnabled() {
+		t.Errorf("a line the engine accepts must stay enabled, skipped: %+v", res.Report.Skipped)
 	}
 
 	tr, ok := byType[model.LineTypeTrojan]
@@ -1092,7 +1096,7 @@ func TestMigrateDegradesUncompilableLinesAndScenariosInsteadOfFailing(t *testing
 	if len(gotRules) != 2 || gotRules["Corp"] != mixed.ID || gotRules["Chain"] != lineByName["Chained Trojan"].ID {
 		t.Errorf("expected only the rules with a usable exit to survive, got %v", gotRules)
 	}
-	if !skippedContaining(res, "场景 Bad Line 默认出口", "已回退为直连") {
+	if !skippedContaining(res, "场景 Bad Line 兜底出口", "已回退为直连") {
 		t.Errorf("expected a skipped entry for the default exit fallback, got %+v", res.Report.Skipped)
 	}
 	if !skippedContaining(res, "场景 Bad Line 规则 Media", "已跳过该规则") || !skippedContaining(res, "场景 Bad Line 规则 Chat", "已跳过该规则") {
@@ -1108,7 +1112,7 @@ func TestMigrateDegradesUncompilableLinesAndScenariosInsteadOfFailing(t *testing
 	if len(gotRules) != 1 || gotRules["Media"] != lineByName["Good SS"].ID {
 		t.Errorf("expected only the rule on the good line to survive, got %v", gotRules)
 	}
-	if !skippedContaining(res, "场景 Bad Group 默认出口", "已回退为直连") || !skippedContaining(res, "场景 Bad Group 规则 Corp", "已移除该规则") {
+	if !skippedContaining(res, "场景 Bad Group 兜底出口", "已回退为直连") || !skippedContaining(res, "场景 Bad Group 规则 Corp", "已移除该规则") {
 		t.Errorf("expected skipped entries for the bad group's default exit and rule, got %+v", res.Report.Skipped)
 	}
 
@@ -1151,8 +1155,118 @@ func TestMigrateDegradesUncompilableLinesAndScenariosInsteadOfFailing(t *testing
 		if err != nil {
 			t.Fatalf("scenario %q does not compile after migration: %v", sc.Name, err)
 		}
-		if err := compiler.ValidateSingBoxOptions(compiled.SingBoxJSON); err != nil {
+		if err := compiler.CheckCompiledConfigIsolated(compiled); err != nil {
 			t.Fatalf("scenario %q is rejected by the engine after migration: %v", sc.Name, err)
+		}
+	}
+}
+
+// The migration has to ask the same question the host asks before connecting (box.New), not merely
+// whether the options decode: a VLESS flow or a Shadowsocks cipher the engine does not implement
+// decodes fine and used to migrate untouched, with the scenario still pointing at it.
+func TestMigrateDisablesLinesTheEngineRefusesToInstantiate(t *testing.T) {
+	legacyJSON := `{
+  "schemaVersion": 3,
+  "activeScenarioID": "s1",
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "Old",
+      "profile": {
+        "lines": [
+          { "id": "l-badss", "name": "Bad Cipher", "type": "shadowsocks", "ss_server": "1.2.3.4", "ss_port": 8388, "ss_method": "bf-cfb", "ss_password": "pw" },
+          { "id": "l-badflow", "name": "Bad Flow", "type": "vless", "vless_server": "1.2.3.5", "vless_port": 443, "vless_uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "vless_flow": "xtls-rprx-vision-udp443", "sni": "a.example.com" },
+          { "id": "l-unused", "name": "Unused Bad Flow", "type": "vless", "vless_server": "1.2.3.8", "vless_port": 443, "vless_uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "vless_flow": "xtls-rprx-direct", "sni": "a.example.com" },
+          { "id": "l-good", "name": "Good SS", "type": "shadowsocks", "tfo": true, "ss_server": "1.2.3.6", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "pw" },
+          { "id": "l-chained", "name": "Chained", "type": "trojan", "trojan_server": "c.example.com", "trojan_port": 443, "trojan_password": "pw4", "native_options": { "detour": "l-badflow", "tcp_multi_path": true } },
+          { "id": "l-extra", "name": "Bad Extra", "type": "trojan", "trojan_server": "e.example.com", "trojan_port": 443, "trojan_password": "pw5", "native_options": { "bogus_field": 1, "tcp_multi_path": true } }
+        ],
+        "rule_sets": [
+          { "id": "r1", "name": "R1", "type": "manual", "domains": ["example.org"] },
+          { "id": "r2", "name": "R2", "type": "manual", "domains": ["example.net"] }
+        ]
+      }
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "s1", "name": "S1", "default_line_id": "l-badss",
+      "bindings": [
+        { "rule_set_id": "r1", "line_id": "l-badflow" },
+        { "rule_set_id": "r2", "line_id": "l-good" }
+      ]
+    }
+  ]
+}`
+	res, err := MigratePlaintext([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("MigratePlaintext failed: %v", err)
+	}
+	lib := res.Library
+	lineByName := map[string]model.Line{}
+	for _, ln := range lib.Lines {
+		lineByName[ln.Name] = ln
+	}
+
+	for name, reason := range map[string]string{
+		"Bad Cipher":      "bf-cfb",
+		"Bad Flow":        "xtls-rprx-vision-udp443",
+		"Unused Bad Flow": "xtls-rprx-direct",
+	} {
+		ln, ok := lineByName[name]
+		if !ok {
+			t.Fatalf("line %q must be kept (disabled), lines: %+v", name, lib.Lines)
+		}
+		if ln.IsEnabled() {
+			t.Errorf("line %q is refused by the engine and must be disabled", name)
+		}
+		if !skippedContaining(res, "线路 "+name, "已自动停用") || !skippedContaining(res, "线路 "+name, reason) {
+			t.Errorf("expected a skipped entry for %q quoting the engine reason %q, got %+v", name, reason, res.Report.Skipped)
+		}
+	}
+	for _, name := range []string{"Good SS", "Chained", "Bad Extra"} {
+		if !lineByName[name].IsEnabled() {
+			t.Errorf("line %q is fine on its own and must stay enabled, skipped: %+v", name, res.Report.Skipped)
+		}
+	}
+	// A line rejected only for an extra field loses that field, not its other extras.
+	if extra := lineByName["Bad Extra"].Extra; extra["tcp_multi_path"] != true || len(extra) != 1 {
+		t.Errorf("only the incompatible extra field must be dropped, got %v", extra)
+	}
+	if !skippedContaining(res, "线路 Bad Extra 原生扩展字段", "bogus_field") {
+		t.Errorf("expected the dropped extra field in the report, got %+v", res.Report.Skipped)
+	}
+	// The front proxy is the one reported; the chained line only loses its detour.
+	if extra := lineByName["Chained"].Extra; extra["tcp_multi_path"] != true || len(extra) != 1 {
+		t.Errorf("the chained line must lose only its detour, got %v", extra)
+	}
+	if !skippedContaining(res, "线路 Chained detour", "已自动剥离 detour") {
+		t.Errorf("expected a skipped entry for the stripped detour, got %+v", res.Report.Skipped)
+	}
+
+	if len(lib.Scenarios) != 1 {
+		t.Fatalf("expected one scenario, got %+v", lib.Scenarios)
+	}
+	sc := lib.Scenarios[0]
+	if sc.FinalLineID != model.LineDirect {
+		t.Errorf("a default exit on a rejected line must fall back to direct, got %q", sc.FinalLineID)
+	}
+	if !skippedContaining(res, "场景 S1 兜底出口", "已回退为直连") {
+		t.Errorf("expected the fallback of the default exit in the report, got %+v", res.Report.Skipped)
+	}
+	if len(sc.Rules) != 1 || sc.Rules[0].LineID != lineByName["Good SS"].ID {
+		t.Errorf("only the rule with a usable exit must survive, got %+v", sc.Rules)
+	}
+
+	// What the host does on connect must now succeed for every scenario.
+	noV6 := false
+	for _, sc := range lib.Scenarios {
+		compiled, err := compiler.Compile(lib, compiler.CompileOptions{ScenarioID: sc.ID, Credentials: res.Credentials, EnableTUN: true, HostHasGlobalIPv6: &noV6})
+		if err != nil {
+			t.Fatalf("scenario %q does not compile after migration: %v", sc.Name, err)
+		}
+		if err := compiler.CheckSingBoxConfig(compiled.SingBoxJSON); err != nil {
+			t.Fatalf("scenario %q is refused by the engine after migration: %v", sc.Name, err)
 		}
 	}
 }

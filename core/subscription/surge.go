@@ -44,6 +44,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	lineIDByName := map[string]string{}
 	builtinProxy := map[string]string{}
 	filteredNodeNames := map[string]bool{}
+	var detourReqs []detourRequest
 
 	for _, entry := range sections["proxy"] {
 		eqIdx := strings.IndexByte(entry, '=')
@@ -99,6 +100,9 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		if _, exists := lineIDByName[name]; !exists {
 			lineIDByName[name] = ln.ID
 		}
+		if underlying := surgeProxyOption(parts[1:], "underlying-proxy"); underlying != "" {
+			detourReqs = append(detourReqs, detourRequest{lineID: ln.ID, field: "underlying-proxy", target: underlying})
+		}
 	}
 
 	if len(lines) == 0 {
@@ -111,78 +115,43 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		Credentials: creds,
 	}
 
+	// surgeDetourBuiltin resolves the names an underlying-proxy cannot use as a node.
+	surgeDetourBuiltin := func(rejectOnly map[string]bool) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			switch {
+			case strings.EqualFold(name, "DIRECT"):
+				return model.LineDirect, true
+			case isSurgeReject(name), rejectOnly[name]:
+				return model.LineBlock, true
+			}
+			if b, ok := builtinProxy[name]; ok {
+				return b, true
+			}
+			return "", false
+		}
+	}
+
 	if opts.LinesOnly {
+		// The declared groups are not imported, but their IDs are still needed: a node may use one
+		// of them as its front proxy, and the library may already hold that group.
+		_, declaredGroupIDs, rejectOnly := declareSurgeGroups(sections["proxy group"], builtinProxy, tracker.clone())
+		res.pendingGroupDetours = applyDetourRequests(lines, detourReqs, detourScope{
+			lineIDByName:  lineIDByName,
+			groupIDByName: declaredGroupIDs,
+			builtin:       surgeDetourBuiltin(rejectOnly),
+		}, addWarning)
+		dropCyclicDetours(lines, nil, nil, addWarning)
 		res.Groups = buildDefaultGroups(src, lines, tracker)
+		res.defaultGroups = true
 		res.Source = src
 		return res, nil
 	}
 
 	// Parse [Proxy Group]
-	type rawSurgeGroup struct {
-		name    string
-		typ     string
-		members []string
-		kv      map[string]string
-		hasUse  bool
-	}
-	var rawGroups []rawSurgeGroup
-	groupIDByName := map[string]string{}
-	rejectOnlyGroups := map[string]bool{}
-
-	for _, entry := range sections["proxy group"] {
-		eqIdx := strings.IndexByte(entry, '=')
-		if eqIdx <= 0 {
-			continue
-		}
-		name := strings.TrimSpace(entry[:eqIdx])
-		rhs := strings.TrimSpace(entry[eqIdx+1:])
-		parts := splitCSVRespectQuotes(rhs)
-		if len(parts) == 0 {
-			continue
-		}
-		typ := strings.ToLower(strings.TrimSpace(parts[0]))
-		var members []string
-		kv := map[string]string{}
-		hasUse := false
-		for _, tok := range parts[1:] {
-			tok = strings.TrimSpace(tok)
-			if tok == "" {
-				continue
-			}
-			if kIdx := strings.IndexByte(tok, '='); kIdx > 0 {
-				k := strings.ToLower(strings.TrimSpace(tok[:kIdx]))
-				v := unquoteSurge(strings.TrimSpace(tok[kIdx+1:]))
-				kv[k] = v
-				if k == "policy-path" || k == "include-other-group" {
-					hasUse = true
-				}
-			} else {
-				members = append(members, tok)
-			}
-		}
-
-		hasReject := false
-		hasNonReject := false
-		for _, m := range members {
-			if isSurgeReject(m) || builtinProxy[m] == model.LineBlock {
-				hasReject = true
-			} else {
-				hasNonReject = true
-			}
-		}
-		if hasReject && !hasNonReject && !hasUse {
-			rejectOnlyGroups[name] = true
-			continue
-		}
-
-		groupIDByName[name] = tracker.groupID(name)
-		rawGroups = append(rawGroups, rawSurgeGroup{
-			name:    name,
-			typ:     typ,
-			members: members,
-			kv:      kv,
-			hasUse:  hasUse,
-		})
+	rawGroups, groupIDByName, rejectOnlyGroups := declareSurgeGroups(sections["proxy group"], builtinProxy, tracker)
+	declaredGroupIDs := make(map[string]string, len(groupIDByName))
+	for name, id := range groupIDByName {
+		declaredGroupIDs[name] = id
 	}
 
 	resolveTarget := func(raw string) (string, bool) {
@@ -277,6 +246,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	groups = sanitizeParsedGroups(groups, activeGroupIDs, lineIDByName, addWarning)
 	if len(groups) == 0 && len(lines) > 0 {
 		groups = buildDefaultGroups(src, lines, tracker)
+		res.defaultGroups = true
 	}
 
 	survivingGroups := make(map[string]bool, len(groups))
@@ -287,6 +257,15 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	for _, ln := range lines {
 		survivingLineIDs[ln.ID] = true
 	}
+
+	// Front proxies (underlying-proxy) can only be resolved now that it is known which groups survived.
+	applyDetourRequests(lines, detourReqs, detourScope{
+		lineIDByName:   lineIDByName,
+		groupIDByName:  declaredGroupIDs,
+		importedGroups: survivingGroups,
+		builtin:        surgeDetourBuiltin(rejectOnlyGroups),
+	}, addWarning)
+	dropCyclicDetours(lines, groups, nil, addWarning)
 	resolveRuleTarget := func(raw string) (string, bool) {
 		t, ok := resolveTarget(raw)
 		if !ok {
@@ -413,6 +392,92 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	}
 	res.Source = src
 	return res, nil
+}
+
+// rawSurgeGroup is one [Proxy Group] entry before its members are resolved.
+type rawSurgeGroup struct {
+	name    string
+	typ     string
+	members []string
+	kv      map[string]string
+	hasUse  bool
+}
+
+// declareSurgeGroups reads the [Proxy Group] entries and assigns every group its stable ID, in
+// document order, so the IDs are the same whether or not the groups end up being imported. Groups
+// whose only members are REJECT policies stand for "block" and get no ID.
+func declareSurgeGroups(entries []string, builtinProxy map[string]string, tracker *stableIDTracker) (rawGroups []rawSurgeGroup, groupIDByName map[string]string, rejectOnlyGroups map[string]bool) {
+	groupIDByName = map[string]string{}
+	rejectOnlyGroups = map[string]bool{}
+	for _, entry := range entries {
+		eqIdx := strings.IndexByte(entry, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(entry[:eqIdx])
+		rhs := strings.TrimSpace(entry[eqIdx+1:])
+		parts := splitCSVRespectQuotes(rhs)
+		if len(parts) == 0 {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(parts[0]))
+		var members []string
+		kv := map[string]string{}
+		hasUse := false
+		for _, tok := range parts[1:] {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if kIdx := strings.IndexByte(tok, '='); kIdx > 0 {
+				k := strings.ToLower(strings.TrimSpace(tok[:kIdx]))
+				v := unquoteSurge(strings.TrimSpace(tok[kIdx+1:]))
+				kv[k] = v
+				if k == "policy-path" || k == "include-other-group" {
+					hasUse = true
+				}
+			} else {
+				members = append(members, tok)
+			}
+		}
+
+		hasReject := false
+		hasNonReject := false
+		for _, m := range members {
+			if isSurgeReject(m) || builtinProxy[m] == model.LineBlock {
+				hasReject = true
+			} else {
+				hasNonReject = true
+			}
+		}
+		if hasReject && !hasNonReject && !hasUse {
+			rejectOnlyGroups[name] = true
+			continue
+		}
+
+		groupIDByName[name] = tracker.groupID(name)
+		rawGroups = append(rawGroups, rawSurgeGroup{
+			name:    name,
+			typ:     typ,
+			members: members,
+			kv:      kv,
+			hasUse:  hasUse,
+		})
+	}
+	return rawGroups, groupIDByName, rejectOnlyGroups
+}
+
+// surgeProxyOption returns the value of a key=value option of a [Proxy] entry ("" when absent).
+func surgeProxyOption(args []string, key string) string {
+	for _, arg := range args {
+		arg = strings.TrimSpace(arg)
+		eq := strings.IndexByte(arg, '=')
+		if eq <= 0 || !strings.EqualFold(strings.TrimSpace(arg[:eq]), key) {
+			continue
+		}
+		return unquoteSurge(strings.TrimSpace(arg[eq+1:]))
+	}
+	return ""
 }
 
 func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, string) {

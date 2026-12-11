@@ -238,7 +238,7 @@ func TestValidateDisabledLineDetourCyclePortRangeAndWireGuard(t *testing.T) {
 		"无效的 allowed_ips",
 		"端口号不能为 0",
 		"无效的端口范围",
-		`默认出口线路 "disabled-ss" 已停用`,
+		`兜底出口线路 "disabled-ss" 已停用`,
 		`启用规则引用的出口线路 "disabled-ss" 已停用`,
 		"不支持的 IPv6 策略",
 		"不支持的更新通道",

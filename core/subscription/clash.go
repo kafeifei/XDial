@@ -28,6 +28,8 @@ type clashDoc struct {
 	Rules         []string                 `yaml:"rules"`
 	LegacyRules   []string                 `yaml:"Rule"`
 	RuleProviders map[string]clashProvider `yaml:"rule-providers"`
+	// ProxyProviders is only inspected for presence: nodes of proxy-providers are not imported.
+	ProxyProviders map[string]any `yaml:"proxy-providers"`
 }
 
 type clashGroup struct {
@@ -38,6 +40,113 @@ type clashGroup struct {
 	URL       string   `yaml:"url"`
 	Interval  any      `yaml:"interval"`
 	Tolerance any      `yaml:"tolerance"`
+
+	// Mihomo's dynamic membership. include-all is include-all-proxies plus include-all-providers;
+	// filter narrows the nodes include-all-proxies adds, exclude-filter drops members by name. Both
+	// hold one or more regular expressions separated by a backtick. The switches are decoded loosely
+	// (true / "true" / 1) the way Mihomo does.
+	IncludeAll          any    `yaml:"include-all"`
+	IncludeAllProxies   any    `yaml:"include-all-proxies"`
+	IncludeAllProviders any    `yaml:"include-all-providers"`
+	Filter              string `yaml:"filter"`
+	ExcludeFilter       string `yaml:"exclude-filter"`
+	ExcludeType         string `yaml:"exclude-type"`
+}
+
+// includesAllProxies reports whether the group takes every node of the subscription (before filters).
+func (g clashGroup) includesAllProxies() bool {
+	return looseBool(g.IncludeAll) || looseBool(g.IncludeAllProxies)
+}
+
+// usesProviders reports whether the group draws members from proxy-providers, which are not imported.
+func (g clashGroup) usesProviders() bool {
+	return len(g.Use) > 0 || looseBool(g.IncludeAllProviders)
+}
+
+func looseBool(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		b, _ := strconv.ParseBool(strings.TrimSpace(x))
+		return b
+	case int:
+		return x != 0
+	}
+	return false
+}
+
+// clashBuiltinPolicy resolves Clash's built-in policy names. Everything that is not DIRECT cannot
+// carry traffic to a node and is reported as block.
+func clashBuiltinPolicy(name string) (string, bool) {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT":
+		return model.LineDirect, true
+	case "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return model.LineBlock, true
+	}
+	return "", false
+}
+
+// declareClashGroups assigns the stable ID of every proxy group the document declares, in document
+// order, so the IDs are the same whether or not the groups end up being imported. Groups whose only
+// members are REJECT policies stand for "block" and get no ID.
+func declareClashGroups(rawGroups []clashGroup, tracker *stableIDTracker) (groupIDByName map[string]string, rejectOnlyGroups map[string]bool) {
+	groupIDByName = map[string]string{}
+	rejectOnlyGroups = map[string]bool{}
+	for _, g := range rawGroups {
+		gName := strings.TrimSpace(g.Name)
+		if gName == "" {
+			continue
+		}
+		hasReject := false
+		hasNonReject := false
+		for _, m := range g.Proxies {
+			up := strings.ToUpper(strings.TrimSpace(m))
+			if up == "REJECT" || up == "REJECT-DROP" {
+				hasReject = true
+			} else if up != "" && up != "PASS" {
+				hasNonReject = true
+			}
+		}
+		if hasReject && !hasNonReject && !g.usesProviders() && !g.includesAllProxies() {
+			rejectOnlyGroups[gName] = true
+			continue
+		}
+		groupIDByName[gName] = tracker.groupID(gName)
+	}
+	return groupIDByName, rejectOnlyGroups
+}
+
+// compileClashGroupRegexes compiles a backtick separated filter / exclude-filter value. Mihomo uses
+// a .NET flavoured engine, so an expression Go cannot compile (look-around, backreferences) is
+// skipped with a warning that names the group and the field.
+func compileClashGroupRegexes(groupName, field, raw string, addWarning func(string)) []*regexp.Regexp {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []*regexp.Regexp
+	for _, expr := range strings.Split(raw, "`") {
+		if expr == "" {
+			continue
+		}
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			addWarning(fmt.Sprintf("线路组 %q 的 %s 正则 %q 无法解析（%v），该条件已忽略", groupName, field, expr, err))
+			continue
+		}
+		out = append(out, re)
+	}
+	return out
+}
+
+func matchesAnyRegex(regs []*regexp.Regexp, s string) bool {
+	for _, re := range regs {
+		if re.MatchString(s) {
+			return true
+		}
+	}
+	return false
 }
 
 type clashProvider struct {
@@ -80,6 +189,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	var lines []model.Line
 	lineIDByName := map[string]string{}
 	filteredNodeNames := map[string]bool{}
+	var detourReqs []detourRequest
 
 	for _, pm := range rawProxies {
 		name := strings.TrimSpace(mapStr(pm, "name"))
@@ -120,6 +230,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		if _, exists := lineIDByName[name]; !exists {
 			lineIDByName[name] = ln.ID
 		}
+		if dialer := strings.TrimSpace(mapStr(pm, "dialer-proxy")); dialer != "" {
+			detourReqs = append(detourReqs, detourRequest{lineID: ln.ID, field: "dialer-proxy", target: dialer})
+		}
 	}
 
 	if len(lines) == 0 {
@@ -133,36 +246,26 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	}
 
 	if opts.LinesOnly {
+		// The declared groups are not imported, but their IDs are still needed: a node may use one
+		// of them as its front proxy, and the library may already hold that group.
+		declaredGroupIDs, rejectOnly := declareClashGroups(rawGroups, tracker.clone())
+		res.pendingGroupDetours = applyDetourRequests(lines, detourReqs, detourScope{
+			lineIDByName:  lineIDByName,
+			groupIDByName: declaredGroupIDs,
+			builtin:       clashDetourBuiltin(rejectOnly),
+		}, addWarning)
+		dropCyclicDetours(lines, nil, nil, addWarning)
 		res.Groups = buildDefaultGroups(src, lines, tracker)
+		res.defaultGroups = true
 		res.Source = src
 		return res, true, nil
 	}
 
 	// Parse proxy-groups
-	groupIDByName := map[string]string{}
-	rejectOnlyGroups := map[string]bool{}
-
-	for _, g := range rawGroups {
-		gName := strings.TrimSpace(g.Name)
-		if gName == "" {
-			continue
-		}
-		// Pre-check if group contains only REJECT/REJECT-DROP
-		hasReject := false
-		hasNonReject := false
-		for _, m := range g.Proxies {
-			up := strings.ToUpper(strings.TrimSpace(m))
-			if up == "REJECT" || up == "REJECT-DROP" {
-				hasReject = true
-			} else if up != "" && up != "PASS" {
-				hasNonReject = true
-			}
-		}
-		if hasReject && !hasNonReject && len(g.Use) == 0 {
-			rejectOnlyGroups[gName] = true
-			continue
-		}
-		groupIDByName[gName] = tracker.groupID(gName)
+	groupIDByName, rejectOnlyGroups := declareClashGroups(rawGroups, tracker)
+	declaredGroupIDs := make(map[string]string, len(groupIDByName))
+	for name, id := range groupIDByName {
+		declaredGroupIDs[name] = id
 	}
 
 	resolveTarget := func(raw string) (string, bool) {
@@ -207,6 +310,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		}
 
 		var members []string
+		var memberNames []string // the subscription's name of each member, for exclude-filter
 		seenMem := map[string]bool{}
 		for _, m := range g.Proxies {
 			m = strings.TrimSpace(m)
@@ -230,16 +334,67 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			seenMem[target] = true
 			members = append(members, target)
+			memberNames = append(memberNames, m)
 		}
 
-		if len(members) == 0 {
-			if len(g.Use) > 0 {
-				addWarning(fmt.Sprintf("线路组 %q 仅引用了 proxy-providers (%s)，未生成静态成员，已跳过", gName, strings.Join(g.Use, ",")))
+		// include-all / include-all-proxies: without a filter the group simply follows the source and
+		// keeps picking up nodes on every refresh; with a filter the matching nodes become static
+		// members (a refresh appends newly matching ones).
+		excludes := compileClashGroupRegexes(gName, "exclude-filter", g.ExcludeFilter, addWarning)
+		followSource := false
+		if g.includesAllProxies() {
+			filters := compileClashGroupRegexes(gName, "filter", g.Filter, addWarning)
+			if strings.TrimSpace(g.Filter) != "" && len(filters) == 0 {
+				addWarning(fmt.Sprintf("线路组 %q 的 filter 没有可用的正则，已按包含全部节点导入", gName))
+			}
+			if len(filters) == 0 && len(excludes) == 0 {
+				followSource = true
 			} else {
+				for _, ln := range lines {
+					if seenMem[ln.ID] || (len(filters) > 0 && !matchesAnyRegex(filters, ln.Name)) {
+						continue
+					}
+					seenMem[ln.ID] = true
+					members = append(members, ln.ID)
+					memberNames = append(memberNames, ln.Name)
+				}
+			}
+		}
+		if len(excludes) > 0 {
+			keptMembers := members[:0:0]
+			for i, m := range members {
+				if !matchesAnyRegex(excludes, memberNames[i]) {
+					keptMembers = append(keptMembers, m)
+				}
+			}
+			members = keptMembers
+		}
+
+		if len(members) == 0 && !followSource {
+			switch {
+			case g.includesAllProxies():
+				addWarning(fmt.Sprintf("线路组 %q 的 filter / exclude-filter 没有留下任何节点，已跳过", gName))
+			case len(g.Use) > 0:
+				addWarning(fmt.Sprintf("线路组 %q 仅引用了 proxy-providers (%s)，未生成静态成员，已跳过", gName, strings.Join(g.Use, ",")))
+			case looseBool(g.IncludeAllProviders):
+				addWarning(fmt.Sprintf("线路组 %q 仅通过 include-all-providers 引用 proxy-providers，未生成静态成员，已跳过", gName))
+			default:
 				addWarning(fmt.Sprintf("线路组 %q 没有有效成员，已跳过", gName))
 			}
 			delete(groupIDByName, gName)
 			continue
+		}
+		// Fields that change membership but cannot be honoured are named, never dropped silently.
+		switch {
+		case len(g.Use) > 0:
+			addWarning(fmt.Sprintf("线路组 %q 的 use（proxy-providers: %s）不受支持，未导入其中的节点", gName, strings.Join(g.Use, ",")))
+		case looseBool(g.IncludeAllProviders):
+			addWarning(fmt.Sprintf("线路组 %q 的 include-all-providers 不受支持，未导入 proxy-providers 中的节点", gName))
+		case looseBool(g.IncludeAll) && len(doc.ProxyProviders) > 0:
+			addWarning(fmt.Sprintf("线路组 %q 的 include-all 只导入了订阅自带的节点，proxy-providers 中的节点不受支持", gName))
+		}
+		if strings.TrimSpace(g.ExcludeType) != "" {
+			addWarning(fmt.Sprintf("线路组 %q 的 exclude-type 不受支持，未按协议类型排除节点", gName))
 		}
 
 		lg := model.LineGroup{
@@ -248,8 +403,15 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			Mode:    mode,
 			Members: members,
 		}
+		if followSource {
+			lg.FollowSourceID = src.ID
+		}
 		if mode == model.GroupModeSelector {
-			lg.Selected = members[0]
+			if len(members) > 0 {
+				lg.Selected = members[0]
+			} else {
+				lg.Selected = lines[0].ID
+			}
 		} else {
 			lg.TestURL = strings.TrimSpace(g.URL)
 			if iv := parseIntervalSeconds(g.Interval); iv > 0 {
@@ -267,6 +429,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	groups = sanitizeParsedGroups(groups, activeGroupIDs, lineIDByName, addWarning)
 	if len(groups) == 0 && len(lines) > 0 {
 		groups = buildDefaultGroups(src, lines, tracker)
+		res.defaultGroups = true
 	}
 
 	// Refresh resolveTarget against surviving groups and lines
@@ -278,6 +441,15 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	for _, ln := range lines {
 		survivingLineIDs[ln.ID] = true
 	}
+
+	// Front proxies (dialer-proxy) can only be resolved now that it is known which groups survived.
+	applyDetourRequests(lines, detourReqs, detourScope{
+		lineIDByName:   lineIDByName,
+		groupIDByName:  declaredGroupIDs,
+		importedGroups: survivingGroups,
+		builtin:        clashDetourBuiltin(rejectOnlyGroups),
+	}, addWarning)
+	dropCyclicDetours(lines, groups, nil, addWarning)
 	resolveRuleTarget := func(raw string) (string, bool) {
 		t, ok := resolveTarget(raw)
 		if !ok {
@@ -449,6 +621,17 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	return res, true, nil
 }
 
+// clashDetourBuiltin resolves the names a dialer-proxy cannot use as a node: built-in policies and
+// the groups that only reject.
+func clashDetourBuiltin(rejectOnlyGroups map[string]bool) func(string) (string, bool) {
+	return func(name string) (string, bool) {
+		if rejectOnlyGroups[name] {
+			return model.LineBlock, true
+		}
+		return clashBuiltinPolicy(name)
+	}
+}
+
 // providerLabelNoURL labels rule-providers that carry no downloadable URL (file / inline providers).
 const providerLabelNoURL = "无下载地址"
 
@@ -609,18 +792,23 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 		}
 	}
 
+	// A group that follows its source always has the source's nodes, whatever its static members.
+	isEmpty := func(g model.LineGroup) bool {
+		return len(g.Members) == 0 && g.FollowSourceID == ""
+	}
+
 	// Iteratively prune dangling group references and drop newly empty groups until fixed point.
 	dropped := make(map[string]bool, len(groups))
 	for {
 		survivingGroupIDs := make(map[string]bool, len(groups))
 		for _, g := range groups {
-			if len(g.Members) > 0 {
+			if !isEmpty(g) {
 				survivingGroupIDs[g.ID] = true
 			}
 		}
 		changed := false
 		for i := range groups {
-			if len(groups[i].Members) == 0 {
+			if isEmpty(groups[i]) {
 				if !dropped[groups[i].ID] {
 					dropped[groups[i].ID] = true
 					addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", groups[i].Name))
@@ -635,11 +823,11 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 			}
 			if len(filtered) != len(groups[i].Members) {
 				groups[i].Members = filtered
-				if len(filtered) == 0 {
+				if isEmpty(groups[i]) {
 					changed = true
 				}
 			}
-			if len(groups[i].Members) == 0 && !dropped[groups[i].ID] {
+			if isEmpty(groups[i]) && !dropped[groups[i].ID] {
 				dropped[groups[i].ID] = true
 				addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", groups[i].Name))
 			}
@@ -651,11 +839,11 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 
 	var out []model.LineGroup
 	for _, g := range groups {
-		if len(g.Members) == 0 {
+		if isEmpty(g) {
 			continue
 		}
 		if g.Mode == model.GroupModeSelector {
-			found := false
+			found := g.FollowSourceID != "" && validLineIDs[g.Selected]
 			for _, m := range g.Members {
 				if m == g.Selected {
 					found = true
@@ -663,7 +851,10 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 				}
 			}
 			if !found {
-				g.Selected = g.Members[0]
+				g.Selected = ""
+				if len(g.Members) > 0 {
+					g.Selected = g.Members[0]
+				}
 			}
 		}
 		out = append(out, g)
@@ -972,6 +1163,24 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		privRef := "cred:" + lineID
 		creds[privRef] = privKey
 
+		var wgWarn string
+		reservedOf := func(m map[string]any) []uint8 {
+			reserved, ok := clashReservedBytes(m["reserved"])
+			if !ok {
+				wgWarn = fmt.Sprintf("WireGuard 节点 %q 的 reserved 无法解析（应为 3 个字节的数组或 base64 字符串），已忽略", name)
+			}
+			return reserved
+		}
+		// persistent-keepalive is a node-level field in Clash and applies to every peer.
+		keepaliveOf := func(m map[string]any) uint16 {
+			for _, src := range []map[string]any{m, pm} {
+				if v := mapInt(src, "persistent-keepalive"); v > 0 && v <= 65535 {
+					return uint16(v)
+				}
+			}
+			return 0
+		}
+
 		var peers []model.WireGuardPeer
 		if rawPeers, ok := pm["peers"].([]any); ok && len(rawPeers) > 0 {
 			for idx, rp := range rawPeers {
@@ -986,11 +1195,12 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 					continue
 				}
 				peer := model.WireGuardPeer{
-					Server:     pServer,
-					ServerPort: pPort,
-					PublicKey:  pub,
-					AllowedIPs: filterValidIPOrPrefixes(mapStrSlice(pMap, "allowed-ips")),
-					Reserved:   mapUint8Slice(pMap, "reserved"),
+					Server:              pServer,
+					ServerPort:          pPort,
+					PublicKey:           pub,
+					AllowedIPs:          filterValidIPOrPrefixes(mapStrSlice(pMap, "allowed-ips")),
+					Reserved:            reservedOf(pMap),
+					PersistentKeepalive: keepaliveOf(pMap),
 				}
 				if psk := strings.TrimSpace(mapStr(pMap, "pre-shared-key")); psk != "" {
 					pskRef := fmt.Sprintf("cred:%s:psk:%d", lineID, idx)
@@ -1002,11 +1212,12 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		} else if server != "" && port > 0 {
 			if pub := strings.TrimSpace(mapStr(pm, "public-key")); pub != "" {
 				peer := model.WireGuardPeer{
-					Server:     server,
-					ServerPort: port,
-					PublicKey:  pub,
-					AllowedIPs: filterValidIPOrPrefixes(mapStrSlice(pm, "allowed-ips")),
-					Reserved:   mapUint8Slice(pm, "reserved"),
+					Server:              server,
+					ServerPort:          port,
+					PublicKey:           pub,
+					AllowedIPs:          filterValidIPOrPrefixes(mapStrSlice(pm, "allowed-ips")),
+					Reserved:            reservedOf(pm),
+					PersistentKeepalive: keepaliveOf(pm),
 				}
 				if len(peer.AllowedIPs) == 0 {
 					peer.AllowedIPs = []string{"0.0.0.0/0", "::/0"}
@@ -1036,7 +1247,65 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			SourceID:  sourceID,
 			Type:      model.LineTypeWireGuard,
 			WireGuard: wgOpts,
-		}, true, ""
+		}, true, wgWarn
+
+	case "ssh":
+		if server == "" || port == 0 {
+			return model.Line{}, false, fmt.Sprintf("SSH 节点 %q 缺少服务器或端口，已跳过", name)
+		}
+		password := mapStr(pm, "password")
+		privKey := strings.TrimSpace(mapStr(pm, "private-key"))
+		passphrase := firstNonEmptyStr(mapStr(pm, "private-key-passphrase"), mapStr(pm, "private_key_passphrase"))
+		secret := password
+		var warn string
+		if privKey != "" {
+			// The private key travels as the line's credential, never inside the library. A key
+			// file on the provider's machine or a passphrase-protected key cannot be imported.
+			unusable := ""
+			switch {
+			case !strings.Contains(privKey, "-----BEGIN"):
+				unusable = "private-key 是本机文件路径，无法随订阅导入"
+			case passphrase != "":
+				unusable = "私钥带口令（private-key-passphrase），暂不支持"
+			}
+			switch {
+			case unusable == "":
+				secret = privKey + "\n"
+				if password != "" {
+					warn = fmt.Sprintf("SSH 节点 %q 同时配置了密码与私钥，仅导入私钥", name)
+				}
+			case password == "":
+				return model.Line{}, false, fmt.Sprintf("SSH 节点 %q 的%s，已跳过", name, unusable)
+			default:
+				warn = fmt.Sprintf("SSH 节点 %q 的%s，仅使用密码登录", name, unusable)
+			}
+		}
+		lineID := tracker.lineID(name, model.LineTypeSSH)
+		ln := model.Line{
+			ID:         lineID,
+			Name:       name,
+			SourceID:   sourceID,
+			Type:       model.LineTypeSSH,
+			Server:     server,
+			ServerPort: port,
+			Username:   mapStr(pm, "username"),
+		}
+		if secret != "" {
+			ref := "cred:" + lineID
+			creds[ref] = secret
+			ln.CredentialRef = ref
+		}
+		extra := map[string]any{}
+		if hostKeys := mapStrSlice(pm, "host-key"); len(hostKeys) > 0 {
+			extra["host_key"] = hostKeys
+		}
+		if algos := mapStrSlice(pm, "host-key-algorithms"); len(algos) > 0 {
+			extra["host_key_algorithms"] = algos
+		}
+		if len(extra) > 0 {
+			ln.Extra = extra
+		}
+		return ln, true, warn
 
 	default:
 		return model.Line{}, false, fmt.Sprintf("已忽略不支持的节点协议 %q（节点 %q）", typ, name)
@@ -1371,23 +1640,43 @@ func mapStrSlice(m map[string]any, key string) []string {
 	return nil
 }
 
-func mapUint8Slice(m map[string]any, key string) []uint8 {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return nil
-	}
-	arr, ok := v.([]any)
-	if !ok {
-		return nil
-	}
-	var out []uint8
-	for _, item := range arr {
-		n := mapIntVal(item)
-		if n >= 0 && n <= 255 {
-			out = append(out, uint8(n))
+// clashReservedBytes reads a WireGuard `reserved` value, which Clash accepts as a byte array
+// ([209, 98, 59]) or as the base64 of those three bytes ("U4An"). ok is false when a value is
+// present but is neither.
+func clashReservedBytes(v any) (reserved []uint8, ok bool) {
+	switch x := v.(type) {
+	case nil:
+		return nil, true
+	case []any:
+		for _, item := range x {
+			n := mapIntVal(item)
+			if n >= 0 && n <= 255 {
+				reserved = append(reserved, uint8(n))
+			}
 		}
+		return reserved, true
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return nil, true
+		}
+		if decoded, err := decodeBase64Flexible(s); err == nil && len(decoded) == 3 {
+			return decoded, true
+		}
+		// Some generators write the array as a plain "209,98,59" string.
+		if parts := strings.Split(s, ","); len(parts) == 3 {
+			for _, part := range parts {
+				n, err := strconv.Atoi(strings.TrimSpace(part))
+				if err != nil || n < 0 || n > 255 {
+					return nil, false
+				}
+				reserved = append(reserved, uint8(n))
+			}
+			return reserved, true
+		}
+		return nil, false
 	}
-	return out
+	return nil, false
 }
 
 func mapStringMap(m map[string]any, key string) map[string]string {
