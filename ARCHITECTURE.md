@@ -8,7 +8,7 @@
 |---|---|---|
 | `core/model` | 定义来源（Source）、线路（Line）、线路组（LineGroup）、规则集（RuleSet）、场景（Scenario）与全局设置；检查引用完整性与无环约束 | 不直接暴露裸 `sing-box` 结构体给界面，不手写 `sing-box` 反射白名单 |
 | `core/compiler` | 按活动场景求最小有效依赖闭包，注入凭据后同源生成 `sing-box` v1.14+ 标准 JSON 配置，并提供 `explain` 归因与 `sing-box` 实例级校验 | 不自建运行时状态机、不手写 `.srs` 二进制解析器 |
-| `core/subscription` & `core/legacy` | 解析 Clash / Surge / URI 订阅并支持保序保选择刷新（保留用户停用的节点；新节点增量追加进订阅自带的静态组；重复导入同一来源只补缺、不覆盖用户改过的组与场景，用户删掉的自带场景不重建、其规则集原样保留；已有来源的 ID 原样沿用、绝不截断）；支持 Clash `dialer-proxy` / Surge `underlying-proxy` 链式代理（映射为 `extra.detour`）与 Mihomo `include-all` / `filter` / `exclude-filter` 分组；导入时用 `sing-box` 引擎实例探测，把引擎不接受的节点停用并给出原因，不让单个坏节点拖垮整个场景，节点全部被停用时给出排在最前的总括警告；只读解密迁移旧 `~/.xdial/configuration/profiles.enc`，迁移时同样先用引擎实例探测停用坏线路，编译不过的线路/规则/场景再逐级降级（实例级校验），全部记入迁移报告 | 不回写或删除旧版配置文件与旧钥匙串项；不导入引擎无法表达的传输方式（跳过并警告） |
+| `core/subscription` & `core/legacy` | 解析 Clash / Surge / URI 订阅并支持保序保选择刷新（保留用户停用的节点；新节点增量追加进订阅自带的静态组；重复导入同一来源只补缺、不覆盖用户改过的组与场景，用户删掉的自带场景不重建、其规则集原样保留；已有来源的 ID 原样沿用、绝不截断；从旧库迁移来的订阅线路与组使用与直接导入相同的稳定 ID，早先已迁移的库在刷新时按“名称 + 类型”把旧 ID 对应到稳定 ID 并改写全部引用，停用状态与用户改过的组成员都保留；导入警告用对象名称而非内部 ID）；支持 Clash `dialer-proxy` / Surge `underlying-proxy` 链式代理（映射为 `extra.detour`）与 Mihomo `include-all` / `filter` / `exclude-filter` 分组；导入时用 `sing-box` 引擎实例探测，把引擎不接受的节点停用并给出原因，不让单个坏节点拖垮整个场景，节点全部被停用时给出排在最前的总括警告；只读解密迁移旧 `~/.xdial/configuration/profiles.enc`，迁移时同样先用引擎实例探测停用坏线路，编译不过的线路/规则/场景再逐级降级（实例级校验），全部记入迁移报告 | 不回写或删除旧版配置文件与旧钥匙串项；不导入引擎无法表达的传输方式（跳过并警告） |
 | `apple/TunnelExtension` | 三端共用一份 `NEPacketTunnelProvider`，桥接 `NEPacketTunnelNetworkSettings`、`NWPathMonitor` 与 `LibboxCommandServer` | 不使用 `NETransparentProxyProvider`、不调 `scutil`、不拆分子进程 |
 | `apple/Shared` & 各端 App | 管理配置库与钥匙串凭据，经 `NETunnelProviderManager` 控制连接，经 `LibboxCommandClient` 订阅实时流量、组选线、测速、Tailscale 与 OpenConnect 认证挑战；`AppStore` 负责“已保存 / 已应用”对账、订阅自动更新调度与加载失败恢复，`NetworkRecoveryCoordinator` 负责掉线后的有限退避重连、睡眠唤醒与物理 IPv6 变化 | 不在 Swift 侧重复实现路由匹配与配置编译；运行指纹由 Go 编译器产出，Swift 只做比对 |
 | `cmd/xdial` | 离线直接调用 `core/*`（校验、编译、解释、订阅预览、旧库迁移），只读写用户指定的明文 JSON 文件；在线经宿主控制 socket 查询状态、切换场景/节点、触发测速、输出结构化日志，并通过 `library export / import` 与宿主的加密配置库互通 | 不引入独立 root 守护进程；不直接读写宿主的 `library.enc` |
@@ -21,9 +21,9 @@
 
 - **`sources`**：配置来源（远程订阅 URL、文件或文本导入；`manual` / `seed` 两种类型为预留，当前没有代码产出，手动新建的线路 `source_id` 为空），记录更新时间、自动更新间隔与导入警告。
 - **`lines`**：具体出口定义。内置保留 ID 为 `direct`（直连）和 `block`（阻断）。支持：
-  - 代理出站：`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`、`tuic`、`anytls`、`socks`、`http`、`ssh`（含完整 TLS / uTLS / Reality 与 `ws` / `grpc` / `http` / `httpupgrade` / `quic` 传输层选项，以及 `extra` 透传扩展）。
+  - 代理出站：`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`、`tuic`、`anytls`、`socks`、`http`、`ssh`（含完整 TLS / uTLS / Reality——Reality 未指定指纹时按 Xray 的做法默认 `chrome`——与 `ws` / `grpc` / `http` / `httpupgrade` / `quic` 传输层选项，以及 `extra` 透传扩展）。
   - 隧道端点（Endpoints）：`openconnect`（默认 `flavor: "anyconnect"`，支持密码、TOTP 及 `libbox` 原生表单/SSO 浏览器认证）、`tailscale`（支持登录链接、Auth Key、Exit Node、子网路由与 MagicDNS 搜索域）、`wireguard`。
-- **`groups`**：线路组（`selector` 手动选择或 `urltest` 自动测速选优），支持嵌套引用与按来源自动收录节点，禁止循环引用；任何线路组都不能包含 `block`，测速组（`urltest`）另外不能包含 `direct`、`openconnect` 与 `tailscale`。成员顺序有语义（`selector` 的首个成员是默认选中项），编辑器保存时保序。
+- **`groups`**：线路组（`selector` 手动选择或 `urltest` 自动测速选优），支持嵌套引用与按来源自动收录节点，禁止循环引用；任何线路组都不能包含 `block`，测速组（`urltest`）另外不能包含 `direct`、`openconnect` 与 `tailscale`。成员顺序有语义（`selector` 的首个成员是默认选中项），编辑器保存时保序。测速间隔超过引擎默认空闲超时（30 分钟）时，编译器把该组的 `idle_timeout` 同步提到与间隔相等，避免引擎启动时拒绝。
 - **`rule_sets`**：纯匹配条件，不含出口。支持 `inline`（域名、后缀、关键词、正则、IP CIDR、端口）与 `remote`（远程 `.srs` / `.json`，可指定 `download_detour`）。
 - **`scenarios`**：用户流量的唯一绑定点。包含有序的 `rules`（`rule_set_id` → `line_id`）与兜底出口 `final_line_id`（界面、报错与 CLI 统一称“兜底出口”，即 `sing-box` 的 `final`）。单个场景的有效依赖闭包内最多包含 1 条 `openconnect` 线路和 1 条 `tailscale` 线路；未被引用的线路和规则集不进入编译结果。
 
