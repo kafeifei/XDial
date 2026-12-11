@@ -354,7 +354,7 @@ func buildSchemaDoc() schemaDoc {
 					"credentials_saved":        "bool，本次解析出的凭据是否都已保存；未带 --credentials-out 而订阅含凭据时为 false",
 					"unsaved_credential_count": "int，未保存的凭据条数（>0 时这些线路无法连接）",
 					"warnings":                 "导入/刷新警告；凭据未保存时包含“N 条凭据未保存…”",
-					"notes":                    "[string]，给人看的说明（没有时省略）：--id 被规范化成了什么、来源已存在而改为增量刷新",
+					"notes":                    "[string]，给人看的说明（没有时省略），不需要用户处理：--id 被规范化成了什么、来源已存在而改为增量刷新、保留了你对来源场景与线路组的修改、线路组加入了几个新节点、旧版迁移来的节点与线路组已对应等。需要注意的问题只在 warnings 里",
 				},
 				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_CREDENTIALS_INVALID", "ERR_FETCH_FAILED", "ERR_SUBSCRIPTION_INVALID", "ERR_JSON_ENCODE"},
 			},

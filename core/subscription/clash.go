@@ -990,6 +990,11 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		return ln, true, ""
 
 	case "hysteria2":
+		hop, hopWarn := hysteria2PortHopping(name, mapStr(pm, "ports"), mapStr(pm, "hop-interval"))
+		if port == 0 && hop != nil {
+			// Mihomo lets a port-hopping node leave out port; the first hopping port stands in.
+			port = hysteria2FirstPort(hop)
+		}
 		if server == "" || port == 0 {
 			return model.Line{}, false, fmt.Sprintf("Hysteria2 节点 %q 缺少服务器或端口，已跳过", name)
 		}
@@ -1016,10 +1021,10 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			creds[obfsRef] = obfsPw
 			ln.ObfsPasswordRef = obfsRef
 		}
-		if ports := normalizeHysteria2ServerPorts(mapStr(pm, "ports")); len(ports) > 0 {
-			ln.Extra = map[string]any{"server_ports": ports}
+		if hop != nil {
+			ln.Extra = hop
 		}
-		return ln, true, ""
+		return ln, true, hopWarn
 
 	case "tuic":
 		if server == "" || port == 0 {
@@ -1490,12 +1495,65 @@ func extractClashSSPlugin(pm map[string]any) (string, string) {
 	return plugin, strings.Join(parts, ";")
 }
 
+// hysteria2PortHopping returns the extra options of a Hysteria2 line that hops between ports, or nil
+// when ports lists none: server_ports in sing-box's "start:end" form, and hop_interval /
+// hop_interval_max from interval, given in seconds ("30") or as a range of seconds ("30-60", Mihomo's
+// hop-interval). sing-box (sing-quic hysteria.NewHopConn) refuses an interval under 5 seconds only
+// when it dials, so a shorter one is raised to 5 seconds, as Mihomo does; an empty interval leaves
+// the engine's default (30 seconds). A ports value of which nothing could be read is reported.
+func hysteria2PortHopping(lineName, ports, interval string) (map[string]any, string) {
+	serverPorts := normalizeHysteria2ServerPorts(ports)
+	if len(serverPorts) == 0 {
+		if strings.TrimSpace(ports) != "" {
+			return nil, fmt.Sprintf("Hysteria2 节点 %q 的端口跳跃设置 %q 无法识别，已忽略，该节点只用主端口连接", lineName, ports)
+		}
+		return nil, ""
+	}
+	extra := map[string]any{"server_ports": serverPorts}
+	seconds := func(s string) int {
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(s), "s"))
+		if err != nil || n <= 0 {
+			return 0
+		}
+		return max(n, 5)
+	}
+	lo, hi, isRange := strings.Cut(strings.TrimSpace(interval), "-")
+	start := seconds(lo)
+	end := start
+	if isRange {
+		end = seconds(hi)
+	}
+	if start > 0 {
+		extra["hop_interval"] = fmt.Sprintf("%ds", start)
+		if end > start {
+			extra["hop_interval_max"] = fmt.Sprintf("%ds", end)
+		}
+	}
+	return extra, ""
+}
+
+// hysteria2FirstPort returns the first port of the server_ports of a hysteria2PortHopping result.
+func hysteria2FirstPort(hop map[string]any) uint16 {
+	ports, _ := hop["server_ports"].([]string)
+	if len(ports) == 0 {
+		return 0
+	}
+	first, _, _ := strings.Cut(ports[0], ":")
+	p, err := strconv.Atoi(first)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return uint16(p)
+}
+
+// normalizeHysteria2ServerPorts turns a list of ports and port ranges ("443", "20000-30000")
+// separated by commas, semicolons (Surge) or slashes into sing-box's "start:end" ranges.
 func normalizeHysteria2ServerPorts(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
 	var out []string
-	for _, token := range strings.Split(raw, ",") {
+	for _, token := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' || r == '/' }) {
 		t := strings.TrimSpace(token)
 		if t == "" {
 			continue

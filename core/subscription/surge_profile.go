@@ -160,6 +160,7 @@ func convertSurgeWireGuard(name string, args []string, sourceID string, tracker 
 	if mtu, err := strconv.Atoi(strings.TrimSpace(settings["mtu"])); err == nil && mtu > 0 {
 		wgOpts.MTU = uint32(mtu)
 	}
+	warns = append(warns, surgeWireGuardIgnoredSettings(name, settings)...)
 	return model.Line{
 		ID:        lineID,
 		Name:      name,
@@ -167,6 +168,26 @@ func convertSurgeWireGuard(name string, args []string, sourceID string, tracker 
 		Type:      model.LineTypeWireGuard,
 		WireGuard: wgOpts,
 	}, true, strings.Join(warns, "；")
+}
+
+// surgeWireGuardIgnoredSettings names the settings of a [WireGuard] section that sing-box's WireGuard
+// endpoint has no counterpart for, so the user knows the imported node behaves differently.
+func surgeWireGuardIgnoredSettings(lineName string, settings map[string]string) []string {
+	var warns []string
+	if dns := strings.TrimSpace(settings["dns-server"]); dns != "" {
+		warns = append(warns, fmt.Sprintf(
+			"Surge WireGuard 节点 %q 的隧道内 DNS（dns-server = %s）sing-box 的 WireGuard 不支持，已忽略；经这个节点的域名按场景的 DNS 设置解析，只有隧道内才能解析的域名会解析失败", lineName, dns))
+	}
+	var other []string
+	for _, key := range []string{"prefer-ipv6", "allow-peer-access", "accept-incoming", "listen-port"} {
+		if strings.TrimSpace(settings[key]) != "" {
+			other = append(other, key)
+		}
+	}
+	if len(other) > 0 {
+		warns = append(warns, fmt.Sprintf("Surge WireGuard 节点 %q 的 %s 设置 sing-box 的 WireGuard 不支持，已忽略", lineName, strings.Join(other, "、")))
+	}
+	return warns
 }
 
 // surgeWireGuardPeerFields splits a `peer = (...), (...)` value into the fields of each peer.

@@ -622,6 +622,16 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		}, true, ""
 
 	case "hysteria2":
+		// Surge writes the bandwidth as download-bandwidth and the obfuscation as
+		// salamander-password / gecko-password; up / down / obfs / obfs-password are what
+		// subscription converters write.
+		obfsType, obfsPw := kv["obfs"], kv["obfs-password"]
+		switch {
+		case kv["salamander-password"] != "":
+			obfsType, obfsPw = "salamander", kv["salamander-password"]
+		case kv["gecko-password"] != "":
+			obfsType, obfsPw = "gecko", kv["gecko-password"]
+		}
 		lineID := tracker.lineID(name, model.LineTypeHysteria2)
 		ln := model.Line{
 			ID:         lineID,
@@ -631,8 +641,8 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			Server:     server,
 			ServerPort: port,
 			UpMbps:     parseBandwidthMbps(kv["up"]),
-			DownMbps:   parseBandwidthMbps(kv["down"]),
-			ObfsType:   kv["obfs"],
+			DownMbps:   parseBandwidthMbps(firstNonEmptyStr(kv["download-bandwidth"], kv["down"])),
+			ObfsType:   obfsType,
 			TLS: &model.TLSOptions{
 				Enabled:    true,
 				ServerName: sni,
@@ -645,12 +655,18 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			creds[ref] = pw
 			ln.CredentialRef = ref
 		}
-		if obfsPw := kv["obfs-password"]; obfsPw != "" {
+		if obfsPw != "" {
 			obfsRef := "cred:" + lineID + ":obfs"
 			creds[obfsRef] = obfsPw
 			ln.ObfsPasswordRef = obfsRef
 		}
-		return ln, true, ""
+		// port-hopping lists ports and ranges separated by semicolons ("1234;5000-6000");
+		// port-hopping-interval is in seconds. sing-box's Hysteria2 hops the same way.
+		hop, hopWarn := hysteria2PortHopping(name, kv["port-hopping"], kv["port-hopping-interval"])
+		if hop != nil {
+			ln.Extra = hop
+		}
+		return ln, true, hopWarn
 
 	case "tuic", "tuic-v5":
 		// Surge's `tuic` is TUIC v4, authenticated with a token; a `tuic` proxy with a uuid and no
@@ -698,7 +714,12 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			ln.CredentialRef = ref
 			ln.UUID = ""
 		}
-		return ln, true, ""
+		var warn string
+		if hopping := strings.TrimSpace(kv["port-hopping"]); hopping != "" {
+			// sing-box's TUIC outbound has no port hopping (no server_ports option).
+			warn = fmt.Sprintf("Surge TUIC 节点 %q 设置了端口跳跃（port-hopping=%s），sing-box 的 TUIC 不支持，已忽略，该节点只用主端口 %d 连接", name, hopping, port)
+		}
+		return ln, true, warn
 
 	case "anytls":
 		lineID := tracker.lineID(name, model.LineTypeAnyTLS)

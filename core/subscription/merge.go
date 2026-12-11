@@ -11,6 +11,16 @@ import (
 	"github.com/kafeifei/xdial/core/model"
 )
 
+// MergeReport is what a merge has to tell the user. Warnings need attention (a node the engine
+// refused, a scenario exit that had to change, a node that could not be matched ...); Notes only say
+// what the merge did (the source already existed and the user's changes were kept, new nodes joined
+// a group, migrated nodes were matched ...). Source.ImportWarnings, stored with the source, holds
+// warnings only.
+type MergeReport struct {
+	Warnings []string
+	Notes    []string
+}
+
 // ApplyToLibrary merges a ParseResult into a deep copy of lib and creds,
 // replacing previous items belonging to the same SourceID, and validates the resulting Library.
 func ApplyToLibrary(lib *model.Library, creds model.Credentials, res *ParseResult) (*model.Library, model.Credentials, error) {
@@ -28,6 +38,12 @@ func ApplyToLibrary(lib *model.Library, creds model.Credentials, res *ParseResul
 // scenario the user deleted is not brought back, and a source that already has groups of its own
 // does not get the generic default groups added again.
 func ImportAndApply(lib *model.Library, creds model.Credentials, content []byte, opts ParseOptions) (*model.Library, model.Credentials, *ParseResult, []string, error) {
+	outLib, outCreds, res, report, err := ImportAndApplyWithNotes(lib, creds, content, opts)
+	return outLib, outCreds, res, report.Warnings, err
+}
+
+// ImportAndApplyWithNotes is ImportAndApply returning the merge's notes next to its warnings.
+func ImportAndApplyWithNotes(lib *model.Library, creds model.Credentials, content []byte, opts ParseOptions) (*model.Library, model.Credentials, *ParseResult, MergeReport, error) {
 	if trimmedURL := strings.TrimSpace(opts.SourceURL); trimmedURL != "" && lib != nil {
 		for _, existing := range lib.Sources {
 			if strings.TrimSpace(existing.URL) == trimmedURL {
@@ -42,7 +58,7 @@ func ImportAndApply(lib *model.Library, creds model.Credentials, content []byte,
 
 	res, err := parseForMerge(lib, content, opts)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, MergeReport{}, err
 	}
 
 	// A lines-only repeated import does not parse the subscription's own proxy groups, yet the static
@@ -57,11 +73,11 @@ func ImportAndApply(lib *model.Library, creds model.Credentials, content []byte,
 		}
 	}
 
-	outLib, outCreds, warnings, err := applyParseResult(lib, creds, res, true, groupHints)
+	outLib, outCreds, report, err := applyParseResult(lib, creds, res, true, groupHints)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, MergeReport{}, err
 	}
-	return outLib, outCreds, res, warnings, nil
+	return outLib, outCreds, res, report, nil
 }
 
 // ApplyToLibraryWithWarnings merges a ParseResult into a deep copy of lib and creds, replacing the
@@ -73,6 +89,13 @@ func ImportAndApply(lib *model.Library, creds model.Credentials, content []byte,
 // source that the subscription no longer produces is kept for as long as another scenario uses it,
 // and a result without a scenario (lines-only) leaves rule sets and scenarios alone.
 func ApplyToLibraryWithWarnings(lib *model.Library, creds model.Credentials, res *ParseResult) (*model.Library, model.Credentials, []string, error) {
+	outLib, outCreds, report, err := applyParseResult(lib, creds, res, false, nil)
+	return outLib, outCreds, report.Warnings, err
+}
+
+// ApplyToLibraryWithNotes is ApplyToLibraryWithWarnings returning the merge's notes next to its
+// warnings.
+func ApplyToLibraryWithNotes(lib *model.Library, creds model.Credentials, res *ParseResult) (*model.Library, model.Credentials, MergeReport, error) {
 	return applyParseResult(lib, creds, res, false, nil)
 }
 
@@ -81,14 +104,14 @@ func ApplyToLibraryWithWarnings(lib *model.Library, creds model.Credentials, res
 // groups, rule sets and scenario; true keeps the ones that are already in the library. groupHints
 // optionally carries the subscription's current group membership when res itself was parsed
 // lines-only; it is only used to append newly appeared nodes to groups that are kept.
-func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseResult, fillGapsOnly bool, groupHints []model.LineGroup) (*model.Library, model.Credentials, []string, error) {
+func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseResult, fillGapsOnly bool, groupHints []model.LineGroup) (*model.Library, model.Credentials, MergeReport, error) {
 	if res == nil {
-		return nil, nil, nil, errors.New("订阅解析结果为空")
+		return nil, nil, MergeReport{}, errors.New("订阅解析结果为空")
 	}
 
 	outLib, err := cloneLibrary(lib)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, MergeReport{}, err
 	}
 	outCreds := cloneCredentials(creds)
 
@@ -125,6 +148,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 		for _, to := range remap.lines {
 			oldSourceLineIDs[to] = true
 		}
+		keepUserLineNames(newLines, oldSourceLines, remap)
 	}
 	var keptLines []model.Line
 	for _, ln := range outLib.Lines {
@@ -192,7 +216,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 			// instance one that could not be matched to its stable ID): it is kept, and it picks up
 			// the new nodes the subscription lists for it, instead of getting a twin.
 			if keepExisting {
-				if same := findSameNameSourceGroup(outLib, g.Name, src.ID, sourceLineIDs); same >= 0 {
+				if same := findSameNameSourceGroup(outLib, g.Name, src.ID, sourceLineIDs, remap.legacy); same >= 0 {
 					preserved = true
 					snapshot := g
 					snapshot.ID = outLib.Groups[same].ID
@@ -218,7 +242,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 	if keepExisting {
 		keptGroupSnapshots = append(keptGroupSnapshots, groupHints...)
 	}
-	groupWarnings := appendNewLinesToExistingGroups(outLib, keptGroupSnapshots, newLines, oldSourceLineIDs)
+	groupNotes := appendNewLinesToExistingGroups(outLib, keptGroupSnapshots, newLines, oldSourceLineIDs)
 	detourWarnings := settleNewLineDetours(outLib, pendingDetours, state.newLineIDs)
 
 	// Scenario and rule sets. A lines-only result never touches them. Otherwise the generated
@@ -278,7 +302,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 
 	chainWarnings, pruneWarnings, err := settleMergedLibrary(outLib, outCreds, state)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("合并订阅后配置校验失败：%w", err)
+		return nil, nil, MergeReport{}, fmt.Errorf("合并订阅后配置校验失败：%w", err)
 	}
 	summary := allLinesDisabledSummary(outLib, src, state)
 	importWarnings := mergeWarnings(summary, res.Source.ImportWarnings, engineWarnings, chainWarnings, detourWarnings)
@@ -288,8 +312,10 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 	if preserved {
 		preservedNotice = []string{fmt.Sprintf("来源「%s」已存在：已更新节点，并保留你对该来源场景与线路组的修改", src.Name)}
 	}
-	warnings := mergeWarnings(summary, preservedNotice, scenarioNotice, remap.warnings, importWarnings, groupWarnings, pruneWarnings)
-	return outLib, outCreds, warnings, nil
+	return outLib, outCreds, MergeReport{
+		Warnings: mergeWarnings(importWarnings, remap.warnings, pruneWarnings),
+		Notes:    mergeWarnings(preservedNotice, scenarioNotice, remap.notes, groupNotes),
+	}, nil
 }
 
 // hasSource reports whether lib holds a source with the given ID.
@@ -371,8 +397,14 @@ func Refresh(lib *model.Library, creds model.Credentials, sourceID string, newCo
 // disabled with a warning, and nodes that newly appeared in the subscription are appended to the
 // subscription's own static groups that already exist in the library.
 func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID string, newContent []byte) (*model.Library, model.Credentials, []string, error) {
+	outLib, outCreds, report, err := RefreshWithNotes(lib, creds, sourceID, newContent)
+	return outLib, outCreds, report.Warnings, err
+}
+
+// RefreshWithNotes is RefreshWithWarnings returning the merge's notes next to its warnings.
+func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID string, newContent []byte) (*model.Library, model.Credentials, MergeReport, error) {
 	if lib == nil {
-		return nil, nil, nil, errors.New("配置库为空")
+		return nil, nil, MergeReport{}, errors.New("配置库为空")
 	}
 
 	var existingSrc *model.Source
@@ -383,7 +415,7 @@ func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID s
 		}
 	}
 	if existingSrc == nil {
-		return nil, nil, nil, fmt.Errorf("找不到来源 %q", sourceID)
+		return nil, nil, MergeReport{}, fmt.Errorf("找不到来源 %q", sourceID)
 	}
 
 	parseOpts := ParseOptions{
@@ -395,12 +427,12 @@ func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID s
 	// The stored ID is used verbatim; normalizing it again could attach the lines to another ID.
 	res, err := parseWithSourceID(newContent, parseOpts, existingSrc.ID)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, MergeReport{}, err
 	}
 
 	outLib, err := cloneLibrary(lib)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, MergeReport{}, err
 	}
 	outCreds := cloneCredentials(creds)
 
@@ -433,6 +465,7 @@ func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID s
 	for _, to := range remap.lines {
 		oldSourceLineIDs[to] = true
 	}
+	keepUserLineNames(newLines, oldSourceLines, remap)
 
 	state := &mergeState{
 		sourceID:         sourceID,
@@ -474,23 +507,43 @@ func RefreshWithWarnings(lib *model.Library, creds model.Credentials, sourceID s
 
 	// Subscription-owned static groups (Clash / Surge proxy groups) do not follow the source, so
 	// nodes the provider added since the last update are appended to them here.
-	var groupWarnings []string
+	var groupNotes []string
 	if hasOwnedStaticGroup(outLib, sourceID) {
-		groupWarnings = appendNewLinesToExistingGroups(outLib, declaredGroups, newLines, oldSourceLineIDs)
+		groupNotes = appendNewLinesToExistingGroups(outLib, declaredGroups, newLines, oldSourceLineIDs)
 	}
 	detourWarnings := settleNewLineDetours(outLib, res.pendingGroupDetours, state.newLineIDs)
 
 	// Prune stale references and credentials, validate, and check front-proxy chains.
 	chainWarnings, pruneWarnings, err := settleMergedLibrary(outLib, outCreds, state)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("刷新订阅后配置校验失败：%w", err)
+		return nil, nil, MergeReport{}, fmt.Errorf("刷新订阅后配置校验失败：%w", err)
 	}
 	summary := allLinesDisabledSummary(outLib, res.Source, state)
 	importWarnings := mergeWarnings(summary, res.Source.ImportWarnings, engineWarnings, chainWarnings, detourWarnings)
 	setSourceImportWarnings(outLib, sourceID, importWarnings)
 
-	warnings := mergeWarnings(importWarnings, remap.warnings, groupWarnings, pruneWarnings)
-	return outLib, outCreds, warnings, nil
+	return outLib, outCreds, MergeReport{
+		Warnings: mergeWarnings(importWarnings, remap.warnings, pruneWarnings),
+		Notes:    mergeWarnings(remap.notes, groupNotes),
+	}, nil
+}
+
+// keepUserLineNames gives each new line that continues an old line of the source (same stable ID,
+// or the ID a migrated line was matched to) the name the old line had. A line's stable ID is derived
+// from the name the subscription gives it, so the two can only differ when the user renamed the line
+// in XDial (or a migrated node was matched by its server and port); that name stays.
+func keepUserLineNames(newLines, oldSourceLines []model.Line, remap legacyRemap) {
+	oldName := make(map[string]string, len(oldSourceLines))
+	for _, old := range oldSourceLines {
+		if name := strings.TrimSpace(old.Name); name != "" {
+			oldName[remap.mappedLineID(old.ID)] = old.Name
+		}
+	}
+	for i := range newLines {
+		if name, ok := oldName[newLines[i].ID]; ok && name != newLines[i].Name {
+			newLines[i].Name = name
+		}
+	}
 }
 
 // mergeState is what the closing steps of a merge need to know about the source being updated.
@@ -1038,6 +1091,11 @@ func cloneExtraValue(v any) any {
 // changes where traffic goes is reported by the names the user knows (st.names keeps the ones of
 // objects the merge removed), and the report says why the old target is unusable: the engine
 // disabled it (st.engineDisabled), it is disabled, or the subscription no longer has it.
+//
+// Only what this merge broke is repaired: a reference to a target that no longer exists, or to an
+// unusable target that is one of the source's lines or a group that depends on them (see
+// sourceAffectedTargets). A reference to anything else, such as a manual line the user disabled, is
+// left exactly as it was, and so is a switched-off scenario rule whose exit still exists.
 func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 	sourceID, oldSourceLineIDs, engineDisabled := st.sourceID, st.oldSourceLineIDs, st.engineDisabled
 	names := newNameBook()
@@ -1072,6 +1130,8 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		validTargets[g.ID] = true
 		isGroupID[g.ID] = true
 	}
+	// Taken before the groups are cleaned, which drops the members the merge removed.
+	affected := sourceAffectedTargets(lib, st)
 
 	// unusableReason words why a target can no longer be used, for the fallback warnings.
 	unusableReason := func(id string) string {
@@ -1120,7 +1180,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 			dropDetour(i, d)
 			continue
 		}
-		if targetLine, isLine := lineByID[d]; isLine && !targetLine.IsEnabled() {
+		if targetLine, isLine := lineByID[d]; isLine && !targetLine.IsEnabled() && affected[d] {
 			dropDetour(i, d)
 			continue
 		}
@@ -1290,12 +1350,12 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		return ok
 	}
 
-	// Second pass: drop any group member pointing to an empty sub-group so nested groups stay valid.
+	// Second pass: drop any group member pointing to a sub-group the merge emptied so nested groups stay valid.
 	for i := range lib.Groups {
 		grp := &lib.Groups[i]
 		var kept []string
 		for _, m := range grp.Members {
-			if _, isGrp := groupByID[m]; isGrp && !checkUsable(m) {
+			if _, isGrp := groupByID[m]; isGrp && affected[m] && !checkUsable(m) {
 				continue
 			}
 			kept = append(kept, m)
@@ -1328,7 +1388,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 			continue
 		}
 		if d, ok := lib.Lines[i].Extra["detour"].(string); ok && d != "" {
-			if _, isGrp := groupByID[d]; isGrp && !checkUsable(d) {
+			if _, isGrp := groupByID[d]; isGrp && affected[d] && !checkUsable(d) {
 				dropDetour(i, d)
 			}
 		}
@@ -1346,10 +1406,22 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		sourceFallback = newSourceEnabledLines[0].ID
 	}
 
+	// broken reports whether a reference to target is one this merge has to repair: the target is
+	// gone, or the merge made it unusable.
+	broken := func(target string) bool {
+		if target == model.LineDirect || target == model.LineBlock {
+			return false
+		}
+		if !validTargets[target] {
+			return true
+		}
+		return affected[target] && !checkUsable(target)
+	}
+
 	// Clean remote rule-set download detours
 	for i := range lib.RuleSets {
 		rs := &lib.RuleSets[i]
-		if rs.DownloadDetour != "" && (rs.DownloadDetour == model.LineBlock || !checkUsable(rs.DownloadDetour)) {
+		if rs.DownloadDetour != "" && (rs.DownloadDetour == model.LineBlock || broken(rs.DownloadDetour)) {
 			rs.DownloadDetour = ""
 		}
 	}
@@ -1361,7 +1433,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 	}
 	for i := range lib.Scenarios {
 		sc := &lib.Scenarios[i]
-		if sc.FinalLineID != "" && !checkUsable(sc.FinalLineID) {
+		if sc.FinalLineID != "" && broken(sc.FinalLineID) {
 			oldFinal := sc.FinalLineID
 			if sourceFallback != "" {
 				sc.FinalLineID = sourceFallback
@@ -1378,7 +1450,18 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 				warnings = append(warnings, fmt.Sprintf("场景「%s」引用的规则集「%s」已不存在，已清理对应规则", sc.Name, names.ruleSet(r.RuleSetID)))
 				continue
 			}
-			if !checkUsable(r.LineID) {
+			switch {
+			case !r.IsEnabled() && validTargets[r.LineID]:
+				// A switched-off rule keeps its exit for as long as that exists.
+			case !r.IsEnabled() && broken(r.LineID):
+				// Its exit is gone: point it at the source's fallback (or direct), but keep the rule.
+				oldLine := r.LineID
+				r.LineID = model.LineDirect
+				if sourceFallback != "" {
+					r.LineID = sourceFallback
+				}
+				warnings = append(warnings, fmt.Sprintf("场景「%s」中已关闭的规则「%s」原出口「%s」%s，已改为「%s」（规则仍保持关闭）", sc.Name, names.ruleSet(r.RuleSetID), names.target(oldLine), unusableReason(oldLine), names.target(r.LineID)))
+			case broken(r.LineID):
 				oldLine := r.LineID
 				if sourceFallback != "" {
 					r.LineID = sourceFallback
@@ -1393,6 +1476,45 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		sc.Rules = cleanRules
 	}
 	return warnings
+}
+
+// sourceAffectedTargets returns the targets whose usability a merge of st.sourceID decides: the
+// source's lines before and after the merge, the groups that follow the source or list one of those
+// lines, and, transitively, the groups that list such a group. A reference to an unusable target
+// outside this set was already in that state before the merge and is not the merge's to change.
+func sourceAffectedTargets(lib *model.Library, st *mergeState) map[string]bool {
+	affected := map[string]bool{}
+	for id := range st.oldSourceLineIDs {
+		affected[id] = true
+	}
+	for id := range st.newLineIDs {
+		affected[id] = true
+	}
+	for _, ln := range lib.Lines {
+		if ln.SourceID == st.sourceID {
+			affected[ln.ID] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, g := range lib.Groups {
+			if affected[g.ID] {
+				continue
+			}
+			hit := g.FollowSourceID == st.sourceID
+			for _, m := range g.Members {
+				if affected[m] {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				affected[g.ID] = true
+				changed = true
+			}
+		}
+	}
+	return affected
 }
 
 func effectiveGroupMembersFromIndex(grp model.LineGroup, enabledBySource map[string][]model.Line) []string {

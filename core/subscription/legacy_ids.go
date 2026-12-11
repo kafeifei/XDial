@@ -16,9 +16,15 @@ import (
 
 // legacyRemap is the outcome of remapLegacySourceIDs.
 type legacyRemap struct {
-	lines    map[string]string // old line ID -> stable line ID
-	groups   map[string]string // old group ID -> stable group ID
+	lines  map[string]string // old line ID -> stable line ID
+	groups map[string]string // old group ID -> stable group ID
+	// legacy is true when the source still had nodes with IDs a parse does not generate, i.e. it was
+	// migrated by an earlier build. Only then can a group of the source be a migrated one.
+	legacy bool
+	// warnings need the user's attention (a node that could not be matched); notes only say what
+	// was matched.
 	warnings []string
+	notes    []string
 }
 
 // mappedLineID returns the stable ID an old line of the source was renamed to, or id itself.
@@ -32,15 +38,21 @@ func (r legacyRemap) mappedLineID(id string) string {
 // remapLegacySourceIDs plans and applies the renames on lib (the library being merged into, which
 // still holds the source's old lines). oldSourceLines are those old lines, newLines the parsed ones,
 // and declaredGroups the proxy groups the subscription itself declares (nil when unknown).
+//
+// Groups are only matched for a source that still has nodes migrated by an earlier build: a group
+// the user built in XDial is never taken over, whatever it is called and whatever it lists.
 func remapLegacySourceIDs(lib *model.Library, src model.Source, oldSourceLines, newLines []model.Line, declaredGroups []model.LineGroup) legacyRemap {
 	var out legacyRemap
-	out.lines, out.warnings = planLegacyLineRemap(src.ID, oldSourceLines, newLines)
+	plan := planLegacyLineRemap(src.ID, oldSourceLines, newLines)
+	out.lines, out.legacy, out.warnings = plan.lines, plan.legacy, plan.warnings
 	if len(out.lines) > 0 {
 		rewriteTargetRefs(lib, out.lines)
 	}
 
-	sourceLines := unionIDSets(lineIDSet(oldSourceLines), lineIDSet(newLines))
-	out.groups = planLegacyGroupRemap(lib, src.ID, declaredGroups, sourceLines)
+	if out.legacy {
+		sourceLines := unionIDSets(lineIDSet(oldSourceLines), lineIDSet(newLines))
+		out.groups = planLegacyGroupRemap(lib, src.ID, declaredGroups, sourceLines)
+	}
 	if len(out.groups) > 0 {
 		for i := range lib.Groups {
 			if to, ok := out.groups[lib.Groups[i].ID]; ok {
@@ -50,12 +62,32 @@ func remapLegacySourceIDs(lib *model.Library, src model.Source, oldSourceLines, 
 		rewriteTargetRefs(lib, out.groups)
 	}
 
-	if len(out.lines) > 0 || len(out.groups) > 0 {
-		out.warnings = append([]string{fmt.Sprintf(
-			"来源「%s」里从旧版迁移来的 %d 个节点、%d 个线路组已对应到订阅里的节点和线路组，停用状态、线路组成员与场景引用均已保留",
-			src.Name, len(out.lines), len(out.groups))}, out.warnings...)
+	if note := legacyRemapNote(src.Name, len(out.lines), len(out.groups), plan.byEndpoint); note != "" {
+		out.notes = []string{note}
 	}
 	return out
+}
+
+// legacyRemapNote says what was matched, naming only the kinds of which something was matched.
+func legacyRemapNote(sourceName string, lines, groups, byEndpoint int) string {
+	var counted, kinds []string
+	if lines > 0 {
+		counted = append(counted, fmt.Sprintf("%d 个节点", lines))
+		kinds = append(kinds, "节点")
+	}
+	if groups > 0 {
+		counted = append(counted, fmt.Sprintf("%d 个线路组", groups))
+		kinds = append(kinds, "线路组")
+	}
+	if len(counted) == 0 {
+		return ""
+	}
+	note := fmt.Sprintf("来源「%s」里从旧版迁移来的 %s已对应到订阅里的%s，停用状态、线路组成员与场景引用均已保留",
+		sourceName, strings.Join(counted, "、"), strings.Join(kinds, "和"))
+	if byEndpoint > 0 {
+		note += fmt.Sprintf("；其中 %d 个你改过名的节点按服务器和端口对应，保留了你起的名字", byEndpoint)
+	}
+	return note
 }
 
 type lineMatchKey struct {
@@ -63,11 +95,22 @@ type lineMatchKey struct {
 	typ  string
 }
 
+// legacyLinePlan is the outcome of planLegacyLineRemap.
+type legacyLinePlan struct {
+	lines      map[string]string // old line ID -> stable line ID
+	legacy     bool              // the source had lines with IDs a parse does not generate
+	byEndpoint int               // how many of lines were matched by type, server and port
+	warnings   []string
+}
+
 // planLegacyLineRemap pairs each old line of sourceID whose ID neither survives the parse nor has
 // the shape of a generated ID with the new line of the same name and type that did not exist
 // before. Several candidates with the same name and type are told apart by server and port; a pair
-// that is still not unique is not guessed but reported.
-func planLegacyLineRemap(sourceID string, oldSourceLines, newLines []model.Line) (map[string]string, []string) {
+// that is still not unique is not guessed but reported. An old line no new line is called like
+// (the user renamed it in XDial) is then paired by type, server and port, if exactly one new line
+// and exactly one such old line share them.
+func planLegacyLineRemap(sourceID string, oldSourceLines, newLines []model.Line) legacyLinePlan {
+	var plan legacyLinePlan
 	newIDs := lineIDSet(newLines)
 	oldIDs := lineIDSet(oldSourceLines)
 
@@ -84,23 +127,28 @@ func planLegacyLineRemap(sourceID string, oldSourceLines, newLines []model.Line)
 		olds[k] = append(olds[k], ln)
 	}
 	if len(olds) == 0 {
-		return nil, nil
+		return plan
 	}
+	plan.legacy = true
+	var freshLines []model.Line
 	fresh := map[lineMatchKey][]model.Line{}
 	for _, ln := range newLines {
 		if oldIDs[ln.ID] {
 			continue
 		}
+		freshLines = append(freshLines, ln)
 		k := lineMatchKey{name: strings.TrimSpace(ln.Name), typ: ln.Type}
 		fresh[k] = append(fresh[k], ln)
 	}
 
 	out := map[string]string{}
 	var warnings []string
+	var renamed []model.Line // old lines no new line is called like
 	for _, k := range keys {
 		os, ns := olds[k], fresh[k]
 		if len(ns) == 0 {
-			continue // the node is gone from the subscription
+			renamed = append(renamed, os...)
+			continue
 		}
 		if len(os) == 1 && len(ns) == 1 {
 			out[os[0].ID] = ns[0].ID
@@ -131,7 +179,44 @@ func planLegacyLineRemap(sourceID string, oldSourceLines, newLines []model.Line)
 				"节点「%s」在订阅里有多个同名同类型的节点，无法确定对应哪一个，它原来的停用状态和在线路组、场景里的引用没有沿用", o.Name))
 		}
 	}
-	return out, warnings
+
+	// Second round: renamed nodes, by type and endpoint among the new lines nothing claimed yet.
+	claimed := make(map[string]bool, len(out))
+	for _, to := range out {
+		claimed[to] = true
+	}
+	sameEndpoint := func(a, b model.Line) bool {
+		server, _ := lineEndpoint(a)
+		return a.Type == b.Type && strings.TrimSpace(server) != "" && sameLineEndpoint(a, b)
+	}
+	for _, o := range renamed {
+		var hits []model.Line
+		for _, n := range freshLines {
+			if !claimed[n.ID] && sameEndpoint(o, n) {
+				hits = append(hits, n)
+			}
+		}
+		if len(hits) == 0 {
+			continue // the node is gone from the subscription
+		}
+		rivals := 0
+		for _, other := range renamed {
+			if sameEndpoint(other, hits[0]) {
+				rivals++
+			}
+		}
+		if len(hits) == 1 && rivals == 1 {
+			out[o.ID] = hits[0].ID
+			claimed[hits[0].ID] = true
+			plan.byEndpoint++
+			continue
+		}
+		server, port := lineEndpoint(o)
+		warnings = append(warnings, fmt.Sprintf(
+			"节点「%s」在订阅里没有同名节点，按类型、服务器和端口（%s:%d）也对应到不止一个节点，无法确定是哪一个，它原来的名字、停用状态和在线路组、场景里的引用没有沿用", o.Name, server, port))
+	}
+	plan.lines, plan.warnings = out, warnings
+	return plan
 }
 
 func lineEndpoint(ln model.Line) (string, uint16) {
@@ -285,9 +370,10 @@ func rewriteTargetRefs(lib *model.Library, rename map[string]string) {
 }
 
 // findSameNameSourceGroup returns the index of the one group of lib that is called name and belongs
-// to sourceID (it follows the source, is one of its generated groups, or lists only the source's
-// lines), or -1 when there is none or more than one.
-func findSameNameSourceGroup(lib *model.Library, name, sourceID string, sourceLines map[string]bool) int {
+// to sourceID (it follows the source or is one of its generated groups, or, for a source that still
+// has nodes migrated by an earlier build (legacy), it is a migrated group listing only the source's
+// lines), or -1 when there is none or more than one. A group the user built in XDial never counts.
+func findSameNameSourceGroup(lib *model.Library, name, sourceID string, sourceLines map[string]bool, legacy bool) int {
 	name = strings.TrimSpace(name)
 	owned := sourceGroupIDs(lib, sourceID, sourceLines)
 	found := -1
@@ -296,7 +382,7 @@ func findSameNameSourceGroup(lib *model.Library, name, sourceID string, sourceLi
 			continue
 		}
 		belongs := owned[g.ID]
-		if !belongs && g.FollowSourceID == "" && len(g.Members) > 0 {
+		if !belongs && legacy && g.FollowSourceID == "" && len(g.Members) > 0 {
 			belongs = true
 			for _, m := range g.Members {
 				if !sourceLines[m] {

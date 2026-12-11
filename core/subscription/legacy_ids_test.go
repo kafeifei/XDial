@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,13 +206,20 @@ func groupByID(t *testing.T, lib *model.Library, id string) model.LineGroup {
 func TestRefreshOfLegacyMigratedSourceKeepsGroupsDisabledNodesAndReferences(t *testing.T) {
 	lib := parseLibForTest(t, legacyMigratedLibrary)
 
-	out, creds, warnings, err := RefreshWithWarnings(lib, legacyMigratedCreds, "airport", []byte(airportClash))
+	out, creds, report, err := RefreshWithNotes(lib, legacyMigratedCreds, "airport", []byte(airportClash))
 	if err != nil {
 		t.Fatalf("refresh failed: %v", err)
 	}
+	warnings := report.Warnings
 	checkRemappedAirport(t, "refresh", out, creds, warnings)
-	if !containsWarning(warnings, "从旧版迁移来的 3 个节点、2 个线路组已对应到订阅里的节点和线路组") {
-		t.Errorf("the one-time remap must be reported, got %v", warnings)
+	if !containsWarning(report.Notes, "从旧版迁移来的 3 个节点、2 个线路组已对应到订阅里的节点和线路组") {
+		t.Errorf("the one-time remap must be noted, got %v", report.Notes)
+	}
+	if containsWarning(warnings, "从旧版迁移来的") || containsWarning(warnings, "已加入") {
+		t.Errorf("notes must not be reported as warnings: %v", warnings)
+	}
+	if !containsWarning(report.Notes, "线路组「Proxy」已加入 1 个新节点") {
+		t.Errorf("the group growth must be noted, got %v", report.Notes)
 	}
 	sg := stableLineIDForTest("airport", "SG-01", model.LineTypeShadowsocks)
 	proxy := groupByID(t, out, groupIDBase("airport", "Proxy"))
@@ -223,13 +231,13 @@ func TestRefreshOfLegacyMigratedSourceKeepsGroupsDisabledNodesAndReferences(t *t
 	}
 
 	// The next refresh sees stable IDs only: nothing is remapped again, and KR-01 reaches Proxy.
-	again, creds2, warnings2, err := RefreshWithWarnings(out, creds, "airport", []byte(airportClashWithKR))
+	again, creds2, report2, err := RefreshWithNotes(out, creds, "airport", []byte(airportClashWithKR))
 	if err != nil {
 		t.Fatalf("second refresh failed: %v", err)
 	}
-	checkRemappedAirport(t, "second refresh", again, creds2, warnings2)
-	if containsWarning(warnings2, "从旧版迁移来的") {
-		t.Errorf("a source already on stable IDs must not be remapped again: %v", warnings2)
+	checkRemappedAirport(t, "second refresh", again, creds2, report2.Warnings)
+	if containsWarning(report2.Notes, "从旧版迁移来的") {
+		t.Errorf("a source already on stable IDs must not be remapped again: %v", report2.Notes)
 	}
 	kr := stableLineIDForTest("airport", "KR-01", model.LineTypeShadowsocks)
 	proxy = groupByID(t, again, groupIDBase("airport", "Proxy"))
@@ -244,10 +252,11 @@ func TestRefreshOfLegacyMigratedSourceKeepsGroupsDisabledNodesAndReferences(t *t
 func TestReimportOfLegacyMigratedSource(t *testing.T) {
 	for _, linesOnly := range []bool{false, true} {
 		lib := parseLibForTest(t, legacyMigratedLibrary)
-		out, creds, _, warnings, err := ImportAndApply(lib, legacyMigratedCreds, []byte(airportClash), ParseOptions{SourceURL: "https://sub.example.com/clash", LinesOnly: linesOnly})
+		out, creds, _, report, err := ImportAndApplyWithNotes(lib, legacyMigratedCreds, []byte(airportClash), ParseOptions{SourceURL: "https://sub.example.com/clash", LinesOnly: linesOnly})
 		if err != nil {
 			t.Fatalf("lines-only=%v: re-import failed: %v", linesOnly, err)
 		}
+		warnings := report.Warnings
 		label := "re-import"
 		if linesOnly {
 			label = "lines-only re-import"
@@ -259,13 +268,16 @@ func TestReimportOfLegacyMigratedSource(t *testing.T) {
 		if len(out.Scenarios) != 1 {
 			t.Errorf("%s: a scenario was added: %+v", label, out.Scenarios)
 		}
-		for _, w := range warnings {
+		for _, w := range append(slices.Clone(warnings), report.Notes...) {
 			if strings.Contains(w, "删除来源后重新导入") || strings.Contains(w, "已被删除") {
 				t.Errorf("%s: misleading notice %q", label, w)
 			}
 		}
-		if !linesOnly && !containsWarning(warnings, "来源「Airport」的规则保留在你现有的场景里，本次未新建场景") {
-			t.Errorf("%s: expected the neutral notice, got %v", label, warnings)
+		if !linesOnly && !containsWarning(report.Notes, "来源「Airport」的规则保留在你现有的场景里，本次未新建场景") {
+			t.Errorf("%s: expected the neutral notice, got %v", label, report.Notes)
+		}
+		if len(warnings) != 0 {
+			t.Errorf("%s: a clean re-import has nothing to warn about, got %v", label, warnings)
 		}
 	}
 }
@@ -288,7 +300,8 @@ func TestLegacyLineRemapDisambiguatesOrReports(t *testing.T) {
 		{ID: "src-jp-shadowsocks-222222-2", Name: "JP", Type: model.LineTypeShadowsocks, Server: "c.example.com", ServerPort: 1},
 		{ID: "src-ok-shadowsocks-333333", Name: "OK", Type: model.LineTypeShadowsocks, Server: "e.example.com", ServerPort: 1},
 	}
-	got, warnings := planLegacyLineRemap("src", old, fresh)
+	plan := planLegacyLineRemap("src", old, fresh)
+	got, warnings := plan.lines, plan.warnings
 	want := map[string]string{"hk": "src-hk-shadowsocks-111111-2", "hk-2": "src-hk-shadowsocks-111111"}
 	if len(got) != len(want) || got["hk"] != want["hk"] || got["hk-2"] != want["hk-2"] {
 		t.Errorf("remap = %v, want %v", got, want)
@@ -306,10 +319,11 @@ func TestReimportDoesNotAddTwinOfSameNameSourceGroup(t *testing.T) {
 	raw = strings.Replace(raw, `{"rule_set_id": "airport-google-com", "line_id": "proxy"}`, `{"rule_set_id": "airport-google-com", "line_id": "airport-grp-custom-abcdef"}`, 1)
 	lib := parseLibForTest(t, raw)
 
-	out, _, _, warnings, err := ImportAndApply(lib, legacyMigratedCreds, []byte(airportClash), ParseOptions{SourceURL: "https://sub.example.com/clash"})
+	out, _, _, report, err := ImportAndApplyWithNotes(lib, legacyMigratedCreds, []byte(airportClash), ParseOptions{SourceURL: "https://sub.example.com/clash"})
 	if err != nil {
 		t.Fatalf("re-import failed: %v", err)
 	}
+	warnings := report.Notes
 	count := 0
 	for _, g := range out.Groups {
 		if g.Name == "Proxy" {

@@ -29,14 +29,19 @@ type CompileScenarioPayload struct {
 	Warnings           []string `json:"warnings,omitempty"`
 }
 
-// RefreshSubscriptionPayload is the JSON envelope returned by RefreshSubscription.
+// RefreshSubscriptionPayload is the JSON envelope returned by RefreshSubscription. Warnings need the
+// user's attention; Notes only say what the refresh did (new nodes joined a group, migrated nodes
+// were matched ...). The same split as the CLI's `sub import` (warnings / notes).
 type RefreshSubscriptionPayload struct {
 	Library     *model.Library    `json:"library"`
 	Credentials model.Credentials `json:"credentials"`
 	Warnings    []string          `json:"warnings,omitempty"`
+	Notes       []string          `json:"notes,omitempty"`
 }
 
-// ImportSubscriptionPayload is the JSON envelope returned by ImportSubscriptionToLibrary.
+// ImportSubscriptionPayload is the JSON envelope returned by ImportSubscriptionToLibrary. Warnings
+// need the user's attention; Notes only say what the import did (the source already existed and the
+// user's changes were kept, new nodes joined a group ...). Source.ImportWarnings holds warnings only.
 type ImportSubscriptionPayload struct {
 	Library          *model.Library    `json:"library"`
 	Credentials      model.Credentials `json:"credentials"`
@@ -46,6 +51,7 @@ type ImportSubscriptionPayload struct {
 	ImportedRuleSets int               `json:"imported_rule_sets"`
 	ScenarioID       string            `json:"scenario_id,omitempty"`
 	Warnings         []string          `json:"warnings,omitempty"`
+	Notes            []string          `json:"notes,omitempty"`
 }
 
 // ValidateLibrary validates a JSON-encoded XDial Library document.
@@ -198,7 +204,7 @@ func ImportSubscriptionToLibrary(libraryJSON string, credentialsJSON string, con
 	if err != nil {
 		return "", err
 	}
-	updatedLib, updatedCreds, parsed, warnings, err := subscription.ImportAndApply(lib, creds, content, subscription.ParseOptions{
+	updatedLib, updatedCreds, parsed, report, err := subscription.ImportAndApplyWithNotes(lib, creds, content, subscription.ParseOptions{
 		SourceName: sourceName,
 		SourceURL:  sourceURL,
 		LinesOnly:  linesOnly,
@@ -235,7 +241,8 @@ func ImportSubscriptionToLibrary(libraryJSON string, credentialsJSON string, con
 		ImportedGroups:   len(parsed.Groups),
 		ImportedRuleSets: len(parsed.RuleSets),
 		ScenarioID:       scenarioID,
-		Warnings:         warnings,
+		Warnings:         report.Warnings,
+		Notes:            report.Notes,
 	})
 	if err != nil {
 		return "", err
@@ -249,14 +256,15 @@ func RefreshSubscription(libraryJSON string, credentialsJSON string, sourceID st
 	if err != nil {
 		return "", err
 	}
-	updatedLib, updatedCreds, warnings, err := subscription.RefreshWithWarnings(lib, creds, sourceID, content)
+	updatedLib, updatedCreds, report, err := subscription.RefreshWithNotes(lib, creds, sourceID, content)
 	if err != nil {
 		return "", err
 	}
 	out, err := json.Marshal(RefreshSubscriptionPayload{
 		Library:     updatedLib,
 		Credentials: updatedCreds,
-		Warnings:    warnings,
+		Warnings:    report.Warnings,
+		Notes:       report.Notes,
 	})
 	if err != nil {
 		return "", err

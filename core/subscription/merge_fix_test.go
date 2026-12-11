@@ -3,6 +3,7 @@ package subscription
 import (
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -389,7 +390,8 @@ func TestRefreshAppendsNewNodesToExistingStaticGroups(t *testing.T) {
 		t.Fatalf("edited library invalid: %v", err)
 	}
 
-	updated, updatedCreds, warnings, err := RefreshWithWarnings(lib, creds, sourceID, []byte(staticGroupSubV2))
+	updated, updatedCreds, report, err := RefreshWithNotes(lib, creds, sourceID, []byte(staticGroupSubV2))
+	warnings := report.Notes
 	if err != nil {
 		t.Fatalf("RefreshWithWarnings failed: %v", err)
 	}
@@ -420,12 +422,16 @@ func TestRefreshAppendsNewNodesToExistingStaticGroups(t *testing.T) {
 		t.Errorf("group count changed from %d to %d", len(lib.Groups), len(updated.Groups))
 	}
 	if !containsWarning(warnings, "线路组「Proxy」已加入 2 个新节点") || !containsWarning(warnings, "线路组「Auto」已加入 1 个新节点") {
-		t.Errorf("expected group growth warnings, got %v", warnings)
+		t.Errorf("expected group growth notes, got %v", warnings)
+	}
+	if containsWarning(report.Warnings, "已加入") {
+		t.Errorf("group growth is a note, not a warning: %v", report.Warnings)
 	}
 
 	// JP 01 / US 01 are no longer new: a further refresh adds nothing, even after the user removed one.
 	gotProxy.Members = []string{hk.ID, auto.ID, mustLine(t, updated, "US 01").ID}
-	again, _, warnings, err := RefreshWithWarnings(updated, updatedCreds, sourceID, []byte(staticGroupSubV2))
+	again, _, report, err := RefreshWithNotes(updated, updatedCreds, sourceID, []byte(staticGroupSubV2))
+	warnings = report.Notes
 	if err != nil {
 		t.Fatalf("second refresh failed: %v", err)
 	}
@@ -589,9 +595,13 @@ func TestImportAndApplyExistingSourceOnlyFillsGaps(t *testing.T) {
 	}
 
 	// --- the same subscription is imported again ------------------------------------------------
-	lib2, creds2, res2, warnings, err := ImportAndApply(lib, creds, []byte(fillGapsSubV2), ParseOptions{SourceURL: subURL})
+	lib2, creds2, res2, report, err := ImportAndApplyWithNotes(lib, creds, []byte(fillGapsSubV2), ParseOptions{SourceURL: subURL})
 	if err != nil {
 		t.Fatalf("re-import failed: %v", err)
+	}
+	warnings = report.Notes
+	if containsWarning(report.Warnings, "已存在") || containsWarning(report.Warnings, "已加入") {
+		t.Errorf("notes must not be reported as warnings: %v", report.Warnings)
 	}
 	if err := lib2.Validate(); err != nil {
 		t.Fatalf("re-imported library invalid: %v", err)
@@ -663,7 +673,8 @@ func TestImportAndApplyExistingSourceOnlyFillsGaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lib4, _, res4, warnings, err := ImportAndApply(lib3, creds2, []byte(fillGapsSubV2), ParseOptions{SourceURL: subURL})
+	lib4, _, res4, report4, err := ImportAndApplyWithNotes(lib3, creds2, []byte(fillGapsSubV2), ParseOptions{SourceURL: subURL})
+	warnings = append(slices.Clone(report4.Notes), report4.Warnings...)
 	if err != nil {
 		t.Fatalf("re-import after deleting the scenario failed: %v", err)
 	}
@@ -731,7 +742,8 @@ func TestImportAndApplyLinesOnlyReimportGrowsStaticGroups(t *testing.T) {
 		t.Fatalf("initial import failed: %v", err)
 	}
 	rulesBefore := len(lib.RuleSets)
-	lib2, _, _, warnings, err := ImportAndApply(lib, creds, []byte(staticGroupSubV2), ParseOptions{SourceURL: subURL, LinesOnly: true})
+	lib2, _, _, report, err := ImportAndApplyWithNotes(lib, creds, []byte(staticGroupSubV2), ParseOptions{SourceURL: subURL, LinesOnly: true})
+	warnings := report.Notes
 	if err != nil {
 		t.Fatalf("lines-only re-import failed: %v", err)
 	}

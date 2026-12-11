@@ -150,6 +150,7 @@ type parsedRawURI struct {
 	userinfo string
 	host     string
 	port     uint16
+	ports    string // the port list of a Hysteria2 URI that hops between ports
 	path     string
 	query    url.Values
 	fragment string
@@ -192,6 +193,15 @@ func splitRawURI(raw string) (parsedRawURI, error) {
 		if slash := strings.IndexByte(hostPort, '/'); slash >= 0 {
 			out.path = hostPort[slash:]
 			hostPort = hostPort[:slash]
+		}
+		if out.scheme == "hysteria2" || out.scheme == "hy2" {
+			// A Hysteria2 URI lists the ports it hops between after the host
+			// ("host:443,5000-6000"); the first one is the main port.
+			if host, ports, err := net.SplitHostPort(hostPort); err == nil && strings.ContainsAny(ports, ",-") {
+				out.ports = ports
+				first, _, _ := strings.Cut(strings.Split(ports, ",")[0], "-")
+				hostPort = net.JoinHostPort(host, strings.TrimSpace(first))
+			}
 		}
 		h, p, err := splitHostPortForScheme(out.scheme, hostPort)
 		if err != nil {
@@ -618,6 +628,11 @@ func parseHysteria2URI(raw, sourceID string, tracker *stableIDTracker, creds mod
 		obfsRef := "cred:" + lineID + ":obfs"
 		creds[obfsRef] = obfsPw
 		ln.ObfsPasswordRef = obfsRef
+	}
+	// Port hopping: the official scheme lists the ports in the authority, v2rayN-style links put
+	// them in mport.
+	if hop, _ := hysteria2PortHopping(name, firstNonEmptyStr(u.ports, u.query.Get("mport")), ""); hop != nil {
+		ln.Extra = hop
 	}
 	return ln, true, nil
 }

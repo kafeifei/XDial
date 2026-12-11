@@ -677,7 +677,10 @@ func (c *execContext) handleSubImport(args []string) int {
 		refreshed = true
 		notes = append(notes, fmt.Sprintf("来源「%s」（%s）已存在，已按增量刷新更新它，没有新建来源", sourceDisplayName(lib, *sourceID), *sourceID))
 		var err error
-		updatedLib, updatedCreds, mergedWarnings, err = subscription.RefreshWithWarnings(lib, existingCreds, *sourceID, content)
+		var report subscription.MergeReport
+		updatedLib, updatedCreds, report, err = subscription.RefreshWithNotes(lib, existingCreds, *sourceID, content)
+		mergedWarnings = report.Warnings
+		notes = append(notes, report.Notes...)
 		if err != nil {
 			return c.fail(cmdName, &cliError{
 				ExitCode: ExitValidation,
@@ -707,14 +710,14 @@ func (c *execContext) handleSubImport(args []string) int {
 			}
 		}
 	} else {
-		parsed, warnings, libOut, credsOutMap, err := func() (*subscription.ParseResult, []string, *model.Library, model.Credentials, error) {
+		parsed, report, libOut, credsOutMap, err := func() (*subscription.ParseResult, subscription.MergeReport, *model.Library, model.Credentials, error) {
 			if strings.TrimSpace(*sourceID) == "" {
-				l, cr, p, w, e := subscription.ImportAndApply(lib, existingCreds, content, subscription.ParseOptions{
+				l, cr, p, rep, e := subscription.ImportAndApplyWithNotes(lib, existingCreds, content, subscription.ParseOptions{
 					SourceName: *name,
 					SourceURL:  sourceURL,
 					LinesOnly:  *linesOnly,
 				})
-				return p, w, l, cr, e
+				return p, rep, l, cr, e
 			}
 			p, e := subscription.Parse(content, subscription.ParseOptions{
 				SourceID:   *sourceID,
@@ -723,10 +726,10 @@ func (c *execContext) handleSubImport(args []string) int {
 				LinesOnly:  *linesOnly,
 			})
 			if e != nil {
-				return nil, nil, nil, nil, e
+				return nil, subscription.MergeReport{}, nil, nil, e
 			}
-			l, cr, w, applyErr := subscription.ApplyToLibraryWithWarnings(lib, existingCreds, p)
-			return p, w, l, cr, applyErr
+			l, cr, rep, applyErr := subscription.ApplyToLibraryWithNotes(lib, existingCreds, p)
+			return p, rep, l, cr, applyErr
 		}()
 		if err != nil {
 			errCode := "ERR_SUBSCRIPTION_INVALID"
@@ -741,7 +744,8 @@ func (c *execContext) handleSubImport(args []string) int {
 		}
 		updatedLib = libOut
 		updatedCreds = credsOutMap
-		mergedWarnings = warnings
+		mergedWarnings = report.Warnings
+		notes = append(notes, report.Notes...)
 		targetSrc = parsed.Source
 	}
 

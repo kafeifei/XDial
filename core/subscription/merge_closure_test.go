@@ -116,14 +116,15 @@ func TestReimportDoesNotRebuildDeletedScenarioOrItsRuleSets(t *testing.T) {
 		}
 	}
 
-	out, _, _, warnings, err := ImportAndApply(lib, creds, []byte(deletedScenarioSubV2), ParseOptions{SourceURL: subURL})
+	out, _, _, report, err := ImportAndApplyWithNotes(lib, creds, []byte(deletedScenarioSubV2), ParseOptions{SourceURL: subURL})
 	if err != nil {
 		t.Fatalf("re-import failed: %v", err)
 	}
-	check("re-import", out, warnings)
-	if !containsWarning(warnings, "来源「机场」自带的场景已被删除，本次未重建；如需恢复请删除来源后重新导入") {
-		t.Errorf("expected the not-rebuilt notice, got %v", warnings)
+	check("re-import", out, report.Warnings)
+	if !containsWarning(report.Notes, "来源「机场」自带的场景已被删除，本次未重建；如需恢复请删除来源后重新导入") {
+		t.Errorf("expected the not-rebuilt notice, got %v", report.Notes)
 	}
+	var warnings []string
 
 	// A lines-only re-import and a refresh never touch scenarios or rule sets either.
 	out, _, _, warnings, err = ImportAndApply(lib, creds, []byte(deletedScenarioSubV2), ParseOptions{SourceURL: subURL, LinesOnly: true})

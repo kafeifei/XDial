@@ -1159,17 +1159,20 @@ Surge SOCKS TLS = socks5-tls, 1.2.3.4, 1080, username=u, password=p
 			{ID: "l-direct", Name: "DirectDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.1", ServerPort: 1080, Extra: map[string]any{"detour": model.LineDirect}},
 			{ID: "l-block", Name: "BlockDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.2", ServerPort: 1080, Extra: map[string]any{"detour": model.LineBlock}},
 			{ID: "l-missing", Name: "MissingDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.3", ServerPort: 1080, Extra: map[string]any{"detour": "gone"}},
-			{ID: "l-disabled-target", Name: "DisabledTarget", Type: model.LineTypeSOCKS, Enabled: model.BoolPtr(false), Server: "1.1.1.4", ServerPort: 1080},
+			{ID: "l-disabled-target", Name: "DisabledTarget", SourceID: "sub-x", Type: model.LineTypeSOCKS, Enabled: model.BoolPtr(false), Server: "1.1.1.4", ServerPort: 1080},
 			{ID: "l-disabled-detour", Name: "DisabledDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.5", ServerPort: 1080, Extra: map[string]any{"detour": "l-disabled-target"}},
 			{ID: "l-ok-target", Name: "OKTarget", Type: model.LineTypeSOCKS, Server: "1.1.1.6", ServerPort: 1080},
 			{ID: "l-ok-detour", Name: "OKDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.7", ServerPort: 1080, Extra: map[string]any{"detour": "l-ok-target"}},
+			// A manual line the user switched off is not the merge's business: the detour to it stays.
+			{ID: "l-manual-off", Name: "ManualOff", SourceID: "manual", Type: model.LineTypeSOCKS, Enabled: model.BoolPtr(false), Server: "1.1.1.8", ServerPort: 1080},
+			{ID: "l-manual-detour", Name: "ManualDetour", Type: model.LineTypeSOCKS, Server: "1.1.1.9", ServerPort: 1080, Extra: map[string]any{"detour": "l-manual-off"}},
 		},
 		Scenarios: []model.Scenario{{ID: "s1", Name: "S1", FinalLineID: model.LineDirect}},
 	}
 	pruneStaleReferences(libDetour, &mergeState{sourceID: "sub-x"})
 	for _, ln := range libDetour.Lines {
 		_, hasDetour := ln.Extra["detour"]
-		if ln.ID == "l-ok-detour" {
+		if ln.ID == "l-ok-detour" || ln.ID == "l-manual-detour" {
 			if !hasDetour {
 				t.Errorf("expected valid detour preserved on %s", ln.ID)
 			}
