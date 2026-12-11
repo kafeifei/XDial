@@ -341,6 +341,12 @@ public enum CoreErrorHumanizer {
             return nil
         }
         var rest = Array(path.dropFirst())
+        // A line's own `type` is what the editors call its protocol ("协议"); a rule set's or a
+        // source's `kind` stays "类型", a group's `mode` "模式".
+        if root.name == "lines", rest.count == 1, rest[0].name == "type", rest[0].index == nil {
+            parts.append("协议")
+            return parts.joined(separator: "的")
+        }
         // Containers that add nothing on their own.
         if root.name == "lines", let first = rest.first, first.index == nil,
            ["wireguard", "tls", "reality", "transport", "multiplex", "openconnect", "tailscale", "extra"].contains(first.name),

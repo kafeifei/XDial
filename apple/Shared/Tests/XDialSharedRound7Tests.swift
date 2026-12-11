@@ -19,7 +19,7 @@ final class XDialSharedRound7Tests: XCTestCase {
             library.lines = [line]
             let problems = XDialEditorValidation.problems(for: line, credentials: ["cred:a": "pw"], in: library, isNew: false)
             let detour = problems.filter { $0.field == .detour }
-            XCTAssertEqual(detour.map(\.message), ["前置代理已被删除，请重新选择或去掉前置代理"], type)
+            XCTAssertEqual(detour.map(\.message), ["前置代理已被删除，请去掉前置代理"], type)
             guard let problem = detour.first else { continue }
             // Round 8: the iPhone can take the front proxy away; the TV cannot.
             XCTAssertEqual(XDialEditorInputs.place(for: problem, lineType: type, on: .iPhone), .thisDevice, "iPhone 能去掉前置代理")

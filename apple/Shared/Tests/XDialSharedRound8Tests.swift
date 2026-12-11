@@ -10,41 +10,11 @@ final class XDialSharedRound8Tests: XCTestCase {
 
     // MARK: Item 2 — fixable here or not, and what can be done here
 
-    func testWhatCanBeDoneHereFollowsWhereTheLineComesFrom() {
-        var library = XDialLibrary.defaultLibrary()
-        library.sources = [
-            XDialSource(id: "sub", name: "机场", kind: XDialConstants.sourceSubscription, url: "https://sub.example/a"),
-            XDialSource(id: "nolink", name: "旧订阅", kind: XDialConstants.sourceSubscription, url: "  "),
-            XDialSource(id: "txt", name: "导入", kind: XDialConstants.sourceImported),
-            XDialSource(id: "man", name: "手动", kind: XDialConstants.sourceManual),
-            XDialSource(id: "seed", name: "内置", kind: XDialConstants.sourceSeed)
-        ]
-        func line(_ sourceID: String?) -> XDialLine {
-            XDialLine(id: "a", name: "A", sourceID: sourceID, type: XDialConstants.lineTypeTrojan, server: "a.example.com", serverPort: 443)
-        }
-        typealias Remedy = XDialEditorInputs.LineRemedy
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line("sub"), in: library), .updateSubscription(sourceID: "sub", sourceName: "机场"))
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line("nolink"), in: library), .deleteAndImportAgain)
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line("txt"), in: library), .deleteAndImportAgain)
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line("man"), in: library), .deleteAndAddAgain)
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line("seed"), in: library), .deleteAndAddAgain)
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line(nil), in: library), .deleteAndAddAgain)
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line(" "), in: library), .deleteAndAddAgain)
-        XCTAssertEqual(XDialEditorInputs.remedy(for: line("gone"), in: library), .deleteAndAddAgain, "来源已删")
-
-        XCTAssertEqual(Remedy.updateSubscription(sourceID: "sub", sourceName: "机场").message, "本机改不了，可以刷新订阅「机场」重新取回这条线路")
-        XCTAssertEqual(Remedy.deleteAndImportAgain.message, "本机改不了，可以删除这条线路后重新导入")
-        XCTAssertEqual(Remedy.deleteAndAddAgain.message, "本机改不了，可以删除这条线路后重新添加或导入")
-        // Never another device, never an ID.
-        for remedy in [Remedy.updateSubscription(sourceID: "sub", sourceName: "机场"), .deleteAndImportAgain, .deleteAndAddAgain] {
-            XCTAssertFalse(remedy.message.contains("Mac") || remedy.message.contains("iPhone") || remedy.message.contains("sub"),
-                           remedy.message)
-        }
-    }
+    // What can be done here (`XDialEditorInputs.remedy`): reworded in round 9, see `XDialSharedRound9Tests`.
 
     func testOnlyFixableHereOrNot() {
         typealias P = XDialEditorProblem
-        let detour = P(.detour, "前置代理已被删除，请重新选择或去掉前置代理")
+        let detour = P(.detour, "前置代理已被删除，请去掉前置代理")
         XCTAssertEqual(XDialEditorInputs.place(for: detour, lineType: XDialConstants.lineTypeTrojan, on: .mac), .thisDevice)
         XCTAssertEqual(XDialEditorInputs.place(for: detour, lineType: XDialConstants.lineTypeWireGuard, on: .iPhone), .thisDevice,
                        "iPhone 能去掉前置代理")
@@ -230,9 +200,9 @@ final class XDialSharedRound8Tests: XCTestCase {
         var library = XDialLibrary.defaultLibrary()
         library.lines = [XDialLine(id: "hk", name: "香港", type: XDialConstants.lineTypeTrojan, server: "hk.example.com",
                                    serverPort: 443, credentialRef: "hk:pw", extra: ["detour": .string("gone")])]
-        let raw = "lines[0].extra.detour: 引用的线路或线路组 \"gone\" 不存在，请重新选择或去掉前置代理"
+        let raw = "lines[0].extra.detour: 引用的线路或线路组 \"gone\" 不存在，请去掉前置代理"
         XCTAssertEqual(CoreErrorHumanizer.humanize(raw, library: library),
-                       "线路「香港」的前置代理：引用的线路或线路组不存在，请重新选择或去掉前置代理")
+                       "线路「香港」的前置代理：引用的线路或线路组不存在，请去掉前置代理")
         guard case .terminal = NetworkRecoveryCoordinator.classifyFailure(raw) else {
             return XCTFail("悬空前置代理应停止自动重连")
         }

@@ -274,12 +274,12 @@ public enum XDialEditorValidation {
                 // `core/model` refuses it as soon as a scenario reaches this line. A disabled line
                 // is reached by nothing, so its own detour does not matter.
                 if line.isEnabled, !detourLine.isEnabled {
-                    add(.detour, "前置代理「\(detourLine.name)」已停用，请启用它或换一个前置代理")
+                    add(.detour, "前置代理「\(detourLine.name)」已停用，请启用它或去掉前置代理")
                 }
             } else if detour != XDialConstants.lineDirect,
                       !library.groups.contains(where: { $0.id == detour }) {
                 // Deleted: there is no name to show, and its ID means nothing to the user.
-                add(.detour, "前置代理已被删除，请重新选择或去掉前置代理")
+                add(.detour, "前置代理已被删除，请去掉前置代理")
             }
         }
 
@@ -465,7 +465,7 @@ public enum XDialEditorValidation {
             add(.multiplex, "多路复用协议「\(muxProtocol)」不受支持（可用：\(multiplexProtocols.joined(separator: "、"))）")
         }
         if type == XDialConstants.lineTypeAnyTLS, case .bool(true) = line.extra?["tcp_fast_open"] {
-            add(.extra, "AnyTLS 不支持 TCP Fast Open，请关闭")
+            add(.extra, "AnyTLS 线路不支持 TCP 快速打开（TFO），请关闭")
         }
         return problems
     }
@@ -950,7 +950,7 @@ public enum XDialEditorValidation {
                     case .exit:
                         break
                     case .detour(let owner):
-                        add(.rules, "线路「\(owner.name)」的前置代理「\(line.name)」已停用，请启用它或给「\(owner.name)」换一个前置代理")
+                        add(.rules, "线路「\(owner.name)」的前置代理「\(line.name)」已停用，请启用它或去掉「\(owner.name)」的前置代理")
                     case .download(let ruleIndex, let ruleSet):
                         add(.rules, "第 \(ruleIndex + 1) 条规则的规则集「\(ruleSet.name)」用来下载的出口「\(line.name)」已停用，请启用它或换一个下载出口")
                     }

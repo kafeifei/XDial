@@ -25,8 +25,9 @@ public enum XDialEditPlace: String, Sendable, Hashable {
 ///
 /// Usage, on the TV: `XDialEditorInputs.place(for: problems, lineType: type, on: .tv, sshUsesPrivateKey: …)`:
 /// `.thisDevice` → fix in the form; `.notOnThisDevice` → show
-/// `XDialEditorInputs.remedy(for: line, in: store.library).message` ("本机改不了，可以刷新订阅「X」
-/// 重新取回这条线路" / "…删除这条线路后重新导入" …). On the iPhone the same with `on: .iPhone`.
+/// `XDialEditorInputs.remedy(for: line, in: store.library, on: .tv).message` ("本机改不了，可以刷新订阅
+/// 「X」，按订阅当前内容更新这条线路；…" / "…用来源名称「X」重新导入同一份内容…" …). On the iPhone the same with
+/// `on: .iPhone`.
 public enum XDialEditorInputs {
     public enum Device: String, Sendable, Hashable {
         case mac
@@ -193,60 +194,97 @@ public enum XDialEditorInputs {
     // MARK: What can be done here instead
 
     /// What can be done ON THIS DEVICE about a line whose problem its editor cannot fix
-    /// (`.notOnThisDevice`): the same words on the iPhone and the TV, by where the line comes from.
-    /// Never another device (nothing syncs them), never an ID.
+    /// (`.notOnThisDevice`), by where the line comes from and what the device can do with it (the
+    /// TV deletes and edits only lines without a source). Never another device (nothing syncs
+    /// them), never an ID, and never more than the action does: a refresh or a re-import replaces
+    /// the line (and the other lines of its source) with the subscription's / the content's, it
+    /// does not fetch back just the part that is wrong (see `XDialLineRefresh`).
     public enum LineRemedy: Sendable, Hashable {
-        /// The line comes from a subscription with a link: refreshing it ("刷新", the button of the
-        /// source lists on every device) fetches the line again.
+        /// The line's source has a subscription link: refresh it ("刷新", the button of the source
+        /// lists on every device).
         case updateSubscription(sourceID: String, sourceName: String)
-        /// The line was imported from text or a file (or from a subscription that has no link any
-        /// more): delete it and import it again.
-        case deleteAndImportAgain
-        /// The line was added by hand, or the source it came from is gone: delete it and add or
-        /// import it again (the TV cannot add every protocol by hand, a URI import can).
+        /// The line's source was imported from text or a file under a name a new import lands in
+        /// again: import the same content once more with that source name (`nameLeftEmpty`: with
+        /// the name field left empty). No deletion needed, the import replaces the source's lines.
+        case reimportSource(sourceID: String, sourceName: String, nameLeftEmpty: Bool)
+        /// This device can delete the line: delete it and add or import it again (a line added by
+        /// hand, of a source that cannot be imported again: migrated from the old app, renamed, …,
+        /// or of a source that is gone). The TV cannot add every protocol by hand; a URI import can.
         case deleteAndAddAgain
+        /// The TV, a line of a source that cannot be refreshed or imported again: the TV cannot
+        /// delete the line, but its source: delete the source (with its lines) and add or import
+        /// the line again.
+        case deleteSourceAndAddAgain(sourceID: String, sourceName: String)
 
-        /// What to do, as a clause: "刷新订阅「机场」重新取回这条线路", "删除这条线路后重新导入" …
+        /// What to do, as a clause after "可以": "刷新订阅「机场」，按订阅当前内容更新这条线路" …
         public var action: String {
             switch self {
             case .updateSubscription(_, let sourceName):
-                return "刷新订阅「\(sourceName)」重新取回这条线路"
-            case .deleteAndImportAgain:
-                return "删除这条线路后重新导入"
+                return "刷新订阅「\(sourceName)」，按订阅当前内容更新这条线路"
+            case .reimportSource(_, let sourceName, let nameLeftEmpty):
+                let way = nameLeftEmpty ? "来源名称留空" : "用来源名称「\(sourceName)」"
+                return "\(way)重新导入同一份内容，按导入内容更新这条线路"
             case .deleteAndAddAgain:
                 return "删除这条线路后重新添加或导入"
+            case .deleteSourceAndAddAgain(_, let sourceName):
+                return "删除来源「\(sourceName)」（连同其中的线路）后，重新添加或导入这条线路"
             }
         }
 
-        /// The sentence a form shows: "本机改不了，可以刷新订阅「机场」重新取回这条线路".
+        /// What else the action does, `nil` for nothing: a refresh / re-import puts back every line
+        /// of the source as the subscription / the content has it.
+        public var caveat: String? {
+            switch self {
+            case .updateSubscription:
+                return "除名称和启用状态外，本机对这个订阅里各条线路的修改也会恢复"
+            case .reimportSource:
+                return "除名称和启用状态外，本机对这个来源里各条线路的修改也会恢复"
+            case .deleteAndAddAgain, .deleteSourceAndAddAgain:
+                return nil
+            }
+        }
+
+        /// The sentence a form shows: "本机改不了，可以刷新订阅「机场」，按订阅当前内容更新这条线路；除名称和启用
+        /// 状态外，本机对这个订阅里各条线路的修改也会恢复".
         public var message: String {
-            "本机改不了，可以\(action)"
+            "本机改不了，可以\(action)" + (caveat.map { "；\($0)" } ?? "")
         }
     }
 
-    /// What can be done on this device about `line` (in `library`), see `LineRemedy`:
-    /// - its source is there and has a subscription link (what "刷新" needs) → refresh that
-    ///   subscription;
-    /// - its source is there without a link (imported from text or a file, a subscription whose
-    ///   link was removed) → delete and import again;
-    /// - added by hand (no source, or a manual / built-in one), or its source is gone → delete and
-    ///   add or import again.
-    public static func remedy(for line: XDialLine, in library: XDialLibrary) -> LineRemedy {
+    /// What can be done on `device` about `line` (in `library`), see `LineRemedy`:
+    /// - its source has a subscription link → refresh it (`XDialLineRefresh.Overwriter.subscription`);
+    /// - its source was imported under a name an import lands in again → import the same content
+    ///   with that name (`.reimport`);
+    /// - otherwise, a device that can delete the line (Mac, iPhone; the TV for a line without a
+    ///   source, or whose source is gone) → delete it and add or import it again; the TV, a line of
+    ///   a source that is still there → delete that source and add or import the line again.
+    public static func remedy(for line: XDialLine, in library: XDialLibrary, on device: Device) -> LineRemedy {
+        switch XDialLineRefresh.overwriter(of: line, in: library) {
+        case .subscription(let sourceID, let sourceName):
+            return .updateSubscription(sourceID: sourceID, sourceName: sourceName)
+        case .reimport(let sourceID, let sourceName, let nameLeftEmpty):
+            return .reimportSource(sourceID: sourceID, sourceName: sourceName, nameLeftEmpty: nameLeftEmpty)
+        case nil:
+            break
+        }
         let sourceID = (line.sourceID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sourceID.isEmpty else {
-            return .deleteAndAddAgain
+        if device == .tv, !sourceID.isEmpty, let source = library.sources.first(where: { $0.id == sourceID }) {
+            return .deleteSourceAndAddAgain(sourceID: source.id, sourceName: source.name)
         }
-        guard let source = library.sources.first(where: { $0.id == sourceID }) else {
-            return .deleteAndAddAgain
-        }
-        if !(source.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .updateSubscription(sourceID: source.id, sourceName: source.name)
-        }
-        switch source.kind {
-        case XDialConstants.sourceManual, XDialConstants.sourceSeed:
-            return .deleteAndAddAgain
-        default:
-            return .deleteAndImportAgain
-        }
+        return .deleteAndAddAgain
+    }
+
+    /// After the line's subscription was refreshed from its form ("刷新订阅「X」"), when the problem
+    /// is still there:
+    /// - `lineRemoved` (the subscription no longer has the line, the refresh removed it from the library, so
+    ///   there is nothing to delete; a save would make a manual copy that the same problems block):
+    ///   "订阅「机场」里已经没有这条线路，刷新取不回它；这里的问题本机改不了，另存为手动线路也一样，需要这条线路的话请
+    ///   重新添加或导入";
+    /// - otherwise (the subscription's line is like that): "订阅「机场」里的这条线路本身就是这样，刷新改变不了；
+    ///   可以停用或删除它".
+    public static func messageAfterRefresh(lineRemoved: Bool, sourceName: String) -> String {
+        lineRemoved
+            ? "订阅「\(sourceName)」里已经没有这条线路，刷新取不回它；这里的问题本机改不了，另存为手动线路也一样，需要这条线路的话请重新添加或导入"
+            : "订阅「\(sourceName)」里的这条线路本身就是这样，刷新改变不了；可以停用或删除它"
     }
 }

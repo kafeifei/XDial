@@ -332,7 +332,7 @@ final class XDialSharedRound4Tests: XCTestCase {
         var line = XDialLine(id: "a", name: "A", type: XDialConstants.lineTypeSOCKS, server: "a.example.com", serverPort: 1080)
         line.extra = ["detour": .string("gone-1")]
         XCTAssertEqual(XDialEditorValidation.problems(for: line, credentials: [:], in: library([])).map(\.message),
-                       ["前置代理已被删除，请重新选择或去掉前置代理"])
+                       ["前置代理已被删除，请去掉前置代理"])
 
         let lib = XDialLibrary.defaultLibrary()
         let scenarioID = lib.scenarios[0].id
