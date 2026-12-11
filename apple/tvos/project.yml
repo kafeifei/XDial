@@ -1,6 +1,8 @@
 name: XDialTV
 options:
   bundleIdPrefix: com.kafeifei
+  # 界面只有中文：开发语言设成简体中文，系统自带的按钮、错误描述、日期在英文系统下也显示中文。
+  developmentLanguage: zh-Hans
   deploymentTarget:
     tvOS: "17.0"
   xcodeVersion: "16.0"

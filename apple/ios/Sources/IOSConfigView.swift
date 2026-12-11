@@ -1834,16 +1834,6 @@ private struct IOSSubscriptionImportSheet: View {
     /// Imported and closing: "导入" must not run a second import during the closing animation.
     @State private var isClosing = false
 
-    /// What a lines-only import builds (`core/subscription`'s generic groups, and the shared first-import step that
-    /// takes over an untouched default scenario), with the groups' real names.
-    private var linesOnlyNote: String {
-        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sourceName = typed.isEmpty ? "来源名" : typed
-        return "只导入线路，并生成线路组「\(sourceName)」（手动选择）；有代理线路时另加「\(sourceName) 自动选优」（自动测速）。"
-            + "不导入订阅自带的线路组、规则集和场景。"
-            + "如果配置库里只有没改过的默认场景，它会改名为「\(sourceName)」并以这个线路组为出口。"
-    }
-
     /// Something was typed or switched beyond what the form opened with (a picked file alone is not input: it
     /// can be picked again).
     private var hasUnsavedChanges: Bool {
@@ -1883,7 +1873,7 @@ private struct IOSSubscriptionImportSheet: View {
                     Toggle("仅导入线路", isOn: $linesOnly)
                 } footer: {
                     Text(linesOnly
-                        ? linesOnlyNote
+                        ? XDialImportCopy.linesOnlyNote(sourceName: name)
                         : "除了线路，还会导入订阅自带的线路组和分流规则（规则集），并创建一个可直接使用的同名场景。")
                 }
 
@@ -2029,9 +2019,14 @@ private struct IOSLineEditorSheet: View {
     /// form onto it (`loadLatest`). The `original` of the shared merge when saving.
     @State private var openedLine: XDialLine?
     private var existingLine: XDialLine? { openedLine }
-    /// The line's secrets as they were when the form was built on it: a secret that was not retyped is not written
-    /// back, so one a subscription update rotated meanwhile survives the save.
+    /// The line's secrets as they were when the form was built on it (`XDialEditorReload.storedSecrets`, empty values
+    /// left out): a secret that was not retyped is not written back, so one a subscription update rotated meanwhile
+    /// survives the save.
     @State private var openedSecrets: [String: String]
+    /// The WireGuard peers after the first (no inputs here, kept as they are) as they were when the form was built on
+    /// the line, with whether the keychain had each pre-shared key then (`XDialEditorReload.otherPeerSignatures`).
+    /// Taken at that moment: recomputed later it could not tell that a key went from the keychain meanwhile.
+    @State private var loadedPeerSignatures: [XDialEditorReload.PeerSignature]
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -2114,6 +2109,9 @@ private struct IOSLineEditorSheet: View {
     /// The protocol "载入最新值" just put into the picker: that switch is not the user's, and must not reset the
     /// inputs it loaded along with it (`protocolChanged`).
     @State private var typeLoadedFromLibrary: String?
+    /// "载入最新值" changed the protocol (or the SSH login) and replaced credentials the user had typed: the shared
+    /// sentence saying so (`XDialEditorReload.ReloadCredentialOutcome.notice`). Until the next load or protocol switch.
+    @State private var reloadCredentialNotice: String?
 
     /// In the order of the protocol picker; shown by their shared display names.
     private static let supportedLineTypes: [String] = [
@@ -2228,7 +2226,7 @@ private struct IOSLineEditorSheet: View {
         case XDialConstants.lineTypeSSH:
             // `core/compiler` treats an SSH credential containing "-----BEGIN" as a private key, anything else
             // as a password. A key is multi-line and must not be shown: it never goes into the password field.
-            let isKey = storedCred.contains("-----BEGIN")
+            let isKey = XDialEditorValidation.looksLikeSSHPrivateKey(storedCred)
             return ("", isKey ? "" : storedCred, isKey)
         default:
             return ("", storedCred, false)
@@ -2386,21 +2384,13 @@ private struct IOSLineEditorSheet: View {
         return form
     }
 
-    /// The secrets the keychain holds for `line`'s references.
-    private static func storedSecrets(of line: XDialLine?, credentials: [String: String]) -> [String: String] {
-        var stored: [String: String] = [:]
-        for ref in line?.credentialRefs ?? [] {
-            if let value = credentials[ref] {
-                stored[ref] = value
-            }
-        }
-        return stored
-    }
-
     init(store: AppStore, existingLine: XDialLine?) {
         self.store = store
         _openedLine = State(initialValue: existingLine)
-        _openedSecrets = State(initialValue: Self.storedSecrets(of: existingLine, credentials: store.credentials))
+        _openedSecrets = State(initialValue: XDialEditorReload.storedSecrets(of: existingLine, in: store.credentials))
+        _loadedPeerSignatures = State(
+            initialValue: XDialEditorReload.otherPeerSignatures(of: existingLine, credentials: store.credentials)
+        )
         let form = Self.formValues(for: existingLine, credentials: store.credentials)
         _id = State(initialValue: form.id)
         _name = State(initialValue: form.name)
@@ -2449,7 +2439,10 @@ private struct IOSLineEditorSheet: View {
         // Worked out on every change once a save was refused, or while the opened line misses secrets: a lost secret
         // this form has no input for (a pre-shared key, a Hysteria2 obfuscation password) is listed from the start.
         let checkedProblems = showsProblems || openedWithLostSecrets ? checkedDraft().problems : []
-        let problems = showsProblems ? checkedProblems : []
+        let allProblems = showsProblems ? checkedProblems : []
+        // Next to the inputs: what this form can fix (the shared `XDialEditorInputs.iPhoneCanFix`). The rest is
+        // listed in `otherProblemsSection` with where to fix it.
+        let problems = allProblems.filter { XDialEditorInputs.iPhoneCanFix($0, lineType: type) }
         return NavigationStack {
             Form {
                 if existingLine != nil, currentLine == nil {
@@ -2460,6 +2453,16 @@ private struct IOSLineEditorSheet: View {
                     )
                 } else if hasLibraryUpdate {
                     IOSUpdatedElsewhereNotice(subject: "这条线路", onLoadLatest: loadLatest)
+                }
+                if let reloadCredentialNotice {
+                    // At the top, where "载入最新值" was pressed; a row of its own, which nothing typed into a field
+                    // takes away (only the next load or a protocol switch here).
+                    Section {
+                        Label(reloadCredentialNotice + "。", systemImage: "key.slash")
+                            .font(.callout)
+                            .foregroundStyle(XDialTheme.connecting)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Section("基本信息") {
                     TextField(existingLine == nil ? "线路 ID（留空自动生成）" : "线路 ID", text: $id)
@@ -2483,9 +2486,15 @@ private struct IOSLineEditorSheet: View {
                     }
                     IOSFieldProblemRows(problems: problems, fields: [.type])
                     Toggle("启用该线路", isOn: $enabled)
+                    if let detour = detourText {
+                        Text(detour)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
-                otherProblemsSection(showsProblems ? problems : checkedProblems.filter(Self.isLostSecretProblem))
+                otherProblemsSection(showsProblems ? allProblems : checkedProblems.filter(Self.isLostSecretProblem))
                 protocolChangeNotes
 
                 if type == XDialConstants.lineTypeOpenConnect {
@@ -2502,7 +2511,7 @@ private struct IOSLineEditorSheet: View {
                 }
             }
             .modifier(IOSEditorErrorBanner(message: $errorMessage))
-            .onChange(of: problems) { _, current in
+            .onChange(of: allProblems) { _, current in
                 guard showsProblems else { return }
                 if current.isEmpty {
                     // Everything the refused save complained about has been fixed.
@@ -2583,28 +2592,79 @@ private struct IOSLineEditorSheet: View {
     }
 
     /// The library's copy of the line differs, in something this form shows, from the copy the form was built on (a
-    /// subscription refresh or an edit elsewhere while the sheet is open). Untouched inputs still show the old values,
-    /// although a save takes the library's for them (`XDialEditorMerge.lineUpdate`): said in the form, with
-    /// "载入最新值".
+    /// subscription refresh or an edit elsewhere while the sheet is open), or a peer after the first changed, or its
+    /// pre-shared key went from / came back to the keychain (`XDialEditorReload.otherPeerSignatures`). Untouched
+    /// inputs still show the old values, although a save takes the library's for them (`XDialEditorMerge.lineUpdate`):
+    /// said in the form, with "载入最新值". Not while the sheet is closing (a save just changed the library).
     private var hasLibraryUpdate: Bool {
         guard !isClosing, existingLine != nil, let opened = openedForm, let current = currentLine else {
             return false
         }
         return Self.formValues(for: current, credentials: store.credentials) != opened
+            || XDialEditorReload.otherPeerSignatures(of: current, credentials: store.credentials) != loadedPeerSignatures
     }
 
-    /// "载入最新值": every input still showing what the form was built on takes the library's latest value; inputs
-    /// changed here keep the change. The form is then built on the library's copy: it is the `original` of the merge
-    /// from now on, and what "unsaved" is measured against.
+    /// The text inputs that hold credentials (keychain values, the UUID; the SSH key pasted here).
+    private static let credentialTextFields: [WritableKeyPath<FormValues, String>] = [
+        \.secretInput, \.uuid, \.totpSecretInput, \.ocCookieInput, \.tsAuthKeyInput, \.wgPrivateKeyInput,
+        \.sshPrivateKeyInput
+    ]
+
+    /// The switches that decide what the credential inputs mean (SSH password or private key login).
+    private static let credentialFlagFields: [WritableKeyPath<FormValues, Bool>] = [\.sshUsesPrivateKey, \.isReplacingSSHKey]
+
+    /// "载入最新值", the shared rules of `XDialEditorReload`:
+    /// - every input still showing what the form was built on takes the library's latest value; inputs changed here
+    ///   keep the change;
+    /// - when the load changes the form's protocol or SSH login (the library's change, not a switch by the user), the
+    ///   credential inputs all take the library's values, also typed ones (credentials never move from one protocol to
+    ///   another), "不再使用" is dropped, and the shared notice says what was not carried over. A protocol (login)
+    ///   the user switched here stays, and so do the credentials typed for it;
+    /// - "不再使用" keeps only references still lost on the library's line;
+    /// - the form is then built on the library's copy: the merge's `original`, its stored secrets and peers, and what
+    ///   "unsaved" is measured against.
     private func loadLatest() {
         guard let current = currentLine, let opened = openedForm else { return }
+        let latestSecrets = XDialEditorReload.storedSecrets(of: current, in: store.credentials)
         let latest = Self.formValues(for: current, credentials: store.credentials)
-        var next = formValues
-        for (field, _) in Self.textInputs where next[keyPath: field] == opened[keyPath: field] {
+        let now = formValues
+        let credentialsWereEdited = Self.credentialTextFields.contains { now[keyPath: $0] != opened[keyPath: $0] }
+            || Self.credentialFlagFields.contains { now[keyPath: $0] != opened[keyPath: $0] }
+            || !clearedSecretRefs.isEmpty
+        let outcome = XDialEditorReload.credentialOutcomeOfReload(
+            base: existingLine,
+            baseSecrets: openedSecrets,
+            latest: current,
+            latestSecrets: latestSecrets,
+            credentialsWereEdited: credentialsWereEdited
+        )
+        // Only a change the load makes to the form: a protocol / login the user switched here is theirs.
+        let credentialsFollowLibrary = (outcome.protocolChanged && now.type == opened.type)
+            || (outcome.sshLoginChanged && now.sshUsesPrivateKey == opened.sshUsesPrivateKey)
+
+        var next = now
+        for (field, _) in Self.textInputs where now[keyPath: field] == opened[keyPath: field] {
             next[keyPath: field] = latest[keyPath: field]
         }
-        for (field, _) in Self.flagInputs where next[keyPath: field] == opened[keyPath: field] {
+        for (field, _) in Self.flagInputs where now[keyPath: field] == opened[keyPath: field] {
             next[keyPath: field] = latest[keyPath: field]
+        }
+        if credentialsFollowLibrary {
+            for field in Self.credentialTextFields {
+                next[keyPath: field] = latest[keyPath: field]
+            }
+            for field in Self.credentialFlagFields {
+                next[keyPath: field] = latest[keyPath: field]
+            }
+            clearedSecretRefs = []
+            reloadCredentialNotice = outcome.notice
+        } else {
+            clearedSecretRefs = XDialEditorReload.clearedReferencesAfterReload(
+                cleared: clearedSecretRefs,
+                line: current,
+                secrets: latestSecrets
+            )
+            reloadCredentialNotice = nil
         }
         if next.type != type {
             typeLoadedFromLibrary = next.type
@@ -2620,12 +2680,10 @@ private struct IOSLineEditorSheet: View {
         for (field, input) in Self.flagInputs {
             self[keyPath: input] = next[keyPath: field]
         }
-        let secrets = Self.storedSecrets(of: current, credentials: store.credentials)
         openedLine = current
-        openedSecrets = secrets
+        openedSecrets = latestSecrets
+        loadedPeerSignatures = XDialEditorReload.otherPeerSignatures(of: current, credentials: store.credentials)
         openedForm = latest
-        // "不再使用" only stands for secrets that are still lost on the copy the form is now built on.
-        clearedSecretRefs = clearedSecretRefs.filter { current.credentialRefs.contains($0) && (secrets[$0] ?? "").isEmpty }
         errorMessage = nil
     }
 
@@ -2645,6 +2703,7 @@ private struct IOSLineEditorSheet: View {
     /// TLS block. Going back to the protocol the line is stored with reloads what is stored.
     private func protocolChanged(from previousType: String, to nextType: String) {
         errorMessage = nil
+        reloadCredentialNotice = nil
         // The usual port of the old protocol follows the protocol; a port the user typed stays.
         serverPortText = XDialEditorValidation.portTextAfterTypeChange(serverPortText, from: previousType, to: nextType)
         let stored = storedLine
@@ -2764,10 +2823,13 @@ private struct IOSLineEditorSheet: View {
     /// A reference of the opened line, while the form still shows that protocol, whose secret the keychain no
     /// longer had when the sheet opened (a credential reset, a lost keychain item): its field showed empty. Left
     /// empty, the saved line keeps the reference and the shared rules ask to type it again.
+    /// Nothing once the keychain has a value for it again (written back elsewhere meanwhile): it is no longer lost, a
+    /// save keeps it (`XDialEditorReload.clearedReferencesForMerge`), and "已在别处更新" offers to show it.
     private func lostSecretRef(_ ref: String?) -> String? {
         guard let existingLine, existingLine.type == type,
               let ref = ref?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-              (openedSecrets[ref] ?? "").isEmpty else {
+              (openedSecrets[ref] ?? "").isEmpty,
+              (store.credentials[ref] ?? "").isEmpty else {
             return nil
         }
         return ref
@@ -2907,49 +2969,17 @@ private struct IOSLineEditorSheet: View {
         }
     }
 
-    /// Fields the form has an input for with the current protocol; problems about any other field are listed in
-    /// `otherProblemsSection`.
-    private var inlineProblemFields: Set<XDialEditorProblem.Field> {
-        var fields: Set<XDialEditorProblem.Field> = [.objectID, .name, .type]
-        switch type {
-        case XDialConstants.lineTypeOpenConnect:
-            fields.formUnion([.server, .port, .secret, .openConnectToken, .openConnectCookie, .openConnectFlavor])
-        case XDialConstants.lineTypeTailscale:
-            fields.formUnion([.tailscaleControlURL, .tailscaleAuthKey])
-        case XDialConstants.lineTypeWireGuard:
-            fields.formUnion([.wireGuardLocalAddress, .wireGuardPrivateKey, .wireGuardPeer])
-        default:
-            fields.formUnion([.server, .port, .secret])
-            if Self.usesUUID(type) {
-                fields.insert(.uuid)
-            }
-            if type == XDialConstants.lineTypeVLESS {
-                fields.insert(.flow)
-            }
-            if type == XDialConstants.lineTypeShadowsocks {
-                fields.insert(.method)
-            }
-            if Self.tlsMode(for: type) != .unsupported {
-                fields.formUnion([.tls, .reality])
-            }
-            if Self.supportsTransport(type) {
-                fields.insert(.transport)
-            }
-        }
-        return fields
-    }
-
-    /// Problems about settings this form has no input for (they came with a subscription or from the CLI), and
+    /// Problems this form cannot fix (`XDialEditorInputs.iPhoneCanFix`): settings it has no input for (they came
+    /// with a subscription or from the CLI: REALITY, a Hysteria2 / TUIC uTLS fingerprint, plugin, obfuscation…), and
     /// secrets the keychain lost that it has no input for either (a WireGuard pre-shared key, a Hysteria2
-    /// obfuscation password): those can only be typed again, or their peer deleted, on the Mac.
+    /// obfuscation password). Where they can be fixed is the shared verdict (`XDialEditorInputs.place`).
     @ViewBuilder
     private func otherProblemsSection(_ problems: [XDialEditorProblem]) -> some View {
-        let inline = inlineProblemFields
-        let others = problems.filter { !inline.contains($0.field) || Self.isPreSharedKeyProblem($0) }
+        let others = problems.filter { !XDialEditorInputs.iPhoneCanFix($0, lineType: type) }
         if !others.isEmpty {
             let lost = others.filter(Self.isLostSecretProblem)
+            let rest = others.filter { !Self.isLostSecretProblem($0) }
             let hasPreSharedKey = lost.contains(where: Self.isPreSharedKeyProblem)
-            let hasOther = others.count > lost.count
             Section {
                 IOSFieldProblemRows(problems: others, fields: Set(others.map(\.field)))
             } header: {
@@ -2957,17 +2987,29 @@ private struct IOSLineEditorSheet: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if !lost.isEmpty {
+                        let device = Self.editDeviceText(XDialEditorInputs.place(for: lost, lineType: type, on: .iPhone))
                         Text(hasPreSharedKey
-                            ? "本页没有输入框，请在 Mac 上编辑这条线路：重新填写预共享密钥，或删除该 Peer。订阅来的线路刷新来源即可取回。"
-                            : "本页没有输入框，请在 Mac 上编辑这条线路重新填写。订阅来的线路刷新来源即可取回。")
+                            ? "本页没有输入框，请在 \(device) 上编辑这条线路：重新填写预共享密钥，或删除该 Peer。订阅来的线路刷新来源即可取回。"
+                            : "本页没有输入框，请在 \(device) 上编辑这条线路重新填写。订阅来的线路刷新来源即可取回。")
                     }
-                    if hasOther {
-                        Text(lost.isEmpty
-                            ? "这几项在本页没有对应的输入框（来自订阅或命令行）：请在 Mac 版或命令行里改，或者更新订阅。"
-                            : "其余几项在本页没有对应的输入框（来自订阅或命令行）：请在 Mac 版或命令行里改，或者更新订阅。")
+                    if !rest.isEmpty {
+                        let device = Self.editDeviceText(XDialEditorInputs.place(for: rest, lineType: type, on: .iPhone))
+                        Text((lost.isEmpty ? "这几项" : "其余几项")
+                            + "在本页没有对应的输入框（来自订阅或命令行）：请在 \(device) 上编辑这条线路，或用命令行修改、更新订阅。")
                     }
                 }
             }
+        }
+    }
+
+    /// The device(s) `place` sends people to, for "请在 … 上编辑这条线路".
+    private static func editDeviceText(_ place: XDialEditPlace) -> String {
+        switch place {
+        case .macOrIPhone:
+            return "Mac 或 iPhone"
+        case .thisDevice, .macOnly:
+            // `.thisDevice` does not reach here (those problems sit next to their inputs).
+            return "Mac"
         }
     }
 
@@ -3074,13 +3116,23 @@ private struct IOSLineEditorSheet: View {
 
     /// `extra` is merged into the engine configuration as it is and has no inputs here: said, by the names people
     /// know (`extraDisplayNames`), while the form shows the stored protocol. Port hopping is said next to the port
-    /// instead; the front proxy has its own picker.
+    /// instead, the front proxy in a row of its own (`detourText`).
     private var preservedSettingsNote: String? {
         guard let stored = storedLine, stored.type == type else { return nil }
         let excluded = portHopping == nil ? ["detour"] : XDialLine.portHoppingExtraKeys.union(["detour"])
         let names = stored.extraDisplayNames(excluding: excluded)
         guard !names.isEmpty else { return nil }
         return "此线路还带有编辑器没有提供入口的附加参数（\(names.joined(separator: "、"))），保存时原样保留；这类参数需通过分享链接/订阅导入。"
+    }
+
+    /// The line's front proxy (`extra.detour`), read-only: this form has no picker for it, a save keeps it (also across
+    /// a protocol switch). By name; a target gone from the library is not shown by its ID. Where to change it is the
+    /// shared verdict for the field (`XDialEditorInputs.place`).
+    private var detourText: String? {
+        guard let targetID = storedLine?.detourTargetID else { return nil }
+        let target = store.library.knownTargetName(targetID).map { "「\($0)」" } ?? IOSTargetCatalog.deletedExitName
+        let place = XDialEditorInputs.place(for: XDialEditorProblem(.detour, ""), lineType: type, on: .iPhone)
+        return "前置代理：\(target)（在 \(Self.editDeviceText(place)) 上修改）"
     }
 
     /// VMess / VLESS have only the UUID; SSH has its own password / key inputs.
@@ -3096,7 +3148,7 @@ private struct IOSLineEditorSheet: View {
               let ref = opened.credentialRef, let secret = openedSecrets[ref] else {
             return false
         }
-        return secret.contains("-----BEGIN")
+        return XDialEditorValidation.looksLikeSSHPrivateKey(secret)
     }
 
     @ViewBuilder
@@ -3165,7 +3217,7 @@ private struct IOSLineEditorSheet: View {
         case .forced:
             Section {
                 tlsDetailFields
-                IOSFieldProblemRows(problems: problems, fields: [.tls, .reality])
+                IOSFieldProblemRows(problems: problems, fields: [.tls])
             } header: {
                 Text("TLS")
             } footer: {
@@ -3177,7 +3229,7 @@ private struct IOSLineEditorSheet: View {
                 if tlsEnabled {
                     tlsDetailFields
                 }
-                IOSFieldProblemRows(problems: problems, fields: [.tls, .reality])
+                IOSFieldProblemRows(problems: problems, fields: [.tls])
             }
         case .unsupported:
             if type == XDialConstants.lineTypeSOCKS,
@@ -3428,12 +3480,19 @@ private struct IOSLineEditorSheet: View {
             if let current = currentLine {
                 edit = XDialEditorMerge.lineUpdate(
                     original: opened,
-                    openedSecrets: openedSecrets,
+                    // Without secrets the keychain lost while the sheet was open: the value still in their field is
+                    // written back (what the form shows is what is saved).
+                    openedSecrets: XDialEditorReload.storedSecretsForMerge(
+                        opened: openedSecrets,
+                        currentLine: current,
+                        credentials: store.credentials
+                    ),
                     edited: edited,
                     editedSecrets: typed,
                     current: current,
-                    // Lost secrets given up with "不再使用", matched by name; a value typed again wins over it.
-                    clearedReferences: clearedSecretRefs
+                    // Lost secrets given up with "不再使用", matched by name; a value typed again wins over it, and
+                    // one written back to the keychain meanwhile is no longer lost and stays.
+                    clearedReferences: mergeClearedReferences
                 )
             } else {
                 // Gone meanwhile (a refresh removed it, or it was deleted elsewhere): saved as a new manual line with
@@ -3469,6 +3528,12 @@ private struct IOSLineEditorSheet: View {
             !inputProblems.contains { $0.replaces(problem) }
         }
         return CheckedDraft(edit: edit, problems: problems, isCopyOfDeletedLine: isCopyOfDeletedLine)
+    }
+
+    /// The "不再使用" list as a save applies it: without references whose secret is back in the keychain meanwhile
+    /// (`XDialEditorReload.clearedReferencesForMerge`; the list as it is for a line deleted meanwhile).
+    private var mergeClearedReferences: Set<String> {
+        XDialEditorReload.clearedReferencesForMerge(cleared: clearedSecretRefs, currentLine: currentLine, credentials: store.credentials)
     }
 
     private func save() {
@@ -3655,7 +3720,7 @@ private struct IOSLineEditorSheet: View {
                 password: secretInput,
                 original: existingLine,
                 openedSecrets: openedSecrets,
-                clearedReferences: clearedSecretRefs
+                clearedReferences: mergeClearedReferences
             )
             line.uuid = layout.uuid
             if layout.mainSecret != nil {

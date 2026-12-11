@@ -99,6 +99,9 @@ public struct WorkspaceWindowView: View {
     /// Why the name typed in the new-scenario popover cannot be used (shared scenario rules).
     @State private var newScenarioProblem: String?
     @State private var showNewScenarioPopover = false
+    /// The new-scenario popover is on its way out (created, or cancelled): "创建" (or Return) during its
+    /// closing animation must not create the scenario a second time.
+    @State private var isClosingNewScenarioPopover = false
     @State private var pendingDeleteTarget: PendingDeleteTarget?
     /// A confirmed delete the store refused because of references a forced delete would resolve.
     @State private var forcedDeletionOffer: DeletionImpact?
@@ -996,6 +999,7 @@ public struct WorkspaceWindowView: View {
                     Button {
                         newScenarioName = ""
                         newScenarioProblem = nil
+                        isClosingNewScenarioPopover = false
                         showNewScenarioPopover = true
                     } label: {
                         Image(systemName: "plus")
@@ -1022,12 +1026,14 @@ public struct WorkspaceWindowView: View {
                             }
                             HStack {
                                 Spacer()
-                                Button("取消") { showNewScenarioPopover = false }
+                                Button("取消") { closeNewScenarioPopover() }
+                                    .disabled(isClosingNewScenarioPopover)
                                 Button("创建") {
                                     createScenario()
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .keyboardShortcut(.defaultAction)
+                                .disabled(isClosingNewScenarioPopover)
                             }
                         }
                         .padding()
@@ -2104,7 +2110,7 @@ public struct WorkspaceWindowView: View {
                         // The result view itself says when its answer is computed from the saved
                         // configuration rather than what the tunnel runs (`runtimeDivergenceNote`).
                         ExplainInspectorView(
-                            scenarioName: store.activeScenario?.name ?? "默认",
+                            scenarioName: store.activeScenario?.name ?? "未选择场景",
                             onExplainAsync: { target in
                                 try await store.explainAsync(target: target)
                             }
@@ -3109,6 +3115,8 @@ public struct WorkspaceWindowView: View {
     }
 
     private func createScenario() {
+        // Created already and closing: the same name would make a second scenario.
+        guard !isClosingNewScenarioPopover else { return }
         let clean = newScenarioName.trimmingCharacters(in: .whitespacesAndNewlines)
         // The ID is derived from the name and guaranteed free; `createScenario` still refuses a taken one
         // (`AppStoreError.objectIDConflict`) rather than replacing an existing scenario.
@@ -3123,12 +3131,17 @@ public struct WorkspaceWindowView: View {
         do {
             try store.createScenario(scenario)
             selectedScenarioID = newID
-            showNewScenarioPopover = false
+            closeNewScenarioPopover()
         } catch {
             // The popover would cover the error bar, so close it.
-            showNewScenarioPopover = false
+            closeNewScenarioPopover()
             actionError = error.localizedDescription
         }
+    }
+
+    private func closeNewScenarioPopover() {
+        isClosingNewScenarioPopover = true
+        showNewScenarioPopover = false
     }
 
     private func deleteScenario(_ id: String) {

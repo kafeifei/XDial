@@ -5,6 +5,9 @@ options:
     macOS: "15.0"
   xcodeVersion: "16.0"
   groupSortPosition: top
+  # The app speaks Chinese only: system-provided strings (menu and dialog buttons, URLError descriptions)
+  # and dates follow the app's language, also on a system set to English.
+  developmentLanguage: zh-Hans
 
 settings:
   base:

@@ -17,6 +17,8 @@ struct SubscriptionImportSheet: View {
     /// This sheet's import is running. It cannot be cancelled (the store finishes it whether or not
     /// the sheet is still there), so the sheet cannot be closed meanwhile either.
     @State private var isImporting = false
+    /// Imported and on the way out: "导入" must not run a second import during the closing animation.
+    @State private var isClosing = false
 
     enum ImportMode: String, CaseIterable, Identifiable {
         case url = "订阅链接"
@@ -72,7 +74,8 @@ struct SubscriptionImportSheet: View {
                 Toggle(isOn: $linesOnly) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("仅导入线路")
-                        Text("只导入线路，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。")
+                        // What a lines-only import really creates, named after the source (shared wording).
+                        Text(XDialImportCopy.linesOnlyNote(sourceName: sourceName))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -95,7 +98,7 @@ struct SubscriptionImportSheet: View {
                         .textSelection(.enabled)
                 }
             }
-            .disabled(isImporting)
+            .disabled(isImporting || isClosing)
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
@@ -103,21 +106,21 @@ struct SubscriptionImportSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     // Closing would not stop the import: it is not offered while one runs.
-                    Button("取消") { dismiss() }
+                    Button("取消") { close() }
                         .keyboardShortcut(.cancelAction)
-                        .disabled(isImporting)
+                        .disabled(isImporting || isClosing)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isImporting ? "正在导入…" : "导入") {
                         Task { await performImport() }
                     }
                     // Another import or refresh of the store's may be running as well.
-                    .disabled(isImporting || store.isBusy)
-                    .help(store.isBusy && !isImporting ? "正在进行别的导入或刷新，完成后再导入" : "")
+                    .disabled(isImporting || isClosing || store.isBusy)
+                    .help(store.isBusy && !isImporting && !isClosing ? "正在进行别的导入或刷新，完成后再导入" : "")
                 }
             }
         }
-        .frame(width: 520, height: mode == .url ? 400 : 530)
+        .frame(width: 520, height: mode == .url ? 430 : 560)
         .xdialOpaqueSheetSurface()
         .interactiveDismissDisabled(isImporting)
     }
@@ -145,7 +148,7 @@ struct SubscriptionImportSheet: View {
     }
 
     private func performImport() async {
-        guard !isImporting else { return }
+        guard !isImporting, !isClosing else { return }
         errorMessage = nil
         hasAttemptedImport = true
         guard currentProblems.isEmpty else { return }
@@ -174,10 +177,17 @@ struct SubscriptionImportSheet: View {
                     activateAfterImport: true
                 )
             }
-            dismiss()
+            close()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Closes the sheet, once (`isClosing`).
+    private func close() {
+        guard !isClosing else { return }
+        isClosing = true
+        dismiss()
     }
 }
 
@@ -200,6 +210,20 @@ struct LineEditorSheet: View {
     /// Every field as it was filled in from `baseLine`: a field still equal to it is untouched, and
     /// the library differing from it in some field is what "已在别处更新" reports.
     @State private var loadedFields: FormFields
+    /// The second and later WireGuard peers of `baseLine`, with whether the keychain had each one's
+    /// pre-shared key, taken when the form was filled (`XDialEditorReload.otherPeerSignatures`). The
+    /// library's peers differing from these is reported as "已在别处更新" as well; taken again later,
+    /// it could not tell that a key went from the keychain meanwhile.
+    @State private var loadedPeerSignatures: [XDialEditorReload.PeerSignature]
+    /// The protocol "载入最新值" just put into `type`: the `.onChange(of: type)` that follows is not
+    /// a switch by the user (`protocolDidChange` leaves the credential fields alone).
+    @State private var typeSetByReload: String?
+    /// Said by "载入最新值" when the line's protocol (or SSH login) changed elsewhere and a credential
+    /// the user had changed was not carried over (`XDialEditorReload.credentialOutcomeOfReload`).
+    @State private var reloadCredentialNotice: String?
+    /// Saved, or given up, and on the way out: "保存" and "取消" do nothing more, and the store change
+    /// the save itself made is not reported as "已在别处更新" during the closing animation.
+    @State private var isClosing = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -448,63 +472,16 @@ struct LineEditorSheet: View {
         return (tls.enabled ?? false) || (tls.reality?.enabled ?? false)
     }
 
-    /// What the one `secretInput` field stands for under each protocol. Text typed for one meaning
-    /// must not be saved under another (a proxy password as a VPN login, say), so a protocol change
-    /// that crosses these empties the field.
-    private enum SecretKind: Equatable {
-        case proxyPassword
-        case accountPassword
-        case openConnectPassword
-        case tailscaleAuthKey
-        /// vmess / vless / wireguard have no use for the field.
-        case unused
-
-        var label: String? {
-            switch self {
-            case .proxyPassword:
-                return "代理密码"
-            case .accountPassword:
-                return "账号密码"
-            case .openConnectPassword:
-                return "OpenConnect 登录密码"
-            case .tailscaleAuthKey:
-                return "Tailscale Auth Key"
-            case .unused:
-                return nil
-            }
-        }
-    }
-
-    private static func secretKind(for lineType: String) -> SecretKind {
-        switch lineType {
-        case XDialConstants.lineTypeShadowsocks,
-             XDialConstants.lineTypeTrojan,
-             XDialConstants.lineTypeHysteria2,
-             XDialConstants.lineTypeTUIC,
-             XDialConstants.lineTypeAnyTLS:
-            return .proxyPassword
-        case XDialConstants.lineTypeSOCKS,
-             XDialConstants.lineTypeHTTP,
-             XDialConstants.lineTypeSSH:
-            return .accountPassword
-        case XDialConstants.lineTypeOpenConnect:
-            return .openConnectPassword
-        case XDialConstants.lineTypeTailscale:
-            return .tailscaleAuthKey
-        default:
-            return .unused
-        }
-    }
-
     init(store: AppStore, existingLine: XDialLine?) {
         self.store = store
         _baseLine = State(initialValue: existingLine)
         // What `XDialEditorMerge.lineUpdate` compares the fields against: a reference whose secret
         // the keychain no longer has is left out (its field shows empty).
-        let opened = Self.storedSecrets(of: existingLine, in: store.credentials)
+        let opened = XDialEditorReload.storedSecrets(of: existingLine, in: store.credentials)
         _openedSecrets = State(initialValue: opened)
         let fields = Self.formFields(for: existingLine, secrets: opened)
         _loadedFields = State(initialValue: fields)
+        _loadedPeerSignatures = State(initialValue: XDialEditorReload.otherPeerSignatures(of: existingLine, credentials: store.credentials))
         _openedSecretInput = State(initialValue: fields.secretInput)
         _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
         // A new line starts without an ID: it follows the name as that is typed, and one left empty is
@@ -588,17 +565,6 @@ struct LineEditorSheet: View {
         _sshUsesPrivateKey = State(initialValue: fields.sshUsesPrivateKey)
     }
 
-    /// The secrets of `line` the keychain has, keyed by reference (empty values left out).
-    private static func storedSecrets(of line: XDialLine?, in credentials: [String: String]) -> [String: String] {
-        var stored: [String: String] = [:]
-        for ref in line?.credentialRefs ?? [] {
-            if let value = credentials[ref], !value.isEmpty {
-                stored[ref] = value
-            }
-        }
-        return stored
-    }
-
     /// What the form shows for a line: every field the sheet has, as filled in when it opens.
     private struct FormFields: Equatable {
         var name: String
@@ -679,7 +645,7 @@ struct LineEditorSheet: View {
     }
 
     /// The form filled in from `line` (`nil`: a new line, with the new-line defaults) and its stored
-    /// `secrets` (`storedSecrets`).
+    /// `secrets` (`XDialEditorReload.storedSecrets`).
     private static func formFields(for line: XDialLine?, secrets: [String: String]) -> FormFields {
         let lineType = line?.type ?? XDialConstants.lineTypeVLESS
         let storedSecret = line?.credentialRef.flatMap { secrets[$0] } ?? ""
@@ -1050,60 +1016,119 @@ struct LineEditorSheet: View {
     // MARK: Updated elsewhere
 
     /// The line as the library holds it now, when it differs from what the form was loaded with in a
-    /// field the form shows (a subscription refresh, an edit elsewhere). `nil` otherwise, and for a new
-    /// or deleted line.
+    /// field the form shows (a subscription refresh, an edit elsewhere), or in a peer after the first
+    /// (including a pre-shared key that went from or came back to the keychain). `nil` otherwise, and
+    /// for a new or deleted line.
     private var libraryUpdate: (line: XDialLine, secrets: [String: String], fields: FormFields)? {
         guard let existingLine,
               let current = store.library.lines.first(where: { $0.id == existingLine.id }) else {
             return nil
         }
-        let secrets = Self.storedSecrets(of: current, in: store.credentials)
+        let secrets = XDialEditorReload.storedSecrets(of: current, in: store.credentials)
         let fields = Self.formFields(for: current, secrets: secrets)
-        return fields == loadedFields ? nil : (current, secrets, fields)
+        let peers = XDialEditorReload.otherPeerSignatures(of: current, credentials: store.credentials)
+        return fields == loadedFields && peers == loadedPeerSignatures ? nil : (current, secrets, fields)
+    }
+
+    /// Some credential input differs from what the form was filled with (a pasted private key, a
+    /// pre-shared key typed for a later peer and a "不再使用" count as well).
+    private var credentialFieldsWereEdited: Bool {
+        secretInput != loadedFields.secretInput
+            || uuid != loadedFields.uuid
+            || obfsPasswordInput != loadedFields.obfsPasswordInput
+            || totpSecretInput != loadedFields.totpSecretInput
+            || ocCookieInput != loadedFields.ocCookieInput
+            || wgPrivateKeyInput != loadedFields.wgPrivateKeyInput
+            || wgPeerPSKInput != loadedFields.wgPeerPSKInput
+            || sshUsesPrivateKey != loadedFields.sshUsesPrivateKey
+            || !sshPrivateKeyDraft.trimmed.isEmpty
+            || wgExtraPeerPSKInputs.values.contains { !$0.trimmed.isEmpty }
+            || !clearedSecretRefs.isEmpty
     }
 
     /// "载入最新值": the untouched fields show the library's values, the changed ones stay, and the
-    /// line as the library holds it now becomes what saving merges against.
+    /// line as the library holds it now becomes what saving merges against (the shared steps of
+    /// `XDialEditorReload`).
     private func loadLatestValues() {
         guard let update = libraryUpdate else {
             return
         }
-        // Second and later peers are kept by position; follow them to where they are now.
-        let previousPeers = existingLine?.wireguard?.peers ?? []
-        let nextPeers = update.line.wireguard?.peers ?? []
-        func movedIndex(_ index: Int) -> Int? {
-            guard previousPeers.indices.contains(index) else {
-                return nil
-            }
-            let identity = Self.peerIdentity(previousPeers[index])
-            let matches = nextPeers.indices.dropFirst().filter { Self.peerIdentity(nextPeers[$0]) == identity }
-            return matches.count == 1 ? matches[0] : nil
+        let base = existingLine
+        let latest = update.line
+        let next = update.fields
+        let outcome = XDialEditorReload.credentialOutcomeOfReload(
+            base: base,
+            baseSecrets: openedSecrets,
+            latest: latest,
+            latestSecrets: update.secrets,
+            credentialsWereEdited: credentialFieldsWereEdited
+        )
+        // The protocol (or SSH login) changed elsewhere and this load brings it into the form: every
+        // credential field takes the library's value, typed ones included; nothing typed for the old
+        // protocol or login is carried over. Not when the user had switched it here themselves: their
+        // choice stays, and so do the credentials they typed for it.
+        let credentialsFollowLibrary = outcome.credentialsFollowLibrary
+            && type == loadedFields.type
+            && (outcome.protocolChanged || sshUsesPrivateKey == loadedFields.sshUsesPrivateKey)
+        if credentialsFollowLibrary {
+            secretInput = next.secretInput
+            uuid = next.uuid
+            obfsPasswordInput = next.obfsPasswordInput
+            totpSecretInput = next.totpSecretInput
+            ocCookieInput = next.ocCookieInput
+            wgPrivateKeyInput = next.wgPrivateKeyInput
+            wgPeerPSKInput = next.wgPeerPSKInput
+            sshUsesPrivateKey = next.sshUsesPrivateKey
+            sshPrivateKeyDraft = ""
+            sshReplacingStoredKey = false
+            wgExtraPeerPSKInputs = [:]
+            clearedSecretRefs = []
+            secretClearedNotice = nil
         }
-        wgRemovedExtraPeers = Set(wgRemovedExtraPeers.compactMap(movedIndex))
-        wgExtraPeerPSKInputs = Dictionary(
-            wgExtraPeerPSKInputs.compactMap { index, typed in movedIndex(index).map { ($0, typed) } },
-            uniquingKeysWith: { first, _ in first }
+        reloadCredentialNotice = credentialsFollowLibrary ? outcome.notice : nil
+
+        // Removals and keys typed for later peers follow their peer to where it is now (paired as
+        // saving pairs them); this form lists peers from the second on, so one that became the first
+        // is dropped like one that is gone.
+        wgRemovedExtraPeers = XDialEditorReload.remappedPeerIndices(wgRemovedExtraPeers, from: base, to: latest)
+            .filter { $0 > 0 }
+        wgExtraPeerPSKInputs = XDialEditorReload.remappedPeerInputs(wgExtraPeerPSKInputs, from: base, to: latest)
+            .filter { $0.key > 0 }
+        // "不再使用" stays only for secrets still lost: one that came back shows in its field again.
+        clearedSecretRefs = XDialEditorReload.clearedReferencesAfterReload(
+            cleared: clearedSecretRefs,
+            line: latest,
+            secrets: update.secrets
         )
 
-        baseLine = update.line
+        let previousType = type
+        baseLine = latest
         openedSecrets = update.secrets
-        openedSecretInput = update.fields.secretInput
-        takeUntouchedFields(from: update.fields, loaded: loadedFields)
-        loadedFields = update.fields
-    }
-
-    /// The same peer in two versions of a line: its server, port and public key.
-    private static func peerIdentity(_ peer: XDialWireGuardPeer) -> String {
-        "\(peer.server.trimmed)|\(peer.serverPort)|\(peer.publicKey.trimmed)"
+        openedSecretInput = next.secretInput
+        loadedPeerSignatures = XDialEditorReload.otherPeerSignatures(of: latest, credentials: store.credentials)
+        takeUntouchedFields(from: next, loaded: loadedFields)
+        loadedFields = next
+        if type != previousType {
+            typeSetByReload = type
+        }
     }
 
     var body: some View {
         // Until the first press of "保存" nothing is flagged; from then on the marks follow the form.
-        let problems = hasAttemptedSave ? prepareSave(recreatingDeletedLine: false).problems : []
+        let prepared = hasAttemptedSave ? prepareSave(recreatingDeletedLine: false) : nil
+        let problems = prepared?.problems ?? []
         return NavigationStack {
             Form {
-                if libraryUpdate != nil {
+                if !isClosing, libraryUpdate != nil {
                     EditorExternalUpdateNotice(objectNoun: "这条线路", onLoadLatest: loadLatestValues)
+                }
+                if let reloadCredentialNotice {
+                    Section {
+                        Label(reloadCredentialNotice, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(XDialTheme.connecting)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 basicSection(problems)
 
@@ -1139,7 +1164,10 @@ struct LineEditorSheet: View {
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                EditorSaveProblemsBar(problems: problems, errorMessage: errorMessage)
+                EditorSaveProblemsBar(
+                    problems: prepared.map { problemsForBar($0.problems, savedLine: $0.edit.line) } ?? [],
+                    errorMessage: errorMessage
+                )
             }
             .onChange(of: store.library) { _, library in
                 exits = ExitAvailabilityTable(library: library)
@@ -1147,12 +1175,14 @@ struct LineEditorSheet: View {
             .navigationTitle(existingLine == nil ? "新建线路" : "编辑线路")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { close() }
                         .keyboardShortcut(.cancelAction)
+                        .disabled(isClosing)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .keyboardShortcut(.defaultAction)
+                        .disabled(isClosing)
                 }
             }
         }
@@ -1164,7 +1194,7 @@ struct LineEditorSheet: View {
             objectName: existingLine?.name ?? "",
             note: "将另存为一条新的手动线路：使用新的 ID，不再属于原来的订阅来源；密码等凭据另存一份，与其它线路互不影响。",
             onSaveAsNew: { save(recreatingDeletedLine: true) },
-            onDiscard: { dismiss() }
+            onDiscard: { close() }
         )
     }
 
@@ -1211,7 +1241,17 @@ struct LineEditorSheet: View {
         }
     }
 
+    /// The user picked another protocol. The one `secretInput` field stands for something else under
+    /// some protocols (`XDialEditorReload.SecretMeaning`): text typed for one meaning must not be saved
+    /// under another (a proxy password as a VPN login, say), so a change that crosses them empties it.
     private func protocolDidChange(from previousType: String, to nextType: String) {
+        if let reloaded = typeSetByReload {
+            typeSetByReload = nil
+            // "载入最新值" put the library's protocol here, together with its credentials.
+            if reloaded == nextType {
+                return
+            }
+        }
         // "不再使用" was said about the old protocol's secrets; it must not drop a value typed for the new one.
         clearedSecretRefs.removeAll()
         if existingLine == nil {
@@ -1220,9 +1260,9 @@ struct LineEditorSheet: View {
             serverPortText = XDialEditorValidation.portTextAfterTypeChange(serverPortText, from: previousType, to: nextType)
         }
 
-        let previousKind = Self.secretKind(for: previousType)
-        let nextKind = Self.secretKind(for: nextType)
-        guard previousKind != nextKind else { return }
+        let previousMeaning = XDialEditorReload.secretMeaning(ofType: previousType)
+        let nextMeaning = XDialEditorReload.secretMeaning(ofType: nextType)
+        guard previousMeaning != nextMeaning else { return }
         if nextType == existingLine?.type {
             // Back on the stored protocol: its own secret belongs in the field again.
             secretInput = openedSecretInput
@@ -1234,9 +1274,9 @@ struct LineEditorSheet: View {
             return
         }
         secretInput = ""
-        let clearedLabel = previousKind.label ?? "密码"
+        let clearedLabel = previousMeaning.label ?? "密码"
         let nextTitle = Self.title(for: nextType)
-        if let nextLabel = nextKind.label {
+        if let nextLabel = nextMeaning.label {
             secretClearedNotice = "已清空刚才填写的\(clearedLabel)：切换到 \(nextTitle) 后，这一栏要填的是\(nextLabel)，请重新填写。"
         } else {
             secretClearedNotice = "已清空刚才填写的\(clearedLabel)：\(nextTitle) 不使用它。"
@@ -1260,6 +1300,9 @@ struct LineEditorSheet: View {
 
     private var secretFieldTitle: String {
         switch type {
+        case XDialConstants.lineTypeShadowsocks:
+            // Encryption "none" takes no password (`mainSecretIsOptional`, the shared rules).
+            return method.trimmed.lowercased() == "none" ? "密码（可选，存于钥匙串）" : "密码（存于钥匙串）"
         case XDialConstants.lineTypeTUIC,
              XDialConstants.lineTypeSOCKS,
              XDialConstants.lineTypeHTTP,
@@ -2018,8 +2061,8 @@ struct LineEditorSheet: View {
         let index: Int
         let number: Int
         let peer: XDialWireGuardPeer
-        /// Its pre-shared key reference names a value that is neither in the keychain nor was there when
-        /// the sheet was opened: the key has to be entered again (or the peer removed).
+        /// Its pre-shared key reference names a value the keychain did not have when the form was filled:
+        /// the key has to be entered again (or the peer removed).
         let isPreSharedKeyMissing: Bool
     }
 
@@ -2032,9 +2075,13 @@ struct LineEditorSheet: View {
         var number = 1
         for (index, peer) in peers.enumerated().dropFirst() where !wgRemovedExtraPeers.contains(index) {
             number += 1
-            // Empty counts as missing, as in `AppStore.linesMissingCredentials`.
+            // By what the keychain had when the form was filled (`openedSecrets`; empty counts as missing,
+            // as in `AppStore.linesMissingCredentials`), not by the keychain now: a key that comes back
+            // or goes meanwhile must not make the row (and its "不再使用" / typed key) appear or vanish
+            // under the user. That change shows as "已在别处更新" (`loadedPeerSignatures`), and
+            // "载入最新值" brings the rows up to date.
             let missing = peer.preSharedKeyRef?.trimmed.nilIfEmpty.map { ref in
-                (store.credentials[ref] ?? "").isEmpty && (openedSecrets[ref] ?? "").isEmpty
+                (openedSecrets[ref] ?? "").isEmpty
             } ?? false
             result.append(WireGuardExtraPeer(index: index, number: number, peer: peer, isPreSharedKeyMissing: missing))
         }
@@ -2211,6 +2258,38 @@ struct LineEditorSheet: View {
         var lineWasDeleted: Bool
     }
 
+    /// `problems` as the bar at the bottom lists them. A later peer's pre-shared key that went from the
+    /// keychain while the sheet was open has no field here until "载入最新值" brings that peer's row up
+    /// to date (`wireGuardExtraPeers` follows what the form was filled with): while the banner offering
+    /// it shows, its message says to press it first. `savedLine` is the line the problems are about
+    /// (their peer numbers count its peers).
+    private func problemsForBar(_ problems: [XDialEditorProblem], savedLine: XDialLine) -> [XDialEditorProblem] {
+        guard !isClosing, libraryUpdate != nil,
+              type == XDialConstants.lineTypeWireGuard,
+              let peers = savedLine.wireguard?.peers, peers.count > 1 else {
+            return problems
+        }
+        // The first peer's key has its field in the form at all times.
+        let peersWithoutField: [(number: Int, ref: String)] = peers.enumerated().dropFirst().compactMap { index, peer in
+            guard let ref = peer.preSharedKeyRef?.trimmed.nilIfEmpty,
+                  !wireGuardExtraPeers.contains(where: { $0.isPreSharedKeyMissing && $0.peer.preSharedKeyRef?.trimmed == ref }) else {
+                return nil
+            }
+            return (index + 1, ref)
+        }
+        guard !peersWithoutField.isEmpty else {
+            return problems
+        }
+        return problems.map { problem in
+            // The shared message for a lost key: "请重新填写第 N 个 Peer 的预共享密钥：之前保存的值已经不在钥匙串里".
+            guard problem.field == .wireGuardPeer,
+                  peersWithoutField.contains(where: { problem.message.hasPrefix("请重新填写第 \($0.number) 个 Peer 的预共享密钥") }) else {
+                return problem
+            }
+            return XDialEditorProblem(.wireGuardPeer, problem.message + "，先点上方「载入最新值」")
+        }
+    }
+
     /// Builds what saving would write and checks it with the shared editor validation
     /// (`XDialEditorValidation.problems(for:credentials:in:isNew:)`); the form adds no rules of its own.
     private func prepareSave(recreatingDeletedLine: Bool) -> PreparedSave {
@@ -2224,12 +2303,23 @@ struct LineEditorSheet: View {
                 // (or a lost one was given up with "不再使用").
                 edit = XDialEditorMerge.lineUpdate(
                     original: existingLine,
-                    openedSecrets: openedSecrets,
+                    // Without the secrets that went from the keychain meanwhile: what their fields still
+                    // show counts as typed, and is written back.
+                    openedSecrets: XDialEditorReload.storedSecretsForMerge(
+                        opened: openedSecrets,
+                        currentLine: current,
+                        credentials: store.credentials
+                    ),
                     edited: built.draft.line,
                     editedSecrets: built.draft.credentials,
                     current: current,
-                    // Matched by name; a field typed into again after "不再使用" wins over it.
-                    clearedReferences: clearedSecretRefs
+                    // Matched by name; a field typed into again after "不再使用" wins over it, and a
+                    // secret that came back to the keychain meanwhile is no longer lost and stays.
+                    clearedReferences: XDialEditorReload.clearedReferencesForMerge(
+                        cleared: clearedSecretRefs,
+                        currentLine: current,
+                        credentials: store.credentials
+                    )
                 )
             } else {
                 // Deleted while open: saved as a NEW manual line (`lineCopy`), never as the old one
@@ -2269,6 +2359,8 @@ struct LineEditorSheet: View {
     }
 
     private func save(recreatingDeletedLine: Bool = false) {
+        // Saved already and closing: a second "保存" must not write again.
+        guard !isClosing else { return }
         errorMessage = nil
         hasAttemptedSave = true
         let prepared = prepareSave(recreatingDeletedLine: recreatingDeletedLine)
@@ -2286,10 +2378,17 @@ struct LineEditorSheet: View {
             } else {
                 try store.upsertLine(edit.line, credentials: edit.credentials)
             }
-            dismiss()
+            close()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Closes the sheet, once: nothing in it acts during the closing animation (`isClosing`).
+    private func close() {
+        guard !isClosing else { return }
+        isClosing = true
+        dismiss()
     }
 
     /// Builds the line from the form. Only converts text into values: whether the line can be saved is
@@ -2763,6 +2862,9 @@ struct GroupEditorSheet: View {
     private var existingGroup: XDialLineGroup? { baseGroup }
     /// Every field as it was filled in from `baseGroup` (see `libraryUpdate`).
     @State private var loadedFields: FormFields
+    /// Saved, or given up, and on the way out: "保存" and "取消" do nothing more, and the store change
+    /// the save itself made is not reported as "已在别处更新" during the closing animation.
+    @State private var isClosing = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -3046,7 +3148,7 @@ struct GroupEditorSheet: View {
         let problems = hasAttemptedSave ? prepareSave(recreatingDeletedGroup: false).problems : []
         return NavigationStack {
             Form {
-                if libraryUpdate != nil {
+                if !isClosing, libraryUpdate != nil {
                     EditorExternalUpdateNotice(objectNoun: "这个线路组", onLoadLatest: loadLatestValues)
                 }
                 infoSection(problems)
@@ -3072,12 +3174,14 @@ struct GroupEditorSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { close() }
                         .keyboardShortcut(.cancelAction)
+                        .disabled(isClosing)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .keyboardShortcut(.defaultAction)
+                        .disabled(isClosing)
                 }
             }
         }
@@ -3088,7 +3192,7 @@ struct GroupEditorSheet: View {
             kind: .group,
             objectName: existingGroup?.name ?? "",
             onSaveAsNew: { save(recreatingDeletedGroup: true) },
-            onDiscard: { dismiss() }
+            onDiscard: { close() }
         )
     }
 
@@ -3397,6 +3501,8 @@ struct GroupEditorSheet: View {
     }
 
     private func save(recreatingDeletedGroup: Bool = false) {
+        // Saved already and closing: a second "保存" must not write again.
+        guard !isClosing else { return }
         errorMessage = nil
         hasAttemptedSave = true
         let prepared = prepareSave(recreatingDeletedGroup: recreatingDeletedGroup)
@@ -3413,10 +3519,17 @@ struct GroupEditorSheet: View {
             case .update(let group):
                 try store.upsertGroup(group)
             }
-            dismiss()
+            close()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Closes the sheet, once: nothing in it acts during the closing animation (`isClosing`).
+    private func close() {
+        guard !isClosing else { return }
+        isClosing = true
+        dismiss()
     }
 }
 
@@ -3431,6 +3544,9 @@ struct RuleSetEditorSheet: View {
     private var existingRuleSet: XDialRuleSet? { baseRuleSet }
     /// Every field as it was filled in from `baseRuleSet` (see `libraryUpdate`).
     @State private var loadedFields: FormFields
+    /// Saved, or given up, and on the way out: "保存" and "取消" do nothing more, and the store change
+    /// the save itself made is not reported as "已在别处更新" during the closing animation.
+    @State private var isClosing = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -3589,7 +3705,7 @@ struct RuleSetEditorSheet: View {
         let problems = hasAttemptedSave ? prepareSave(recreatingDeletedRuleSet: false).problems : []
         return NavigationStack {
             Form {
-                if libraryUpdate != nil {
+                if !isClosing, libraryUpdate != nil {
                     EditorExternalUpdateNotice(objectNoun: "这个规则集", onLoadLatest: loadLatestValues)
                 }
                 Section("规则集基本信息") {
@@ -3648,12 +3764,14 @@ struct RuleSetEditorSheet: View {
             .navigationTitle(existingRuleSet == nil ? "新建规则集" : "编辑规则集")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { close() }
                         .keyboardShortcut(.cancelAction)
+                        .disabled(isClosing)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .keyboardShortcut(.defaultAction)
+                        .disabled(isClosing)
                 }
             }
         }
@@ -3664,7 +3782,7 @@ struct RuleSetEditorSheet: View {
             kind: .ruleSet,
             objectName: existingRuleSet?.name ?? "",
             onSaveAsNew: { save(recreatingDeletedRuleSet: true) },
-            onDiscard: { dismiss() }
+            onDiscard: { close() }
         )
     }
 
@@ -3846,6 +3964,8 @@ struct RuleSetEditorSheet: View {
     }
 
     private func save(recreatingDeletedRuleSet: Bool = false) {
+        // Saved already and closing: a second "保存" must not write again.
+        guard !isClosing else { return }
         errorMessage = nil
         hasAttemptedSave = true
         let prepared = prepareSave(recreatingDeletedRuleSet: recreatingDeletedRuleSet)
@@ -3862,10 +3982,17 @@ struct RuleSetEditorSheet: View {
             case .update(let ruleSet):
                 try store.upsertRuleSet(ruleSet)
             }
-            dismiss()
+            close()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Closes the sheet, once: nothing in it acts during the closing animation (`isClosing`).
+    private func close() {
+        guard !isClosing else { return }
+        isClosing = true
+        dismiss()
     }
 }
 
@@ -3880,6 +4007,9 @@ struct SourceEditorSheet: View {
     private var existingSource: XDialSource { baseSource }
     /// Every field as it was filled in from `baseSource` (see `libraryUpdate`).
     @State private var loadedFields: FormFields
+    /// Saved, or given up, and on the way out: "保存" and "取消" do nothing more, and the store change
+    /// the save itself made is not reported as "已在别处更新" during the closing animation.
+    @State private var isClosing = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var name: String
@@ -3934,8 +4064,8 @@ struct SourceEditorSheet: View {
     }
 
     /// The source as the library holds it now, when it differs from what the form was loaded with in
-    /// a field the form shows (a subscription refresh, an edit elsewhere). `nil` otherwise (also when it
-    /// was deleted).
+    /// a field the form shows (an edit from the menu bar or the command line; a refresh does not change
+    /// the name, link or interval). `nil` otherwise (also when it was deleted).
     private var libraryUpdate: (object: XDialSource, fields: FormFields)? {
         guard let current = store.library.sources.first(where: { $0.id == existingSource.id }) else {
             return nil
@@ -3959,8 +4089,8 @@ struct SourceEditorSheet: View {
         let problems = hasAttemptedSave ? prepareSave(recreatingDeletedSource: false).problems : []
         return NavigationStack {
             Form {
-                if libraryUpdate != nil {
-                    EditorExternalUpdateNotice(objectNoun: "这个来源", onLoadLatest: loadLatestValues)
+                if !isClosing, libraryUpdate != nil {
+                    EditorExternalUpdateNotice(objectNoun: "这个来源", example: nil, onLoadLatest: loadLatestValues)
                 }
                 Section("来源配置") {
                     LabeledContent("来源 ID", value: existingSource.id)
@@ -3991,12 +4121,14 @@ struct SourceEditorSheet: View {
             .navigationTitle("编辑订阅来源")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { close() }
                         .keyboardShortcut(.cancelAction)
+                        .disabled(isClosing)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .keyboardShortcut(.defaultAction)
+                        .disabled(isClosing)
                 }
             }
         }
@@ -4008,7 +4140,7 @@ struct SourceEditorSheet: View {
             objectName: existingSource.name,
             note: "它的线路已随来源一起删除；另存的来源不含线路，保存后可以手动更新重新拉取。",
             onSaveAsNew: { save(recreatingDeletedSource: true) },
-            onDiscard: { dismiss() }
+            onDiscard: { close() }
         )
     }
 
@@ -4117,6 +4249,8 @@ struct SourceEditorSheet: View {
     }
 
     private func save(recreatingDeletedSource: Bool = false) {
+        // Saved already and closing: a second "保存" must not write again.
+        guard !isClosing else { return }
         errorMessage = nil
         hasAttemptedSave = true
         let prepared = prepareSave(recreatingDeletedSource: recreatingDeletedSource)
@@ -4132,10 +4266,17 @@ struct SourceEditorSheet: View {
             case .update(let source):
                 try store.upsertSource(source)
             }
-            dismiss()
+            close()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Closes the sheet, once: nothing in it acts during the closing animation (`isClosing`).
+    private func close() {
+        guard !isClosing else { return }
+        isClosing = true
+        dismiss()
     }
 }
 
@@ -4230,7 +4371,6 @@ struct ExitAvailabilityTable {
 
 // MARK: - Showing Validation Problems
 
-/// The messages of the shared editor validation that belong to `fields`, shown right below their input.
 /// Top of an editor whose object changed in the library since the sheet opened it (or since it was last
 /// brought up to date), in a field the editor shows: a subscription refresh, an edit from the menu bar or
 /// the command line. Saving already takes the latest value for every field left alone; this says so, and
@@ -4238,12 +4378,18 @@ struct ExitAvailabilityTable {
 struct EditorExternalUpdateNotice: View {
     /// "这条线路", "这个线路组"...
     let objectNoun: String
+    /// How that typically happens, said in brackets; `nil` where a refresh never changes what the
+    /// editor shows (a source's name, link and interval).
+    var example: String? = "例如订阅刷新"
     let onLoadLatest: () -> Void
 
     var body: some View {
         Section {
             HStack(alignment: .top, spacing: 10) {
-                Label("\(objectNoun)已在别处更新（例如订阅刷新）。你没改动的项保存时会采用最新值", systemImage: "arrow.triangle.2.circlepath")
+                Label(
+                    "\(objectNoun)已在别处更新\(example.map { "（\($0)）" } ?? "")。你没改动的项保存时会采用最新值",
+                    systemImage: "arrow.triangle.2.circlepath"
+                )
                     .font(.callout)
                     .foregroundStyle(XDialTheme.connecting)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4255,6 +4401,7 @@ struct EditorExternalUpdateNotice: View {
     }
 }
 
+/// The messages of the shared editor validation that belong to `fields`, shown right below their input.
 struct EditorProblemCaption: View {
     let problems: [XDialEditorProblem]
     let fields: Set<XDialEditorProblem.Field>
