@@ -344,7 +344,7 @@ struct IOSConfigView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
-                        TextField("搜索名称、类型、地址或来源", text: $lineSearchText)
+                        TextField("搜索名称、协议、地址或来源", text: $lineSearchText)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         if !lineSearchText.isEmpty {
@@ -360,12 +360,12 @@ struct IOSConfigView: View {
 
                     HStack(spacing: 10) {
                         Menu {
-                            Button("全部类型") { lineTypeFilter = "" }
+                            Button("全部协议") { lineTypeFilter = "" }
                             ForEach(availableLineTypesInLibrary, id: \.self) { lineType in
                                 Button(XDialConstants.lineTypeDisplayName(lineType)) { lineTypeFilter = lineType }
                             }
                         } label: {
-                            Label(lineTypeFilter.isEmpty ? "类型：全部" : "类型：\(XDialConstants.lineTypeDisplayName(lineTypeFilter))", systemImage: "line.3.horizontal.decrease.circle")
+                            Label(lineTypeFilter.isEmpty ? "协议：全部" : "协议：\(XDialConstants.lineTypeDisplayName(lineTypeFilter))", systemImage: "line.3.horizontal.decrease.circle")
                                 .font(.caption)
                         }
                         .buttonStyle(.borderless)
@@ -614,7 +614,7 @@ struct IOSConfigView: View {
     private func requestDeleteLine(_ line: XDialLine) {
         requestDeletion(
             impact: store.lineDeletionImpact(lineID: line.id),
-            extraNote: line.sourceID != nil ? "这条线路来自订阅，下次刷新订阅时可能会被重新加回来。" : nil,
+            extraNote: XDialLineRefresh.deletionNote(for: line, in: store.library).map { $0 + "。" },
             plainAction: .line(id: line.id),
             forcedAction: nil,
             into: $pendingDeletion
@@ -2116,9 +2116,18 @@ private struct IOSLineEditorSheet: View {
     /// it away). The merge keeps that as the user's change (`XDialEditorMerge.lineUpdate`: a key the edited `extra`
     /// no longer has is removed, also when the library changed its value meanwhile).
     @State private var detourRemoved = false
-    /// "刷新订阅" from "还需要修改" went through: what came of it for this line. At the top, as the section that had
-    /// the button goes once the refreshed line has nothing left to fix. Until the next load or update.
+    /// "刷新订阅" from this form went through: what came of it for this line. At the top, as the rows that had the
+    /// button go once the refreshed line has nothing left to fix. Until the next load or refresh.
     @State private var subscriptionRefreshStatus: String?
+    /// The subscription "刷新订阅" from this form is refreshing, `nil` when none. Meanwhile "保存" and "载入最新值" wait:
+    /// a save during the download would be put back by the refresh's merge right after it (a refresh replaces the
+    /// subscription's lines). Only this form's refresh spins its button; `store.isBusy` (any refresh, import or
+    /// connection) only disables it.
+    @State private var refreshingSourceName: String?
+    /// The line as the library held it right after "刷新订阅" from this form, with the subscription's name. While the
+    /// library still holds exactly that, what is left to fix is the subscription's own line
+    /// (`XDialEditorInputs.messageAfterRefresh`), and refreshing again is not offered.
+    @State private var lineAfterFormRefresh: (line: XDialLine, sourceName: String)?
 
     /// In the order of the protocol picker; shown by their shared display names.
     private static let supportedLineTypes: [String] = [
@@ -2459,9 +2468,18 @@ private struct IOSLineEditorSheet: View {
                             + (openedWithLostSecrets ? "钥匙串里已经丢失的密码或密钥带不过去，仍要重新填写（可选的也可以点「不再使用」）。" : "")
                     )
                 } else if hasLibraryUpdate {
-                    IOSUpdatedElsewhereNotice(subject: "这条线路", onLoadLatest: loadLatest)
+                    IOSUpdatedElsewhereNotice(subject: "这条线路", loadDisabled: refreshingSourceName != nil, onLoadLatest: loadLatest)
                 }
-                if let subscriptionRefreshStatus {
+                if let refreshingSourceName {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在刷新订阅「\(refreshingSourceName)」，完成后才能保存。")
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else if let subscriptionRefreshStatus {
                     Section {
                         Label(subscriptionRefreshStatus, systemImage: "arrow.clockwise")
                             .font(.callout)
@@ -2478,6 +2496,7 @@ private struct IOSLineEditorSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                refreshNotesSection
                 Section("基本信息") {
                     TextField(existingLine == nil ? "线路 ID（留空自动生成）" : "线路 ID", text: $id)
                         .textInputAutocapitalization(.never)
@@ -2546,7 +2565,8 @@ private struct IOSLineEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
-                        .disabled(isClosing)
+                        // Until this form's "刷新订阅" is done (said at the top).
+                        .disabled(isClosing || refreshingSourceName != nil)
                 }
             }
         }
@@ -2951,7 +2971,8 @@ private struct IOSLineEditorSheet: View {
         fieldText: String,
         optional: Bool = true,
         withoutIt: String? = nil,
-        afterGivingUp: String? = nil
+        afterGivingUp: String? = nil,
+        offersRefresh: Bool = false
     ) -> some View {
         if let ref = lostSecretRef(ref), fieldText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // Also when the secret became required after it was given up (a mode switched on since): the shared
@@ -2987,6 +3008,9 @@ private struct IOSLineEditorSheet: View {
                     .buttonStyle(.borderless)
                     .accessibilityLabel("不再使用之前的\(label)")
                 }
+                if offersRefresh {
+                    lostSecretRefreshRows(label: label)
+                }
             } else {
                 Label(
                     "钥匙串里已没有之前保存的\(label)，请重新填写" + (withoutIt.map { "；\($0)" } ?? ""),
@@ -2995,73 +3019,205 @@ private struct IOSLineEditorSheet: View {
                 .font(.caption)
                 .foregroundStyle(XDialTheme.connecting)
                 .fixedSize(horizontal: false, vertical: true)
+                if offersRefresh {
+                    lostSecretRefreshRows(label: label)
+                }
             }
         }
+    }
+
+    /// Under the lost main secret of a subscription line (after a credential reset, typically): the subscription has
+    /// it, "刷新订阅「X」" fetches it back with the rest of the line, and what else that puts back. Not when "还需要修改"
+    /// already offers the same button (another lost secret without an input, say), nor once a refresh from this form
+    /// left the line as it is (`subscriptionRefreshOffer`).
+    @ViewBuilder
+    private func lostSecretRefreshRows(label: String) -> some View {
+        if let offer = subscriptionRefreshOffer, !offersRefreshInOtherProblems {
+            refreshSubscriptionButton(offer)
+            Text("也可以从订阅里取回\(label)：刷新会按订阅当前内容更新这条线路；"
+                + (XDialEditorInputs.LineRemedy.updateSubscription(sourceID: offer.sourceID, sourceName: offer.sourceName).caveat ?? "")
+                + "。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// "还需要修改" shows (with "刷新订阅" in it, when that is offered): the same list as `body` hands it.
+    private var offersRefreshInOtherProblems: Bool {
+        guard showsProblems || openedWithLostSecrets else { return false }
+        let checked = checkedDraft().problems
+        let listed = showsProblems ? checked : checked.filter(Self.isLostSecretProblem)
+        return !Self.notOnThisDevice(listed, lineType: type).isEmpty
     }
 
     /// Problems this form cannot fix (`XDialEditorInputs.iPhoneCanFix`, `place` is `.notOnThisDevice`): settings it
     /// has no input for (they came with a subscription or an import: REALITY, a Hysteria2 / TUIC uTLS fingerprint,
     /// plugin, obfuscation…), and secrets the keychain lost that it has no input for either (a WireGuard pre-shared
     /// key, a Hysteria2 obfuscation password). Every device keeps its own library and nothing syncs them, so the
-    /// footer never sends people to another device: it says what can be done here, by where the line comes from
-    /// (the shared `XDialEditorInputs.remedy`), with "刷新订阅" right here for a subscription line.
+    /// footer never sends people to another device: it says what can be done here (`problemsRemedyMessage`), with
+    /// "刷新订阅" right here while that can still help (`subscriptionRefreshOffer`).
     @ViewBuilder
     private func otherProblemsSection(_ problems: [XDialEditorProblem]) -> some View {
-        let others = problems.filter { XDialEditorInputs.place(for: $0, lineType: type, on: .iPhone) == .notOnThisDevice }
+        let others = Self.notOnThisDevice(problems, lineType: type)
         if !others.isEmpty {
-            let remedy = lineRemedy
             Section {
                 IOSFieldProblemRows(problems: others, fields: Set(others.map(\.field)))
-                if case .updateSubscription(let sourceID, let sourceName) = remedy {
-                    Button {
-                        refreshSubscription(sourceID: sourceID, sourceName: sourceName)
-                    } label: {
-                        HStack {
-                            Label("刷新订阅「\(sourceName)」", systemImage: "arrow.clockwise")
-                            if store.isBusy {
-                                Spacer()
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(store.isBusy || isClosing)
+                if let offer = subscriptionRefreshOffer {
+                    refreshSubscriptionButton(offer)
                 }
             } header: {
                 Text("还需要修改")
             } footer: {
-                Text(remedy.message + "。")
+                Text(problemsRemedyMessage + "。")
             }
         }
     }
 
-    /// What can be done on this device about the line (the shared rule, by its source as the library has it now).
-    private var lineRemedy: XDialEditorInputs.LineRemedy {
-        XDialEditorInputs.remedy(for: storedLine ?? XDialLine(id: id, name: name, type: type), in: store.library)
+    private static func notOnThisDevice(_ problems: [XDialEditorProblem], lineType: String) -> [XDialEditorProblem] {
+        problems.filter { XDialEditorInputs.place(for: $0, lineType: lineType, on: .iPhone) == .notOnThisDevice }
     }
 
-    /// "刷新订阅": the source's refresh, as the source list runs it (a refresh replaces the subscription's lines). What
-    /// came of it for this line is said at the top (`subscriptionRefreshStatus`): what it changed is mostly settings
-    /// without an input here (REALITY…), which no "已在别处更新" shows. A line it removed gets the "no longer in the
-    /// library" notice. The problems are worked out again over the refreshed line either way (a save takes the
-    /// library's value for every input left alone). A failure is the error banner.
+    /// The subscription "刷新订阅" would refresh, while that can still help: the line is in the library (one a refresh
+    /// removed is not brought back by another), its source has a subscription link, and no refresh from this form has
+    /// left it as it is now.
+    private var subscriptionRefreshOffer: (sourceID: String, sourceName: String)? {
+        guard let current = currentLine, lineAfterFormRefresh?.line != current,
+              case .subscription(let sourceID, let sourceName) = XDialLineRefresh.overwriter(of: current, in: store.library) else {
+            return nil
+        }
+        return (sourceID, sourceName)
+    }
+
+    /// What can be done on this device about what is left in "还需要修改":
+    /// - the line is gone (a refresh removed it; nothing else removes a line while this sheet is up): its subscription no
+    ///   longer has it (`messageAfterRefresh(lineRemoved: true)`), or, for any other source, what a manual line (the
+    ///   copy a save makes) allows;
+    /// - "刷新订阅" from this form left the line as it is: the subscription's line is like that
+    ///   (`messageAfterRefresh(lineRemoved: false)`);
+    /// - otherwise the shared remedy by the line's source as the library has it now.
+    private var problemsRemedyMessage: String {
+        if let opened = existingLine, currentLine == nil {
+            if case .subscription(_, let sourceName) = XDialLineRefresh.overwriter(of: opened, in: store.library) {
+                return XDialEditorInputs.messageAfterRefresh(lineRemoved: true, sourceName: sourceName)
+            }
+            return XDialEditorInputs.LineRemedy.deleteAndAddAgain.message
+        }
+        if let after = lineAfterFormRefresh, after.line == currentLine {
+            return XDialEditorInputs.messageAfterRefresh(lineRemoved: false, sourceName: after.sourceName)
+        }
+        return XDialEditorInputs.remedy(
+            for: currentLine ?? XDialLine(id: id, name: name, type: type),
+            in: store.library,
+            on: .iPhone
+        ).message
+    }
+
+    /// "刷新订阅「X」": spins only for this form's own refresh; any other work of the store (a refresh from the source
+    /// list, an import, a connection) only keeps it from being pressed.
+    private func refreshSubscriptionButton(_ offer: (sourceID: String, sourceName: String)) -> some View {
+        Button {
+            refreshSubscription(sourceID: offer.sourceID, sourceName: offer.sourceName)
+        } label: {
+            HStack {
+                Label("刷新订阅「\(offer.sourceName)」", systemImage: "arrow.clockwise")
+                if refreshingSourceName != nil {
+                    Spacer()
+                    ProgressView()
+                }
+            }
+        }
+        .disabled(store.isBusy || refreshingSourceName != nil || isClosing)
+    }
+
+    /// The rows at the top of the form about what the line's source does to it later (`XDialLineRefresh`): always the
+    /// note that a refresh (or a same-name import) puts back everything but the name and the enabled state, and, live,
+    /// which of the changes made here that would be (`revertNotice`). Nothing for a line nothing overwrites (added by
+    /// hand, or gone from the library: a save makes a manual copy).
+    @ViewBuilder
+    private var refreshNotesSection: some View {
+        if let current = currentLine, let note = XDialLineRefresh.overwriteNote(for: current, in: store.library) {
+            Section {
+                Label(note + "。", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let revert = revertNotice {
+                    Label(revert + "。", systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                        .font(.footnote)
+                        .foregroundStyle(XDialTheme.connecting)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    /// Which of the changes made here the line's next refresh puts back, said by the shared
+    /// `XDialLineRefresh.revertNotice`; `nil` for none. Compared: the line the form is built on (`existingLine`: as
+    /// opened, or as last loaded or refreshed) and what a save would write over that very line (the save's own
+    /// `XDialEditorMerge.lineUpdate`, with `current` that line), with the secrets the save would write. Not the form's
+    /// raw line: an untouched empty field of a secret the keychain lost, or a VMess / VLESS UUID kept in plain text on
+    /// the line, are no change for a save, and must not be one here either.
+    private var revertNotice: String? {
+        guard let base = existingLine, currentLine != nil else { return nil }
+        var typed: [String: String] = [:]
+        var inputProblems: [InputProblem] = []
+        let edited = makeLine(credentials: &typed, problems: &inputProblems)
+        var edit = XDialEditorMerge.lineUpdate(
+            original: base,
+            openedSecrets: openedSecrets,
+            edited: edited,
+            editedSecrets: typed,
+            current: base,
+            clearedReferences: clearedSecretRefs
+        )
+        if detourRemoved, edit.line.extra?.isEmpty == true {
+            // As `checkedDraft` tidies it.
+            edit.line.extra = nil
+        }
+        return XDialLineRefresh.revertNotice(
+            original: base,
+            originalSecrets: openedSecrets,
+            edited: edit.line,
+            editedSecrets: edit.credentials,
+            in: store.library
+        )
+    }
+
+    /// "刷新订阅": the source's refresh, as the source list runs it. A refresh replaces the subscription's lines: of
+    /// this line only the name and the enabled state stay, the rest becomes the subscription's again, also what was
+    /// changed and saved here before. Meanwhile "保存" and "载入最新值" wait (`refreshingSourceName`). Once done, a line
+    /// the refresh changed is loaded into the form ("载入最新值": inputs changed here keep the change), so the form
+    /// shows what the refresh brought and is built on it; what came of it is said at the top
+    /// (`subscriptionRefreshStatus`). A line it removed gets the "no longer in the library" notice. A failure is the
+    /// error banner.
     private func refreshSubscription(sourceID: String, sourceName: String) {
+        guard refreshingSourceName == nil, !isClosing else { return }
         let before = currentLine
         let beforeSecrets = before.map { XDialEditorReload.storedSecrets(of: $0, in: store.credentials) }
         subscriptionRefreshStatus = nil
+        lineAfterFormRefresh = nil
         errorMessage = nil
+        refreshingSourceName = sourceName
         Task { @MainActor in
+            defer { refreshingSourceName = nil }
             do {
                 _ = try await store.refreshSubscription(sourceID: sourceID)
                 guard !isClosing else { return }
-                let after = currentLine
-                if after == nil {
+                guard let after = currentLine else {
                     subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，里面已经没有这条线路。"
-                } else if after == before,
-                          after.map({ XDialEditorReload.storedSecrets(of: $0, in: store.credentials) }) == beforeSecrets {
-                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，这条线路没有变化。"
-                } else {
-                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，这条线路有变化。"
+                    return
                 }
+                let changed = after != before
+                    || XDialEditorReload.storedSecrets(of: after, in: store.credentials) != beforeSecrets
+                if changed {
+                    loadLatest()
+                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，这条线路已按订阅当前内容更新：除名称和启用状态外，本机之前对它的修改都已恢复成订阅里的内容。"
+                        + (hasUnsavedChanges ? "本页还没保存的修改仍保留在表单里，保存后生效。" : "")
+                } else {
+                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，这条线路没有变化。"
+                }
+                lineAfterFormRefresh = (after, sourceName)
             } catch {
                 guard !isClosing else { return }
                 errorMessage = "刷新订阅「\(sourceName)」失败：\(error.localizedDescription)"
@@ -3122,7 +3278,7 @@ private struct IOSLineEditorSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 if !Self.hasPasswordField(type) {
-                    lostSecretNote(existingLine?.credentialRef, label: main.label, fieldText: main.text, optional: false)
+                    lostSecretNote(existingLine?.credentialRef, label: main.label, fieldText: main.text, optional: false, offersRefresh: true)
                 }
             }
             if type == XDialConstants.lineTypeVLESS {
@@ -3155,7 +3311,8 @@ private struct IOSLineEditorSheet: View {
                     existingLine?.credentialRef,
                     label: main.label,
                     fieldText: main.text,
-                    optional: mainSecretIsOptional
+                    optional: mainSecretIsOptional,
+                    offersRefresh: true
                 )
             }
         }
@@ -3203,6 +3360,12 @@ private struct IOSLineEditorSheet: View {
                 Button("撤销去掉") {
                     detourRemoved = false
                 }
+                if let note = detourRefreshNote {
+                    Text(note + "。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 LabeledContent("前置代理") {
                     if let targetName {
@@ -3215,13 +3378,19 @@ private struct IOSLineEditorSheet: View {
                 Button("去掉前置代理", role: .destructive) {
                     detourRemoved = true
                 }
-                Text("本机不能更换前置代理，只能去掉；去掉后这条线路直接连接服务器。")
+                Text("本机不能更换前置代理，只能去掉；去掉后这条线路直接连接服务器。" + (detourRefreshNote.map { $0 + "。" } ?? ""))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             IOSFieldProblemRows(problems: problems, fields: [.detour])
         }
+    }
+
+    /// That the line's next refresh (or same-name import) brings its source's front proxy back
+    /// (`XDialLineRefresh.detourNote`), for a line in the library something overwrites.
+    private var detourRefreshNote: String? {
+        currentLine.flatMap { XDialLineRefresh.detourNote(for: $0, in: store.library) }
     }
 
     /// VMess / VLESS have only the UUID; SSH has its own password / key inputs.
@@ -3514,7 +3683,7 @@ private struct IOSLineEditorSheet: View {
                 ),
                 fields: [.wireGuardPrivateKey]
             )
-            lostSecretNote(existingLine?.wireguard?.privateKeyRef, label: "私钥", fieldText: wgPrivateKeyInput, optional: false)
+            lostSecretNote(existingLine?.wireguard?.privateKeyRef, label: "私钥", fieldText: wgPrivateKeyInput, optional: false, offersRefresh: true)
             TextField("Peer 服务器地址（必填）", text: $wgPeerServer)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -3689,8 +3858,9 @@ private struct IOSLineEditorSheet: View {
     }
 
     private func save() {
-        // Already saved (or discarded) and closing: the inputs may be emptied by now (`close()`).
-        guard !isClosing else { return }
+        // Already saved (or discarded) and closing: the inputs may be emptied by now (`close()`). Not while this
+        // form's "刷新订阅" runs: its merge would put the saved changes back right after.
+        guard !isClosing, refreshingSourceName == nil else { return }
         errorMessage = nil
         let checked = checkedDraft()
         guard checked.problems.isEmpty else {
@@ -5615,6 +5785,8 @@ private struct IOSUpdatedElsewhereNotice: View {
     let subject: String
     /// What typically changes it, when there is a usual cause worth naming.
     var example: String? = "例如订阅刷新"
+    /// "载入最新值" waits (the line editor's own "刷新订阅" is running).
+    var loadDisabled = false
     let onLoadLatest: () -> Void
 
     var body: some View {
@@ -5627,6 +5799,7 @@ private struct IOSUpdatedElsewhereNotice: View {
                 .foregroundStyle(XDialTheme.connecting)
                 .fixedSize(horizontal: false, vertical: true)
             Button("载入最新值", action: onLoadLatest)
+                .disabled(loadDisabled)
         } footer: {
             Text("「载入最新值」只刷新你没改动的输入框，已改动的保留。")
         }

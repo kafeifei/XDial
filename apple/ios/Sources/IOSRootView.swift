@@ -1313,10 +1313,22 @@ private struct IOSHomeTabView: View {
     // MARK: Credentials reset follow-up
 
     /// Stays up after "清除已保存的密码并继续" until closed or until every line has its password / key again; the
-    /// list follows what is still missing.
+    /// list follows what is still missing. Says what to do by where the lines come from, as the Mac's card does:
+    /// a line of a subscription with a link gets its secrets back when that subscription is refreshed (the source
+    /// list's "刷新"; `XDialLineRefresh.Overwriter.subscription`), every other one is filled in again ("去填写").
     private func credentialResetCard(missing: [XDialLine], backupAccount: String) -> some View {
         let preview = missing.prefix(5).map { "「\($0.name)」" }.joined(separator: "、")
         let tail = missing.count > 5 ? " 等" : ""
+        var subscriptionIDs: Set<String> = []
+        var fromSubscriptions = 0
+        for line in missing {
+            if case .subscription(let sourceID, _) = XDialLineRefresh.overwriter(of: line, in: store.library) {
+                subscriptionIDs.insert(sourceID)
+                fromSubscriptions += 1
+            }
+        }
+        let others = missing.count - fromSubscriptions
+        let subscriptionNames = store.library.sources.filter { subscriptionIDs.contains($0.id) }.map { "「\($0.name)」" }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "key.slash")
@@ -1327,6 +1339,16 @@ private struct IOSHomeTabView: View {
                     Text("钥匙串里损坏的凭据已清除，线路本身都还在：\(preview)\(tail)。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if fromSubscriptions > 0 {
+                        Text("来自订阅的 \(fromSubscriptions) 条：在「配置」的订阅来源里刷新\(subscriptionNames.joined(separator: "、"))，即可从订阅里重新取回；除名称和启用状态外，本机对这些订阅里线路的修改也会恢复。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if others > 0 {
+                        Text(fromSubscriptions > 0 ? "其余 \(others) 条：点「去填写」逐条重新填写。" : "点「去填写」逐条重新填写。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Text("原数据另存为钥匙串条目「\(backupAccount)」。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -1340,6 +1362,8 @@ private struct IOSHomeTabView: View {
                     credentialResetBackupAccount = nil
                 }
                 .buttonStyle(.bordered)
+                // The missing lines on the config page (a subscription line's editor offers "刷新订阅" under its lost
+                // secret too).
                 Button("去填写") {
                     onFillMissingCredentials()
                 }

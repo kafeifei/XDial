@@ -1119,6 +1119,62 @@ struct LineEditorSheet: View {
         }
     }
 
+    // MARK: Source refresh
+
+    /// The line being edited, when its next source refresh (or same-name import) will overwrite what is
+    /// saved here (`XDialLineRefresh.overwriter`). `nil` for a new line, one nothing overwrites, and one
+    /// deleted from the library meanwhile: saving that makes a new manual line.
+    private var lineOverwrittenByRefresh: XDialLine? {
+        guard let base = existingLine,
+              store.library.lines.contains(where: { $0.id == base.id }),
+              XDialLineRefresh.overwriter(of: base, in: store.library) != nil else {
+            return nil
+        }
+        return base
+    }
+
+    /// At the top of the form: the line comes from a subscription (or an import a same-name import lands
+    /// in again) and a refresh puts back everything but its name and enabled state.
+    private var refreshOverwriteNote: String? {
+        lineOverwrittenByRefresh.flatMap { XDialLineRefresh.overwriteNote(for: $0, in: store.library) }
+    }
+
+    /// Below that, live: "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容". The form is compared
+    /// with the line it was filled from (`baseLine`, which "载入最新值" moves) as saving would write it
+    /// over that line (`XDialEditorMerge.lineUpdate` with `current` the same line): an untouched empty
+    /// field of a secret the keychain lost, or a plain VMess / VLESS UUID, is no change, and every
+    /// secret field (later WireGuard peers' keys included) counts by what it holds.
+    private var refreshRevertNotice: String? {
+        guard let base = lineOverwrittenByRefresh else {
+            return nil
+        }
+        let draft = makeDraft().draft
+        let edit = XDialEditorMerge.lineUpdate(
+            original: base,
+            openedSecrets: openedSecrets,
+            edited: draft.line,
+            editedSecrets: draft.credentials,
+            current: base,
+            clearedReferences: clearedSecretRefs
+        )
+        return XDialLineRefresh.revertNotice(
+            original: base,
+            originalSecrets: openedSecrets,
+            edited: edit.line,
+            editedSecrets: edit.credentials,
+            in: store.library
+        )
+    }
+
+    /// Under the front proxy picker, once the front proxy differs from the line's: the next refresh
+    /// takes it back to the subscription's (the top of the form says so for every field already).
+    private var refreshDetourNote: String? {
+        guard let base = lineOverwrittenByRefresh, detourID != (base.detourTargetID ?? "") else {
+            return nil
+        }
+        return XDialLineRefresh.detourNote(for: base, in: store.library)
+    }
+
     var body: some View {
         // Until the first press of "保存" nothing is flagged; from then on the marks follow the form.
         let prepared = hasAttemptedSave ? prepareSave(recreatingDeletedLine: false) : nil
@@ -1134,6 +1190,20 @@ struct LineEditorSheet: View {
                             .font(.callout)
                             .foregroundStyle(XDialTheme.connecting)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let overwriteNote = refreshOverwriteNote {
+                    Section {
+                        Label(overwriteNote, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let revertNotice = refreshRevertNotice {
+                            Label(revertNotice, systemImage: "arrow.uturn.backward")
+                                .font(.callout)
+                                .foregroundStyle(XDialTheme.connecting)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 basicSection(problems)
@@ -1894,6 +1964,12 @@ struct LineEditorSheet: View {
                 Text("此线路的连接先经过所选线路或线路组，再到达它自己的服务器。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            if let detourNote = refreshDetourNote {
+                Label(detourNote, systemImage: "arrow.uturn.backward")
+                    .font(.caption)
+                    .foregroundStyle(XDialTheme.connecting)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

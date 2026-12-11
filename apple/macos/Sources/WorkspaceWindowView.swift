@@ -885,7 +885,7 @@ public struct WorkspaceWindowView: View {
                     pendingDeleteTarget = nil
                 }
             } message: { target in
-                Text(withRunningScenarioNote(target.message, removing: target.removedScenarioIDs))
+                Text(withRunningScenarioNote(withLineRefreshNote(target.message, for: target), removing: target.removedScenarioIDs))
             }
             .confirmationDialog(
                 "确认停用系统扩展？",
@@ -2675,6 +2675,17 @@ public struct WorkspaceWindowView: View {
 
     fileprivate nonisolated static func removedScenarioIDs(_ impact: DeletionImpact) -> Set<String> {
         Set(impact.removedScenarios.map(\.id))
+    }
+
+    /// `message` plus, for a line its source's next refresh (or same-name import) adds back while the
+    /// subscription still has it, a sentence saying so (`XDialLineRefresh.deletionNote`).
+    private func withLineRefreshNote(_ message: String, for target: PendingDeleteTarget) -> String {
+        guard case .object(let impact) = target, impact.kind == .line,
+              let line = store.library.lines.first(where: { $0.id == impact.objectID }),
+              let note = XDialLineRefresh.deletionNote(for: line, in: store.library) else {
+            return message
+        }
+        return message + "\n\n" + note + "。"
     }
 
     /// `message` plus a sentence when the delete takes away the scenario the tunnel is running. Deleting

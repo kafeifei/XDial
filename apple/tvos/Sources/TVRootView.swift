@@ -1166,9 +1166,10 @@ private struct TVSharedBannersView: View {
         store.connectionPhase.isConnected && store.hasPendingRuntimeChanges
     }
 
+    /// 顶部的错误横幅。整库校验报的前置代理问题说「请去掉前置代理」，电视上做不到，换成本机能做的（`tvAdaptedCoreErrorText`）。
     private var visibleError: String? {
         if let actionError {
-            return actionError
+            return tvAdaptedCoreErrorText(actionError, library: store.library)
         }
         guard let error = store.lastError else {
             return nil
@@ -1176,7 +1177,7 @@ private struct TVSharedBannersView: View {
         if let shown = errorShownElsewhere, !shown.isEmpty, error.contains(shown) {
             return nil
         }
-        return error
+        return tvAdaptedCoreErrorText(error, library: store.library)
     }
 
     private var subscriptionWarningReport: SubscriptionWarningReport? {
@@ -1339,21 +1340,17 @@ private struct TVSharedBannersView: View {
         .background(XDialTheme.failed.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    /// 凭据重置后的后续指引。手动添加的线路可以直接点开编辑器填写；来自订阅的线路电视上不能编辑，
-    /// 刷新对应来源就能从订阅里重新取回密码（没有订阅地址的来源刷新不了，只能重新导入）。
+    /// 凭据重置后的后续指引。电视上当手动线路编辑的（没有来源或来源已被删除）可以直接点开编辑器填写；带来源的线路
+    /// 电视上不能编辑，按来源写本机能做的补救（刷新订阅 / 同名重新导入 / 删除来源后重新添加或导入，共享的 `remedy`）。
     private func credentialResetCard(_ followUp: TVCredentialResetFollowUp, missing: [XDialLine]) -> some View {
-        let manual = missing.filter { ($0.sourceID ?? "").isEmpty }
+        let manual = missing.filter { tvTreatsAsManual($0, in: store.library) }
         // 缺的那份密钥电视上没有输入框的（如 WireGuard 密钥、Hysteria2 混淆密码）不给「填写」按钮，写明本机能做的补救
         //（共享的 `XDialEditorInputs.remedy`）。三台设备的配置库互不同步，不指去别的设备。
         let places = Dictionary(manual.map { ($0.id, tvMissingCredentialPlace($0, library: store.library, credentials: store.credentials)) },
                                 uniquingKeysWith: { first, _ in first })
         let fillable = manual.filter { places[$0.id] == .thisDevice }
         let notHere = manual.filter { places[$0.id] == .notOnThisDevice }
-        let sourced = missing.filter { !($0.sourceID ?? "").isEmpty }
-        let sourceIDs = Set(sourced.compactMap(\.sourceID))
-        let sourceNames = store.library.sources
-            .filter { sourceIDs.contains($0.id) }
-            .map { "「\($0.name)」" }
+        let sourced = missing.filter { !tvTreatsAsManual($0, in: store.library) }
         let shownButtons = fillable.prefix(3)
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 16) {
@@ -1380,7 +1377,8 @@ private struct TVSharedBannersView: View {
                             .foregroundStyle(.secondary)
                     }
                     if !sourced.isEmpty {
-                        Text("来自订阅的 \(sourced.count) 条：到「订阅与配置」页刷新来源\(sourceNames.joined(separator: "、"))即可取回；没有订阅地址的来源需要重新导入。")
+                        Text("来自订阅或导入来源的 \(Self.lineList(sourced))电视上不能编辑，来源在「订阅与配置」页。"
+                            + tvRemedyText(for: sourced, in: store.library))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -2346,10 +2344,10 @@ private struct TVSubscriptionsTabView: View {
                 acc[sid, default: 0] += 1
             }
         }
-        // 各来源里引用的密码已不在钥匙串里的线路数（凭据被重置过）；订阅线路电视上不能编辑，在来源这一行提示怎么取回。
-        let missingCredentialCountBySourceID = store.linesMissingCredentials.reduce(into: [String: Int]()) { acc, line in
+        // 各来源里引用的密码已不在钥匙串里的线路（凭据被重置过）；带来源的线路电视上不能编辑，在来源这一行写本机能做的补救。
+        let missingCredentialsBySourceID = store.linesMissingCredentials.reduce(into: [String: [XDialLine]]()) { acc, line in
             if let sid = line.sourceID, !sid.isEmpty {
-                acc[sid, default: 0] += 1
+                acc[sid, default: []].append(line)
             }
         }
         return VStack(alignment: .leading, spacing: 14) {
@@ -2436,14 +2434,8 @@ private struct TVSubscriptionsTabView: View {
                             }
                         }
 
-                        if let missingCount = missingCredentialCountBySourceID[source.id], missingCount > 0 {
-                            let canRefresh = !(source.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            Label(
-                                canRefresh
-                                    ? "\(missingCount) 条线路需重新填写密码：点「刷新」从订阅里重新取回"
-                                    : "\(missingCount) 条线路需重新填写密码：这个来源没有订阅地址，刷新不了，请重新导入",
-                                systemImage: "key.slash"
-                            )
+                        if let missing = missingCredentialsBySourceID[source.id], !missing.isEmpty {
+                            Label(tvSourceMissingCredentialText(missing: missing, in: store.library), systemImage: "key.slash")
                             .font(.caption)
                             .foregroundStyle(XDialTheme.connecting)
                         }
@@ -2563,7 +2555,8 @@ private struct TVSubscriptionsTabView: View {
     }
 
     private var quickEndpointsAndLinesSection: some View {
-        let manualOrEndpointLines = store.library.lines.filter { ($0.sourceID ?? "").isEmpty || $0.isEndpoint }
+        // 来源已被删除、线路还在的，电视上当手动线路（`tvTreatsAsManual`）：列出来，也给「编辑」「删除」。
+        let manualOrEndpointLines = store.library.lines.filter { tvTreatsAsManual($0, in: store.library) || $0.isEndpoint }
         let subscriptionLineCount = store.library.lines.count - manualOrEndpointLines.count
         let missingCredentialIDs = Set(store.linesMissingCredentials.map(\.id))
 
@@ -2612,15 +2605,15 @@ private struct TVSubscriptionsTabView: View {
                                 .foregroundStyle(.secondary)
                             if missingCredentialIDs.contains(line.id),
                                let remedy = tvMissingCredentialRemedy(line, library: store.library, credentials: store.credentials) {
-                                // 电视上补不上的（订阅带来的端点不能编辑；手动线路缺的密钥没有输入框）：写明本机能做的补救，
-                                // 按来源分三种：刷新订阅 / 删除后重新导入 / 删除后重新添加或导入（共享的 `XDialEditorInputs.remedy`）。
+                                // 电视上补不上的（带来源的端点不能编辑；手动线路缺的密钥没有输入框）：写明本机能做的补救，按来源分：
+                                // 刷新订阅 / 同名重新导入 / 删除来源后重新添加或导入 / 删除这条线路后重新添加或导入（共享的 `remedy`）。
                                 Text(remedy)
                                     .font(.caption)
                                     .foregroundStyle(XDialTheme.connecting)
                             }
                         }
                         Spacer()
-                        if (line.sourceID ?? "").isEmpty {
+                        if tvTreatsAsManual(line, in: store.library) {
                             Button("编辑") {
                                 activeSheet = .line(.edit(line))
                             }
@@ -3045,14 +3038,16 @@ private let tvProblemRemedyRewrites: [(suffix: String, replacement: String)] = [
     ("，请启用它或换一个出口", "，请换一个兜底出口（\(tvCannotEnableLine)）"),
     // 第 N 条规则的出口「X」已停用
     ("，请启用它、换一个出口或停用这条规则", "，请选中这条规则「更换出口」或停用它（\(tvCannotEnableLine)）"),
-    // 线路组「X」没有可用的成员（场景的兜底出口或某条规则的出口用到了它）
-    ("，请给它添加线路或换一个出口", "，请把用到它的兜底出口或规则换一个出口（\(tvCannotEditGroup)）"),
+    // 线路组「X」没有可用的成员。它可能是场景直接用的出口，也可能经前置代理、别的线路组或规则集下载才用到：
+    // 知道是哪个场景时按场景的实际走法点名（`tvAdaptedScenarioProblems`），这里是不知道时的说法，不点名具体出口。
+    ("，请给它添加线路或换一个出口", "，请把经过它出站的兜底出口或规则换一个出口，或停用相关规则（\(tvCannotEditGroup)）"),
     // 第 N 条规则的规则集「R」用来下载的出口「X」已停用
     ("，请启用它或换一个下载出口", "，请选中这条规则停用或移除它（\(tvCannotEnableLine)，也不能更换下载出口）"),
-    // 线路的前置代理已被删除（线路编辑器；电视上不能改前置代理，保存按钮旁另有本机能做的补救）
-    ("，请重新选择或去掉前置代理", "（本机不能更换或去掉前置代理）"),
-    // 线路的前置代理「X」已停用（线路编辑器）
-    ("，请启用它或换一个前置代理", "（\(tvCannotEnableLine)，也不能更换前置代理）"),
+    // 线路的前置代理「X」已停用（线路编辑器；保存按钮旁另有本机能做的补救）
+    ("，请启用它或去掉前置代理", "（\(tvCannotEnableLine)，也不能更换或去掉前置代理）"),
+    // 线路的前置代理已被删除（线路编辑器）。整库校验报错里 Go 的「不能是「阻断」」「引用的线路或线路组…不存在」
+    // 也是这个结尾，在 `tvAdaptedCoreErrorText` 里改写。
+    ("，请去掉前置代理", "（本机不能更换或去掉前置代理）"),
     // 第 N 条规则的规则集已不存在：电视上不能给规则换规则集
     ("的规则集已不存在，请重新选择或删除这条规则", "的规则集已被删除，请选中这条规则把它移除"),
     // 第 N 条规则的出口已不存在
@@ -3063,8 +3058,9 @@ private let tvProblemRemedyRewrites: [(suffix: String, replacement: String)] = [
 /// - 新对象的 ID 由电视端自动生成，用户没法「换一个」，冲突时请他重试；
 /// - 办法里含电视上做不到的事（启用线路、编辑线路组、改前置代理 / 下载出口、给规则换规则集）的，换成做得到的办法
 ///  （见 `tvProblemRemedyRewrites`）；
-/// - 线路「A」的前置代理「B」已停用（场景用到了 A）：电视上能做的是把用到 A 的出口换掉；
+/// - 线路「A」的前置代理「B」已停用（场景用到了 A）：电视上能做的是把经过 A 出站的出口换掉；
 /// - 其余含「请启用它」的（共享层新加的说法）保留原文，注明本机不能启用线路，用户照其余办法做。
+/// 场景的问题用 `tvAdaptedScenarioProblems`，能说准是哪个出口。
 private func tvAdaptedProblems(_ problems: [XDialEditorProblem]) -> [XDialEditorProblem] {
     problems.map { problem in
         if problem.field == .objectID {
@@ -3074,16 +3070,10 @@ private func tvAdaptedProblems(_ problems: [XDialEditorProblem]) -> [XDialEditor
             let head = String(problem.message.dropLast(rewrite.suffix.count))
             return XDialEditorProblem(problem.field, head + rewrite.replacement)
         }
-        // 「线路「A」的前置代理「B」已停用，请启用它或给「A」换一个前置代理」：电视上既不能启用 B，也不能改 A 的前置代理。
-        let detourSuffix = "」换一个前置代理"
-        if problem.message.hasSuffix(detourSuffix),
-           let range = problem.message.range(of: "，请启用它或给「", options: .backwards),
-           range.upperBound <= problem.message.index(problem.message.endIndex, offsetBy: -detourSuffix.count) {
-            let owner = String(problem.message[range.upperBound..<problem.message.index(problem.message.endIndex, offsetBy: -detourSuffix.count)])
-            let head = String(problem.message[..<range.lowerBound])
+        if let (head, owner) = tvDetourOwnerProblem(problem.message) {
             return XDialEditorProblem(
                 problem.field,
-                head + "，请把用到「\(owner)」的兜底出口或规则换一个出口（\(tvCannotEnableLine)，也不能更换前置代理）"
+                head + "，请把经过「\(owner)」出站的兜底出口或规则换一个出口，或停用相关规则（\(tvCannotEnableLine)，也不能去掉前置代理）"
             )
         }
         if problem.message.contains("，请启用它") {
@@ -3093,15 +3083,201 @@ private func tvAdaptedProblems(_ problems: [XDialEditorProblem]) -> [XDialEditor
     }
 }
 
-/// 电视上补不上的那些线路，本机能做什么（共享的 `XDialEditorInputs.remedy`：刷新订阅 / 删除后重新导入 /
-/// 删除后重新添加或导入）。几条线路办法相同时说一次（「这些线路」），不同时逐条写。
-private func tvRemedyText(for lines: [XDialLine], in library: XDialLibrary) -> String {
-    let remedies = lines.map { XDialEditorInputs.remedy(for: $0, in: library) }
-    guard let first = remedies.first else { return "" }
-    if remedies.allSatisfy({ $0 == first }) {
-        return lines.count == 1 ? first.message : first.message.replacingOccurrences(of: "这条线路", with: "这些线路")
+/// 「线路「A」的前置代理「B」已停用，请启用它或去掉「A」的前置代理」拆成前半句和 A；不是这句时为 nil。
+private func tvDetourOwnerProblem(_ message: String) -> (head: String, owner: String)? {
+    let suffix = "」的前置代理"
+    guard message.hasSuffix(suffix),
+          let range = message.range(of: "，请启用它或去掉「", options: .backwards) else {
+        return nil
     }
-    return "本机改不了：" + zip(lines, remedies).map { "「\($0.name)」可以\($1.action)" }.joined(separator: "；")
+    let ownerEnd = message.index(message.endIndex, offsetBy: -suffix.count)
+    guard range.upperBound <= ownerEnd else {
+        return nil
+    }
+    return (String(message[..<range.lowerBound]), String(message[range.upperBound..<ownerEnd]))
+}
+
+/// 「线路组「G」没有可用的成员，请给它添加线路或换一个出口」拆成前半句和 G；不是这句时为 nil。
+private func tvEmptyGroupProblem(_ message: String) -> (head: String, group: String)? {
+    let prefix = "线路组「"
+    let suffix = "」没有可用的成员，请给它添加线路或换一个出口"
+    guard message.hasPrefix(prefix), message.hasSuffix(suffix), message.count > prefix.count + suffix.count else {
+        return nil
+    }
+    let head = String(message.dropLast("，请给它添加线路或换一个出口".count))
+    return (head, String(message.dropFirst(prefix.count).dropLast(suffix.count)))
+}
+
+/// 场景的问题换成电视上的说法（`tvAdaptedProblems`），并把「线路组「G」没有可用的成员」「线路「A」的前置代理「B」
+/// 已停用」两句的办法说准：场景可能直接拿 G / A 当出口，也可能经前置代理、别的线路组或规则集下载才用到它们，
+/// 按场景实际的走法点名兜底出口和第几条规则（`tvExitAdvice`）。对不上（名称找不到等）时用不点名的说法。
+private func tvAdaptedScenarioProblems(
+    _ problems: [XDialEditorProblem],
+    scenario: XDialScenario,
+    in library: XDialLibrary
+) -> [XDialEditorProblem] {
+    problems.map { problem in
+        if let (head, groupName) = tvEmptyGroupProblem(problem.message),
+           let advice = tvExitAdvice(reaching: Set(library.groups.filter { $0.name == groupName }.map(\.id)),
+                                     subject: "它", scenario: scenario, in: library) {
+            return XDialEditorProblem(problem.field, head + "，" + advice + "（\(tvCannotEditGroup)）")
+        }
+        if let (head, owner) = tvDetourOwnerProblem(problem.message),
+           let advice = tvExitAdvice(reaching: Set(library.lines.filter { $0.name == owner }.map(\.id)),
+                                     subject: "「\(owner)」", scenario: scenario, in: library) {
+            return XDialEditorProblem(problem.field, head + "，" + advice + "（\(tvCannotEnableLine)，也不能去掉前置代理）")
+        }
+        return tvAdaptedProblems([problem])[0]
+    }
+}
+
+/// 场景里经过 `targets`（线路或线路组的 ID）出站的地方，各自在电视上怎么换掉：
+/// - 兜底出口：「换一个兜底出口」；
+/// - 规则的出口：「选中第 N 条规则「更换出口」或停用它」；
+/// - 规则的规则集经它下载：「选中第 N 条规则停用或移除它」（电视上不能换下载出口）。
+/// 不是直接用、而是经前置代理或别的线路组用到的，先说一句经过了 `subject`。走法与共享的场景校验一致：沿线路的前置代理、
+/// 线路组的成员（含嵌套，跳过停用的成员）找，停用的线路不再往下走，只看启用的规则。一处也没找到时为 nil。
+private func tvExitAdvice(
+    reaching targets: Set<String>,
+    subject: String,
+    scenario: XDialScenario,
+    in library: XDialLibrary
+) -> String? {
+    guard !targets.isEmpty else { return nil }
+    let lineByID = Dictionary(library.lines.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let groupByID = Dictionary(library.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let ruleSetByID = Dictionary(library.ruleSets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    /// nil：碰不到；true：就是它；false：经别的线路或线路组碰到。
+    func reach(from start: String) -> Bool? {
+        if targets.contains(start) { return true }
+        var visited: Set<String> = []
+        var pending = [start]
+        while let id = pending.popLast() {
+            guard !id.isEmpty, visited.insert(id).inserted else { continue }
+            if targets.contains(id) { return false }
+            if let line = lineByID[id] {
+                if line.isEnabled, let detour = line.detourTargetID {
+                    pending.append(detour)
+                }
+            } else if let group = groupByID[id] {
+                for member in library.effectiveGroupMembers(group) where lineByID[member]?.isEnabled != false {
+                    pending.append(member)
+                }
+            }
+        }
+        return nil
+    }
+    func rules(_ numbers: [Int]) -> String {
+        "第 " + numbers.map(String.init).joined(separator: "、") + " 条规则"
+    }
+    func them(_ numbers: [Int]) -> String { numbers.count == 1 ? "它" : "它们" }
+    func these(_ numbers: [Int]) -> String { numbers.count == 1 ? "这条规则" : "这些规则" }
+
+    var advice: [String] = []
+    let finalID = scenario.finalLineID.isEmpty ? XDialConstants.lineDirect : scenario.finalLineID
+    switch reach(from: finalID) {
+    case true?: advice.append("请换一个兜底出口")
+    case false?: advice.append("兜底出口经前置代理或别的线路组用到了\(subject)，请换一个兜底出口")
+    case nil: break
+    }
+    var direct: [Int] = []
+    var indirect: [Int] = []
+    var downloads: [Int] = []
+    for (index, rule) in scenario.rules.enumerated() where rule.isEnabled {
+        switch reach(from: rule.lineID) {
+        case true?: direct.append(index + 1)
+        case false?: indirect.append(index + 1)
+        case nil: break
+        }
+        if let ruleSet = ruleSetByID[rule.ruleSetID], ruleSet.kind == XDialConstants.ruleSetRemote,
+           let detour = ruleSet.downloadDetour?.trimmingCharacters(in: .whitespacesAndNewlines), !detour.isEmpty,
+           reach(from: detour) != nil {
+            downloads.append(index + 1)
+        }
+    }
+    if !direct.isEmpty {
+        advice.append("请选中\(rules(direct))「更换出口」或停用\(them(direct))")
+    }
+    if !indirect.isEmpty {
+        advice.append("\(rules(indirect))的出口经前置代理或别的线路组用到了\(subject)，请选中\(these(indirect))「更换出口」或停用\(them(indirect))")
+    }
+    if !downloads.isEmpty {
+        advice.append("\(rules(downloads))的规则集要经过\(subject)下载，请选中\(these(downloads))停用或移除\(them(downloads))")
+    }
+    return advice.isEmpty ? nil : advice.joined(separator: "；")
+}
+
+/// 整库校验的报错（Go 核心的原话经共享 `CoreErrorHumanizer` 写成人话，一行一个问题）里，前置代理的问题说
+/// 「…，请去掉前置代理」（「不能是「阻断」」「引用的线路或线路组…不存在」），电视上做不到。以它结尾的每一行换成
+/// 本机能做的：认得出是哪条线路（「线路「A」的前置代理：…」，名称在库里唯一）就接上它的补救（共享的
+/// `XDialEditorInputs.remedy(on: .tv)`），否则只注明本机做不到。其余文字原样。
+private func tvAdaptedCoreErrorText(_ text: String, library: XDialLibrary) -> String {
+    let suffix = "，请去掉前置代理"
+    guard text.contains(suffix) else { return text }
+    return text.components(separatedBy: "\n").map { row in
+        guard row.hasSuffix(suffix) else { return row }
+        let head = String(row.dropLast(suffix.count))
+        if let marker = head.range(of: "」的前置代理：", options: .backwards),
+           let open = head[..<marker.lowerBound].range(of: "线路「", options: .backwards) {
+            let name = String(head[open.upperBound..<marker.lowerBound])
+            let named = library.lines.filter { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == name }
+            if named.count == 1, let line = named.first {
+                let remedy = XDialEditorInputs.remedy(for: line, in: library, on: .tv)
+                return head + "（本机不能去掉前置代理，可以\(remedy.action)" + (remedy.caveat.map { "；\($0)" } ?? "") + "）"
+            }
+        }
+        return head + "（本机不能去掉前置代理）"
+    }.joined(separator: "\n")
+}
+
+/// 电视上当作手动线路的：没有来源，或来源已经不在库里（线路还在）。只有它们在电视上有「编辑」「删除」按钮；
+/// 共享的 `XDialEditorInputs.remedy(on: .tv)` 对它们给的也是「删除这条线路后重新添加或导入」，口径一致。
+private func tvTreatsAsManual(_ line: XDialLine, in library: XDialLibrary) -> Bool {
+    let sourceID = (line.sourceID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return sourceID.isEmpty || !library.sources.contains { $0.id == sourceID }
+}
+
+/// 电视上补不上的那些线路，本机能做什么（共享的 `XDialEditorInputs.remedy(on: .tv)`：刷新订阅 / 用同一个来源名称
+/// 重新导入 / 删除来源（连同其中的线路）后重新添加或导入 / 删除这条线路后重新添加或导入），连同这样做还会带来什么
+///（`caveat`：刷新或重新导入会恢复这个来源里各条线路的本机修改）。办法相同的线路合在一起说（「这些线路」），
+/// 只有一种办法时不列线路名；办法不同时分组写，每组列出线路名。
+private func tvRemedyText(for lines: [XDialLine], in library: XDialLibrary) -> String {
+    var groups: [(remedy: XDialEditorInputs.LineRemedy, lines: [XDialLine])] = []
+    for line in lines {
+        let remedy = XDialEditorInputs.remedy(for: line, in: library, on: .tv)
+        if let index = groups.firstIndex(where: { $0.remedy == remedy }) {
+            groups[index].lines.append(line)
+        } else {
+            groups.append((remedy, [line]))
+        }
+    }
+    func action(_ remedy: XDialEditorInputs.LineRemedy, count: Int) -> String {
+        count == 1 ? remedy.action : remedy.action.replacingOccurrences(of: "这条线路", with: "这些线路")
+    }
+    guard let first = groups.first else { return "" }
+    if groups.count == 1 {
+        return "本机改不了，可以\(action(first.remedy, count: first.lines.count))" + (first.remedy.caveat.map { "；\($0)" } ?? "")
+    }
+    return "本机改不了：" + groups.map { group in
+        let names = group.lines.prefix(3).map { "「\($0.name)」" }.joined(separator: "、")
+            + (group.lines.count > 3 ? "等 \(group.lines.count) 条" : "")
+        return "\(names)可以\(action(group.remedy, count: group.lines.count))" + (group.remedy.caveat.map { "（\($0)）" } ?? "")
+    }.joined(separator: "；")
+}
+
+/// 来源这一行「N 条线路需重新填写密码」的整句。同一来源的线路办法都一样（共享 `remedy(on: .tv)` 只看来源），按来源
+/// 说一次：有订阅地址的点旁边的「刷新」；没有的按 `XDialLineRefresh.overwriter`：能同名重新导入的说怎么导，否则删除
+/// 来源（连同其中的线路）后重新添加或导入。刷新 / 重新导入会恢复来源里各条线路的本机修改，照共享的 `caveat` 写上。
+private func tvSourceMissingCredentialText(missing: [XDialLine], in library: XDialLibrary) -> String {
+    let these = missing.count == 1 ? "这条线路" : "这些线路"
+    let head = "\(missing.count) 条线路需重新填写密码："
+    guard let first = missing.first else { return head }
+    let remedy = XDialEditorInputs.remedy(for: first, in: library, on: .tv)
+    let caveat = remedy.caveat.map { "；\($0)" } ?? ""
+    if case .updateSubscription = remedy {
+        return head + "点「刷新」，按订阅当前内容更新\(these)\(caveat)"
+    }
+    return head + "这个来源没有订阅地址，刷新不了；可以\(remedy.action.replacingOccurrences(of: "这条线路", with: these))\(caveat)"
 }
 
 /// 这条线路缺的凭据（引用在、钥匙串里没有值）电视上的编辑器能不能补：共享校验对它报的「之前保存的值已经不在
@@ -3123,15 +3299,17 @@ private func tvMissingCredentialPlace(_ line: XDialLine, library: XDialLibrary, 
     )
 }
 
-/// 线路列表里缺密钥的线路下方那句话。手动添加、电视上就能填的不写（行里有「编辑」）；其余（订阅带来的端点电视上
-/// 不能编辑，手动线路缺的密钥电视上没有输入框）写本机能做的补救，按来源分三种（共享的 `XDialEditorInputs.remedy`）：
-/// 「本机改不了，可以刷新订阅「X」重新取回这条线路」/「…删除这条线路后重新导入」/「…删除这条线路后重新添加或导入」。
+/// 线路列表里缺密钥的线路下方那句话。电视上当手动线路编辑（`tvTreatsAsManual`）、编辑器里就能填的不写（行里有
+/// 「编辑」）；其余（带来源的端点电视上不能编辑，手动线路缺的密钥电视上没有输入框）写本机能做的补救（共享的
+/// `XDialEditorInputs.remedy(on: .tv)` 的整句）：「本机改不了，可以刷新订阅「X」，按订阅当前内容更新这条线路；…」/
+/// 「…用来源名称「X」重新导入同一份内容…」/「…删除来源「X」（连同其中的线路）后，重新添加或导入这条线路」/
+/// 「…删除这条线路后重新添加或导入」。
 private func tvMissingCredentialRemedy(_ line: XDialLine, library: XDialLibrary, credentials: [String: String]) -> String? {
-    if (line.sourceID ?? "").isEmpty,
+    if tvTreatsAsManual(line, in: library),
        tvMissingCredentialPlace(line, library: library, credentials: credentials) == .thisDevice {
         return nil
     }
-    return XDialEditorInputs.remedy(for: line, in: library).message
+    return XDialEditorInputs.remedy(for: line, in: library, on: .tv).message
 }
 
 private enum TVQuickLinePreset: String, Identifiable {
@@ -3399,7 +3577,8 @@ private struct TVNewScenarioSheet: View {
     }
 
     private func problems(for scenario: XDialScenario) -> [XDialEditorProblem] {
-        tvAdaptedProblems(XDialEditorValidation.problems(for: scenario, in: store.library, isNew: true))
+        tvAdaptedScenarioProblems(XDialEditorValidation.problems(for: scenario, in: store.library, isNew: true),
+                                   scenario: scenario, in: store.library)
     }
 
     var body: some View {
@@ -3419,7 +3598,7 @@ private struct TVNewScenarioSheet: View {
                 Section {
                     tvProblemRows(shownProblems, excluding: [.name, .objectID, .finalTarget])
                     if let errorMessage {
-                        TVFormFeedbackRow(message: errorMessage)
+                        TVFormFeedbackRow(message: tvAdaptedCoreErrorText(errorMessage, library: store.library))
                     }
                     Button("创建场景") { createScenario() }
                         .disabled(isClosing)
@@ -3688,7 +3867,7 @@ private struct TVScenarioEditorSheet: View {
                     TVExitPickerRow(title: "兜底出口", store: store, selection: $draftFinalLineID)
                     // 反馈紧贴在「保存场景设置」上方。
                     if let feedback, feedback.place == .settings {
-                        TVFormFeedbackRow(message: feedback.message, style: feedback.style)
+                        TVFormFeedbackRow(message: tvAdaptedCoreErrorText(feedback.message, library: store.library), style: feedback.style)
                     } else if hasUnsavedSettings {
                         TVFormFeedbackRow(message: "名称或兜底出口有改动，还没有保存。", style: .note)
                     }
@@ -3745,7 +3924,7 @@ private struct TVScenarioEditorSheet: View {
                         .pickerStyle(.navigationLink)
                         TVExitPickerRow(title: "目标出口", store: store, selection: $newRuleTargetID)
                         if let feedback, feedback.place == .addRule {
-                            TVFormFeedbackRow(message: feedback.message, style: feedback.style)
+                            TVFormFeedbackRow(message: tvAdaptedCoreErrorText(feedback.message, library: store.library), style: feedback.style)
                         }
                         Button("添加到规则列表末尾（立即保存）") {
                             addRule()
@@ -3760,7 +3939,7 @@ private struct TVScenarioEditorSheet: View {
                 if store.library.scenarios.count > 1 {
                     Section {
                         if let feedback, feedback.place == .delete {
-                            TVFormFeedbackRow(message: feedback.message, style: feedback.style)
+                            TVFormFeedbackRow(message: tvAdaptedCoreErrorText(feedback.message, library: store.library), style: feedback.style)
                         }
                         Button("删除此场景", role: .destructive) {
                             showDeleteConfirm = true
@@ -4031,7 +4210,8 @@ private struct TVScenarioEditorSheet: View {
         }
         mutate(&candidate.rules)
         // 改完的场景先过共享校验（比如启用一条指向已停用线路的规则），说法与其余两端一致。
-        let problems = tvAdaptedProblems(XDialEditorValidation.problems(for: candidate, in: store.library))
+        let problems = tvAdaptedScenarioProblems(XDialEditorValidation.problems(for: candidate, in: store.library),
+                                                 scenario: candidate, in: store.library)
         guard problems.isEmpty else {
             feedback = Feedback(place: place, message: problems.summary)
             return false
@@ -4101,7 +4281,8 @@ private struct TVScenarioEditorSheet: View {
         edited.finalLineID = draftFinalLineID
         let candidate = XDialEditorMerge.mergingScenario(original: settingsBaseline, edited: edited, current: current)
         // 名称、兜底出口（以及库里现有的规则）能不能存，由共享校验决定。
-        let problems = tvAdaptedProblems(XDialEditorValidation.problems(for: candidate, in: store.library))
+        let problems = tvAdaptedScenarioProblems(XDialEditorValidation.problems(for: candidate, in: store.library),
+                                                 scenario: candidate, in: store.library)
         guard problems.isEmpty else {
             feedback = Feedback(place: .settings, message: problems.summary)
             return
@@ -4776,13 +4957,13 @@ private struct TVNewLineSheet: View {
     /// 私钥 SSH 线路的凭据丢失后，电视上认不出它原来用私钥（依据就是丢掉的那份值），密码框照常显示；
     /// 这句话说明两种情况各该怎么办（私钥电视上填不了，写本机能做的补救）。输入框下方的说明与保存按钮旁的问题用同一句。
     private var sshLostCredentialText: String {
-        let remedy = (currentLine ?? editingLine).map { XDialEditorInputs.remedy(for: $0, in: store.library) } ?? .deleteAndAddAgain
+        let remedy = (currentLine ?? editingLine).map { XDialEditorInputs.remedy(for: $0, in: store.library, on: .tv) } ?? .deleteAndAddAgain
         return "这条线路原来的凭据已丢失：用密码登录的话可在这里重新填写；如果它用的是私钥，\(remedy.message)"
     }
 
     /// 电视上只能改名的线路（如 WireGuard），其余参数本机能做的补救（共享的 `XDialEditorInputs.remedy`）。
     private var renameOnlyRemedy: String {
-        let remedy = (currentLine ?? editingLine).map { XDialEditorInputs.remedy(for: $0, in: store.library) } ?? .deleteAndAddAgain
+        let remedy = (currentLine ?? editingLine).map { XDialEditorInputs.remedy(for: $0, in: store.library, on: .tv) } ?? .deleteAndAddAgain
         return "本机改不了，可以\(remedy.action)。"
     }
 
@@ -4817,15 +4998,26 @@ private struct TVNewLineSheet: View {
     /// 否则表单一直锁在「私钥 SSH」、密码框不出现，用户没有路可走。载入后按「凭据丢失」处理（密码框 + 说明，
     /// 和刚打开一条丢了凭据的线路一样），不当成认证方式改了：共享的 `sshUsesPrivateKeyIfKnown` 对丢失的值给 nil。
     private var isUpdatedElsewhere: Bool {
-        guard !isClosing, let current = currentLine, let editingLine, let latest = latestInputs else { return false }
-        if latest != shownInputs {
-            return true
-        }
+        guard !isClosing, let latest = latestInputs else { return false }
+        return latest != shownInputs || sshKeyLostSinceFilled
+    }
+
+    /// 私钥登录的 SSH 线路，表单填入时（打开或上次「载入最新值」）私钥还在、现在从钥匙串里丢了：表单仍锁在私钥方式、
+    /// 没有密码框。点「载入最新值」后按凭据丢失处理，可以改填密码（见 `isUpdatedElsewhere`）。
+    private var sshKeyLostSinceFilled: Bool {
+        guard editsPrivateKeySSH, let current = currentLine, let editingLine else { return false }
         let keyWhenFilled = XDialEditorReload.sshUsesPrivateKeyIfKnown(editingLine, secrets: openedSecrets)
         let keyNow = XDialEditorReload.sshUsesPrivateKeyIfKnown(
             current, secrets: XDialEditorReload.storedSecrets(of: current, in: store.credentials)
         )
-        return editsPrivateKeySSH && keyWhenFilled == true && keyNow == nil
+        return keyWhenFilled == true && keyNow == nil
+    }
+
+    /// 私钥中途丢失、还没点「载入最新值」就保存时，凭据那条问题的说法：先说载入后可以改填密码（电视上就能做到），
+    /// 再说继续用私钥的话本机能做的补救。
+    private var sshKeyLostReloadText: String {
+        let remedy = (currentLine ?? editingLine).map { XDialEditorInputs.remedy(for: $0, in: store.library, on: .tv) } ?? .deleteAndAddAgain
+        return "这条线路的私钥已从钥匙串里丢失：点上方「载入最新值」后可以改用密码登录；要继续用私钥，\(remedy.message)"
     }
 
     /// 「载入最新值」（规则三端一致，见共享的 `XDialEditorReload`）：没改动的输入框换成库里的现值，改过的保留；
@@ -5010,7 +5202,7 @@ private struct TVNewLineSheet: View {
     // MARK: Problems
 
     /// 表单上有输入框（或选择项）对应的问题字段，问题直接标在那一项下方。不在其中的（REALITY、传输层、
-    /// WireGuard 参数、私钥……）电视端改不了，列在保存按钮旁，并说明去哪台设备改（`elsewhereRemedy`）。
+    /// WireGuard 参数、私钥……）电视端改不了，列在保存按钮旁，并写本机能做的补救（`saveAreaRemedy`）。
     /// 清单在共享层（`XDialEditorInputs.tvLineFields`），与「哪台设备能改」的判断同一份。
     private var editableProblemFields: Set<XDialEditorProblem.Field> {
         XDialEditorInputs.tvLineFields(forType: lineType, sshUsesPrivateKey: editsPrivateKeySSH)
@@ -5074,7 +5266,7 @@ private struct TVNewLineSheet: View {
         )
         // 编辑期间从钥匙串里丢了值的凭据：框里还显示着旧值，按「重新输入」写回（表单显示什么就存什么）；
         // 点过「不再使用」、又被刷新写回了的凭据不再放弃。两条规则都在共享层（`XDialEditorReload`）。
-        let edit = XDialEditorMerge.lineUpdate(
+        var edit = XDialEditorMerge.lineUpdate(
             original: original,
             openedSecrets: XDialEditorReload.storedSecretsForMerge(
                 opened: openedSecrets, currentLine: current, credentials: store.credentials
@@ -5086,6 +5278,11 @@ private struct TVNewLineSheet: View {
                 cleared: cleared, currentLine: current, credentials: store.credentials
             )
         )
+        // 来源已被删除、线路还在的，电视上当手动线路编辑（`tvTreatsAsManual`），存成手动线路：去掉指向已不存在来源的
+        // 来源 ID（整库校验会以「引用了不存在的来源」拒绝整个配置库）。来源还在的（编辑期间又导入回来了）照旧保留。
+        if edit.line.sourceID != nil, tvTreatsAsManual(edit.line, in: store.library) {
+            edit.line.sourceID = nil
+        }
         return LineSave(
             edit: edit,
             inputProblems: (typeChanged.map { [$0] } ?? []) + draft.inputProblems,
@@ -5110,6 +5307,13 @@ private struct TVNewLineSheet: View {
     /// SSH 密码框里粘进了私钥：共享层照常拦下（单行输入保不住私钥的换行），但它给的办法是「切到私钥方式」，
     /// 电视端没有这个方式，换成电视上做得到的说法。拦不拦仍由共享层决定。
     private func adaptedForTV(_ problem: XDialEditorProblem) -> XDialEditorProblem {
+        // 私钥 SSH 编辑期间私钥丢了、还没「载入最新值」：共享层说「请重新填写」，但表单锁在私钥方式、没有密码框。
+        if problem.field == .secret,
+           lineType == XDialConstants.lineTypeSSH,
+           sshKeyLostSinceFilled,
+           problem.message.contains("不在钥匙串里") {
+            return XDialEditorProblem(.secret, sshKeyLostReloadText)
+        }
         // SSH 凭据丢失：共享层说「请重新填写密码或私钥」，电视上填不了私钥，换成两种情况各自的办法。
         if problem.field == .secret,
            lineType == XDialConstants.lineTypeSSH,
@@ -5133,13 +5337,23 @@ private struct TVNewLineSheet: View {
     /// 是否有输入框由共享的 `XDialEditorInputs.place` 判断，补救用共享的 `XDialEditorInputs.remedy`。三台设备的配置库
     /// 互不同步，不指去别的设备。电视上能编辑的都是手动添加的线路，补救就是「删除这条线路后重新添加或导入」。
     /// 新建的线路还没存过，没有这类补救可说（问题照常列出）。
+    /// 保存按钮旁「本机能做什么」那一行：只看表单上没有输入项的问题。「请先载入最新值」（协议在别处变了）和私钥中途
+    /// 丢失（载入后能改填密码，那条问题里已写了补救）在电视上就能处理，不算。
+    private func saveAreaRemedy(for problems: [XDialEditorProblem], reloadFirst: XDialEditorProblem?) -> String? {
+        let editableFields = editableProblemFields
+        return elsewhereRemedy(for: problems.filter { problem in
+            !editableFields.contains(problem.field) && problem != reloadFirst
+                && !(problem.field == .secret && problem.message == sshKeyLostReloadText)
+        })
+    }
+
     private func elsewhereRemedy(for problems: [XDialEditorProblem]) -> String? {
         switch XDialEditorInputs.place(for: problems, lineType: lineType, on: .tv, sshUsesPrivateKey: editsPrivateKeySSH) {
         case .thisDevice:
             return nil
         case .notOnThisDevice:
             guard let line = currentLine ?? editingLine else { return nil }
-            return XDialEditorInputs.remedy(for: line, in: store.library).message
+            return XDialEditorInputs.remedy(for: line, in: store.library, on: .tv).message
         }
     }
 
@@ -5150,7 +5364,6 @@ private struct TVNewLineSheet: View {
         let problems = save.map { self.problems(for: $0) } ?? []
         // 「请先载入最新值」在电视上就能做到（横幅里的按钮），不算「本机改不了」。
         let reloadFirst = save?.typeChangedElsewhere
-        let editableFields = editableProblemFields
         return NavigationStack {
             ScrollViewReader { proxy in
                 Form {
@@ -5246,12 +5459,12 @@ private struct TVNewLineSheet: View {
                             ForEach(problems) { problem in
                                 TVFormFeedbackRow(message: problem.message)
                             }
-                            if let remedy = elsewhereRemedy(for: problems.filter { !editableFields.contains($0.field) && $0 != reloadFirst }) {
+                            if let remedy = saveAreaRemedy(for: problems, reloadFirst: reloadFirst) {
                                 TVFormFeedbackRow(message: remedy, style: .note)
                             }
                         }
                         if let errorMessage {
-                            TVFormFeedbackRow(message: errorMessage)
+                            TVFormFeedbackRow(message: tvAdaptedCoreErrorText(errorMessage, library: store.library))
                         }
                         Button(editingLine != nil ? "保存修改" : "保存线路") {
                             attemptSave(scrollingWith: proxy)
@@ -5536,7 +5749,7 @@ private struct TVNewLineSheet: View {
         if let reason = fallbackUnavailableReason {
             // 停用的线路电视上启用不了：写本机能做的补救（手动线路：删除后重新添加或导入）。
             if let line = currentLine, !line.isEnabled {
-                effect += "\n这条线路\(reason)，不能设为兜底出口（\(tvCannotEnableLine)；\(XDialEditorInputs.remedy(for: line, in: store.library).message)）。"
+                effect += "\n这条线路\(reason)，不能设为兜底出口（\(tvCannotEnableLine)；\(XDialEditorInputs.remedy(for: line, in: store.library, on: .tv).message)）。"
             } else {
                 effect += "\n这条线路\(reason)，不能设为兜底出口。"
             }
@@ -5675,7 +5888,8 @@ private struct TVNewLineSheet: View {
             preview.lines.append(edit.line)
         }
         if let change = requestedFallbackChange(in: preview, lineID: edit.line.id, lineName: edit.line.name) {
-            let scenarioProblems = tvAdaptedProblems(XDialEditorValidation.problems(for: change.scenario, in: preview))
+            let scenarioProblems = tvAdaptedScenarioProblems(XDialEditorValidation.problems(for: change.scenario, in: preview),
+                                                              scenario: change.scenario, in: preview)
             guard scenarioProblems.isEmpty else {
                 errorMessage = "没有保存：场景「\(change.scenario.name)」的兜底出口改不了。\n" + scenarioProblems.summary
                 return false
@@ -5737,7 +5951,8 @@ private struct TVNewLineSheet: View {
         guard let change = requestedFallbackChange(in: store.library, lineID: lineID, lineName: lineName) else {
             return nil
         }
-        if let reason = tvAdaptedProblems(XDialEditorValidation.problems(for: change.scenario, in: store.library)).firstMessage {
+        if let reason = tvAdaptedScenarioProblems(XDialEditorValidation.problems(for: change.scenario, in: store.library),
+                                                  scenario: change.scenario, in: store.library).firstMessage {
             return "线路「\(lineName)」已保存，但没能改场景「\(change.scenario.name)」的兜底出口：\(reason)"
         }
         do {
