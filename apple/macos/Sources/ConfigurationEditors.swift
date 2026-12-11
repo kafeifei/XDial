@@ -35,7 +35,7 @@ struct SubscriptionImportSheet: View {
 
                 LabeledContent("来源名称") {
                     VStack(alignment: .leading, spacing: 4) {
-                        TextField("", text: $sourceName, prompt: Text("例如 公司节点 / 机场 A"))
+                        TextField("", text: $sourceName, prompt: Text("例如 公司线路 / 机场 A"))
                             .labelsHidden()
                             .multilineTextAlignment(.leading)
                             .textFieldStyle(.roundedBorder)
@@ -56,7 +56,7 @@ struct SubscriptionImportSheet: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("粘贴 Clash YAML、Surge 配置或 URI / Base64 节点列表")
+                        Text("粘贴 Clash YAML、Surge 配置，或 URI / Base64 格式的分享链接")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $rawContent)
@@ -69,7 +69,7 @@ struct SubscriptionImportSheet: View {
                 Toggle(isOn: $linesOnly) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("仅导入线路")
-                        Text("只导入节点，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。")
+                        Text("只导入线路，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -164,8 +164,9 @@ struct SubscriptionImportSheet: View {
 struct LineEditorSheet: View {
     @Bindable var store: AppStore
     let existingLine: XDialLine?
-    /// The line's secrets as they were when the sheet opened, keyed by credential reference. A value
-    /// still equal to this was not edited, and saving leaves the stored one alone.
+    /// The line's secrets as they were when the sheet opened, keyed by credential reference (only
+    /// those the keychain had). A value still equal to this was not edited, and saving leaves the
+    /// stored one alone (`XDialEditorMerge.lineUpdate`).
     private let openedSecrets: [String: String]
     /// What `secretInput` was pre-filled with; put back when the protocol returns to the stored one.
     private let openedSecretInput: String
@@ -181,6 +182,10 @@ struct LineEditorSheet: View {
     @State private var serverPortText: String
     @State private var username: String
     @State private var secretInput: String
+    /// References of the opened line whose secret the keychain no longer has and that the user gave up
+    /// with "不再使用": saving drops them (`clearedReferences` of `XDialEditorMerge.lineUpdate`).
+    /// Without this an untouched empty field keeps its reference and the shared rules ask for it again.
+    @State private var clearedSecretRefs: Set<String> = []
     /// Set when a protocol change emptied `secretInput` because the field now stands for something else.
     @State private var secretClearedNotice: String?
     @State private var uuid: String
@@ -216,6 +221,12 @@ struct LineEditorSheet: View {
     @State private var utlsFingerprint: String
     @State private var alpnText: String
     @State private var certificatePEMText: String
+    /// The OpenConnect gateway's certificate settings. Kept apart from the proxy TLS fields above (same
+    /// `tls` block in the library, different meaning): a CA certificate for the gateway must not turn
+    /// into a proxy's "自定义证书" when the protocol is switched, nor the other way round.
+    @State private var ocTLSServerName: String
+    @State private var ocTLSInsecure: Bool
+    @State private var ocCACertificatePEMText: String
     @State private var realityEnabled: Bool
     @State private var realityPublicKey: String
     @State private var realityShortID: String
@@ -259,6 +270,11 @@ struct LineEditorSheet: View {
     @State private var wgPeerKeepaliveText: String
     @State private var wgPeerReservedText: String
     @State private var wgPeerPSKInput: String
+    /// Pre-shared keys typed for the second and later peers, by their position in the line as opened.
+    /// Those peers have no full form here; only a key that went missing can be entered again.
+    @State private var wgExtraPeerPSKInputs: [Int: String] = [:]
+    /// Second and later peers (positions in the line as opened) the user removed from the line.
+    @State private var wgRemovedExtraPeers: Set<Int> = []
 
     // SSH: the single credential is either a password or a PEM private key (the compiler tells them apart
     // by the `-----BEGIN` marker). A stored key is never echoed back; it can only be replaced.
@@ -448,27 +464,16 @@ struct LineEditorSheet: View {
         }
     }
 
-    /// Reads one credential reference of a line: the main one, the Hysteria2 obfuscation password,
-    /// the OpenConnect TOTP secret and cookie, the Tailscale auth key, the WireGuard private key and
-    /// the first peer's pre-shared key. These are the secrets this editor shows.
-    private static let credentialSlots: [@Sendable (XDialLine) -> String?] = [
-        { $0.credentialRef },
-        { $0.obfsPasswordRef },
-        { $0.openconnect?.totpCredentialRef },
-        { $0.openconnect?.cookieRef },
-        { $0.tailscale?.authKeyRef },
-        { $0.wireguard?.privateKeyRef },
-        { $0.wireguard?.peers.first?.preSharedKeyRef }
-    ]
-
     init(store: AppStore, existingLine: XDialLine?) {
         self.store = store
         self.existingLine = existingLine
         let line = existingLine
 
+        // What `XDialEditorMerge.lineUpdate` compares the fields against: a reference whose secret
+        // the keychain no longer has is left out (its field shows empty).
         var opened: [String: String] = [:]
         for ref in line?.credentialRefs ?? [] {
-            if let value = store.credentials[ref] {
+            if let value = store.credentials[ref], !value.isEmpty {
                 opened[ref] = value
             }
         }
@@ -563,11 +568,17 @@ struct LineEditorSheet: View {
             initialTLSEnabled = Self.defaultTLSEnabled(for: lineType)
         }
         _tlsEnabled = State(initialValue: initialTLSEnabled)
-        _tlsServerName = State(initialValue: line?.tls?.serverName ?? "")
-        _tlsInsecure = State(initialValue: line?.tls?.insecure ?? false)
+        // `tls` of an OpenConnect line is about the gateway; of any other line, about the proxy.
+        let openedOpenConnectTLS = lineType == XDialConstants.lineTypeOpenConnect ? line?.tls : nil
+        let openedProxyTLS = lineType == XDialConstants.lineTypeOpenConnect ? nil : line?.tls
+        _tlsServerName = State(initialValue: openedProxyTLS?.serverName ?? "")
+        _tlsInsecure = State(initialValue: openedProxyTLS?.insecure ?? false)
         _utlsFingerprint = State(initialValue: line?.tls?.utlsFingerprint ?? "")
         _alpnText = State(initialValue: (line?.tls?.alpn ?? []).joined(separator: ", "))
-        _certificatePEMText = State(initialValue: line?.tls?.certificatePEM ?? "")
+        _certificatePEMText = State(initialValue: openedProxyTLS?.certificatePEM ?? "")
+        _ocTLSServerName = State(initialValue: openedOpenConnectTLS?.serverName ?? "")
+        _ocTLSInsecure = State(initialValue: openedOpenConnectTLS?.insecure ?? false)
+        _ocCACertificatePEMText = State(initialValue: openedOpenConnectTLS?.certificatePEM ?? "")
         _realityEnabled = State(initialValue: line?.tls?.reality?.enabled ?? false)
         _realityPublicKey = State(initialValue: line?.tls?.reality?.publicKey ?? "")
         _realityShortID = State(initialValue: line?.tls?.reality?.shortID ?? "")
@@ -680,6 +691,7 @@ struct LineEditorSheet: View {
             isPresented: $showDeletedPrompt,
             kind: .line,
             objectName: existingLine?.name ?? "",
+            note: "将另存为一条新的手动线路：使用新的 ID，不再属于原来的订阅来源；密码等凭据另存一份，与其它线路互不影响。",
             onSaveAsNew: { save(recreatingDeletedLine: true) },
             onDiscard: { dismiss() }
         )
@@ -786,6 +798,72 @@ struct LineEditorSheet: View {
         }
     }
 
+    /// A reference of the opened line, while the form still shows that protocol, whose secret the
+    /// keychain no longer has (a credential reset, a lost keychain item): its field showed empty.
+    /// Left empty, the saved line keeps the reference and the shared rules ask to type it again.
+    private func lostSecretRef(_ ref: String?) -> String? {
+        guard let existingLine, existingLine.type == type,
+              let ref = ref?.trimmed.nilIfEmpty, openedSecrets[ref] == nil else {
+            return nil
+        }
+        return ref
+    }
+
+    /// The stored password of a TUIC line that keeps its UUID on the line (UUID + password layout),
+    /// when the keychain lost it.
+    private var tuicLostPasswordRef: String? {
+        guard type == XDialConstants.lineTypeTUIC,
+              existingLine?.uuid?.trimmed.nilIfEmpty != nil else {
+            return nil
+        }
+        return lostSecretRef(existingLine?.credentialRef)
+    }
+
+    /// What the field of the main secret (`credential_ref`) holds and calls it, under the current protocol.
+    private var mainSecretField: (text: String, label: String) {
+        switch type {
+        case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
+            return (uuid, "UUID")
+        case XDialConstants.lineTypeTUIC:
+            return tuicLostPasswordRef == nil ? (uuid, "UUID") : (secretInput, "密码")
+        case XDialConstants.lineTypeSSH:
+            return (sshUsesPrivateKey ? sshPrivateKeyDraft : secretInput, "密码或私钥")
+        default:
+            return (secretInput, "密码")
+        }
+    }
+
+    /// Under a secret field whose stored value is gone: says so and offers to give the secret up
+    /// ("不再使用"), which saving turns into dropping the reference. Typing a value instead
+    /// supersedes it. Nothing while the field holds text or the secret is still stored.
+    @ViewBuilder
+    private func lostSecretNote(_ ref: String?, label: String, fieldText: String) -> some View {
+        if let ref = lostSecretRef(ref), fieldText.trimmed.isEmpty {
+            HStack(spacing: 8) {
+                if clearedSecretRefs.contains(ref) {
+                    Text("保存后不再使用之前的\(label)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("撤销") {
+                        clearedSecretRefs.remove(ref)
+                    }
+                    .buttonStyle(.borderless)
+                } else {
+                    Label("钥匙串里已没有之前保存的\(label)，请重新填写", systemImage: "key.slash")
+                        .font(.caption)
+                        .foregroundStyle(XDialTheme.connecting)
+                    Spacer(minLength: 8)
+                    Button("不再使用") {
+                        clearedSecretRefs.insert(ref)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("不再需要它就点这里：保存后这条线路不再引用它")
+                }
+            }
+        }
+    }
+
     /// The private key already in the keychain for this SSH line, if any. Never shown in the UI.
     private var storedSSHPrivateKey: String? {
         guard let existingLine,
@@ -839,6 +917,7 @@ struct LineEditorSheet: View {
                     }
             }
             EditorProblemCaption(problems, .secret)
+            lostSecretNote(existingLine?.credentialRef, label: mainSecretField.label, fieldText: mainSecretField.text)
             secretClearedNoticeText
             if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
                 Text("UUID 保存在钥匙串，不写入配置库明文。")
@@ -965,6 +1044,7 @@ struct LineEditorSheet: View {
                 }
                 if !obfsType.isEmpty {
                     SecureField("混淆密码（存于钥匙串）", text: $obfsPasswordInput)
+                    lostSecretNote(existingLine?.obfsPasswordRef, label: "混淆密码", fieldText: obfsPasswordInput)
                 }
                 EditorProblemCaption(problems, .obfs)
                 TextField("上行带宽 (Mbps)", text: $upMbpsText, prompt: Text("留空则不限定（使用 BBR）"))
@@ -1003,7 +1083,8 @@ struct LineEditorSheet: View {
                         .autocorrectionDisabled()
                     if Self.supportsUTLS(type) {
                         Picker("uTLS 指纹", selection: $utlsFingerprint) {
-                            Text("不使用").tag("")
+                            // With Reality on, an empty fingerprint is not "none": the compiler uses chrome.
+                            Text(realityEnabled ? "默认 (chrome)" : "不使用").tag("")
                             choiceOptions(XDialEditorValidation.utlsFingerprints, current: utlsFingerprint)
                         }
                         EditorProblemCaption(problems, .tls)
@@ -1017,7 +1098,7 @@ struct LineEditorSheet: View {
                         realityFields
                         EditorProblemCaption(problems, .reality)
                     }
-                    certificateField(title: "自定义证书 (certificate，PEM，可选)")
+                    certificateField(title: "自定义证书 (certificate，PEM，可选)", text: $certificatePEMText)
                 }
             }
         }
@@ -1025,30 +1106,26 @@ struct LineEditorSheet: View {
 
     @ViewBuilder
     private var realityFields: some View {
+        // No fingerprint needed: with Reality on, an empty one means chrome (the compiler's default),
+        // which the uTLS picker above says.
         Toggle("Reality", isOn: $realityEnabled)
-            .onChange(of: realityEnabled) { _, isOn in
-                // The engine refuses a Reality client without uTLS.
-                if isOn, utlsFingerprint.trimmed.isEmpty {
-                    utlsFingerprint = "chrome"
-                }
-            }
         if realityEnabled {
             TextField("Reality 公钥 (public_key)", text: $realityPublicKey, prompt: Text("必填"))
                 .autocorrectionDisabled()
             TextField("Short ID (short_id)", text: $realityShortID, prompt: Text("可选"))
                 .autocorrectionDisabled()
-            Text("Reality 依赖 uTLS：请保留上面的 uTLS 指纹（常用 chrome），留空时引擎会拒绝该线路。")
+            Text("Reality 需要 uTLS 指纹；上面留空时连接会默认用 chrome。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private func certificateField(title: String) -> some View {
+    private func certificateField(title: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            TextEditor(text: $certificatePEMText)
+            TextEditor(text: text)
                 .font(.system(.caption, design: .monospaced))
                 .autocorrectionDisabled()
                 .frame(minHeight: 44)
@@ -1227,7 +1304,7 @@ struct LineEditorSheet: View {
         if detourID == XDialConstants.lineBlock {
             return "阻断（已失效：不能作为前置代理）"
         }
-        return "已失效的出口（已不存在）"
+        return "已删除的出口"
     }
 
     @ViewBuilder
@@ -1245,6 +1322,7 @@ struct LineEditorSheet: View {
                     }
                 }
             EditorProblemCaption(problems, .secret)
+            lostSecretNote(existingLine?.credentialRef, label: "登录密码", fieldText: secretInput)
             secretClearedNoticeText
             Picker("网关类型 (flavor)", selection: $ocFlavor) {
                 Text("默认 (anyconnect)").tag("")
@@ -1258,8 +1336,10 @@ struct LineEditorSheet: View {
             }
             SecureField("令牌密钥（TOTP 等，可选，存于钥匙串）", text: $totpSecretInput)
             EditorProblemCaption(problems, .openConnectToken)
+            lostSecretNote(existingLine?.openconnect?.totpCredentialRef, label: "令牌密钥", fieldText: totpSecretInput)
             SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
             EditorProblemCaption(problems, .openConnectCookie)
+            lostSecretNote(existingLine?.openconnect?.cookieRef, label: "Cookie", fieldText: ocCookieInput)
             Toggle("禁用 UDP (no_udp)", isOn: $ocNoUDP)
             TextField("内网域名后缀（逗号分隔）", text: $ocDomainsText)
         }
@@ -1275,9 +1355,9 @@ struct LineEditorSheet: View {
         }
 
         Section("网关证书") {
-            Toggle("跳过证书校验（自签证书网关）", isOn: $tlsInsecure)
-            TextField("SNI（可选，证书域名与网关地址不同时填写）", text: $tlsServerName)
-            certificateField(title: "自定义 CA 证书 (PEM，可选)")
+            Toggle("跳过证书校验（自签证书网关）", isOn: $ocTLSInsecure)
+            TextField("SNI（可选，证书域名与网关地址不同时填写）", text: $ocTLSServerName)
+            certificateField(title: "自定义 CA 证书 (PEM，可选)", text: $ocCACertificatePEMText)
         }
     }
 
@@ -1294,6 +1374,7 @@ struct LineEditorSheet: View {
                     }
                 }
             EditorProblemCaption(problems, .tailscaleAuthKey)
+            lostSecretNote(existingLine?.tailscale?.authKeyRef, label: "Auth Key", fieldText: secretInput)
             secretClearedNoticeText
             TextField("Exit Node（可选，填节点的 Tailscale IP 或主机名）", text: $tsExitNode)
             if let hint = tailscaleExitNodeHint {
@@ -1336,6 +1417,7 @@ struct LineEditorSheet: View {
             EditorProblemCaption(problems, .wireGuardLocalAddress)
             SecureField("私钥（存于钥匙串）", text: $wgPrivateKeyInput)
             EditorProblemCaption(problems, .wireGuardPrivateKey)
+            lostSecretNote(existingLine?.wireguard?.privateKeyRef, label: "私钥", fieldText: wgPrivateKeyInput)
             TextField("MTU", text: $wgMTUText, prompt: Text("可选，留空使用引擎默认值"))
             EditorProblemCaption(problems, .extra)
             secretClearedNoticeText
@@ -1347,15 +1429,92 @@ struct LineEditorSheet: View {
             TextField("Peer 公钥", text: $wgPeerPublicKey)
                 .autocorrectionDisabled()
             SecureField("预共享密钥（可选，存于钥匙串）", text: $wgPeerPSKInput)
-            TextField("Allowed IPs", text: $wgPeerAllowedIPsText, prompt: Text("逗号分隔；全部流量走隧道填 0.0.0.0/0, ::/0"))
+            lostSecretNote(existingLine?.wireguard?.peers.first?.preSharedKeyRef, label: "预共享密钥", fieldText: wgPeerPSKInput)
+            TextField("Allowed IPs", text: $wgPeerAllowedIPsText, prompt: Text("逗号分隔，单个地址可不带 /32、/128；全部流量走隧道填 0.0.0.0/0, ::/0"))
                 .autocorrectionDisabled()
             TextField("Keepalive（秒）", text: $wgPeerKeepaliveText, prompt: Text("可选，如 25"))
             TextField("Reserved", text: $wgPeerReservedText, prompt: Text("可选，0–255 的数字，逗号分隔，如 1, 2, 3"))
             EditorProblemCaption(problems, .wireGuardPeer)
-            if let peerCount = existingLine?.wireguard?.peers.count, peerCount > 1 {
-                Text("此线路共有 \(peerCount) 个 Peer，这里只编辑第一个；其余 Peer 保存时原样保留，要改动它们需通过分享链接/订阅导入。")
+        }
+
+        if type == XDialConstants.lineTypeWireGuard,
+           existingLine?.type == XDialConstants.lineTypeWireGuard,
+           (existingLine?.wireguard?.peers.count ?? 0) > 1 {
+            Section("其余 Peer") {
+                Text("这里只完整编辑第一个 Peer。其余 Peer 保存时原样保留；它们的预共享密钥丢失时可以在下面重新填写，也可以删掉不用的 Peer。要改它们的其它设置，请通过分享链接或订阅重新导入。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(wireGuardExtraPeers, id: \.index) { entry in
+                    wireGuardExtraPeerRow(entry)
+                }
+                if !wgRemovedExtraPeers.isEmpty {
+                    HStack {
+                        Text("已删除 \(wgRemovedExtraPeers.count) 个 Peer，保存后生效")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("恢复") {
+                            wgRemovedExtraPeers.removeAll()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        }
+    }
+
+    /// A second or later peer of the line as opened and still kept, with the number it has in the line
+    /// that would be saved (the shared messages count peers the same way).
+    private struct WireGuardExtraPeer {
+        let index: Int
+        let number: Int
+        let peer: XDialWireGuardPeer
+        /// Its pre-shared key reference names a value that is neither in the keychain nor was there when
+        /// the sheet was opened: the key has to be entered again (or the peer removed).
+        let isPreSharedKeyMissing: Bool
+    }
+
+    private var wireGuardExtraPeers: [WireGuardExtraPeer] {
+        guard let existingLine, existingLine.type == XDialConstants.lineTypeWireGuard,
+              let peers = existingLine.wireguard?.peers, peers.count > 1 else {
+            return []
+        }
+        var result: [WireGuardExtraPeer] = []
+        var number = 1
+        for (index, peer) in peers.enumerated().dropFirst() where !wgRemovedExtraPeers.contains(index) {
+            number += 1
+            // Empty counts as missing, as in `AppStore.linesMissingCredentials`.
+            let missing = peer.preSharedKeyRef?.trimmed.nilIfEmpty.map { ref in
+                (store.credentials[ref] ?? "").isEmpty && (openedSecrets[ref] ?? "").isEmpty
+            } ?? false
+            result.append(WireGuardExtraPeer(index: index, number: number, peer: peer, isPreSharedKeyMissing: missing))
+        }
+        return result
+    }
+
+    @ViewBuilder
+    private func wireGuardExtraPeerRow(_ entry: WireGuardExtraPeer) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("第 \(entry.number) 个 Peer：\(entry.peer.server):\(entry.peer.serverPort)")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button("删除这个 Peer", role: .destructive) {
+                    wgRemovedExtraPeers.insert(entry.index)
+                    wgExtraPeerPSKInputs.removeValue(forKey: entry.index)
+                }
+                .buttonStyle(.borderless)
+            }
+            if entry.isPreSharedKeyMissing {
+                SecureField(
+                    "第 \(entry.number) 个 Peer 的预共享密钥（之前保存的已丢失）",
+                    text: Binding(
+                        get: { wgExtraPeerPSKInputs[entry.index] ?? "" },
+                        set: { wgExtraPeerPSKInputs[entry.index] = $0 }
+                    )
+                )
             }
         }
     }
@@ -1468,7 +1627,8 @@ struct LineEditorSheet: View {
 
     // MARK: Saving
 
-    /// What saving writes: the line, and the secrets typed for it keyed by credential reference.
+    /// The form as a line, and what its secret fields hold keyed by that line's references (the
+    /// `edited` / `editedSecrets` of `XDialEditorMerge.lineUpdate`; for a new line, what is written).
     private struct Draft {
         var line: XDialLine
         var credentials: [String: String]
@@ -1483,56 +1643,63 @@ struct LineEditorSheet: View {
         var redundant: Set<XDialEditorProblem>
     }
 
-    /// The write a save performs.
-    private enum SaveWrite {
-        case create(XDialLine, credentials: [String: String])
-        case update(XDialLine, credentialChanges: [String: String])
-    }
-
     private struct PreparedSave {
-        var write: SaveWrite
+        /// What saving writes: from the shared `XDialEditorMerge` (the edit merged over the line as the
+        /// library holds it now, with exactly the secrets that change), or the new line as it is.
+        var edit: XDialLineEdit
         /// Everything that stops the save: input conversion first, then the shared rules applied to
         /// exactly what would be written.
         var problems: [XDialEditorProblem]
-        /// The line was deleted from the library while this sheet was open (checked as recreated).
+        /// The line was deleted from the library while this sheet was open (checked as the new manual
+        /// line it would be saved as).
         var lineWasDeleted: Bool
     }
 
     /// Builds what saving would write and checks it with the shared editor validation
     /// (`XDialEditorValidation.problems(for:credentials:in:isNew:)`); the form adds no rules of its own.
     private func prepareSave(recreatingDeletedLine: Bool) -> PreparedSave {
-        var built = makeDraft()
-        let write: SaveWrite
-        let checkedLine: XDialLine
-        let credentialChanges: [String: String]
-        let isNew: Bool
+        let built = makeDraft()
         var lineWasDeleted = false
-        if let existingLine,
-           let current = store.library.lines.first(where: { $0.id == existingLine.id }) {
-            // Only what was changed here goes over the line as the library holds it now.
-            let merged = EditorMerge.merging(original: existingLine, edited: built.draft.line, current: current)
-            credentialChanges = self.credentialChanges(draft: built.draft, merged: merged, current: current, original: existingLine)
-            write = .update(merged, credentialChanges: credentialChanges)
-            checkedLine = merged
-            isNew = false
-        } else {
-            if existingLine != nil {
-                // Deleted while open: saving it means creating it again, so it is checked as new.
+        let edit: XDialLineEdit
+        if let existingLine {
+            if let current = store.library.lines.first(where: { $0.id == existingLine.id }) {
+                // Only what was changed here goes over the line as the library holds it now; a secret
+                // is written only when retyped, deleted only when a field that showed it was emptied
+                // (or a lost one was given up with "不再使用").
+                edit = XDialEditorMerge.lineUpdate(
+                    original: existingLine,
+                    openedSecrets: openedSecrets,
+                    edited: built.draft.line,
+                    editedSecrets: built.draft.credentials,
+                    current: current,
+                    // A field typed into again after "不再使用" counts as retyped.
+                    clearedReferences: clearedSecretRefs.subtracting(built.draft.credentials.keys)
+                )
+            } else {
+                // Deleted while open: saved as a NEW manual line (`lineCopy`), never as the old one
+                // again. It gets an ID of its own (from the name, clear of every taken one), references
+                // of its own with the values copied (the form's, else those read when the sheet
+                // opened), and no source: nothing written can land on a secret another line still
+                // shares, and the next refresh of the old source cannot delete it again.
                 lineWasDeleted = !recreatingDeletedLine
-                if let sourceID = built.draft.line.sourceID,
-                   !store.library.sources.contains(where: { $0.id == sourceID }) {
-                    built.draft.line.sourceID = nil
-                }
+                edit = XDialEditorMerge.lineCopy(
+                    built.draft.line,
+                    editedSecrets: built.draft.credentials,
+                    fallbackSecrets: openedSecrets,
+                    newID: store.suggestedObjectID(basedOn: built.draft.line.name, kind: .line)
+                )
             }
-            credentialChanges = built.draft.credentials
-            write = .create(built.draft.line, credentials: built.draft.credentials)
-            checkedLine = built.draft.line
-            isNew = true
+        } else {
+            edit = XDialLineEdit(line: built.draft.line, credentials: built.draft.credentials, isNew: true)
         }
-        let credentials = XDialEditorValidation.effectiveCredentials(stored: store.credentials, changes: credentialChanges)
-        let shared = XDialEditorValidation.problems(for: checkedLine, credentials: credentials, in: store.library, isNew: isNew)
+        let shared = XDialEditorValidation.problems(
+            for: edit.line,
+            credentials: edit.effectiveCredentials(over: store.credentials),
+            in: store.library,
+            isNew: edit.isNew
+        )
         return PreparedSave(
-            write: write,
+            edit: edit,
             problems: mergingInputProblems(built.inputProblems, with: shared, redundant: built.redundant),
             lineWasDeleted: lineWasDeleted
         )
@@ -1548,46 +1715,18 @@ struct LineEditorSheet: View {
         }
         // Every problem is marked next to its field and listed at the bottom of the sheet.
         guard prepared.problems.isEmpty else { return }
+        let edit = prepared.edit
         do {
-            switch prepared.write {
-            case .create(let line, let credentials):
+            if edit.isNew {
                 // Refuses an ID that a line, a group or the engine already uses instead of replacing it.
-                try store.createLine(line, credentials: credentials)
-            case .update(let line, let credentialChanges):
-                try store.upsertLine(line, credentials: credentialChanges)
+                try store.createLine(edit.line, credentials: edit.credentials)
+            } else {
+                try store.upsertLine(edit.line, credentials: edit.credentials)
             }
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
         }
-    }
-
-    /// The secrets to write when saving over the line the library holds now. A secret that was not
-    /// retyped stays as stored (under whatever reference the library uses for it today); a reference
-    /// the saved line no longer has is deleted (the store keeps one that another line still shares).
-    private func credentialChanges(
-        draft: Draft,
-        merged: XDialLine,
-        current: XDialLine,
-        original: XDialLine
-    ) -> [String: String] {
-        var changes: [String: String] = [:]
-        for slot in Self.credentialSlots {
-            guard let mergedRef = slot(merged)?.trimmed.nilIfEmpty,
-                  let draftRef = slot(draft.line)?.trimmed.nilIfEmpty,
-                  let value = draft.credentials[draftRef] else {
-                continue
-            }
-            let sameReference = draftRef == slot(original)?.trimmed.nilIfEmpty
-            if sameReference, value == openedSecrets[draftRef] {
-                continue
-            }
-            changes[mergedRef] = value
-        }
-        for staleRef in current.credentialRefs.subtracting(merged.credentialRefs) {
-            changes[staleRef] = ""
-        }
-        return changes
     }
 
     /// Builds the line from the form. Only converts text into values: whether the line can be saved is
@@ -1693,16 +1832,34 @@ struct LineEditorSheet: View {
         var mainSecret: String?
         switch type {
         case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
-            // Same shape as subscription imports: the UUID lives in the keychain only, and the compiler
-            // reads the credential whenever the plaintext `uuid` field is empty. Any text is a valid
-            // UUID here (upstream maps it to a UUIDv5); an empty one is reported by the shared rules.
-            line.uuid = nil
-            mainSecret = cleanUUID.nilIfEmpty
+            if let existingLine, existingLine.type == type,
+               let storedUUID = existingLine.uuid?.trimmed.nilIfEmpty,
+               existingLine.credentialRef?.trimmed.nilIfEmpty == nil,
+               cleanUUID == storedUUID {
+                // An untouched UUID kept in plain text on the line (an older library, another editor):
+                // left where it is, so saving an unchanged line writes nothing new.
+                line.uuid = storedUUID
+                mainSecret = nil
+            } else {
+                // Same shape as subscription imports: the UUID lives in the keychain only, and the
+                // compiler reads the credential whenever the plaintext `uuid` field is empty. Any text
+                // is a valid UUID here (upstream maps it to a UUIDv5); an empty one is reported by the
+                // shared rules.
+                line.uuid = nil
+                mainSecret = cleanUUID.nilIfEmpty
+            }
         case XDialConstants.lineTypeTUIC:
             if cleanUUID.isEmpty {
                 // Nothing to read as the UUID: the shared rules ask for it (a password alone would be
                 // taken for the UUID and reported as a malformed one).
                 line.uuid = nil
+                mainSecret = nil
+            } else if cleanSecret.isEmpty, let lostPasswordRef = tuicLostPasswordRef,
+                      !clearedSecretRefs.contains(lostPasswordRef) {
+                // The line has a password the keychain lost (the field showed empty and still is):
+                // it keeps its UUID + password layout and the password is asked for again, instead of
+                // the UUID silently taking the password's place. "不再使用" makes it UUID-only.
+                line.uuid = cleanUUID
                 mainSecret = nil
             } else if cleanSecret.isEmpty {
                 line.uuid = nil
@@ -1780,10 +1937,11 @@ struct LineEditorSheet: View {
         if isOpenConnect {
             let baseTLS = existingLine?.type == type ? existingLine?.tls : nil
             var tls = baseTLS ?? XDialTLSOptions()
-            tls.insecure = mergedFlag(tlsInsecure, original: tls.insecure, defaultValue: false)
-            tls.serverName = tlsServerName.trimmed.nilIfEmpty
-            if cleanCertificate != (tls.certificatePEM ?? "").trimmed {
-                tls.certificatePEM = cleanCertificate.nilIfEmpty
+            tls.insecure = mergedFlag(ocTLSInsecure, original: tls.insecure, defaultValue: false)
+            tls.serverName = ocTLSServerName.trimmed.nilIfEmpty
+            let cleanCACertificate = ocCACertificatePEMText.trimmed
+            if cleanCACertificate != (tls.certificatePEM ?? "").trimmed {
+                tls.certificatePEM = cleanCACertificate.nilIfEmpty
             }
             line.tls = (baseTLS == nil && tls == XDialTLSOptions()) ? nil : tls
         } else if tlsMode == .unused {
@@ -1959,7 +2117,11 @@ struct LineEditorSheet: View {
             wg.mtu = Self.optionalNumber(wgMTUText, label: "MTU ", field: .extra, problems: &inputProblems)
 
             // The shared rules name the peer the way they count them: "Peer " alone, "第 1 个 Peer 的" among several.
-            let peerLabel = wg.peers.count > 1 ? "第 1 个 Peer 的" : "Peer "
+            // (Counted as saved: without the later peers removed here.)
+            let keptPeerCount = wg.peers.isEmpty
+                ? 1
+                : 1 + wg.peers.indices.dropFirst().filter { !wgRemovedExtraPeers.contains($0) }.count
+            let peerLabel = keptPeerCount > 1 ? "第 1 个 Peer 的" : "Peer "
             let peerPort = convertedPort(
                 wgPeerPortText,
                 label: "\(peerLabel)端口",
@@ -1997,11 +2159,18 @@ struct LineEditorSheet: View {
             } else {
                 peer.preSharedKeyRef = nil
             }
-            if wg.peers.isEmpty {
-                wg.peers = [peer]
-            } else {
-                wg.peers[0] = peer
+            // The second and later peers stay as they are, except the ones removed here and a lost
+            // pre-shared key entered again.
+            var extraPeers: [XDialWireGuardPeer] = []
+            for (index, var extra) in wg.peers.enumerated().dropFirst() where !wgRemovedExtraPeers.contains(index) {
+                if let typed = wgExtraPeerPSKInputs[index]?.trimmed.nilIfEmpty {
+                    let ref = extra.preSharedKeyRef?.trimmed.nilIfEmpty ?? "line:\(line.id):wg-psk-\(index + 1)"
+                    extra.preSharedKeyRef = ref
+                    lineCredentials[ref] = typed
+                }
+                extraPeers.append(extra)
             }
+            wg.peers = [peer] + extraPeers
             line.wireguard = wg
         } else {
             line.wireguard = nil
@@ -2016,6 +2185,14 @@ struct LineEditorSheet: View {
                 extra["detour"] = .string(detourID)
             }
             line.extra = extra.isEmpty ? nil : extra
+        }
+
+        // The fields are trimmed above. One still showing what was stored is handed over exactly as
+        // stored, so an untouched secret is never taken for a retyped one (and rewritten trimmed).
+        for (ref, value) in lineCredentials {
+            if let opened = openedSecrets[ref], opened != value, opened.trimmed == value {
+                lineCredentials[ref] = opened
+            }
         }
 
         return DraftResult(
@@ -2094,7 +2271,8 @@ struct GroupEditorSheet: View {
         let isNew = existingGroup == nil
         _testURL = State(initialValue: existingGroup?.testURL ?? (isNew ? "https://www.gstatic.com/generate_204" : ""))
         _interval = State(initialValue: existingGroup?.interval ?? (isNew ? "5m" : ""))
-        _toleranceText = State(initialValue: existingGroup?.toleranceMS.map(String.init) ?? (isNew ? "50" : ""))
+        // Empty means the default (50 ms), for a new group as well.
+        _toleranceText = State(initialValue: existingGroup?.toleranceMS.map(String.init) ?? "")
         _memberRuleProblems = State(initialValue: Self.memberRuleProblems(
             groupID: existingGroup?.id,
             mode: initialMode,
@@ -2159,8 +2337,8 @@ struct GroupEditorSheet: View {
             title = group.name
             badge = "线路组 · \(group.modeDisplayName)"
         } else {
-            title = "已失效的成员"
-            badge = "已不存在"
+            title = "已删除的成员"
+            badge = "已删除"
         }
         return MemberInfo(
             title: title,
@@ -2315,7 +2493,7 @@ struct GroupEditorSheet: View {
                     Text(source.name).tag(source.id)
                 }
                 if !followSourceID.isEmpty, !store.library.sources.contains(where: { $0.id == followSourceID }) {
-                    Text("已失效的来源（已不存在）").tag(followSourceID)
+                    Text("已删除的来源").tag(followSourceID)
                 }
             }
             EditorProblemCaption(problems, .followSource)
@@ -2368,10 +2546,10 @@ struct GroupEditorSheet: View {
             TextField("Test URL", text: $testURL, prompt: Text("https://www.gstatic.com/generate_204"))
                 .autocorrectionDisabled()
             EditorProblemCaption(problems, .testURL)
-            TextField("间隔", text: $interval, prompt: Text("例如 5m，最长 30m"))
+            TextField("间隔", text: $interval, prompt: Text("例如 5m"))
                 .autocorrectionDisabled()
             EditorProblemCaption(problems, .interval)
-            TextField("容差 (ms)", text: $toleranceText, prompt: Text("例如 50"))
+            TextField("容差 (ms)", text: $toleranceText, prompt: Text("留空使用默认 50 毫秒"))
             EditorProblemCaption(problems, .tolerance)
         }
     }
@@ -2526,16 +2704,16 @@ struct GroupEditorSheet: View {
     /// Builds what saving would write and checks it with the shared group rules
     /// (`XDialEditorValidation.problems(for:in:isNew:)`); the form adds no rules of its own.
     private func prepareSave(recreatingDeletedGroup: Bool) -> PreparedSave {
-        var inputProblems: [XDialEditorProblem] = []
-        // Only turning the text into a number; 0 is allowed (the compiler then leaves the engine default).
-        var tolerance: UInt16?
-        let toleranceInput = toleranceText.trimmed
-        if mode == XDialConstants.groupModeURLTest, !toleranceInput.isEmpty {
-            if let parsed = UInt16(toleranceInput) {
-                tolerance = parsed
-            } else {
-                inputProblems.append(XDialEditorProblem(.tolerance, "容差格式不正确：应为 0–65535 之间的整数（毫秒），或留空"))
-            }
+        // The shared tolerance rule: empty or 0 = the default (stored as nothing), 1–65535 ms. A malformed
+        // text is reported by `groupProblems(toleranceText:)` below. Text that still reads as what was
+        // stored keeps the stored value as it is.
+        let tolerance: UInt16?
+        if toleranceText.trimmed == (existingGroup?.toleranceMS.map(String.init) ?? "") {
+            tolerance = existingGroup?.toleranceMS
+        } else if case .success(let normalized) = XDialEditorValidation.normalizedTolerance(toleranceText) {
+            tolerance = normalized
+        } else {
+            tolerance = existingGroup?.toleranceMS
         }
 
         let cleanName = name.trimmed
@@ -2552,7 +2730,7 @@ struct GroupEditorSheet: View {
            let current = store.library.groups.first(where: { $0.id == existingGroup.id }) {
             // Only what was changed here goes over the group as the library holds it now, so a member
             // picked from the menu bar or the CLI in the meantime is not undone.
-            var merged = EditorMerge.merging(original: existingGroup, edited: group, current: current)
+            var merged = XDialEditorMerge.mergingGroup(original: existingGroup, edited: group, current: current)
             if let selected = merged.selected, selected != group.selected,
                !store.library.effectiveGroupMembers(merged).contains(selected) {
                 // A pick made elsewhere meanwhile, of a member this edit removed.
@@ -2568,10 +2746,15 @@ struct GroupEditorSheet: View {
             checked = group
             isNew = true
         }
-        let shared = XDialEditorValidation.problems(for: checked, in: store.library, isNew: isNew)
+        let shared = XDialEditorValidation.problems(
+            for: checked,
+            in: store.library,
+            isNew: isNew,
+            toleranceText: toleranceText
+        )
         return PreparedSave(
             write: write,
-            problems: mergingInputProblems(inputProblems, with: shared),
+            problems: shared,
             groupWasDeleted: groupWasDeleted
         )
     }
@@ -2801,7 +2984,7 @@ struct RuleSetEditorSheet: View {
             return "阻断（已失效：不能作为下载出口）"
         }
         guard !exits.exists(downloadDetour) else { return nil }
-        return "已失效的出口（已不存在）"
+        return "已删除的出口"
     }
 
     private func multilineField(_ title: String, text: Binding<String>) -> some View {
@@ -2888,7 +3071,7 @@ struct RuleSetEditorSheet: View {
         if let existingRuleSet,
            let current = store.library.ruleSets.first(where: { $0.id == existingRuleSet.id }) {
             // Only what was changed here goes over the rule set as the library holds it now.
-            let merged = EditorMerge.merging(original: existingRuleSet, edited: rs, current: current)
+            let merged = XDialEditorMerge.mergingRuleSet(original: existingRuleSet, edited: rs, current: current)
             write = .update(merged)
             checked = merged
             isNew = false
@@ -3100,7 +3283,7 @@ struct SourceEditorSheet: View {
         if let current = store.library.sources.first(where: { $0.id == existingSource.id }) {
             // Only what was changed here goes over the source as the library holds it now, so an
             // update that ran in the meantime keeps its timestamp and warnings.
-            let merged = EditorMerge.merging(original: existingSource, edited: updated, current: current)
+            let merged = XDialEditorMerge.mergingSource(original: existingSource, edited: updated, current: current)
             write = .update(merged)
             checked = merged
             isNew = false
@@ -3350,69 +3533,6 @@ private func convertedPort(
     return nil
 }
 
-// MARK: - Saving Over a Changed Library
-
-/// An editor works on the copy of an object it was opened with, while the library can change underneath
-/// it: a subscription update, the CLI, a member picked from the menu bar. Writing that copy back whole
-/// would undo those changes. So a save carries over only what the editor changed: every part that is
-/// still equal to the opening copy takes the value the library holds now.
-enum EditorMerge {
-    /// `edited`, with everything the editor left as it was in `original` replaced by `current`.
-    /// Objects are compared field by field (nested ones too); lists count as one value.
-    static func merging<Value: Codable>(original: Value, edited: Value, current: Value) -> Value {
-        guard let originalTree = jsonTree(of: original),
-              let editedTree = jsonTree(of: edited),
-              let currentTree = jsonTree(of: current),
-              let mergedTree = merge(original: originalTree, edited: editedTree, current: currentTree),
-              JSONSerialization.isValidJSONObject(mergedTree),
-              let mergedData = try? JSONSerialization.data(withJSONObject: mergedTree),
-              let merged = try? JSONDecoder().decode(Value.self, from: mergedData) else {
-            return edited
-        }
-        return merged
-    }
-
-    private static func jsonTree<Value: Encodable>(of value: Value) -> Any? {
-        guard let data = try? JSONEncoder().encode(value) else {
-            return nil
-        }
-        return try? JSONSerialization.jsonObject(with: data)
-    }
-
-    private static func merge(original: Any?, edited: Any?, current: Any?) -> Any? {
-        if isEqual(edited, original) {
-            return current
-        }
-        if let originalFields = original as? [String: Any],
-           let editedFields = edited as? [String: Any],
-           let currentFields = current as? [String: Any] {
-            var merged: [String: Any] = [:]
-            for key in Set(originalFields.keys).union(editedFields.keys).union(currentFields.keys) {
-                if let value = merge(
-                    original: originalFields[key],
-                    edited: editedFields[key],
-                    current: currentFields[key]
-                ) {
-                    merged[key] = value
-                }
-            }
-            return merged
-        }
-        return edited
-    }
-
-    private static func isEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
-        switch (lhs, rhs) {
-        case (nil, nil):
-            return true
-        case let (lhs?, rhs?):
-            return (lhs as AnyObject).isEqual(rhs)
-        default:
-            return false
-        }
-    }
-}
-
 private extension View {
     /// Asked when saving finds that the object being edited is no longer in the library.
     func deletedWhileEditingPrompt(
@@ -3474,10 +3594,12 @@ struct SourceAutoUpdateStatus {
         let prefix = "\(every)自动更新（App 运行期间）"
         if next <= now {
             scheduleText = "\(prefix)· 即将更新"
+        } else if let retry = store.subscriptionAutoUpdateRetryDate(forSourceID: source.id), retry >= next {
+            // Backing off after a failure, and the retry is what runs next (the store's own answer,
+            // not guessed from the last error).
+            scheduleText = "\(prefix)· 下次重试 \(retry.formatted(date: .abbreviated, time: .shortened))"
         } else {
-            // After a failure this is the retry time the store backed off to.
-            let label = failure == nil ? "下次" : "下次重试"
-            scheduleText = "\(prefix)· \(label) \(next.formatted(date: .abbreviated, time: .shortened))"
+            scheduleText = "\(prefix)· 下次 \(next.formatted(date: .abbreviated, time: .shortened))"
         }
     }
 

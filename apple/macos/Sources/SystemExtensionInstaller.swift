@@ -6,7 +6,14 @@ import ServiceManagement
 @preconcurrency import SystemExtensions
 
 public enum SystemExtensionState: Sendable, Equatable {
+    /// Not asked yet, or the last query did not get an answer (`statusDetail` says which).
     case unknown
+    /// Asked: no enabled copy of the extension is installed (never activated, or switched off in
+    /// System Settings, or on its way out).
+    case notActivated
+    /// Asked: an enabled copy is installed, but it is older than the one this app carries, or its
+    /// version cannot be compared. Activating again replaces it.
+    case updateRequired
     case activating
     case deactivating
     case needsUserApproval
@@ -21,6 +28,10 @@ public enum SystemExtensionState: Sendable, Equatable {
         switch self {
         case .unknown:
             return "未检查"
+        case .notActivated:
+            return "未激活"
+        case .updateRequired:
+            return "待更新"
         case .activating:
             return "正在请求激活..."
         case .deactivating:
@@ -202,21 +213,21 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                         needsApprovalHint = false
                         activeRequest = nil
                         pendingOperation = nil
-                        state = .unknown
-                        statusDetail = "检测到新版系统扩展（构建 \(installedBuild) → \(bundledBuild)），需激活更新"
+                        state = .updateRequired
+                        statusDetail = "已安装的系统扩展比本应用自带的旧（构建 \(installedBuild) → \(bundledBuild)），需要激活更新"
                     }
                 } else if bundledBuild == nil {
                     needsApprovalHint = false
                     activeRequest = nil
                     pendingOperation = nil
-                    state = .unknown
-                    statusDetail = "未能读取内置系统扩展构建号，等待激活校验"
+                    state = .updateRequired
+                    statusDetail = "读不出本应用自带的系统扩展构建号，无法确认已安装的是否为当前版本，需要重新激活校验"
                 } else {
                     needsApprovalHint = false
                     activeRequest = nil
                     pendingOperation = nil
-                    state = .unknown
-                    statusDetail = "无法解析已安装系统扩展构建号（\(enabledEntry.bundleVersion)），需重新激活"
+                    state = .updateRequired
+                    statusDetail = "读不懂已安装系统扩展的构建号（\(enabledEntry.bundleVersion)），无法确认是否为当前版本，需要重新激活"
                 }
                 return
             }
@@ -225,17 +236,17 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             activeRequest = nil
             pendingOperation = nil
             // A deactivation this app asked for is a known state, which the query just confirmed; it
-            // does not go back to "未检查".
+            // keeps its own label. Anything else found here is "未激活", with the detail saying why.
             if matching.contains(where: { $0.isUninstalling }) {
                 if state != .deactivationPendingReboot {
-                    state = .unknown
+                    state = .notActivated
                 }
-                statusDetail = "系统扩展正在卸载中，请等待完成或重启 Mac"
+                statusDetail = "系统扩展正在卸载，完成（或重启 Mac）之后才能重新激活"
+            } else if state == .deactivated {
+                statusDetail = DeactivationOutcome.completed.message
             } else {
-                if state != .deactivated {
-                    state = .unknown
-                }
-                statusDetail = "系统扩展尚未激活或已在系统设置中停用"
+                state = .notActivated
+                statusDetail = "系统扩展尚未激活，或已在系统设置中停用；连接时会自动请求激活，也可点“激活 / 更新扩展”"
             }
         } catch {
             if activeRequest != nil, state != .needsUserApproval {

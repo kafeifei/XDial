@@ -12,6 +12,8 @@ public struct MenuBarView: View {
     /// "去认证" for one OpenConnect endpoint (by endpoint tag).
     var onOpenOpenConnectAuth: ((String) -> Void)? = nil
     var onOpenTailscaleAuth: ((String) -> Void)? = nil
+    /// Opens the workspace on its line list.
+    var onOpenLines: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("com.kafeifei.xdial.menubar.groupsExpanded") private var groupsExpanded = true
@@ -27,7 +29,8 @@ public struct MenuBarView: View {
         controlService: ControlServiceStatus? = nil,
         onOpenWorkspace: @escaping () -> Void,
         onOpenOpenConnectAuth: ((String) -> Void)? = nil,
-        onOpenTailscaleAuth: ((String) -> Void)? = nil
+        onOpenTailscaleAuth: ((String) -> Void)? = nil,
+        onOpenLines: (() -> Void)? = nil
     ) {
         self.store = store
         self.extensionInstaller = extensionInstaller
@@ -37,6 +40,7 @@ public struct MenuBarView: View {
         self.onOpenWorkspace = onOpenWorkspace
         self.onOpenOpenConnectAuth = onOpenOpenConnectAuth
         self.onOpenTailscaleAuth = onOpenTailscaleAuth
+        self.onOpenLines = onOpenLines
     }
 
     public var body: some View {
@@ -157,7 +161,12 @@ public struct MenuBarView: View {
                     // Only while some line still lacks its secret: the notice may say none does.
                     if !store.linesMissingCredentials.isEmpty {
                         Button("去填写密码") {
-                            openWorkspaceAndDismiss()
+                            dismiss()
+                            if let onOpenLines {
+                                onOpenLines()
+                            } else {
+                                onOpenWorkspace()
+                            }
                         }
                     }
                     Button("知道了") {
@@ -307,7 +316,7 @@ public struct MenuBarView: View {
             let isSelected = scenario.id == store.activeScenarioID
             ScenarioOrbCard(
                 scenario: scenario,
-                finalLineName: targetNames[scenario.finalLineID] ?? "已失效的出口",
+                finalLineName: targetNames[scenario.finalLineID] ?? "已删除的出口",
                 isSelected: isSelected,
                 appliedScenarioID: store.appliedScenarioID,
                 phase: store.connectionPhase
@@ -379,7 +388,7 @@ public struct MenuBarView: View {
     private func runtimeGroupRow(_ group: RuntimeGroupSnapshot, targetNames: [String: String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("\(targetNames[group.tag] ?? "已不在配置库里的线路组") (\(group.members.count))")
+                Text("\(targetNames[group.tag] ?? "已删除的线路组") (\(group.members.count))")
                     .font(.caption.weight(.semibold))
                 Text(XDialConstants.groupModeDisplayName(group.type))
                     .font(.caption2)
@@ -434,7 +443,7 @@ public struct MenuBarView: View {
                     Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
                         .font(.caption)
                         .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                    Text(targetNames[member.tag] ?? "已不在配置库里的线路")
+                    Text(targetNames[member.tag] ?? "已删除的线路")
                         .font(.caption)
                         .lineLimit(1)
                     Spacer()
@@ -473,7 +482,7 @@ public struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(group.name) (\(members.count))")
                         .font(.caption.weight(.medium))
-                    Text("模式：\(group.modeDisplayName) · 当前：\(currentTarget.map { targetNames[$0] ?? "已失效的成员" } ?? "自动")")
+                    Text("模式：\(group.modeDisplayName) · 当前：\(currentTarget.map { targetNames[$0] ?? "已删除的成员" } ?? "自动")")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -485,7 +494,7 @@ public struct MenuBarView: View {
             }
 
             if group.mode == XDialConstants.groupModeSelector && !members.isEmpty {
-                Picker("预选节点", selection: Binding(
+                Picker("选用线路", selection: Binding(
                     get: { currentTarget ?? "" },
                     set: { newMember in
                         guard !newMember.isEmpty, newMember != currentTarget else { return }
@@ -503,7 +512,7 @@ public struct MenuBarView: View {
                     // The shared exit judgement: members that cannot carry traffic are listed with the
                     // reason and not offered; the current pick stays readable, marked "已失效".
                     ForEach(members, id: \.self) { memberID in
-                        Text(exits.optionTitle(targetNames[memberID] ?? "已失效的成员", id: memberID, selectedID: currentTarget ?? ""))
+                        Text(exits.optionTitle(targetNames[memberID] ?? "已删除的成员", id: memberID, selectedID: currentTarget ?? ""))
                             .tag(memberID)
                             .selectionDisabled(exits.reason(for: memberID) != nil && memberID != currentTarget)
                     }
@@ -947,7 +956,7 @@ struct ConnectionAdvisoryView: View {
             row(
                 systemImage: "antenna.radiowaves.left.and.right.slash",
                 tint: XDialTheme.connecting,
-                text: "实时状态暂不可用（流量、节点与认证提示可能不更新）",
+                text: "实时状态暂不可用（流量、线路组状态与认证提示可能不更新）",
                 actionTitle: nil,
                 isActionDisabled: true,
                 action: {}

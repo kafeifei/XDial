@@ -25,6 +25,8 @@ public struct TVRootView: View {
 
     /// 本页操作失败的原因（切换 Tab 时清掉）。成功提示不在这里：一律走 `store.postNotice`，和 store 自己的提示同一个横幅。
     @State private var actionError: String?
+    /// 加载失败页里重置了损坏的凭据之后的后续指引，见 `TVCredentialResetFollowUp`。放在根层：跨页、跨 Tab 都在。
+    @State private var credentialReset: TVCredentialResetFollowUp?
 
     enum TVTab: Hashable {
         case dashboard
@@ -42,7 +44,9 @@ public struct TVRootView: View {
         } else {
             // 配置库还没加载成功：`store.library` 只是占位的默认库，
             // 连接、场景切换和所有编辑 / 导入入口都不能露出来。
-            TVLibraryGateView(store: store)
+            TVLibraryGateView(store: store) { backupAccount, notice in
+                credentialReset = TVCredentialResetFollowUp(backupAccount: backupAccount, notice: notice)
+            }
         }
     }
 
@@ -52,7 +56,8 @@ public struct TVRootView: View {
                 store: store,
                 activeSheet: $activeSheet,
                 pendingDialog: $pendingDialog,
-                actionError: $actionError
+                actionError: $actionError,
+                credentialReset: $credentialReset
             )
             .tabItem {
                 Label("连接", systemImage: "dial.high.fill")
@@ -63,7 +68,8 @@ public struct TVRootView: View {
                 store: store,
                 activeSheet: $activeSheet,
                 pendingDialog: $pendingDialog,
-                actionError: $actionError
+                actionError: $actionError,
+                credentialReset: $credentialReset
             )
             .tabItem {
                 Label("订阅与配置", systemImage: "square.and.arrow.down")
@@ -73,7 +79,8 @@ public struct TVRootView: View {
             TVDiagnosticsTabView(
                 store: store,
                 activeSheet: $activeSheet,
-                actionError: $actionError
+                actionError: $actionError,
+                credentialReset: $credentialReset
             )
             .tabItem {
                 Label("诊断与设置", systemImage: "stethoscope")
@@ -85,6 +92,14 @@ public struct TVRootView: View {
         }
         .onChange(of: selectedTab) { _, _ in
             actionError = nil
+        }
+        .onChange(of: store.linesMissingCredentials.isEmpty) { _, isEmpty in
+            // 缺密码的线路都补齐了：后续指引完成使命，连同那条已过时的重置通知一起收掉。
+            guard isEmpty, let followUp = credentialReset else { return }
+            if let notice = followUp.notice, store.lastNotice == notice {
+                store.clearNotice()
+            }
+            credentialReset = nil
         }
         .onChange(of: pendingOpenConnectChallengeKeys) { _, keys in
             if !keys.isEmpty {
@@ -543,6 +558,8 @@ public struct TVRootView: View {
 /// 配置库还没加载成功时的全屏界面：加载中显示进度，加载失败时给出原因与恢复办法。
 private struct TVLibraryGateView: View {
     let store: AppStore
+    /// 损坏的凭据重置成功后调用：备份条目名，以及 store 随之发出的通知（配置库没加载成功时为 nil）。
+    let onCredentialsReset: (_ backupAccount: String, _ notice: String?) -> Void
 
     @State private var isWorking = false
     @State private var showsSkipMigrationConfirm = false
@@ -741,11 +758,16 @@ private struct TVLibraryGateView: View {
         }
     }
 
-    /// 成功后配置库接着加载，本页随之消失；完整说明（备份存在哪、哪些线路要重填密码）由 store 放进主界面的提示横幅。
+    /// 成功后配置库接着加载，本页随之消失；后续指引（备份存在哪、哪些线路要重填密码、怎么补）由根层交给
+    /// 主界面常驻的卡片（`TVCredentialResetFollowUp`），不会被下一条通知盖掉。
     private func resetUnreadableCredentials() async {
         var backupAccount = ""
         await runRecovery {
             backupAccount = try await store.resetUnreadableCredentials()
+        }
+        // 空的备份名表示其实没有重置（数据刚好又读得出来了，或已经不在）。
+        if !backupAccount.isEmpty {
+            onCredentialsReset(backupAccount, store.isBootstrapped ? store.lastNotice : nil)
         }
         if store.bootstrapFailure != nil, !backupAccount.isEmpty, recoveryError == nil {
             attemptNote = "已清除损坏的凭据（原数据另存为钥匙串条目「\(backupAccount)」），但配置库仍未加载成功，原因见上。"
@@ -860,7 +882,7 @@ private struct TVWarningList {
             origin: .subscriptionReport(report),
             title: "订阅警告 · \(report.sourceName)",
             summary: "来源「\(report.sourceName)」最近一次\(operation)产生了 \(report.warnings.count) 条警告。"
-                + "有警告的条目通常是被跳过或降级处理的节点、线路组或规则。",
+                + "有警告的条目通常是被跳过或降级处理的线路、线路组或规则。",
             warnings: report.warnings
         )
     }
@@ -1096,10 +1118,20 @@ private func tvOpenConnectDetailText(_ endpoint: OpenConnectRuntimeSnapshot) -> 
 
 /// 每个 Tab 顶部常驻：待应用提示、错误、通知，以及订阅警告 / 旧库迁移报告的入口。
 /// 固定在滚动区之外，滚到哪都看得见。
+/// 损坏的凭据被重置之后的后续指引。常驻在各页的横幅区，直到用户点「知道了」或缺密码的线路都补齐（与 iOS 一致）；
+/// 线路列表与来源列表里另有逐条标记（`store.linesMissingCredentials`），不依赖这张卡片。
+private struct TVCredentialResetFollowUp: Equatable {
+    /// 损坏的原始数据另存成的钥匙串条目名。
+    let backupAccount: String
+    /// store 随重置发出的那条通知：卡片在时不再重复显示，卡片收起时一并清掉。
+    let notice: String?
+}
+
 private struct TVSharedBannersView: View {
     let store: AppStore
     @Binding var activeSheet: TVRootSheet?
     @Binding var actionError: String?
+    @Binding var credentialReset: TVCredentialResetFollowUp?
     /// 所在页面已经单独展示的错误内容（首页的「已停止自动重连」）；内容相同的错误横幅不再重复出现。
     var errorShownElsewhere: String?
     /// 是否在这一页常驻显示「配置目前没有备份」（首页与「诊断与设置」页）。
@@ -1135,7 +1167,7 @@ private struct TVSharedBannersView: View {
     }
 
     /// store 的通知。迁移刚完成时 store 会发一条「已从旧版配置库迁移…」，而下面的迁移横幅说的是同一件事，
-    /// 横幅在就不再重复显示这条。
+    /// 横幅在就不再重复显示这条；凭据重置的通知同理（卡片在时不重复）。
     private var visibleNotice: String? {
         guard let notice = store.lastNotice else {
             return nil
@@ -1143,11 +1175,22 @@ private struct TVSharedBannersView: View {
         if store.migrationSummary != nil, notice.hasPrefix(MigrationSummary.migrationNoticePrefix) {
             return nil
         }
+        if credentialResetMissingLines != nil, notice == credentialReset?.notice {
+            return nil
+        }
         return notice
+    }
+
+    /// 凭据重置后还缺密码的线路；没有后续指引要显示时为 nil。
+    private var credentialResetMissingLines: [XDialLine]? {
+        guard credentialReset != nil else { return nil }
+        let missing = store.linesMissingCredentials
+        return missing.isEmpty ? nil : missing
     }
 
     private var hasVisibleBanners: Bool {
         showsPendingBanner
+            || credentialResetMissingLines != nil
             || storageWarning != nil
             || visibleError != nil
             || visibleNotice != nil
@@ -1160,6 +1203,11 @@ private struct TVSharedBannersView: View {
             VStack(spacing: 14) {
                 if let storageWarning {
                     storageWarningBanner(storageWarning)
+                }
+
+                if let followUp = credentialReset, let missing = credentialResetMissingLines {
+                    credentialResetCard(followUp, missing: missing)
+                        .focusSection()
                 }
 
                 if showsPendingBanner {
@@ -1250,6 +1298,63 @@ private struct TVSharedBannersView: View {
         .background(XDialTheme.failed.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
+    /// 凭据重置后的后续指引。手动添加的线路可以直接点开编辑器填写；来自订阅的线路电视上不能编辑，
+    /// 刷新对应来源就能从订阅里重新取回密码（没有订阅地址的来源刷新不了，只能重新导入）。
+    private func credentialResetCard(_ followUp: TVCredentialResetFollowUp, missing: [XDialLine]) -> some View {
+        let manual = missing.filter { ($0.sourceID ?? "").isEmpty }
+        let sourced = missing.filter { !($0.sourceID ?? "").isEmpty }
+        let sourceIDs = Set(sourced.compactMap(\.sourceID))
+        let sourceNames = store.library.sources
+            .filter { sourceIDs.contains($0.id) }
+            .map { "「\($0.name)」" }
+        let shownButtons = manual.prefix(3)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 16) {
+                Image(systemName: "key.slash")
+                    .font(.title3)
+                    .foregroundStyle(XDialTheme.connecting)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(missing.count) 条线路需要重新填写密码或密钥")
+                        .font(.callout.weight(.semibold))
+                    Text("钥匙串里损坏的凭据已清除，线路本身都还在。原数据另存为钥匙串条目「\(followUp.backupAccount)」。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if !manual.isEmpty {
+                        Text(manual.count > shownButtons.count
+                            ? "手动添加的 \(manual.count) 条：点下面的线路名直接填写，其余在「订阅与配置」页的线路列表里，已标「需重新填写密码」。"
+                            : "手动添加的 \(manual.count) 条：点下面的线路名直接填写。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !sourced.isEmpty {
+                        Text("来自订阅的 \(sourced.count) 条：到「订阅与配置」页刷新来源\(sourceNames.joined(separator: "、"))即可取回；没有订阅地址的来源需要重新导入。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 14) {
+                ForEach(Array(shownButtons)) { line in
+                    Button("填写「\(line.name)」") {
+                        activeSheet = .line(.edit(line))
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Spacer()
+                Button("知道了") {
+                    if let notice = followUp.notice, store.lastNotice == notice {
+                        store.clearNotice()
+                    }
+                    credentialReset = nil
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(20)
+        .background(XDialTheme.connecting.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
     private func migrationBannerText(_ summary: MigrationSummary) -> String {
         let base = "\(MigrationSummary.migrationNoticePrefix) \(summary.countsDescription)"
         return summary.warnings.isEmpty
@@ -1318,6 +1423,7 @@ private struct TVDashboardTabView: View {
     @Binding var activeSheet: TVRootSheet?
     @Binding var pendingDialog: TVRootDialog?
     @Binding var actionError: String?
+    @Binding var credentialReset: TVCredentialResetFollowUp?
 
     var body: some View {
         let targetNames = store.library.targetDisplayNameMap()
@@ -1326,6 +1432,7 @@ private struct TVDashboardTabView: View {
                 store: store,
                 activeSheet: $activeSheet,
                 actionError: $actionError,
+                credentialReset: $credentialReset,
                 // 「已停止自动重连」在下面的状态区带着「重新连接」单独展示，横幅里不再说一遍。
                 errorShownElsewhere: store.automaticReconnectStoppedReason,
                 showsStorageWarning: true
@@ -1407,9 +1514,22 @@ private struct TVDashboardTabView: View {
         store.connectionPhase.isActive || store.isConnectInFlight
     }
 
+    /// 断开进行中，而且后面还排着一次连接（断开时又点了连接、自动重连、切场景等）。
+    /// 这次排着的连接要能取消：主按钮此时是「取消连接」，与 macOS 一致。
+    private var isConnectQueuedBehindDisconnect: Bool {
+        store.isDisconnecting && store.isConnectInFlight
+    }
+
+    /// 断开进行中、后面没有排着连接：没有可按的，主按钮写明在断开并禁用（共享层给了上界，不会一直卡在这里）。
+    private var isWaitingForDisconnect: Bool {
+        store.isDisconnecting && !store.isConnectInFlight
+    }
+
     private var primaryButtonTitle: String {
-        // 断开进行中（共享层给了上界，不会一直卡在这里）：按钮写明在断开，并且不可点。
-        if store.isDisconnecting {
+        if isConnectQueuedBehindDisconnect {
+            return "取消连接"
+        }
+        if isWaitingForDisconnect {
             return "正在断开…"
         }
         guard primaryButtonStops else {
@@ -1424,10 +1544,10 @@ private struct TVDashboardTabView: View {
     }
 
     private var primaryButtonIcon: String {
-        if store.isDisconnecting {
+        if isWaitingForDisconnect {
             return "hourglass"
         }
-        return primaryButtonStops ? "stop.fill" : "play.fill"
+        return primaryButtonStops || isConnectQueuedBehindDisconnect ? "stop.fill" : "play.fill"
     }
 
     /// 没在连接、但自动重连已经排上了（在等延迟、等网络或等唤醒）。
@@ -1439,7 +1559,8 @@ private struct TVDashboardTabView: View {
     private var heroStatusLabel: String {
         let phase = store.connectionPhase
         if store.isDisconnecting {
-            return "正在断开…"
+            // 排着的那次连接会在隧道停下后开始。
+            return store.isConnectInFlight ? "正在断开，随后重新连接…" : "正在断开…"
         }
         if store.isConnectInFlight {
             if phase.isConnected {
@@ -1460,7 +1581,9 @@ private struct TVDashboardTabView: View {
     }
 
     private var heroStatusColor: Color {
-        if isWaitingForAutomaticReconnect || (store.isConnectInFlight && !store.connectionPhase.isActive) {
+        if store.isDisconnecting
+            || isWaitingForAutomaticReconnect
+            || (store.isConnectInFlight && !store.connectionPhase.isActive) {
             return XDialTheme.connecting
         }
         return XDialTheme.phaseColor(store.connectionPhase)
@@ -1503,6 +1626,7 @@ private struct TVDashboardTabView: View {
                 }
 
                 Button {
+                    // 断开中又排上了连接时，共享层的 `toggleConnection()` 同样是断开并作废排着的连接（与 macOS 一致）。
                     Task { await togglePrimaryConnection() }
                 } label: {
                     Label(primaryButtonTitle, systemImage: primaryButtonIcon)
@@ -1512,8 +1636,8 @@ private struct TVDashboardTabView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(primaryButtonStops || store.isDisconnecting ? XDialTheme.failed : XDialTheme.accent)
-                // 「停止」形态必须随时可点（断开，或取消正在进行的连接）；只有「未连接且忙」和「正在断开」才禁用。
-                .disabled(store.isDisconnecting || (!primaryButtonStops && store.isBusy))
+                // 「停止」形态必须随时可点（断开，或取消正在进行 / 排着的连接）；只有「未连接且忙」和「正在断开、后面没排连接」才禁用。
+                .disabled(isWaitingForDisconnect || (!store.isDisconnecting && !primaryButtonStops && store.isBusy))
             }
 
             if let reason = store.automaticReconnectStoppedReason {
@@ -1763,7 +1887,7 @@ private struct TVDashboardTabView: View {
                 ForEach(store.runtimeGroups) { group in
                     VStack(alignment: .leading, spacing: 16) {
                         HStack {
-                            Text(targetNames[group.tag] ?? group.tag)
+                            Text(targetNames[group.tag] ?? "已删除的线路组")
                                 .font(.headline)
                             // 运行时出站的 `type` 与配置库里的 `mode` 取值相同。
                             Text(XDialConstants.groupModeDisplayName(group.type))
@@ -1794,7 +1918,7 @@ private struct TVDashboardTabView: View {
                                         Image(systemName: isMemberSelected ? "checkmark.circle.fill" : "circle")
                                             .foregroundStyle(isMemberSelected ? XDialTheme.accent : .secondary)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(targetNames[member.tag] ?? member.tag)
+                                            Text(targetNames[member.tag] ?? "已删除的成员")
                                                 .lineLimit(1)
                                             if group.selectable, let reason = availability.reason {
                                                 Text(isMemberSelected ? "已失效：\(reason)" : "\(reason)，不能选")
@@ -1833,7 +1957,7 @@ private struct TVDashboardTabView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text("可预设默认节点")
+                                Text("可预设默认线路")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1852,7 +1976,7 @@ private struct TVDashboardTabView: View {
                                             Image(systemName: isMemberSelected ? "checkmark.circle.fill" : "circle")
                                                 .foregroundStyle(isMemberSelected ? XDialTheme.accent : .secondary)
                                             VStack(alignment: .leading, spacing: 2) {
-                                                Text(targetNames[memberID] ?? memberID)
+                                                Text(targetNames[memberID] ?? "已删除的成员")
                                                     .lineLimit(1)
                                                 if let reason = availability.reason {
                                                     Text(isMemberSelected ? "已失效：\(reason)" : "\(reason)，不能选")
@@ -1963,7 +2087,7 @@ private struct TVOfflineGroupCard: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(isSelector ? "可预设默认节点" : "连接后自动测速")
+                Text(isSelector ? "可预设默认线路" : "连接后自动测速")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1973,8 +2097,8 @@ private struct TVOfflineGroupCard: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else if !members.isEmpty {
-                let previewNames = members.prefix(6).map { targetNames[$0] ?? $0 }
-                Text(previewNames.joined(separator: " · ") + (members.count > 6 ? " · 等 \(members.count) 个节点" : ""))
+                let previewNames = members.prefix(6).map { targetNames[$0] ?? "已删除的成员" }
+                Text(previewNames.joined(separator: " · ") + (members.count > 6 ? " · 等 \(members.count) 个成员" : ""))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -1997,6 +2121,7 @@ private struct TVSubscriptionsTabView: View {
     @Binding var activeSheet: TVRootSheet?
     @Binding var pendingDialog: TVRootDialog?
     @Binding var actionError: String?
+    @Binding var credentialReset: TVCredentialResetFollowUp?
 
     @State private var importMode: TVSubscriptionImportMode = .url
     @State private var subscriptionName = ""
@@ -2009,8 +2134,8 @@ private struct TVSubscriptionsTabView: View {
     enum TVSubscriptionImportMode: String, CaseIterable, Identifiable {
         case url = "远程订阅链接"
         // tvOS 的系统键盘只有单行输入，多行的 Clash YAML / Surge 配置贴进来会丢换行，
-        // 所以文本方式只承诺单行内容（节点 URI、Base64 订阅）。
-        case text = "粘贴节点 URI / Base64"
+        // 所以文本方式只承诺单行内容（线路 URI、Base64 订阅）。
+        case text = "粘贴线路 URI / Base64"
 
         var id: String { rawValue }
     }
@@ -2020,7 +2145,8 @@ private struct TVSubscriptionsTabView: View {
             TVSharedBannersView(
                 store: store,
                 activeSheet: $activeSheet,
-                actionError: $actionError
+                actionError: $actionError,
+                credentialReset: $credentialReset
             )
 
             ScrollView {
@@ -2096,7 +2222,7 @@ private struct TVSubscriptionsTabView: View {
                     TVFormFeedbackRow(message: importURLProblem)
                 }
             } else {
-                TextField("单行内容：节点 URI（vless://、ss:// 等）或 Base64 订阅", text: $subscriptionText)
+                TextField("单行内容：线路 URI（vless://、ss:// 等）或 Base64 订阅", text: $subscriptionText)
                     .autocorrectionDisabled()
                 Text("电视键盘只能输入单行，可用 iPhone 连续互通键盘粘贴；多条 URI 用空格隔开。Clash YAML、Surge 这类多行配置请改用「远程订阅链接」导入。")
                     .font(.callout)
@@ -2116,8 +2242,8 @@ private struct TVSubscriptionsTabView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(importLinesOnly
-                    ? "仅导入线路：只导入节点，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。"
-                    : "完整导入：除节点外，还会导入订阅自带的线路组、规则集和场景（若订阅里有）。")
+                    ? "仅导入线路：只导入订阅里的线路，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。"
+                    : "完整导入：除线路外，还会导入订阅自带的线路组、规则集和场景（若订阅里有）。")
                 Text(postImportHint)
             }
             .font(.callout)
@@ -2149,12 +2275,18 @@ private struct TVSubscriptionsTabView: View {
                 acc[sid, default: 0] += 1
             }
         }
+        // 各来源里引用的密码已不在钥匙串里的线路数（凭据被重置过）；订阅线路电视上不能编辑，在来源这一行提示怎么取回。
+        let missingCredentialCountBySourceID = store.linesMissingCredentials.reduce(into: [String: Int]()) { acc, line in
+            if let sid = line.sourceID, !sid.isEmpty {
+                acc[sid, default: 0] += 1
+            }
+        }
         return VStack(alignment: .leading, spacing: 14) {
             Text("已导入来源 (\(store.library.sources.count)) · 线路 (\(store.library.lines.count))")
                 .font(.title3.weight(.semibold))
 
             if store.library.sources.isEmpty {
-                Text("暂无外部订阅来源，请使用上方输入框或 iPhone 连续互通键盘导入订阅地址或节点 URI。")
+                Text("暂无外部订阅来源，请使用上方输入框或 iPhone 连续互通键盘导入订阅地址或线路 URI。")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(store.library.sources) { source in
@@ -2224,6 +2356,18 @@ private struct TVSubscriptionsTabView: View {
                                 .buttonStyle(.bordered)
                                 .disabled(store.isBusy)
                             }
+                        }
+
+                        if let missingCount = missingCredentialCountBySourceID[source.id], missingCount > 0 {
+                            let canRefresh = !(source.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            Label(
+                                canRefresh
+                                    ? "\(missingCount) 条线路需重新填写密码：点「刷新」从订阅里重新取回"
+                                    : "\(missingCount) 条线路需重新填写密码：这个来源没有订阅地址，刷新不了，请重新导入",
+                                systemImage: "key.slash"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(XDialTheme.connecting)
                         }
 
                         if let autoUpdateError = store.subscriptionAutoUpdateErrors[source.id], !autoUpdateError.isEmpty {
@@ -2331,6 +2475,7 @@ private struct TVSubscriptionsTabView: View {
     private var quickEndpointsAndLinesSection: some View {
         let manualOrEndpointLines = store.library.lines.filter { ($0.sourceID ?? "").isEmpty || $0.isEndpoint }
         let subscriptionLineCount = store.library.lines.count - manualOrEndpointLines.count
+        let missingCredentialIDs = Set(store.linesMissingCredentials.map(\.id))
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
@@ -2353,17 +2498,34 @@ private struct TVSubscriptionsTabView: View {
             }
 
             if manualOrEndpointLines.isEmpty {
-                Text("暂无手动或端点线路；可直接添加 Tailscale 后在电视扫码加入 Tailnet，或手动添加 OpenConnect / 代理节点。")
+                Text("暂无手动或端点线路；可直接添加 Tailscale 后在电视扫码加入 Tailnet，或手动添加 OpenConnect / 代理线路。")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(manualOrEndpointLines) { line in
                     HStack(spacing: 16) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(line.name)
-                                .font(.headline)
+                            HStack(spacing: 10) {
+                                Text(line.name)
+                                    .font(.headline)
+                                if missingCredentialIDs.contains(line.id) {
+                                    // 引用的密码 / 密钥不在钥匙串里（凭据被重置过）：补上之前连不上。
+                                    Label("需重新填写密码", systemImage: "key.slash")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(XDialTheme.connecting.opacity(0.16), in: Capsule())
+                                        .foregroundStyle(XDialTheme.connecting)
+                                }
+                            }
                             Text(lineSubtitle(for: line))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if missingCredentialIDs.contains(line.id), !(line.sourceID ?? "").isEmpty {
+                                // 订阅带来的端点电视上不能编辑：密码要从订阅里重新取回。
+                                Text("来自订阅：刷新对应来源即可取回密码")
+                                    .font(.caption)
+                                    .foregroundStyle(XDialTheme.connecting)
+                            }
                         }
                         Spacer()
                         if (line.sourceID ?? "").isEmpty {
@@ -2403,7 +2565,7 @@ private struct TVSubscriptionsTabView: View {
         pendingDialog = .deleteLine(line, impact: store.lineDeletionImpact(lineID: line.id))
     }
 
-    /// 单行输入框里用空白隔开的多条节点 URI 还原成每行一条（解析器按行切分）。
+    /// 单行输入框里用空白隔开的多条线路 URI 还原成每行一条（解析器按行切分）。
     /// 只在每一段都是 URI 时才动，避免误伤名称里带空格的单条 URI 或 Base64 内容。
     private func normalizedTextPayload(_ raw: String) -> String {
         let tokens = raw.split(whereSeparator: { $0 == " " || $0 == "\t" || $0.isNewline }).map(String.init)
@@ -2510,6 +2672,7 @@ private struct TVDiagnosticsTabView: View {
     let store: AppStore
     @Binding var activeSheet: TVRootSheet?
     @Binding var actionError: String?
+    @Binding var credentialReset: TVCredentialResetFollowUp?
 
     /// 两个输入框留空 = 使用默认值：配置库里存 nil，由编译器取默认，不把字面值写进去。
     @State private var remoteDNSServer = ""
@@ -2527,6 +2690,7 @@ private struct TVDiagnosticsTabView: View {
                 store: store,
                 activeSheet: $activeSheet,
                 actionError: $actionError,
+                credentialReset: $credentialReset,
                 showsStorageWarning: true
             )
 
@@ -2770,11 +2934,48 @@ private struct TVDiagnosticsTabView: View {
 /// 电视端的对象 ID 都是自动生成的，用户没法自己换一个；撞上已有对象时请他重试（会重新生成）。
 private let tvObjectIDConflictMessage = "自动生成的 ID 与已有对象冲突，没有保存任何内容。请再点一次重试。"
 
+/// 电视上做不到、要去别的设备上做的事。
+private let tvEnableLineElsewhere = "要启用这条线路，请到 Mac 或 iPhone 上操作"
+private let tvEditGroupElsewhere = "给线路组添加线路，请到 Mac 或 iPhone 上操作"
+
+/// 共享校验里给出的办法，有几条在电视上做不到：电视端不能启用 / 停用线路、不能编辑线路组，
+/// 规则也只能「更换出口」、不能改规则集。按共享层原文的结尾认出这几句，换成电视上能照做的说法。
+/// 共享层改了措辞、这里认不出时，原文照常显示（意思仍然对，只是办法里有一项电视上做不到）。
+/// 前半句（哪里出了问题）一律保留共享原文。
+private let tvProblemRemedyRewrites: [(suffix: String, replacement: String)] = [
+    // 兜底出口「X」已停用
+    ("，请启用它或换一个出口", "，请换一个兜底出口（\(tvEnableLineElsewhere)）"),
+    // 第 N 条规则的出口「X」已停用
+    ("，请启用它、换一个出口或停用这条规则", "，请选中这条规则「更换出口」或停用它（\(tvEnableLineElsewhere)）"),
+    // 线路组「X」没有可用的成员
+    ("，请给它添加线路或换一个出口", "，请换一个出口（\(tvEditGroupElsewhere)）"),
+    // 第 N 条规则的规则集已不存在：电视上不能给规则换规则集
+    ("的规则集已不存在，请重新选择或删除这条规则", "的规则集已被删除，请选中这条规则把它移除"),
+    // 第 N 条规则的出口已不存在
+    ("的出口已不存在，请重新选择", "的出口已被删除，请选中这条规则「更换出口」或把它移除")
+]
+
 /// 共享校验报的问题换成电视端能照着做的说法。规则本身（能不能存）完全由共享层决定，这里只改措辞：
-/// 新对象的 ID 由电视端自动生成，用户没法「换一个」，冲突时请他重试。
+/// - 新对象的 ID 由电视端自动生成，用户没法「换一个」，冲突时请他重试；
+/// - 办法里含电视上做不到的事（启用线路、编辑线路组、给规则换规则集）的，换成做得到的办法，
+///   并写明哪些要去 Mac 或 iPhone 上做（见 `tvProblemRemedyRewrites`）；其余含「请启用它」的一律注明去 Mac 或 iPhone 上做。
 private func tvAdaptedProblems(_ problems: [XDialEditorProblem]) -> [XDialEditorProblem] {
     problems.map { problem in
-        problem.field == .objectID ? XDialEditorProblem(.objectID, tvObjectIDConflictMessage) : problem
+        if problem.field == .objectID {
+            return XDialEditorProblem(.objectID, tvObjectIDConflictMessage)
+        }
+        for rewrite in tvProblemRemedyRewrites where problem.message.hasSuffix(rewrite.suffix) {
+            let head = String(problem.message.dropLast(rewrite.suffix.count))
+            return XDialEditorProblem(problem.field, head + rewrite.replacement)
+        }
+        // 兜底：其余「请启用它……」（前置出口、规则集的下载出口已停用等）给的办法电视上都做不到
+        //（不能启用线路，也不能改前置代理、下载出口），写明要去哪儿做。
+        if let range = problem.message.range(of: "，请启用它") {
+            var message = problem.message
+            message.replaceSubrange(range, with: "，请到 Mac 或 iPhone 上启用它")
+            return XDialEditorProblem(problem.field, message)
+        }
+        return problem
     }
 }
 
@@ -2811,19 +3012,26 @@ private extension String {
 
 // MARK: - Exit Picker
 
-/// 出口的显示名。`markingUnavailable` 时，共享层判定不可用的出口（已停用、没有可用成员、已不存在）
+/// 出口的显示名。`markingUnavailable` 时，共享层判定不可用的出口（已停用、没有可用成员）
 /// 在名字后面标上「已失效：原因」，用在显示「当前选的是谁」的地方。
+/// 库里已经没有的出口一律叫「已删除的出口」，不把内部 ID 露给用户。
 private func tvExitTitle(_ targetID: String, in library: XDialLibrary, markingUnavailable: Bool = false) -> String {
-    let exists = targetID == XDialConstants.lineDirect
-        || targetID == XDialConstants.lineBlock
-        || library.lines.contains(where: { $0.id == targetID })
-        || library.groups.contains(where: { $0.id == targetID })
-    // 已不存在的对象只剩一个 ID 能认出它是谁，只好照写。
-    let name = exists ? library.displayName(forTargetID: targetID) : "「\(targetID.isEmpty ? "未设置" : targetID)」"
+    guard tvTargetExists(targetID, in: library) else {
+        return targetID.isEmpty ? "未设置的出口" : "已删除的出口"
+    }
+    let name = library.displayName(forTargetID: targetID)
     guard markingUnavailable, let reason = library.exitAvailability(forTargetID: targetID).reason else {
         return name
     }
     return "\(name)（已失效：\(reason)）"
+}
+
+/// `targetID` 是不是库里还在的出口（直连 / 阻断、线路、线路组）。
+private func tvTargetExists(_ targetID: String, in library: XDialLibrary) -> Bool {
+    targetID == XDialConstants.lineDirect
+        || targetID == XDialConstants.lineBlock
+        || library.lines.contains(where: { $0.id == targetID })
+        || library.groups.contains(where: { $0.id == targetID })
 }
 
 /// 表单里的一行「出口」：显示当前选的出口，点进去是出口选择页。
@@ -2857,10 +3065,7 @@ private struct TVExitPickerPage: View {
 
     var body: some View {
         let library = store.library
-        let selectionExists = selection == XDialConstants.lineDirect
-            || selection == XDialConstants.lineBlock
-            || library.lines.contains(where: { $0.id == selection })
-            || library.groups.contains(where: { $0.id == selection })
+        let selectionExists = tvTargetExists(selection, in: library)
         List {
             if !selectionExists {
                 // 选中的对象已经不在库里，下面的列表里找不到它：单独列出来，让用户看得出要重选。
@@ -3195,6 +3400,10 @@ private struct TVScenarioEditorSheet: View {
     /// 名称与兜底出口是草稿：只有点「保存场景设置」（或工具栏的「保存并关闭」）才写入配置库。
     @State private var draftName: String
     @State private var draftFinalLineID: String
+    /// 两份草稿是从哪一版场景开始改的：打开表单时的场景，每次保存设置成功后换成刚存下的那一版。
+    /// 保存设置时以它为 original 做共享的三方合并（`XDialEditorMerge.mergingScenario`）：只有和它不一样的那一项
+    /// 写到库里的现值上，另一项和规则都跟随现值（编辑期间别处改过的不会被打开时的旧值盖掉）。
+    @State private var settingsBaseline: XDialScenario
     @State private var newRuleSetID: String
     @State private var newRuleTargetID = XDialConstants.lineDirect
     @State private var showDeleteConfirm = false
@@ -3223,6 +3432,7 @@ private struct TVScenarioEditorSheet: View {
         self.initialScenario = initialScenario
         self._draftName = State(initialValue: initialScenario.name)
         self._draftFinalLineID = State(initialValue: initialScenario.finalLineID)
+        self._settingsBaseline = State(initialValue: initialScenario)
         self._newRuleSetID = State(initialValue: store.library.ruleSets.first?.id ?? "")
     }
 
@@ -3231,9 +3441,9 @@ private struct TVScenarioEditorSheet: View {
         store.library.scenarios.first(where: { $0.id == initialScenario.id }) ?? initialScenario
     }
 
+    /// 草稿和开始改时的那一版不一样（用户改过）。库里的现值在别处变了不算：没改过的那项保存时跟随现值。
     private var hasUnsavedSettings: Bool {
-        let stored = storedScenario
-        return draftName.tvTrimmed != stored.name.tvTrimmed || draftFinalLineID != stored.finalLineID
+        draftName.tvTrimmed != settingsBaseline.name.tvTrimmed || draftFinalLineID != settingsBaseline.finalLineID
     }
 
     var body: some View {
@@ -3368,6 +3578,9 @@ private struct TVScenarioEditorSheet: View {
             .onChange(of: draftFinalLineID) { _, _ in
                 clearStaleSettingsFeedback()
             }
+            .onChange(of: storedScenario) { _, current in
+                syncUntouchedSettings(to: current)
+            }
             .tvInterceptsExit(when: hasUnsavedSettings) { showDiscardConfirm = true }
         }
         .interactiveDismissDisabled(hasUnsavedSettings)
@@ -3422,15 +3635,17 @@ private struct TVScenarioEditorSheet: View {
         saveError: String?
     ) -> some View {
         // 出口可不可用由共享层 `exitAvailability` 判定；失效的照常显示，并标出原因。
-        let targetText = (targetName ?? "「\(rule.lineID)」")
-            + (targetUnavailableReason.map { "（已失效：\($0)）" } ?? "")
+        // 已删除的出口不带内部 ID，「已删除」本身就是原因，不再重复标。
+        let targetText = targetName.map { name in
+            name + (targetUnavailableReason.map { "（已失效：\($0)）" } ?? "")
+        } ?? "已删除的出口"
         return HStack(spacing: 16) {
             Text("\(index + 1)")
                 .font(.headline.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 44, alignment: .trailing)
             VStack(alignment: .leading, spacing: 2) {
-                Text((ruleSetName ?? "已失效的规则集 \(rule.ruleSetID)") + (rule.invert == true ? "（取反）" : ""))
+                Text((ruleSetName ?? "已删除的规则集") + (rule.invert == true ? "（取反）" : ""))
                 Text("→ \(targetText)")
                     .font(.caption)
                     .foregroundStyle(targetUnavailableReason == nil ? Color.secondary : XDialTheme.failed)
@@ -3460,7 +3675,7 @@ private struct TVScenarioEditorSheet: View {
               let index = storedScenario.rules.firstIndex(where: { $0.id == rule.id }) else {
             return "规则操作"
         }
-        return "第 \(index + 1) 条 · \(ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID)"
+        return "第 \(index + 1) 条 · \(ruleSetNames[rule.ruleSetID] ?? "已删除的规则集")"
     }
 
     @ViewBuilder
@@ -3540,7 +3755,8 @@ private struct TVScenarioEditorSheet: View {
         }
     }
 
-    /// 规则操作立即保存，而且只改规则：以库里的最新对象为底，名称、兜底出口和其余字段一律取库里的现值。
+    /// 规则操作立即保存，而且只改这一条规则：直接在库里这个场景的现值上改（按规则 ID 找），名称、兜底出口、
+    /// 其余规则和字段一律是现值——等同于只改了规则的三方合并，不需要另做。
     /// 表单上还没点保存的名称 / 兜底出口草稿不会被顺带写进去；名称草稿此刻是空的也不妨碍规则操作。
     @discardableResult
     private func persistRules(reportAt place: FeedbackPlace, _ mutate: (inout [XDialScenarioRule]) -> Void) -> Bool {
@@ -3551,7 +3767,7 @@ private struct TVScenarioEditorSheet: View {
         }
         mutate(&candidate.rules)
         // 改完的场景先过共享校验（比如启用一条指向已停用线路的规则），说法与其余两端一致。
-        let problems = XDialEditorValidation.problems(for: candidate, in: store.library)
+        let problems = tvAdaptedProblems(XDialEditorValidation.problems(for: candidate, in: store.library))
         guard problems.isEmpty else {
             feedback = Feedback(place: place, message: problems.summary)
             return false
@@ -3565,7 +3781,20 @@ private struct TVScenarioEditorSheet: View {
         }
     }
 
-    /// 把名称和兜底出口写入配置库。规则不经过这里：以库里的最新对象为底，只覆盖这两项。
+    /// 库里这个场景变了（别处改了名称或兜底出口）：草稿里没改过的那一项跟着现值走，表单如实显示；
+    /// 改过的保持用户的值，保存时由三方合并只写改过的那项。
+    private func syncUntouchedSettings(to current: XDialScenario) {
+        if draftName.tvTrimmed == settingsBaseline.name.tvTrimmed, current.name != settingsBaseline.name {
+            settingsBaseline.name = current.name
+            draftName = current.name
+        }
+        if draftFinalLineID == settingsBaseline.finalLineID, current.finalLineID != settingsBaseline.finalLineID {
+            settingsBaseline.finalLineID = current.finalLineID
+            draftFinalLineID = current.finalLineID
+        }
+    }
+
+    /// 把名称和兜底出口写入配置库：共享的三方合并只写用户改过的那一项，规则不经过这里。
     private func saveSettings(dismissAfter: Bool = false) {
         feedback = nil
         guard hasUnsavedSettings else {
@@ -3577,21 +3806,28 @@ private struct TVScenarioEditorSheet: View {
             return
         }
         let cleanName = draftName.tvTrimmed
-        guard var candidate = store.library.scenarios.first(where: { $0.id == initialScenario.id }) else {
+        guard let current = store.library.scenarios.first(where: { $0.id == initialScenario.id }) else {
             feedback = Feedback(place: .settings, message: "这个场景已经不在配置库里了，无法保存。")
             return
         }
-        candidate.name = cleanName
-        candidate.finalLineID = draftFinalLineID
+        var edited = settingsBaseline
+        if cleanName != settingsBaseline.name.tvTrimmed {
+            edited.name = cleanName
+        }
+        edited.finalLineID = draftFinalLineID
+        let candidate = XDialEditorMerge.mergingScenario(original: settingsBaseline, edited: edited, current: current)
         // 名称、兜底出口（以及库里现有的规则）能不能存，由共享校验决定。
-        let problems = XDialEditorValidation.problems(for: candidate, in: store.library)
+        let problems = tvAdaptedProblems(XDialEditorValidation.problems(for: candidate, in: store.library))
         guard problems.isEmpty else {
             feedback = Feedback(place: .settings, message: problems.summary)
             return
         }
         do {
             try store.upsertScenario(candidate)
-            draftName = cleanName
+            // 表单接着显示刚存下的这一版（没改的那项可能是别处刚改过的现值），下次保存以它为起点。
+            settingsBaseline = candidate
+            draftName = candidate.name
+            draftFinalLineID = candidate.finalLineID
             if dismissAfter {
                 dismiss()
             } else {
@@ -3686,7 +3922,7 @@ private enum TVLineTraits {
     ///（与编译器、共享校验同一个判据 `looksLikeSSHPrivateKey`），或者附加参数里直接给了 sing-box 的私钥字段。
     static func sshUsesPrivateKey(_ line: XDialLine, credentials: [String: String]) -> Bool {
         guard line.type == XDialConstants.lineTypeSSH else { return false }
-        if let ref = line.credentialRef, let stored = credentials[ref], XDialEditorValidation.looksLikeSSHPrivateKey(stored) {
+        if let ref = line.credentialRef?.tvTrimmed, let stored = credentials[ref], XDialEditorValidation.looksLikeSSHPrivateKey(stored) {
             return true
         }
         return line.extra?["private_key"] != nil || line.extra?["private_key_path"] != nil
@@ -3707,6 +3943,150 @@ private enum TVLineTraits {
     /// 已有线路的 TLS 是否实际生效：与 `buildTLS` 对缺省值的解释一致（nil 即未启用）。
     static func compiledTLSEnabled(_ tls: XDialTLSOptions?) -> Bool {
         tls?.enabled == true || tls?.reality?.enabled == true
+    }
+
+    // MARK: 换协议时带走什么（与 iOS、macOS 编辑器同一口径）
+
+    /// 一个协议读的是哪一种 TLS：代理的 TLS（SNI、指纹……）、OpenConnect 的网关证书，或者不读。
+    /// 两种之间互不沿用。
+    enum TLSFamily {
+        case proxy
+        case openConnect
+        case none
+    }
+
+    static func tlsFamily(_ type: String) -> TLSFamily {
+        switch tlsMode(for: type) {
+        case .optional, .forced:
+            return .proxy
+        case .openConnect:
+            return .openConnect
+        case .none:
+            return .none
+        }
+    }
+
+    /// 只有 Trojan / VMess / VLESS 读传输层。
+    static func supportsTransport(_ type: String) -> Bool {
+        type == XDialConstants.lineTypeTrojan
+            || type == XDialConstants.lineTypeVMess
+            || type == XDialConstants.lineTypeVLESS
+    }
+
+    /// Shadowsocks 和读传输层的协议读多路复用。
+    static func readsMultiplex(_ type: String) -> Bool {
+        type == XDialConstants.lineTypeShadowsocks || supportsTransport(type)
+    }
+
+    /// uTLS 指纹与 REALITY 只用于基于 TCP 的 TLS，QUIC 协议（Hysteria2、TUIC）不读。
+    static func supportsUTLS(_ type: String) -> Bool {
+        type != XDialConstants.lineTypeHysteria2 && type != XDialConstants.lineTypeTUIC
+    }
+
+    static func carriesTLS(from storedType: String, to nextType: String) -> Bool {
+        tlsFamily(storedType) == .proxy && tlsFamily(nextType) == .proxy
+    }
+
+    static func carriesTransport(from storedType: String, to nextType: String) -> Bool {
+        supportsTransport(storedType) && supportsTransport(nextType)
+    }
+
+    static func carriesMultiplex(from storedType: String, to nextType: String) -> Bool {
+        readsMultiplex(storedType) && readsMultiplex(nextType)
+    }
+
+    /// 已保存的线路换成 `nextType` 后的起点：只带走与协议无关的部分（ID、名称、来源、启用状态、前置代理），
+    /// 外加新协议同样读的 TLS、传输层、多路复用。其余旧协议的专属参数（含 `extra` 里的其他键，它会原样并进
+    /// 引擎配置、换了协议会被拒绝）一律不带。
+    static func carriedLine(from stored: XDialLine, to nextType: String) -> XDialLine {
+        var line = XDialLine(
+            id: stored.id,
+            name: stored.name,
+            sourceID: stored.sourceID,
+            type: nextType,
+            enabled: stored.enabled
+        )
+        if let detour = stored.extra?["detour"] {
+            line.extra = ["detour": detour]
+        }
+        if carriesMultiplex(from: stored.type, to: nextType) {
+            line.multiplex = stored.multiplex
+        }
+        if carriesTLS(from: stored.type, to: nextType) {
+            var tls = stored.tls
+            if !supportsUTLS(nextType) {
+                tls?.utlsFingerprint = nil
+                tls?.reality = nil
+            }
+            line.tls = tls
+        }
+        if carriesTransport(from: stored.type, to: nextType) {
+            line.transport = stored.transport
+        }
+        return line
+    }
+
+    /// 已保存的线路换成 `nextType` 后，保存时会被清掉的设置（显示名）；没有就是空的。
+    static func droppedSettings(from stored: XDialLine, to nextType: String) -> [String] {
+        guard stored.type != nextType else { return [] }
+        var dropped: [String] = []
+        if let tls = stored.tls {
+            if !carriesTLS(from: stored.type, to: nextType) {
+                dropped.append(tlsFamily(stored.type) == .openConnect ? "网关证书" : "TLS")
+            } else if !supportsUTLS(nextType) {
+                if tls.reality != nil {
+                    dropped.append("REALITY")
+                }
+                if !(tls.utlsFingerprint ?? "").isEmpty {
+                    dropped.append("uTLS 指纹")
+                }
+            }
+        }
+        if stored.transport != nil, !carriesTransport(from: stored.type, to: nextType) {
+            dropped.append("传输层")
+        }
+        if stored.multiplex != nil, !carriesMultiplex(from: stored.type, to: nextType) {
+            dropped.append("多路复用")
+        }
+        // 旧协议专属、电视端又没有输入框的参数：表单在换协议前说过它们「原样保留」，换了就不再保留，也要说出来。
+        if !(stored.flow ?? "").isEmpty {
+            dropped.append("flow")
+        }
+        if !(stored.obfsType ?? "").isEmpty || stored.obfsPasswordRef != nil {
+            dropped.append("混淆（含混淆密码）")
+        }
+        if !(stored.plugin ?? "").isEmpty {
+            dropped.append("插件")
+        }
+        if !(stored.openconnect?.authGroup ?? "").isEmpty {
+            dropped.append("认证组")
+        }
+        if !(stored.openconnect?.domains ?? []).isEmpty || !(stored.tailscale?.domains ?? []).isEmpty {
+            dropped.append("内网域名后缀")
+        }
+        if !(stored.tailscale?.exitNode ?? "").isEmpty {
+            dropped.append("Exit Node")
+        }
+        return dropped
+    }
+
+    /// 换协议时「启用 TLS」开关的取值：强制 TLS 的协议总是开；原线路读代理 TLS 时沿用它实际生效的状态
+    ///（TLS 设置会一起带过去）；否则用新协议的默认值。
+    static func initialTLSEnabled(stored: XDialLine?, type: String) -> Bool {
+        if tlsMode(for: type) == .forced {
+            return true
+        }
+        if let stored {
+            switch tlsMode(for: stored.type) {
+            case .forced:
+                return true
+            case .optional:
+                return compiledTLSEnabled(stored.tls)
+            case .none, .openConnect:
+                break
+            }
+        }
+        return defaultTLSEnabled(for: type)
     }
 }
 
@@ -3731,11 +4111,18 @@ private struct TVNewLineSheet: View {
     @State private var tlsEnabled: Bool
     @State private var tlsServerName: String
     @State private var tlsInsecure: Bool
+    /// SNI / 跳过证书校验两个输入框眼下描述的是哪一种 TLS（代理 TLS 或 OpenConnect 网关证书）。
+    /// 选到不读 TLS 的协议时保持不变，切过去再切回来不丢已填的内容。
+    @State private var tlsInputsFamily: TVLineTraits.TLSFamily
     @State private var tailscaleHostname: String
     @State private var tailscaleControlURL: String
     @State private var tailscaleAcceptRoutes: Bool
     @State private var useAsFinal: Bool
     @State private var useAsFinalTouched = false
+    /// 打开表单时，原线路各凭据引用在钥匙串里的值（没有值的不放），也就是各凭据框当时显示的内容。
+    /// 保存时交给共享的三方合并（`XDialEditorMerge.lineUpdate`）认出哪些凭据框没动过：没动过的不写不删，
+    /// 库里的值和引用原样保留（钥匙串里已经没有值的也一样）。放在 State 里，表单重建时不会被换成新值。
+    @State private var openedSecrets: [String: String]
     /// 点过「保存」之后才显示校验问题，此后随输入实时更新（改对了就消失）。
     @State private var showsProblems = false
     /// 保存本身失败的原因：校验已通过，但 store 拒绝了（ID 冲突、写入失败……）。
@@ -3763,23 +4150,35 @@ private struct TVNewLineSheet: View {
         var totp = ""
     }
 
-    /// 当前输入拼出的「将要保存的线路」。
+    /// 当前输入拼出的「编辑后的线路」（三方合并之前）。
     private struct LineDraft {
         var line: XDialLine
-        /// 这次要写进钥匙串的凭据（引用名 → 值），正是 `createLine` / `effectiveCredentials` 要的格式。
-        /// 清空了的输入框不在这里，而是把对应引用从线路上摘掉。
-        var credentialChanges: [String: String]
+        /// 各凭据框现在的值（引用名 → 值），键是 `line` 上的引用名。清空了的框不在这里，对应引用也从 `line` 上摘掉。
+        /// 编辑时作为 `editedSecrets` 交给 `XDialEditorMerge.lineUpdate`，新建时就是 `createLine` 要写的全部凭据。
+        var secrets: [String: String]
         /// 纯输入层面的问题（端口栏里不是数字）。其余一切规则都交给共享校验。
         var inputProblems: [XDialEditorProblem]
     }
 
+    /// 这次保存实际要写的：线路连同凭据（共享的 `XDialLineEdit`），以及纯输入层面的问题。
+    private struct LineSave {
+        var edit: XDialLineEdit
+        var inputProblems: [XDialEditorProblem]
+    }
+
+    /// 按引用名（去首尾空白，与 `credentialRefs`、共享合并同一写法）取凭据。
+    private static func secret(_ ref: String?, in credentials: [String: String]) -> String {
+        guard let ref = ref?.tvTrimmed, !ref.isEmpty else { return "" }
+        return credentials[ref] ?? ""
+    }
+
     private static func storedSecrets(of line: XDialLine, in credentials: [String: String]) -> StoredSecrets {
         var result = StoredSecrets()
-        let storedCred = line.credentialRef.flatMap { credentials[$0] } ?? ""
+        let storedCred = secret(line.credentialRef, in: credentials)
         let plainUUID = (line.uuid ?? "").tvTrimmed
         switch line.type {
         case XDialConstants.lineTypeTailscale:
-            result.tailscaleAuthKey = line.tailscale?.authKeyRef.flatMap { credentials[$0] } ?? ""
+            result.tailscaleAuthKey = secret(line.tailscale?.authKeyRef, in: credentials)
         case XDialConstants.lineTypeVLESS, XDialConstants.lineTypeVMess:
             result.uuid = plainUUID.isEmpty ? storedCred : plainUUID
         case XDialConstants.lineTypeTUIC:
@@ -3796,8 +4195,8 @@ private struct TVNewLineSheet: View {
         default:
             result.password = storedCred
         }
-        result.cookie = line.openconnect?.cookieRef.flatMap { credentials[$0] } ?? ""
-        result.totp = line.openconnect?.totpCredentialRef.flatMap { credentials[$0] } ?? ""
+        result.cookie = secret(line.openconnect?.cookieRef, in: credentials)
+        result.totp = secret(line.openconnect?.totpCredentialRef, in: credentials)
         return result
     }
 
@@ -3809,7 +4208,13 @@ private struct TVNewLineSheet: View {
         self.store = store
         self.editingLine = editingLine
         if let line = editingLine {
-            let secrets = Self.storedSecrets(of: line, in: store.credentials)
+            let opened = line.credentialRefs.reduce(into: [String: String]()) { acc, ref in
+                if let value = store.credentials[ref], !value.isEmpty {
+                    acc[ref] = value
+                }
+            }
+            self._openedSecrets = State(initialValue: opened)
+            let secrets = Self.storedSecrets(of: line, in: opened)
             self._name = State(initialValue: line.name)
             self._lineType = State(initialValue: line.type)
             self._server = State(initialValue: line.server ?? "")
@@ -3825,12 +4230,14 @@ private struct TVNewLineSheet: View {
             self._tlsEnabled = State(initialValue: TVLineTraits.compiledTLSEnabled(line.tls))
             self._tlsServerName = State(initialValue: line.tls?.serverName ?? "")
             self._tlsInsecure = State(initialValue: line.tls?.insecure ?? false)
+            self._tlsInputsFamily = State(initialValue: TVLineTraits.tlsFamily(line.type))
             self._tailscaleHostname = State(initialValue: line.tailscale?.hostname ?? "")
             self._tailscaleControlURL = State(initialValue: line.tailscale?.controlURL ?? "")
             self._tailscaleAcceptRoutes = State(initialValue: line.tailscale?.acceptRoutes ?? false)
             // 开关反映真实状态：当前选中场景的兜底出口是不是这条线路。
             self._useAsFinal = State(initialValue: store.activeScenario?.finalLineID == line.id)
         } else {
+            self._openedSecrets = State(initialValue: [:])
             let initialType: String
             switch preset ?? .openconnect {
             case .tailscale:
@@ -3853,6 +4260,7 @@ private struct TVNewLineSheet: View {
             self._tlsEnabled = State(initialValue: TVLineTraits.defaultTLSEnabled(for: initialType))
             self._tlsServerName = State(initialValue: "")
             self._tlsInsecure = State(initialValue: false)
+            self._tlsInputsFamily = State(initialValue: TVLineTraits.tlsFamily(initialType))
             self._tailscaleHostname = State(initialValue: "")
             self._tailscaleControlURL = State(initialValue: "")
             self._tailscaleAcceptRoutes = State(initialValue: true)
@@ -3885,13 +4293,18 @@ private struct TVNewLineSheet: View {
     /// 不显示密码框，线路类型也锁住（换了类型私钥就没了，而电视上填不回来）。
     private var editsPrivateKeySSH: Bool {
         guard let editingLine else { return false }
-        return TVLineTraits.sshUsesPrivateKey(editingLine, credentials: store.credentials)
+        return TVLineTraits.sshUsesPrivateKey(editingLine, credentials: openedSecrets)
     }
 
-    /// 编辑时以库里这条线路的最新版本为底：别处刚改过的字段不会被表单打开时的旧值盖掉。
-    private var currentBase: XDialLine? {
+    /// 正在编辑的线路在库里的现值；编辑期间被删掉了就是 nil（保存时会按表单内容重新创建）。
+    private var currentLine: XDialLine? {
         guard let editingLine else { return nil }
-        return store.library.lines.first(where: { $0.id == editingLine.id }) ?? editingLine
+        return store.library.lines.first(where: { $0.id == editingLine.id })
+    }
+
+    /// 编辑期间这条线路在别处被删掉了。
+    private var isDeletedElsewhere: Bool {
+        editingLine != nil && currentLine == nil
     }
 
     /// 各输入项当前的取值，只用来判断有没有未保存的改动。
@@ -3909,14 +4322,31 @@ private struct TVNewLineSheet: View {
         return initialInputs != currentInputs
     }
 
-    /// 协议未变时的原线路；换了协议后旧协议的专属参数不再适用。
-    private var sameTypeBase: XDialLine? {
-        guard let editingLine, editingLine.type == lineType else { return nil }
-        return editingLine
+    /// 保存时线路的起点：协议没换就是原线路；换了协议是从原线路带过来的部分（`TVLineTraits.carriedLine`）；
+    /// 新建时没有。
+    private var startingLine: XDialLine? {
+        guard let editingLine else { return nil }
+        return editingLine.type == lineType ? editingLine : TVLineTraits.carriedLine(from: editingLine, to: lineType)
     }
 
     private var hasReality: Bool {
-        sameTypeBase?.tls?.reality?.enabled == true
+        startingLine?.tls?.reality?.enabled == true
+    }
+
+    /// 换了协议后保存会清掉的原有设置，写进「线路类型」脚注，不让清理悄悄发生（与 iOS、macOS 一致）。
+    private var droppedSettingsNote: String? {
+        guard let editingLine, editingLine.type != lineType else { return nil }
+        var notes: [String] = []
+        let dropped = TVLineTraits.droppedSettings(from: editingLine, to: lineType)
+        if !dropped.isEmpty {
+            notes.append("换成\(XDialConstants.lineTypeDisplayName(lineType))后，这条线路原有的 \(dropped.joined(separator: "、")) 设置不再适用，保存后会清除。")
+        }
+        // `extra` 会原样并进引擎配置，只有前置代理与协议无关。
+        let extraKeys = (editingLine.extra ?? [:]).keys.filter { $0 != "detour" }.sorted()
+        if !extraKeys.isEmpty {
+            notes.append("原协议的附加参数（\(extraKeys.joined(separator: "、"))）不适用于新协议，保存后会清除。")
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: "\n")
     }
 
     private var effectiveTLSMode: TVLineTLSMode {
@@ -3951,8 +4381,9 @@ private struct TVNewLineSheet: View {
     }
 
     /// 原线路上存在、但 tvOS 编辑器不提供编辑的参数；保存时原样保留，在界面上如实告知。
+    /// 换了协议时只列带过去的那部分（`startingLine`），清掉的写在「线路类型」脚注里。
     private var preservedAdvancedItems: [String] {
-        guard let base = sameTypeBase else { return [] }
+        guard let base = startingLine else { return [] }
         var items: [String] = []
         if let transport = base.transport, !transport.type.isEmpty {
             items.append("传输层 \(transport.type)")
@@ -4029,25 +4460,60 @@ private struct TVNewLineSheet: View {
     /// 已经点过保存时，当前输入保存会遇到的全部问题（随输入实时更新）；还没点过保存时为空。
     private var shownProblems: [XDialEditorProblem] {
         guard showsProblems else { return [] }
-        return problems(for: makeDraft(base: currentBase))
+        return problems(for: makeSave())
     }
 
-    /// 这一版输入保存时会遇到的全部问题：输入层面的在前，其余全部来自共享校验，规则三端一致。
-    private func problems(for draft: LineDraft) -> [XDialEditorProblem] {
-        let credentials = XDialEditorValidation.effectiveCredentials(
-            stored: store.credentials,
-            changes: draft.credentialChanges
+    /// 这次保存要写什么。
+    /// - 新建：表单拼出的线路和全部凭据。
+    /// - 编辑：交给共享的三方合并 `XDialEditorMerge.lineUpdate`——用户在表单上改过的字段和凭据写到库里这条线路的
+    ///   现值上；没改过的字段跟随库里（编辑期间别处改过的不会被打开时的旧值盖掉）；没动过的凭据框不写不删
+    ///  （钥匙串里已经没有值、显示为空、仍为空的也一样，引用保留）；把显示过值的凭据框清空 = 删除这份凭据；
+    ///   换了协议时只属于旧协议的字段和凭据一并清掉。电视端没有「清除」按钮，清空凭据只靠把显示过值的框删空，
+    ///   所以不需要 `clearedReferences`。
+    /// - 编辑期间线路在别处被删掉了：另存为一条新的手动线路（三端统一，共享的 `XDialEditorMerge.lineCopy`）：
+    ///   按名称推导一个没被占用的新 ID，用自己的引用名并复制凭据值（表单里的值优先，其次是打开时读到的值），
+    ///   脱离原来的来源。不沿用原 ID 和原引用名：原引用若与别的线路共用，写回旧值会盖掉别人的密码。
+    private func makeSave() -> LineSave {
+        guard let original = editingLine else {
+            let draft = makeDraft(base: nil)
+            return LineSave(
+                edit: XDialLineEdit(line: draft.line, credentials: draft.secrets, isNew: true),
+                inputProblems: draft.inputProblems
+            )
+        }
+        let draft = makeDraft(base: original)
+        guard let current = currentLine else {
+            let newID = store.library.uniqueID(basedOn: draft.line.name, kind: .line)
+            let edit = XDialEditorMerge.lineCopy(
+                draft.line,
+                editedSecrets: draft.secrets,
+                fallbackSecrets: openedSecrets,
+                newID: newID
+            )
+            return LineSave(edit: edit, inputProblems: draft.inputProblems)
+        }
+        let edit = XDialEditorMerge.lineUpdate(
+            original: original,
+            openedSecrets: openedSecrets,
+            edited: draft.line,
+            editedSecrets: draft.secrets,
+            current: current
         )
+        return LineSave(edit: edit, inputProblems: draft.inputProblems)
+    }
+
+    /// 这次保存会遇到的全部问题：输入层面的在前，其余全部来自共享校验（对合并后真正要存的线路和凭据），规则三端一致。
+    private func problems(for save: LineSave) -> [XDialEditorProblem] {
         let shared = XDialEditorValidation.problems(
-            for: draft.line,
-            credentials: credentials,
+            for: save.edit.line,
+            credentials: save.edit.effectiveCredentials(over: store.credentials),
             in: store.library,
-            isNew: editingLine == nil
+            isNew: save.edit.isNew
         )
         // 端口栏已经报了「不是数字」，共享层对同一栏的「请填写端口」就不再重复。
-        let reportedFields = Set(draft.inputProblems.map(\.field))
+        let reportedFields = Set(save.inputProblems.map(\.field))
         let remaining = shared.filter { !reportedFields.contains($0.field) }
-        return draft.inputProblems + tvAdaptedProblems(remaining).map(adaptedForTV)
+        return save.inputProblems + tvAdaptedProblems(remaining).map(adaptedForTV)
     }
 
     /// SSH 密码框里粘进了私钥：共享层照常拦下（单行输入保不住私钥的换行），但它给的办法是「切到私钥方式」，
@@ -4073,6 +4539,16 @@ private struct TVNewLineSheet: View {
         return NavigationStack {
             ScrollViewReader { proxy in
                 Form {
+                    if isDeletedElsewhere {
+                        Section {
+                            Label(
+                                "这条线路已在别处被删除。点保存将另存为一条新的手动线路（新的 ID，密码等凭据复制一份，不再属于原来的来源）；不需要了就返回放弃。",
+                                systemImage: "exclamationmark.triangle"
+                            )
+                            .font(.callout)
+                            .foregroundStyle(XDialTheme.connecting)
+                        }
+                    }
                     Section {
                         if isTypeEditable && !editsPrivateKeySSH {
                             Picker("线路类型", selection: $lineType) {
@@ -4095,9 +4571,15 @@ private struct TVNewLineSheet: View {
                         Text("线路类型与名称")
                     } footer: {
                         if isTypeEditable && !editsPrivateKeySSH {
-                            Text(editingLine != nil
-                                ? "更换线路类型会清空已填的密码、UUID 等凭据，需要按新类型重新填写；换回原来的类型会恢复这条线路已保存的凭据。"
-                                : "更换线路类型会清空已填的密码、UUID 等凭据，需要按新类型重新填写。")
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(editingLine != nil
+                                    ? "更换线路类型会清空已填的密码、UUID 等凭据，需要按新类型重新填写；TLS、传输层、多路复用在新类型也支持时会带过去。换回原来的类型会恢复这条线路已保存的凭据和设置。"
+                                    : "更换线路类型会清空已填的密码、UUID 等凭据，需要按新类型重新填写。")
+                                if let dropped = droppedSettingsNote {
+                                    Label(dropped, systemImage: "exclamationmark.circle")
+                                        .foregroundStyle(XDialTheme.connecting)
+                                }
+                            }
                         }
                     }
 
@@ -4319,19 +4801,26 @@ private struct TVNewLineSheet: View {
         return store.library.exitAvailability(forTargetID: editingLine.id).reason
     }
 
+    /// 开关显示的值。编辑已有线路、开关还没拨过时跟随选中场景的现值（编辑期间别处换过兜底出口，这里如实显示，
+    /// 保存时也不去动它）；拨过之后是用户选的值。新建时就是 `useAsFinal`（默认值或用户选的）。
+    private var effectiveUseAsFinal: Bool {
+        guard let editingLine, !useAsFinalTouched else { return useAsFinal }
+        return store.activeScenario?.finalLineID == editingLine.id
+    }
+
     /// 这个开关改的是「当前选中的场景」，不一定是隧道正在跑的那个：标题写出场景名，两者不同时脚注点明。
     private var fallbackSection: some View {
         let scenarioName = store.activeScenario?.name ?? "默认"
         return Section {
             Toggle("设为当前选中场景「\(scenarioName)」的兜底出口", isOn: Binding(
-                get: { useAsFinal },
+                get: { effectiveUseAsFinal },
                 set: { next in
                     useAsFinal = next
                     useAsFinalTouched = true
                 }
             ))
             // 不能当出口的线路（已停用）不让打开；已经是兜底出口的照常可以关掉。
-            .disabled(fallbackUnavailableReason != nil && !useAsFinal)
+            .disabled(fallbackUnavailableReason != nil && !effectiveUseAsFinal)
         } footer: {
             Text(fallbackFooter)
         }
@@ -4339,10 +4828,10 @@ private struct TVNewLineSheet: View {
 
     private var fallbackFooter: String {
         let currentFinalID = store.activeScenario?.finalLineID ?? XDialConstants.lineDirect
-        let currentFinalName = store.library.displayName(forTargetID: currentFinalID)
+        let currentFinalName = tvExitTitle(currentFinalID, in: store.library)
         let isCurrentFinal = editingLine.map { $0.id == currentFinalID } ?? false
         var effect: String
-        switch (useAsFinal, isCurrentFinal) {
+        switch (effectiveUseAsFinal, isCurrentFinal) {
         case (true, true):
             effect = "这条线路现在就是该场景的兜底出口：没有命中任何规则的流量都走它。"
         case (true, false):
@@ -4365,17 +4854,29 @@ private struct TVNewLineSheet: View {
     }
 
     private func handleTypeChange(from previousType: String, to nextType: String) {
+        // TLS 输入（与 iOS 同一口径）：换到另一种 TLS（代理 TLS ↔ OpenConnect 网关证书）时，
+        // 显示已保存线路里同一种的设置，没有就从空白开始，不把上一种的 SNI 带过去。
+        let nextFamily = TVLineTraits.tlsFamily(nextType)
+        let familyChanged = nextFamily != .none && nextFamily != tlsInputsFamily
+        if familyChanged {
+            let storedTLS = editingLine.flatMap { TVLineTraits.tlsFamily($0.type) == nextFamily ? $0.tls : nil }
+            tlsServerName = storedTLS?.serverName ?? ""
+            tlsInsecure = storedTLS?.insecure ?? false
+            tlsInputsFamily = nextFamily
+        }
         if let base = editingLine, base.type == nextType {
             tlsEnabled = TVLineTraits.compiledTLSEnabled(base.tls)
-        } else {
-            tlsEnabled = TVLineTraits.defaultTLSEnabled(for: nextType)
+        } else if familyChanged || editingLine == nil || TVLineTraits.tlsMode(for: nextType) == .forced {
+            tlsEnabled = TVLineTraits.initialTLSEnabled(stored: editingLine, type: nextType)
         }
+        // 其余情况（同属代理 TLS）开关保持原样：原线路的 TLS 设置会一起带到新协议。
 
         // 凭据类输入不跨协议沿用：密码、UUID、Auth Key 在不同协议下含义不同，带过去就成了另一种东西
-        //（比如密码变成 Tailscale 的 Auth Key）。换回这条线路原本的协议时，恢复它已保存的那一份。
+        //（比如密码变成 Tailscale 的 Auth Key）。换回这条线路原本的协议时，恢复打开表单时显示的那一份
+        //（与 `loadedSecrets` 同一口径，共享合并据此认出没动过）。
         var secrets = StoredSecrets()
         if let base = editingLine, base.type == nextType {
-            secrets = Self.storedSecrets(of: base, in: store.credentials)
+            secrets = Self.storedSecrets(of: base, in: openedSecrets)
         }
         uuid = secrets.uuid
         secret = secrets.password
@@ -4420,23 +4921,23 @@ private struct TVNewLineSheet: View {
         errorMessage = nil
         showsProblems = true
         splitPortOutOfServer()
-        if let editingLine {
-            return saveEditedLine(original: editingLine)
+        let save = makeSave()
+        // 能不能存由共享校验决定；问题已经按输入项标在表单里。
+        guard problems(for: save).isEmpty else {
+            return false
         }
-        return createNewLine()
+        if editingLine != nil {
+            return saveEditedLine(save.edit)
+        }
+        return createNewLine(save.edit)
     }
 
     /// 新建：交给 `store.createLine(_:credentials:)`，线路和它的全部凭据一次保存，要么全成要么全不动。
     /// ID 万一已被占用它会拒绝，绝不会覆盖已有的线路或线路组。
-    private func createNewLine() -> Bool {
-        let draft = makeDraft(base: nil)
-        // 能不能存由共享校验决定；问题已经按输入项标在表单里。
-        guard problems(for: draft).isEmpty else {
-            return false
-        }
-        let line = draft.line
+    private func createNewLine(_ edit: XDialLineEdit) -> Bool {
+        let line = edit.line
         do {
-            try store.createLine(line, credentials: draft.credentialChanges)
+            try store.createLine(line, credentials: edit.credentials)
         } catch let error as AppStoreError {
             if case .objectIDConflict = error {
                 errorMessage = tvObjectIDConflictMessage
@@ -4450,74 +4951,98 @@ private struct TVNewLineSheet: View {
         }
 
         // 线路已经建好：兜底出口没改成也照常关闭（留在表单里再点保存会重复创建），原因写进提示。
-        if let change = fallbackChange(in: store.library, lineID: line.id, lineName: line.name) {
-            if let reason = XDialEditorValidation.problems(for: change.scenario, in: store.library).firstMessage {
-                store.postNotice("线路「\(line.name)」已保存，但没能设为场景「\(change.scenario.name)」的兜底出口：\(reason)")
-            } else {
-                do {
-                    try store.upsertScenario(change.scenario)
-                    store.postNotice(change.notice)
-                } catch {
-                    // 失败原因由 store 记入错误横幅。
-                    store.postNotice("线路「\(line.name)」已保存，但没能设为场景「\(change.scenario.name)」的兜底出口。")
-                }
-            }
+        var notices: [String] = []
+        if let notice = applyRequestedFallback(lineID: line.id, lineName: line.name) {
+            notices.append(notice)
+        }
+        if !notices.isEmpty {
+            store.postNotice(notices.joined(separator: "\n"))
         }
         dismiss()
         return true
     }
 
-    /// 编辑：线路、凭据和兜底出口的改动合成一次保存，要么全成要么全不动。
-    private func saveEditedLine(original: XDialLine) -> Bool {
-        var updatedLib = store.library
-        // 以库里的最新对象为底：在原对象上改，不认识的字段一律保留。
-        guard let index = updatedLib.lines.firstIndex(where: { $0.id == original.id }) else {
-            errorMessage = "这条线路已经不在配置库里了（可能刚被删除），无法保存修改。"
-            return false
+    /// 编辑：`makeSave()` 合并好的线路和凭据交给 `store.upsertLine(_:credentials:)`（编辑期间被删掉的，
+    /// 另存出来的新线路交给 `createLine`）。凭据怎么写、怎么删（别的线路还共用的只放手、不删值）由 store 统一处理。
+    /// 兜底出口开关要求的场景改动先在「保存后的库」上过一遍共享校验，过不了就什么都不存；
+    /// 线路存好之后再单独保存场景，万一那一步失败，提示里写明线路已保存、兜底出口没改成。
+    private func saveEditedLine(_ edit: XDialLineEdit) -> Bool {
+        var preview = store.library
+        if let index = preview.lines.firstIndex(where: { $0.id == edit.line.id }) {
+            preview.lines[index] = edit.line
+        } else {
+            preview.lines.append(edit.line)
         }
-        let base = updatedLib.lines[index]
-        let draft = makeDraft(base: base)
-        guard problems(for: draft).isEmpty else {
-            return false
-        }
-        let line = draft.line
-        var updatedCreds = XDialEditorValidation.effectiveCredentials(
-            stored: store.credentials,
-            changes: draft.credentialChanges
-        )
-        updatedLib.lines[index] = line
-
-        // 输入框清空、或换了协议后不再用到的旧凭据一并删掉。
-        let stillReferenced = updatedLib.lines.reduce(into: Set<String>()) { acc, item in
-            acc.formUnion(item.credentialRefs)
-        }
-        for ref in base.credentialRefs where !stillReferenced.contains(ref) {
-            updatedCreds.removeValue(forKey: ref)
-        }
-
-        var fallbackNotice: String?
-        if let change = fallbackChange(in: updatedLib, lineID: line.id, lineName: line.name),
-           let scenarioIndex = updatedLib.scenarios.firstIndex(where: { $0.id == change.scenario.id }) {
-            // 兜底出口的改动和线路一起保存：场景改完能不能存，同样按共享规则判断。
-            let scenarioProblems = XDialEditorValidation.problems(for: change.scenario, in: updatedLib)
+        if let change = requestedFallbackChange(in: preview, lineID: edit.line.id, lineName: edit.line.name) {
+            let scenarioProblems = tvAdaptedProblems(XDialEditorValidation.problems(for: change.scenario, in: preview))
             guard scenarioProblems.isEmpty else {
                 errorMessage = "没有保存：场景「\(change.scenario.name)」的兜底出口改不了。\n" + scenarioProblems.summary
                 return false
             }
-            updatedLib.scenarios[scenarioIndex] = change.scenario
-            fallbackNotice = change.notice
         }
 
         do {
-            try store.saveLibrary(updatedLib, credentials: updatedCreds)
-            if let fallbackNotice {
-                store.postNotice(fallbackNotice)
+            if edit.isNew {
+                try store.createLine(edit.line, credentials: edit.credentials)
+            } else {
+                try store.upsertLine(edit.line, credentials: edit.credentials)
             }
-            dismiss()
-            return true
+        } catch let error as AppStoreError {
+            if case .objectIDConflict = error {
+                // 另存的新 ID 刚好被占了：再点一次会重新生成。
+                errorMessage = tvObjectIDConflictMessage
+            } else {
+                errorMessage = error.localizedDescription
+            }
+            return false
         } catch {
             errorMessage = error.localizedDescription
             return false
+        }
+
+        var notices: [String] = []
+        if edit.isNew {
+            notices.append("线路「\(edit.line.name)」在编辑期间已在别处被删除，已另存为一条新的手动线路。")
+        }
+        if let notice = applyRequestedFallback(lineID: edit.line.id, lineName: edit.line.name) {
+            notices.append(notice)
+        }
+        if !notices.isEmpty {
+            store.postNotice(notices.joined(separator: "\n"))
+        }
+        dismiss()
+        return true
+    }
+
+    /// 「设为兜底出口」开关要求的场景改动（在 `library` 上算）。编辑已有线路时只有开关被拨过才算：
+    /// 没拨过就跟随场景的现值（开关本身也如实显示现值，见 `effectiveUseAsFinal`），编辑期间别处换过的
+    /// 兜底出口不会被改回去。新建时按开关的值（默认值或用户选的）。
+    private func requestedFallbackChange(
+        in library: XDialLibrary,
+        lineID: String,
+        lineName: String
+    ) -> (scenario: XDialScenario, notice: String)? {
+        if editingLine != nil, !useAsFinalTouched {
+            return nil
+        }
+        return fallbackChange(in: library, lineID: lineID, lineName: lineName)
+    }
+
+    /// 线路存好之后，按开关改选中场景的兜底出口（以库里场景的现值为底，只改兜底出口这一项）。
+    /// 返回要告诉用户的话：改成了什么，或者为什么没改成；不需要改时返回 nil。
+    private func applyRequestedFallback(lineID: String, lineName: String) -> String? {
+        guard let change = requestedFallbackChange(in: store.library, lineID: lineID, lineName: lineName) else {
+            return nil
+        }
+        if let reason = tvAdaptedProblems(XDialEditorValidation.problems(for: change.scenario, in: store.library)).firstMessage {
+            return "线路「\(lineName)」已保存，但没能改场景「\(change.scenario.name)」的兜底出口：\(reason)"
+        }
+        do {
+            try store.upsertScenario(change.scenario)
+            return change.notice
+        } catch {
+            // 失败原因由 store 记入错误横幅。
+            return "线路「\(lineName)」已保存，但没能改场景「\(change.scenario.name)」的兜底出口。"
         }
     }
 
@@ -4541,8 +5066,32 @@ private struct TVNewLineSheet: View {
         return nil
     }
 
-    /// 把当前输入拼成要保存的线路与凭据改动。这里只做「输入 → 字段」的搬运和纯输入层面的处理
-    ///（去空白、端口文本转数字）；填得对不对全部由 `problems(for:)` 里的共享校验判断。
+    /// 各凭据输入框「没动过」时的取值：协议没换时是打开表单时这条线路已保存的凭据（打开表单、换回原协议时
+    /// 填进去的正是它），新建或换了协议时是空的（与 `init`、`handleTypeChange` 同一口径）。
+    private var loadedSecrets: StoredSecrets {
+        guard let base = editingLine, base.type == lineType else {
+            return StoredSecrets()
+        }
+        return Self.storedSecrets(of: base, in: openedSecrets)
+    }
+
+    /// 凭据输入框里要交出去的值。没动过的原样交出（连首尾空白也不去），共享合并比对打开时的值认出它没动过，
+    /// 不写不删；动过的去掉首尾空白。
+    private func credentialInput(_ input: String, loaded: String) -> String {
+        input == loaded ? input : input.tvTrimmed
+    }
+
+    /// 文本字段要存的值：输入框和打开时显示的一样（去掉首尾空白后比较）就原样保留字段，共享合并会把它当作
+    /// 「没改过」、跟随库里的现值；改过才写去掉空白后的值（空的存 nil）。
+    private static func editedText(_ stored: String?, input: String) -> String? {
+        let clean = input.tvTrimmed
+        return clean == (stored ?? "").tvTrimmed ? stored : clean.tvNilIfEmpty
+    }
+
+    /// 把当前输入拼成「编辑后的线路」和各凭据框的值。编辑时以打开表单时的线路（`editingLine`）为底，
+    /// 只改用户在表单上改过的字段，再交给 `makeSave()` 做三方合并；新建时从一条空线路开始。
+    /// 这里只做「输入 → 字段」的搬运和纯输入层面的处理（去空白、端口文本转数字）；
+    /// 填得对不对全部由 `problems(for:)` 里的共享校验判断。
     private func makeDraft(base: XDialLine?) -> LineDraft {
         let library = store.library
         let cleanName = name.tvTrimmed
@@ -4550,56 +5099,52 @@ private struct TVNewLineSheet: View {
         // 电视端改不了这种类型的参数：只改名称，其余原样保留。
         if let base, !isTypeEditable {
             var line = base
-            line.name = cleanName
-            return LineDraft(line: line, credentialChanges: [:], inputProblems: [])
+            line.name = Self.editedText(base.name, input: name) ?? ""
+            return LineDraft(line: line, secrets: [:], inputProblems: [])
         }
 
         var line: XDialLine
         if let base, base.type == lineType {
             line = base
+            line.name = Self.editedText(base.name, input: name) ?? ""
         } else if let base {
-            // 换了协议：旧协议的专属参数对新协议没有意义，只带走与协议无关的部分。
-            line = XDialLine(
-                id: base.id,
-                name: cleanName,
-                sourceID: base.sourceID,
-                type: lineType,
-                enabled: base.enabled
-            )
-            if let detour = base.extra?["detour"] {
-                line.extra = ["detour": detour]
-            }
+            // 换了协议：只带走与协议无关的部分和新协议同样读的 TLS / 传输层 / 多路复用；
+            // 其余会被清掉的设置已在表单脚注里列出（`droppedSettingsNote`）。
+            line = TVLineTraits.carriedLine(from: base, to: lineType)
+            line.name = Self.editedText(base.name, input: name) ?? ""
         } else {
             // 新线路的 ID 由共享层按名称生成，会避开已有的线路、线路组和引擎保留 ID。
             line = XDialLine(id: library.uniqueID(basedOn: cleanName, kind: .line), name: cleanName, type: lineType)
         }
-        line.name = cleanName
         line.type = lineType
         let lineID = line.id
-        var changes: [String: String] = [:]
+        var secrets: [String: String] = [:]
         var inputProblems: [XDialEditorProblem] = []
 
         if isTailscale {
-            var ts = line.tailscale ?? XDialTailscaleOptions()
-            ts.controlURL = tailscaleControlURL.tvTrimmed.tvNilIfEmpty
-            ts.hostname = tailscaleHostname.tvTrimmed.tvNilIfEmpty
-            // 原值缺省（等同关闭）且开关仍关着时不回写，保持原样。
-            if tailscaleAcceptRoutes || ts.acceptRoutes != nil {
+            let before = line.tailscale ?? XDialTailscaleOptions()
+            var ts = before
+            ts.controlURL = Self.editedText(ts.controlURL, input: tailscaleControlURL)
+            ts.hostname = Self.editedText(ts.hostname, input: tailscaleHostname)
+            // 只在开关和原值（缺省即关闭）不一样时回写。
+            if tailscaleAcceptRoutes != (ts.acceptRoutes ?? false) {
                 ts.acceptRoutes = tailscaleAcceptRoutes
             }
-            let cleanAuthKey = tailscaleAuthKey.tvTrimmed
+            let cleanAuthKey = credentialInput(tailscaleAuthKey, loaded: loadedSecrets.tailscaleAuthKey)
             if cleanAuthKey.isEmpty {
                 ts.authKeyRef = nil
             } else {
-                let ref = ts.authKeyRef?.tvNilIfEmpty ?? "line:\(lineID):ts-auth"
+                let ref = ts.authKeyRef?.tvTrimmed.tvNilIfEmpty ?? "line:\(lineID):ts-auth"
                 ts.authKeyRef = ref
-                changes[ref] = cleanAuthKey
+                secrets[ref] = cleanAuthKey
             }
-            line.tailscale = ts
-            return LineDraft(line: line, credentialChanges: changes, inputProblems: [])
+            if ts != before {
+                line.tailscale = ts
+            }
+            return LineDraft(line: line, secrets: secrets, inputProblems: [])
         }
 
-        line.server = server.tvTrimmed
+        line.server = Self.editedText(line.server, input: server)
         let cleanPort = portText.tvTrimmed
         if cleanPort.isEmpty {
             // 留空不替用户补默认值：OpenConnect 本来可选，其余协议由共享校验报「请填写端口」。
@@ -4614,19 +5159,20 @@ private struct TVNewLineSheet: View {
             ))
         }
         if TVLineTraits.usesUsername(lineType) {
-            line.username = username.tvTrimmed.tvNilIfEmpty
+            line.username = Self.editedText(line.username, input: username)
         }
-        if lineType == XDialConstants.lineTypeShadowsocks {
+        if lineType == XDialConstants.lineTypeShadowsocks, (line.method ?? "").tvTrimmed.isEmpty || ssMethod != line.method {
             line.method = ssMethod
         }
 
-        let cleanUUID = uuid.tvTrimmed
-        let cleanSecret = secret.tvTrimmed
-        // 用私钥登录的 SSH 线路（协议没换）：凭据原样保留，既不改写引用，也不碰它指向的内容。
+        let cleanUUID = credentialInput(uuid, loaded: loadedSecrets.uuid)
+        let cleanSecret = credentialInput(secret, loaded: loadedSecrets.password)
+        // 用私钥登录的 SSH 线路（协议没换）：凭据原样保留，既不改写引用，也不碰它指向的内容
+        //（密码框不显示，这里也不交出任何凭据，共享合并对这个凭据位什么都不做）。
         let keepsSSHPrivateKey = base.map {
-            $0.type == lineType && TVLineTraits.sshUsesPrivateKey($0, credentials: store.credentials)
+            $0.type == lineType && TVLineTraits.sshUsesPrivateKey($0, credentials: openedSecrets)
         } ?? false
-        let secretRef = line.credentialRef?.tvNilIfEmpty ?? "line:\(lineID):secret"
+        let secretRef = line.credentialRef?.tvTrimmed.tvNilIfEmpty ?? "line:\(lineID):secret"
         switch lineType {
         case XDialConstants.lineTypeVLESS, XDialConstants.lineTypeVMess:
             // 编译器明文 uuid 与凭据都认；统一放凭据存储（与订阅导入的产物一致），清掉明文。
@@ -4635,17 +5181,23 @@ private struct TVNewLineSheet: View {
                 line.credentialRef = nil
             } else {
                 line.credentialRef = secretRef
-                changes[secretRef] = cleanUUID
+                secrets[secretRef] = cleanUUID
             }
         case XDialConstants.lineTypeTUIC:
-            // 编译器读法：明文 uuid + 凭据里的密码；没有明文 uuid 时凭据会被当成 UUID。
-            // 所以 UUID 没填时不挂密码，免得密码被当成 UUID 去校验、报出叫人看不懂的错。
-            line.uuid = cleanUUID.tvNilIfEmpty
-            if cleanUUID.isEmpty || cleanSecret.isEmpty {
+            // 一条线路只有一个凭据位（与 macOS、iOS 一致）：有密码时凭据存密码，UUID 只能放明文（导入也是这样）；
+            // 没有密码时 UUID 本身进钥匙串，绝不挪到配置库明文里。UUID 没填就什么都不存：
+            // 只挂一个密码的话，编译器会把它当成 UUID，报出叫人看不懂的错。
+            if cleanUUID.isEmpty {
+                line.uuid = nil
                 line.credentialRef = nil
-            } else {
+            } else if cleanSecret.isEmpty {
+                line.uuid = nil
                 line.credentialRef = secretRef
-                changes[secretRef] = cleanSecret
+                secrets[secretRef] = cleanUUID
+            } else {
+                line.uuid = Self.editedText(line.uuid, input: cleanUUID)
+                line.credentialRef = secretRef
+                secrets[secretRef] = cleanSecret
             }
         default:
             if keepsSSHPrivateKey {
@@ -4655,54 +5207,65 @@ private struct TVNewLineSheet: View {
                 line.credentialRef = nil
             } else {
                 line.credentialRef = secretRef
-                changes[secretRef] = cleanSecret
+                secrets[secretRef] = cleanSecret
             }
         }
 
         if isOpenConnect {
+            // 新建的 OpenConnect 配置写明 anyconnect；已有的不补（编译器对空值同样取 anyconnect）。
             var oc = line.openconnect ?? XDialOpenConnectOptions(flavor: "anyconnect")
-            if (oc.flavor ?? "").isEmpty {
-                oc.flavor = "anyconnect"
-            }
-            let cleanCookie = ocCookieInput.tvTrimmed
+            let cleanCookie = credentialInput(ocCookieInput, loaded: loadedSecrets.cookie)
             if cleanCookie.isEmpty {
                 oc.cookieRef = nil
             } else {
-                let ref = oc.cookieRef?.tvNilIfEmpty ?? "line:\(lineID):cookie"
+                let ref = oc.cookieRef?.tvTrimmed.tvNilIfEmpty ?? "line:\(lineID):cookie"
                 oc.cookieRef = ref
-                changes[ref] = cleanCookie
+                secrets[ref] = cleanCookie
             }
-            let cleanTOTP = ocTOTPInput.tvTrimmed
+            let cleanTOTP = credentialInput(ocTOTPInput, loaded: loadedSecrets.totp)
             if cleanTOTP.isEmpty {
                 oc.totpCredentialRef = nil
             } else {
-                let ref = oc.totpCredentialRef?.tvNilIfEmpty ?? "line:\(lineID):totp"
+                let ref = oc.totpCredentialRef?.tvTrimmed.tvNilIfEmpty ?? "line:\(lineID):totp"
                 oc.totpCredentialRef = ref
-                changes[ref] = cleanTOTP
+                secrets[ref] = cleanTOTP
             }
             line.openconnect = oc
         }
 
         applyTLS(to: &line)
-        return LineDraft(line: line, credentialChanges: changes, inputProblems: inputProblems)
+        return LineDraft(line: line, secrets: secrets, inputProblems: inputProblems)
     }
 
-    /// 只改界面上露出来的 TLS 字段；Reality、ALPN、证书等其余内容原样保留。
+    /// 只改界面上露出来的 TLS 字段（开关、SNI、跳过证书校验），而且只改和打开时显示的不一样的那几项：
+    /// 没动过的跟随库里的现值。Reality、ALPN、证书等其余内容原样保留。
     private func applyTLS(to line: inout XDialLine) {
-        let cleanSNI = tlsServerName.tvTrimmed.tvNilIfEmpty
-        let insecure: Bool? = tlsInsecure ? true : nil
+        // 输入框打开时显示的就是起点线路（原线路，或换协议带过来的）的这几项。
+        let shown = line.tls
+        let sniChanged = tlsServerName.tvTrimmed != (shown?.serverName ?? "").tvTrimmed
+        let insecureChanged = tlsInsecure != (shown?.insecure ?? false)
+        func applyDetails(_ tls: inout XDialTLSOptions) {
+            if sniChanged {
+                tls.serverName = tlsServerName.tvTrimmed.tvNilIfEmpty
+            }
+            if insecureChanged {
+                tls.insecure = tlsInsecure ? true : nil
+            }
+        }
         switch effectiveTLSMode {
         case .none:
             // 该协议编译器不读 TLS：不显示，也不清已有数据。
             break
         case .optional:
+            let shownEnabled = TVLineTraits.compiledTLSEnabled(shown)
             if tlsEnabled {
-                var tls = line.tls ?? XDialTLSOptions()
-                tls.enabled = true
-                tls.serverName = cleanSNI
-                tls.insecure = insecure
+                var tls = shown ?? XDialTLSOptions()
+                if !shownEnabled {
+                    tls.enabled = true
+                }
+                applyDetails(&tls)
                 line.tls = tls
-            } else if var tls = line.tls {
+            } else if shownEnabled, var tls = shown {
                 // 关掉 TLS 只关开关，已填的 SNI 等留着，重新打开时还在。
                 tls.enabled = false
                 var residue = tls
@@ -4710,15 +5273,15 @@ private struct TVNewLineSheet: View {
                 line.tls = residue == XDialTLSOptions() ? nil : tls
             }
         case .forced:
-            var tls = line.tls ?? XDialTLSOptions()
-            tls.enabled = true
-            tls.serverName = cleanSNI
-            tls.insecure = insecure
+            // 编译器对这几种协议总是开 TLS（`buildTLS(_, forceEnabled: true)`），`enabled` 写不写都一样：
+            // 已有的 TLS 块不碰它，原来没有块、SNI / 跳过校验也没改就不凭空加一个。
+            guard shown != nil || sniChanged || insecureChanged else { break }
+            var tls = shown ?? XDialTLSOptions(enabled: true)
+            applyDetails(&tls)
             line.tls = tls
         case .openConnect:
-            var tls = line.tls ?? XDialTLSOptions()
-            tls.serverName = cleanSNI
-            tls.insecure = insecure
+            var tls = shown ?? XDialTLSOptions()
+            applyDetails(&tls)
             line.tls = tls == XDialTLSOptions() ? nil : tls
         }
     }

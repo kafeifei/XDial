@@ -44,6 +44,8 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable {
 
 public enum WorkspaceDeepLink: Equatable, Sendable {
     case tailscale(String)
+    /// The line list (where lines that need their password again are marked).
+    case lines
 }
 
 public struct WorkspaceWindowView: View {
@@ -455,6 +457,12 @@ public struct WorkspaceWindowView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
+            if !store.linesMissingCredentials.isEmpty && selectedSection != .linesAndSources {
+                Button("查看线路") {
+                    selectedSection = .linesAndSources
+                }
+                .help("线路列表里标着“需重新填写密码”的就是要补填的线路")
+            }
             Button("关闭") {
                 recovery.dismissCredentialResetNotice()
             }
@@ -856,7 +864,7 @@ public struct WorkspaceWindowView: View {
                     .font(.caption2)
                     .foregroundStyle(XDialTheme.connecting)
                     .lineLimit(1)
-                    .help("实时状态暂不可用（流量、节点与认证提示可能不更新）")
+                    .help("实时状态暂不可用（流量、线路组状态与认证提示可能不更新）")
             }
             if store.isBootstrapped {
                 // While connected the tunnel may still be running another scenario than the selected one.
@@ -965,7 +973,7 @@ public struct WorkspaceWindowView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scenario.name)
                                 .font(.body.weight(scenario.id == store.activeScenarioID ? .semibold : .regular))
-                            Text("兜底出口：\(targetNames[scenario.finalLineID] ?? "已失效的出口")")
+                            Text("兜底出口：\(targetNames[scenario.finalLineID] ?? "已删除的出口")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -1083,9 +1091,10 @@ public struct WorkspaceWindowView: View {
                             Picker("图标", selection: Binding(
                                 get: { ScenarioIconCatalog.pickerSelectionKey(for: scenario.icon) },
                                 set: { nextKey in
-                                    var copy = scenario
-                                    copy.icon = nextKey.isEmpty ? nil : nextKey
-                                    saveScenarioQuietly(copy)
+                                    editScenarioQuietly(scenario.id) { current in
+                                        current.icon = nextKey.isEmpty ? nil : nextKey
+                                        return true
+                                    }
                                 }
                             )) {
                                 let autoPreset = ScenarioIconCatalog.automaticPreset(name: scenario.name)
@@ -1105,9 +1114,10 @@ public struct WorkspaceWindowView: View {
                                     set: { nextTarget in
                                         guard nextTarget != scenario.finalLineID,
                                               !rejectsUnavailableExit(nextTarget, exits: exits) else { return }
-                                        var copy = scenario
-                                        copy.finalLineID = nextTarget
-                                        saveScenarioQuietly(copy)
+                                        editScenarioQuietly(scenario.id) { current in
+                                            current.finalLineID = nextTarget
+                                            return true
+                                        }
                                     }
                                 )) {
                                     targetOptions(exits: exits, selected: scenario.finalLineID)
@@ -1289,9 +1299,9 @@ public struct WorkspaceWindowView: View {
             Toggle("启用", isOn: Binding(
                 get: { rule.isEnabled },
                 set: { isOn in
-                    var copy = scenario
-                    copy.rules[index].enabled = isOn
-                    saveScenarioQuietly(copy)
+                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                        rules[at].enabled = isOn
+                    }
                 }
             ))
             .labelsHidden()
@@ -1302,13 +1312,13 @@ public struct WorkspaceWindowView: View {
                 get: { rule.ruleSetID },
                 set: { nextRuleSetID in
                     guard nextRuleSetID != rule.ruleSetID else { return }
-                    var copy = scenario
-                    copy.rules[index].ruleSetID = nextRuleSetID
-                    saveScenarioQuietly(copy)
+                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                        rules[at].ruleSetID = nextRuleSetID
+                    }
                 }
             )) {
                 if ruleSetIsMissing {
-                    Text("已失效的规则集（已不存在）").tag(rule.ruleSetID)
+                    Text("已删除的规则集").tag(rule.ruleSetID)
                 }
                 ForEach(store.library.ruleSets) { ruleSet in
                     Text(ruleSet.name).tag(ruleSet.id)
@@ -1318,15 +1328,15 @@ public struct WorkspaceWindowView: View {
             .frame(maxWidth: 200)
 
             if ruleSetIsMissing {
-                staleBadge(help: "这个规则集已经不存在，这条规则不会生效。请换一个规则集，或删除这条规则。")
+                staleBadge(help: "这个规则集已删除，这条规则不会生效。请换一个规则集，或删除这条规则。")
             }
 
             Toggle("反选", isOn: Binding(
                 get: { rule.invert == true },
                 set: { isOn in
-                    var copy = scenario
-                    copy.rules[index].invert = isOn ? true : nil
-                    saveScenarioQuietly(copy)
+                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                        rules[at].invert = isOn ? true : nil
+                    }
                 }
             ))
             .toggleStyle(.checkbox)
@@ -1341,9 +1351,9 @@ public struct WorkspaceWindowView: View {
                 set: { newLineID in
                     guard newLineID != rule.lineID,
                           !rejectsUnavailableExit(newLineID, exits: exits) else { return }
-                    var copy = scenario
-                    copy.rules[index].lineID = newLineID
-                    saveScenarioQuietly(copy)
+                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                        rules[at].lineID = newLineID
+                    }
                 }
             )) {
                 targetOptions(exits: exits, selected: rule.lineID)
@@ -1356,7 +1366,7 @@ public struct WorkspaceWindowView: View {
             Spacer()
 
             Button {
-                moveRule(in: scenario, from: index, direction: -1)
+                moveRule(rule, renderedAt: index, inScenario: scenario.id, direction: -1)
             } label: {
                 Image(systemName: "arrow.up")
             }
@@ -1364,7 +1374,7 @@ public struct WorkspaceWindowView: View {
             .disabled(index == 0)
 
             Button {
-                moveRule(in: scenario, from: index, direction: 1)
+                moveRule(rule, renderedAt: index, inScenario: scenario.id, direction: 1)
             } label: {
                 Image(systemName: "arrow.down")
             }
@@ -1372,10 +1382,10 @@ public struct WorkspaceWindowView: View {
             .disabled(index >= scenario.rules.count - 1)
 
             Button(role: .destructive) {
-                var copy = scenario
-                copy.rules.remove(at: index)
                 // Removing a rule can only take problems away (and renumber the rest).
-                saveScenarioQuietly(copy, isGated: false)
+                editScenarioRule(scenario.id, rule: rule, renderedAt: index, isGated: false) { rules, at in
+                    rules.remove(at: at)
+                }
             } label: {
                 Image(systemName: "trash")
             }
@@ -1421,7 +1431,7 @@ public struct WorkspaceWindowView: View {
     ) -> some View {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !selectedID.isEmpty, !exits.exists(selectedID) {
-            Text("已失效的出口（已不存在）").tag(selectedID)
+            Text("已删除的出口").tag(selectedID)
         }
         let directName = XDialConstants.lineTypeDisplayName(XDialConstants.lineDirect)
         let blockName = XDialConstants.lineTypeDisplayName(XDialConstants.lineBlock)
@@ -1465,8 +1475,11 @@ public struct WorkspaceWindowView: View {
     /// if a menu let the click through. Says why and returns `true` when `targetID` is refused.
     private func rejectsUnavailableExit(_ targetID: String, exits: ExitAvailabilityTable) -> Bool {
         guard let reason = exits.reason(for: targetID) else { return false }
-        let name = exits.exists(targetID) ? "「\(store.library.displayName(forTargetID: targetID))」" : "这个出口"
-        actionError = "\(name)\(reason)，不能选作出口"
+        guard exits.exists(targetID) else {
+            actionError = "这个出口已删除，不能选作出口"
+            return true
+        }
+        actionError = "「\(store.library.displayName(forTargetID: targetID))」\(reason)，不能选作出口"
         return true
     }
 
@@ -1476,7 +1489,7 @@ public struct WorkspaceWindowView: View {
         if let reason = exits.reason(for: targetID) {
             staleBadge(help: exits.exists(targetID)
                 ? "「\(store.library.displayName(forTargetID: targetID))」\(reason)，现在不能承载流量。请修好它，或换一个出口。"
-                : "这个出口已经不存在（\(targetID)），请重新选择。")
+                : "这个出口已删除，请重新选择。")
         }
     }
 
@@ -1633,6 +1646,9 @@ public struct WorkspaceWindowView: View {
 
                 // Lines
                 let visibleLines = filteredLines
+                // Lines whose password, key or token is not in the keychain (after the saved credentials
+                // were reset, or removed behind the app's back): they cannot connect until it is entered.
+                let missingCredentialLineIDs = Set(store.linesMissingCredentials.map(\.id))
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
@@ -1690,6 +1706,12 @@ public struct WorkspaceWindowView: View {
                                                     Text("已停用")
                                                         .font(.caption2)
                                                         .foregroundStyle(.secondary)
+                                                }
+                                                if missingCredentialLineIDs.contains(line.id) {
+                                                    Label("需重新填写密码", systemImage: "key.slash")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(XDialTheme.connecting)
+                                                        .help("这条线路保存过的密码、密钥或令牌已不在钥匙串里，填好之前连不上。点“编辑”重新填写。")
                                                 }
                                             }
                                             if let server = line.server {
@@ -1806,7 +1828,7 @@ public struct WorkspaceWindowView: View {
                                                 HStack {
                                                     Image(systemName: runtime.selected == member.tag ? "checkmark.circle.fill" : "circle")
                                                         .foregroundStyle(runtime.selected == member.tag ? XDialTheme.accent : .secondary)
-                                                    Text(targetNames[member.tag] ?? "已不在配置库里的线路")
+                                                    Text(targetNames[member.tag] ?? "已删除的线路")
                                                         .lineLimit(1)
                                                     Spacer()
                                                     LineLatencyBadge(delayMS: member.urlTestDelayMS)
@@ -1823,7 +1845,7 @@ public struct WorkspaceWindowView: View {
                                     }
                                 } else {
                                     let effectiveMembers = store.library.effectiveGroupMembers(group)
-                                    Text("成员数：\(effectiveMembers.count)\(group.followSourceID != nil ? "（含自动收录来源节点）" : "")")
+                                    Text("成员数：\(effectiveMembers.count)\(group.followSourceID != nil ? "（含自动收录的来源线路）" : "")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
 
@@ -1854,7 +1876,7 @@ public struct WorkspaceWindowView: View {
                                                     HStack {
                                                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                                             .foregroundStyle(isSelected ? XDialTheme.accent : .secondary)
-                                                        Text(targetNames[memberID] ?? "已失效的成员")
+                                                        Text(targetNames[memberID] ?? "已删除的成员")
                                                             .lineLimit(1)
                                                             .foregroundStyle(unavailableReason != nil ? .secondary : .primary)
                                                         Spacer()
@@ -2427,6 +2449,8 @@ public struct WorkspaceWindowView: View {
         deepLink = nil
         selectedSection = .linesAndSources
         switch link {
+        case .lines:
+            break
         case .tailscale(let endpointTag):
             if let matched = store.tailscaleEndpoints.first(where: { $0.endpointTag == endpointTag })
                 ?? store.tailscaleEndpoints.first {
@@ -2486,10 +2510,11 @@ public struct WorkspaceWindowView: View {
     private func commitScenarioName(_ scenario: XDialScenario) {
         let trimmed = scenarioNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed != scenario.name else { return }
-        // An empty name is refused by the shared scenario rules (`saveScenarioQuietly`).
-        var copy = scenario
-        copy.name = trimmed
-        saveScenarioQuietly(copy)
+        // An empty name is refused by the shared scenario rules (`editScenarioQuietly`).
+        editScenarioQuietly(scenario.id) { current in
+            current.name = trimmed
+            return true
+        }
     }
 
     // MARK: - Deletion
@@ -2996,23 +3021,50 @@ public struct WorkspaceWindowView: View {
         }
     }
 
-    /// Saves an inline edit of a scenario. The edit is checked with the shared scenario rules against the
-    /// scenario as saved now: one that adds a problem the scenario did not have (a disabled exit, a second
-    /// OpenConnect line, an empty name...) is refused with the shared message. Problems it already had do
-    /// not block unrelated edits, so a scenario can be repaired one step at a time. `isGated: false` is
-    /// for edits that can only reorder or remove problems (moving or deleting a rule).
-    private func saveScenarioQuietly(_ scenario: XDialScenario, isGated: Bool = true) {
+    static let scenarioChangedElsewhereMessage = "场景已在别处更新，请重试"
+
+    /// Saves an inline edit of a scenario. The edit is made on the scenario as the library holds it at
+    /// the moment of saving, not on the copy the view was drawn from, so whatever changed meanwhile (the
+    /// command line, a subscription update, an edit that has not redrawn this view yet) is kept and only
+    /// what `edit` touches changes. `edit` returns `false` when what it was meant for cannot be found
+    /// any more; nothing is saved then.
+    ///
+    /// The result is checked with the shared scenario rules against the scenario as saved now: an edit
+    /// that adds a problem the scenario did not have (a disabled exit, a second OpenConnect line, an
+    /// empty name...) is refused with the shared message. Problems it already had do not block unrelated
+    /// edits, so a scenario can be repaired one step at a time. `isGated: false` is for edits that can
+    /// only reorder or remove problems (moving or deleting a rule).
+    private func editScenarioQuietly(
+        _ scenarioID: String,
+        isGated: Bool = true,
+        _ edit: (inout XDialScenario) -> Bool
+    ) {
+        let library = store.library
+        guard let current = library.scenarios.first(where: { $0.id == scenarioID }) else {
+            actionError = "这个场景已被删除"
+            return
+        }
+        var scenario = current
+        guard edit(&scenario) else {
+            actionError = Self.scenarioChangedElsewhereMessage
+            return
+        }
+        guard scenario != current else { return }
         if isGated {
-            let library = store.library
-            let before = library.scenarios.first(where: { $0.id == scenario.id })
-                .map { Set(XDialEditorValidation.problems(for: $0, in: library).map(\.message)) } ?? []
+            let before = Set(XDialEditorValidation.problems(for: current, in: library).map(\.message))
             let added = XDialEditorValidation.problems(for: scenario, in: library)
                 .filter { !before.contains($0.message) }
-            guard added.isEmpty else {
-                actionError = added.summary
+            guard !added.isEmpty else {
+                saveScenario(scenario)
                 return
             }
+            actionError = added.summary
+            return
         }
+        saveScenario(scenario)
+    }
+
+    private func saveScenario(_ scenario: XDialScenario) {
         do {
             try store.upsertScenario(scenario)
         } catch {
@@ -3020,25 +3072,47 @@ public struct WorkspaceWindowView: View {
         }
     }
 
+    /// Edits the one rule a row was drawn for, found again in the scenario as saved now
+    /// (`ScenarioRuleLocator`); `edit` gets the current rule list and that rule's index in it.
+    private func editScenarioRule(
+        _ scenarioID: String,
+        rule: XDialScenarioRule,
+        renderedAt index: Int,
+        isGated: Bool = true,
+        _ edit: @escaping (inout [XDialScenarioRule], Int) -> Void
+    ) {
+        editScenarioQuietly(scenarioID, isGated: isGated) { current in
+            guard let at = ScenarioRuleLocator.index(of: rule, renderedAt: index, in: current.rules) else {
+                return false
+            }
+            edit(&current.rules, at)
+            return true
+        }
+    }
+
     private func addRule(to scenario: XDialScenario) {
         guard !newRuleSetID.isEmpty else { return }
-        var copy = scenario
-        copy.rules.append(XDialScenarioRule(
+        let rule = XDialScenarioRule(
             ruleSetID: newRuleSetID,
             lineID: newRuleTargetID,
             enabled: true,
             invert: newRuleInvert ? true : nil
-        ))
-        saveScenarioQuietly(copy)
+        )
+        editScenarioQuietly(scenario.id) { current in
+            current.rules.append(rule)
+            return true
+        }
     }
 
-    private func moveRule(in scenario: XDialScenario, from index: Int, direction: Int) {
-        let destination = index + direction
-        guard scenario.rules.indices.contains(index), scenario.rules.indices.contains(destination) else { return }
-        var copy = scenario
-        copy.rules.swapAt(index, destination)
+    /// Moves a rule one place up or down among the rules the scenario holds now. The neighbour it swaps
+    /// with is whatever is next to it now; at either end there is nothing to do.
+    private func moveRule(_ rule: XDialScenarioRule, renderedAt index: Int, inScenario scenarioID: String, direction: Int) {
         // Only renumbers what is already wrong ("第 2 条规则" becomes "第 3 条规则").
-        saveScenarioQuietly(copy, isGated: false)
+        editScenarioRule(scenarioID, rule: rule, renderedAt: index, isGated: false) { rules, at in
+            let destination = at + direction
+            guard rules.indices.contains(destination) else { return }
+            rules.swapAt(at, destination)
+        }
     }
 
     private func refreshSource(_ sourceID: String) async {
@@ -3387,6 +3461,27 @@ private struct WarningListSheet: View {
     }
 }
 
+/// Finds again, in the rules a scenario holds now, the rule a row was drawn for.
+enum ScenarioRuleLocator {
+    /// The rule's index in `rules`, `nil` when it cannot be told apart for sure (then nothing is saved and
+    /// the user is asked to try again on the redrawn list).
+    ///
+    /// A rule's `id` is kept in memory only, so it identifies the rule as long as the library was not
+    /// read again (an edit made in this app keeps it). After a reload (a subscription update, a change on
+    /// disk) every rule has a new `id`; the rule is then the one with the same rule set, exit and switches,
+    /// if there is exactly one, or, among several identical ones, the one still in the drawn position.
+    static func index(of rule: XDialScenarioRule, renderedAt index: Int, in rules: [XDialScenarioRule]) -> Int? {
+        if let sameRule = rules.firstIndex(where: { $0.id == rule.id }) {
+            return sameRule
+        }
+        let identical = rules.indices.filter { rules[$0] == rule }
+        if identical.count == 1 {
+            return identical[0]
+        }
+        return identical.contains(index) ? index : nil
+    }
+}
+
 extension AppStore {
     /// The name of the line behind an OpenConnect / Tailscale endpoint, for anything the user reads: the
     /// `lineName` the store fills into the endpoint snapshots, else the line in the library. The endpoint
@@ -3399,6 +3494,6 @@ extension AppStore {
         if let line = library.lines.first(where: { $0.id == endpointTag }) {
             return line.name
         }
-        return "已不在配置库里的线路"
+        return "已删除的线路"
     }
 }

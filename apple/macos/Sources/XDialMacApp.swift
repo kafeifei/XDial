@@ -714,6 +714,10 @@ struct XDialMacApp: App {
                 onOpenTailscaleAuth: { endpointTag in
                     coordinator.pendingDeepLink = .tailscale(endpointTag)
                     openWorkspaceWindow()
+                },
+                onOpenLines: {
+                    coordinator.pendingDeepLink = .lines
+                    openWorkspaceWindow()
                 }
             )
         } label: {

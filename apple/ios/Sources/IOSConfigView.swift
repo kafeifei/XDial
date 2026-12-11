@@ -5,6 +5,8 @@ struct IOSConfigView: View {
     @Bindable var store: AppStore
     /// Errors raised from the list itself go to the root-level status bar so they stay visible on every tab.
     @Binding var actionError: String?
+    /// Bumped by the home tab's "去填写": show just the lines whose password / key has to be entered again.
+    var missingCredentialsFocusRequest = 0
 
     @State private var showImportSheet = false
     @State private var showFileImporter = false
@@ -20,6 +22,9 @@ struct IOSConfigView: View {
     @State private var lineSearchText = ""
     @State private var lineTypeFilter = ""
     @State private var lineSourceFilter = ""
+    /// Show only the lines whose password / key has to be entered again (after the credentials were reset).
+    @State private var linesMissingCredentialsOnly = false
+    @State private var handledMissingCredentialsFocusRequest = 0
 
     @State private var pendingDeletion: IOSPendingDeletion?
     /// Second question, asked when the store refuses a confirmed delete because the library changed meanwhile.
@@ -61,11 +66,29 @@ struct IOSConfigView: View {
         }
     }
 
+    private static let missingCredentialsRowID = "lines-missing-credentials"
+
+    private func focusLinesMissingCredentialsIfRequested(_ proxy: ScrollViewProxy) {
+        guard missingCredentialsFocusRequest != handledMissingCredentialsFocusRequest else { return }
+        handledMissingCredentialsFocusRequest = missingCredentialsFocusRequest
+        linesMissingCredentialsOnly = true
+        Task { @MainActor in
+            // After the filtered rows are laid out.
+            await Task.yield()
+            withAnimation {
+                proxy.scrollTo(Self.missingCredentialsRowID, anchor: .top)
+            }
+        }
+    }
+
     private var showsLineFilterBar: Bool {
         store.library.lines.count > 10
     }
 
-    private var visibleLines: [XDialLine] {
+    private func visibleLines(missingCredentialIDs: Set<String>) -> [XDialLine] {
+        if linesMissingCredentialsOnly, !missingCredentialIDs.isEmpty {
+            return store.library.lines.filter { missingCredentialIDs.contains($0.id) }
+        }
         guard showsLineFilterBar else { return store.library.lines }
         let query = lineSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         var sourceNamesByID: [String: String] = [:]
@@ -101,12 +124,19 @@ struct IOSConfigView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                sourcesSection
-                scenariosSection
-                linesSection
-                groupsSection
-                ruleSetsSection
+            ScrollViewReader { proxy in
+                List {
+                    sourcesSection
+                    scenariosSection
+                    linesSection
+                    groupsSection
+                    ruleSetsSection
+                }
+                // On appear too: the tab may be built only now, already holding the request.
+                .onAppear { focusLinesMissingCredentialsIfRequested(proxy) }
+                .onChange(of: missingCredentialsFocusRequest) { _, _ in
+                    focusLinesMissingCredentialsIfRequested(proxy)
+                }
             }
             .navigationTitle("配置")
             .sheet(isPresented: $showImportSheet) {
@@ -253,7 +283,8 @@ struct IOSConfigView: View {
             return library.displayName(forTargetID: targetID)
         }
         let isGone = library.lines.allSatisfy { $0.id != targetID } && library.groups.allSatisfy { $0.id != targetID }
-        return isGone ? "已失效（\(reason)）" : "已失效：\(library.displayName(forTargetID: targetID))（\(reason)）"
+        // A target that left the library has no name; its internal ID is never shown.
+        return isGone ? IOSTargetCatalog.deletedExitName : "已失效：\(library.displayName(forTargetID: targetID))（\(reason)）"
     }
 
     private var scenariosSection: some View {
@@ -286,9 +317,27 @@ struct IOSConfigView: View {
     }
 
     private var linesSection: some View {
-        let linesToShow = visibleLines
+        // Lines that reference a password / key the keychain no longer holds (after "清除已保存的密码并继续").
+        let missingCredentialIDs = Set(store.linesMissingCredentials.map(\.id))
+        let showsOnlyMissing = linesMissingCredentialsOnly && !missingCredentialIDs.isEmpty
+        let linesToShow = visibleLines(missingCredentialIDs: missingCredentialIDs)
         return Section {
-            if showsLineFilterBar {
+            if !missingCredentialIDs.isEmpty {
+                HStack(spacing: 8) {
+                    Label("\(missingCredentialIDs.count) 条线路需重新填写密码或密钥", systemImage: "key.slash")
+                        .font(.callout)
+                        .foregroundStyle(XDialTheme.connecting)
+                    Spacer(minLength: 8)
+                    Button(showsOnlyMissing ? "显示全部" : "只看这些") {
+                        linesMissingCredentialsOnly = !showsOnlyMissing
+                    }
+                    .font(.callout.weight(.semibold))
+                    .buttonStyle(.borderless)
+                }
+                .id(Self.missingCredentialsRowID)
+            }
+
+            if showsLineFilterBar && !showsOnlyMissing {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
@@ -365,6 +414,14 @@ struct IOSConfigView: View {
                                         .background(Color.secondary.opacity(0.15), in: Capsule())
                                         .foregroundStyle(.secondary)
                                 }
+                                if missingCredentialIDs.contains(line.id) {
+                                    Text("需重新填写密码")
+                                        .font(.caption2)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(XDialTheme.connecting.opacity(0.15), in: Capsule())
+                                        .foregroundStyle(XDialTheme.connecting)
+                                }
                             }
                             Text("\(line.typeDisplayName)\(line.server.map { " · \($0)\(line.serverPort.map { ":\($0)" } ?? "")" } ?? "")")
                                 .font(.caption)
@@ -388,7 +445,7 @@ struct IOSConfigView: View {
                 Label("新建线路", systemImage: "plus")
             }
         } header: {
-            if showsLineFilterBar && linesToShow.count != store.library.lines.count {
+            if (showsLineFilterBar || showsOnlyMissing) && linesToShow.count != store.library.lines.count {
                 Text("线路 (\(linesToShow.count) / \(store.library.lines.count))")
             } else {
                 Text("线路 (\(store.library.lines.count))")
@@ -685,8 +742,9 @@ private struct IOSImportedFile: Identifiable {
 }
 
 /// One line about a source's automatic update: how often, and when this source is next due. The time is the
-/// store's own (`nextSubscriptionAutoUpdateDate(forSourceID:)`), so it includes the back-off after a failed
-/// attempt and the 15-minute floor. Re-evaluated every half minute so "即将更新" shows up without a tap.
+/// store's own (`nextSubscriptionAutoUpdateDate(forSourceID:)`, which includes the 15-minute floor); while the store
+/// backs off after a failed attempt (`subscriptionAutoUpdateRetryDate(forSourceID:)`) it is called "下次重试".
+/// Re-evaluated every half minute so "即将更新" shows up without a tap.
 private struct IOSSourceAutoUpdateLine: View {
     let store: AppStore
     let source: XDialSource
@@ -710,11 +768,12 @@ private struct IOSSourceAutoUpdateLine: View {
             return ("设了每 \(minutes) 分钟自动更新，但没有可下载的订阅链接，不会执行", true)
         }
         let prefix = "每 \(minutes) 分钟自动更新（App 打开时）"
+        // Backing off after a failed attempt: the next run is that retry unless the regular schedule comes later.
+        let isRetry = store.subscriptionAutoUpdateRetryDate(forSourceID: source.id).map { next <= $0 } ?? false
         if next <= now {
-            return ("\(prefix) · 即将更新", false)
+            return ("\(prefix) · \(isRetry ? "即将重试" : "即将更新")", false)
         }
-        // After a failure this is the retry time the store backed off to.
-        let label = store.subscriptionAutoUpdateErrors[source.id] == nil ? "下次" : "下次重试"
+        let label = isRetry ? "下次重试" : "下次"
         return ("\(prefix) · \(label) \(next.formatted(date: .abbreviated, time: .shortened))", false)
     }
 }
@@ -803,6 +862,10 @@ private struct IOSScenarioEditorView: View {
     @State private var draft: XDialScenario
     /// The scenario as currently stored in the library (what "还原" goes back to).
     @State private var baseline: XDialScenario
+    /// The library's copy the draft's edits were made on: the `original` of the shared three-way merge
+    /// (`XDialEditorMerge.mergingScenario`). It moves with the library while nothing is unsaved, and when the draft is
+    /// rebased onto a newer copy.
+    @State private var editBase: XDialScenario
     /// The library's copy changed under unsaved edits and the user has not said yet which side wins.
     @State private var hasUnresolvedExternalUpdate = false
     /// The scenario was deleted from the library while this editor held unsaved edits.
@@ -843,6 +906,7 @@ private struct IOSScenarioEditorView: View {
         _scenarioID = State(initialValue: scenario.id)
         _draft = State(initialValue: scenario)
         _baseline = State(initialValue: scenario)
+        _editBase = State(initialValue: scenario)
     }
 
     private var isDirty: Bool {
@@ -929,7 +993,7 @@ private struct IOSScenarioEditorView: View {
             }
         }
         .confirmationDialog("此场景已在别处更新", isPresented: $showExternalUpdateDialog, titleVisibility: .visible) {
-            Button("保留我的修改并保存（覆盖）") {
+            Button("保留我的修改并保存") {
                 hasUnresolvedExternalUpdate = false
                 save()
             }
@@ -938,7 +1002,7 @@ private struct IOSScenarioEditorView: View {
             }
             Button("继续编辑", role: .cancel) {}
         } message: {
-            Text("保存会用这一页的内容整体覆盖配置库里刚更新过的版本。")
+            Text("这一页已换成最新的内容，只保留了你改过的部分。保存时你改过的以你的为准（规则列表算一处：改过就整体用你的），其余用刚更新的。")
         }
         .sheet(item: $exitPicker) { target in
             IOSExitPickerSheet(
@@ -950,7 +1014,7 @@ private struct IOSScenarioEditorView: View {
                 applyExit(selected, to: target)
             }
         }
-        .confirmationDialog("放弃未保存的修改？", isPresented: $showDiscardConfirm, titleVisibility: .visible) {
+        .confirmationDialog("放弃修改？", isPresented: $showDiscardConfirm, titleVisibility: .visible) {
             Button("放弃修改", role: .destructive) {
                 close()
             }
@@ -994,10 +1058,14 @@ private struct IOSScenarioEditorView: View {
         guard hadUnsavedEdits else {
             // Nothing of the user's at stake: just follow the library.
             draft = persisted
+            editBase = persisted
             return
         }
-        // Unsaved edits stay; "保存" would overwrite what just changed, so that needs a decision (unless the
-        // other side happened to arrive at the same content).
+        // Unsaved edits stay, rebased onto the new copy: what was changed here is laid over it, everything else
+        // shows the library's latest (shared three-way merge). Where both sides changed the same thing, the edits
+        // here win on save, so that still needs a decision (unless nothing of the user's is left to save).
+        draft = XDialEditorMerge.mergingScenario(original: editBase, edited: draft, current: persisted)
+        editBase = persisted
         hasUnresolvedExternalUpdate = Self.comparable(draft) != Self.comparable(persisted)
     }
 
@@ -1066,11 +1134,11 @@ private struct IOSScenarioEditorView: View {
             Button("用最新的（放弃我的修改）", role: .destructive) {
                 revert()
             }
-            Button("保留我的修改（保存时覆盖）") {
+            Button("保留我的修改") {
                 hasUnresolvedExternalUpdate = false
             }
         } footer: {
-            Text("你编辑期间，配置库里的这个场景被改过了（比如订阅自动更新）。保存会用这一页的内容整体覆盖那个版本，所以请先选一个。")
+            Text("你编辑期间，配置库里的这个场景被改过了（比如订阅自动更新）。这一页已换成最新的内容，只保留了你改过的部分；保存时你改过的以你的为准（规则列表算一处：改过就整体用你的）。请先选一个。")
         }
     }
 
@@ -1116,7 +1184,8 @@ private struct IOSScenarioEditorView: View {
                 isNameFieldFocused = false
                 exitPicker = .fallback
             }
-            if let reason = catalog.unavailableReason(fallbackID) {
+            // Live hint until a refused save shows the shared rules' own words for it.
+            if !problems.contains(where: { $0.field == .finalTarget }), let reason = catalog.unavailableReason(fallbackID) {
                 staleHint("兜底出口已失效：\(reason)。请改选一个可用出口。")
             }
             IOSFieldProblemRows(problems: problems, fields: [.finalTarget])
@@ -1181,7 +1250,8 @@ private struct IOSScenarioEditorView: View {
         ruleSetNames: [String: String]
     ) -> some View {
         let knownRuleSetName = ruleSetNames[rule.ruleSetID]
-        let rsName = knownRuleSetName ?? rule.ruleSetID
+        // A rule set that left the library has no name; its internal ID is never shown.
+        let rsName = knownRuleSetName ?? "已删除的规则集"
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Toggle("启用", isOn: Binding(
@@ -1340,6 +1410,7 @@ private struct IOSScenarioEditorView: View {
     private func revert() {
         isNameFieldFocused = false
         draft = baseline
+        editBase = baseline
         hasUnresolvedExternalUpdate = false
         showsProblems = false
         errorMessage = nil
@@ -1374,8 +1445,15 @@ private struct IOSScenarioEditorView: View {
             showExternalUpdateDialog = true
             return
         }
-        var candidate = draft
-        candidate.name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let current = store.library.scenarios.first(where: { $0.id == scenarioID }) else {
+            // Gone this very moment (the change notification is still on its way).
+            saveAsNewScenario()
+            return
+        }
+        var edited = draft
+        edited.name = edited.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only what was changed on this page goes over the scenario as the library holds it now.
+        let candidate = XDialEditorMerge.mergingScenario(original: editBase, edited: edited, current: current)
 
         let problems = XDialEditorValidation.problems(for: candidate, in: store.library)
         guard problems.isEmpty else {
@@ -1386,6 +1464,7 @@ private struct IOSScenarioEditorView: View {
             try store.upsertScenario(candidate)
             draft = candidate
             baseline = candidate
+            editBase = candidate
             showsProblems = false
             errorMessage = nil
             noticeMessage = store.connectionPhase.isConnected && store.hasPendingRuntimeChanges
@@ -1414,6 +1493,7 @@ private struct IOSScenarioEditorView: View {
             scenarioID = candidate.id
             draft = candidate
             baseline = candidate
+            editBase = candidate
             isDeletedElsewhere = false
             hasUnresolvedExternalUpdate = false
             showsProblems = false
@@ -1447,6 +1527,14 @@ private struct IOSSourceEditorSheet: View {
     @State private var errorMessage: String?
     /// A save was refused by the shared rules: the problems are worked out live and shown next to the inputs.
     @State private var showsProblems = false
+    @State private var confirmDiscard = false
+
+    /// Name, link or interval differ from what the sheet opened with.
+    private var hasUnsavedChanges: Bool {
+        name != source.name
+            || url != (source.url ?? "")
+            || intervalText != (source.autoUpdateIntervalMinutes.map(String.init) ?? "")
+    }
 
     init(store: AppStore, source: XDialSource) {
         self.store = store
@@ -1552,13 +1640,25 @@ private struct IOSSourceEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        if hasUnsavedChanges {
+                            confirmDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                 }
             }
         }
+        .modifier(IOSDiscardChangesGuard(
+            hasUnsavedChanges: hasUnsavedChanges,
+            isConfirming: $confirmDiscard,
+            message: "这个来源的改动还没有保存，离开后会丢失。",
+            onDiscard: { dismiss() }
+        ))
     }
 
     /// `core/subscription` marks a source "subscription" when it has a URL and "imported" when it does not;
@@ -1577,9 +1677,12 @@ private struct IOSSourceEditorSheet: View {
     /// sheet was opened with would undo a refresh that finished meanwhile (its `updatedAt` and warnings would be
     /// the old ones again, and the source would at once be "due"). `nil` when the source is gone.
     private func checkedDraft() -> (source: XDialSource?, problems: [XDialEditorProblem]) {
-        guard var updated = currentSource else {
+        guard let current = currentSource else {
             return (nil, [])
         }
+        // The form over the copy the sheet opened with; the shared three-way merge then lays only what was changed
+        // here over the library's source (its refresh bookkeeping always follows the library).
+        var edited = source
         var problems: [XDialEditorProblem] = []
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1597,15 +1700,16 @@ private struct IOSSourceEditorSheet: View {
         }
 
         if cleanName != source.name {
-            updated.name = cleanName
+            edited.name = cleanName
         }
         if cleanURL != (source.url ?? "") {
-            updated.url = cleanURL.nilIfEmpty
+            edited.url = cleanURL.nilIfEmpty
         }
         let openedInterval = source.autoUpdateIntervalMinutes.flatMap { $0 > 0 ? $0 : nil }
         if parsedInterval != openedInterval {
-            updated.autoUpdateIntervalMinutes = parsedInterval
+            edited.autoUpdateIntervalMinutes = parsedInterval
         }
+        var updated = XDialEditorMerge.mergingSource(original: source, edited: edited, current: current)
         let resultHasURL = !(updated.url ?? "").isEmpty
         if !resultHasURL {
             // No link means nothing to fetch: drop the interval instead of leaving a stale value behind.
@@ -1657,6 +1761,16 @@ private struct IOSSubscriptionImportSheet: View {
     /// This sheet's own import is running (`store.isBusy` alone is also true for someone else's refresh).
     @State private var isImporting = false
     @State private var errorMessage: String?
+    @State private var confirmDiscard = false
+
+    /// Something was typed or switched beyond what the form opened with (a picked file alone is not input: it
+    /// can be picked again).
+    private var hasUnsavedChanges: Bool {
+        name != (file?.suggestedName ?? "")
+            || !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || linesOnly
+    }
 
     init(store: AppStore, file: IOSImportedFile? = nil) {
         self.store = store
@@ -1688,8 +1802,8 @@ private struct IOSSubscriptionImportSheet: View {
                     Toggle("仅导入线路", isOn: $linesOnly)
                 } footer: {
                     Text(linesOnly
-                        ? "只导入节点，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。"
-                        : "除了节点，还会导入订阅自带的线路组和分流规则（规则集），并创建一个可直接使用的同名场景。")
+                        ? "只导入线路（订阅里的节点），并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。"
+                        : "除了线路，还会导入订阅自带的线路组和分流规则（规则集），并创建一个可直接使用的同名场景。")
                 }
 
                 if store.isBusy && !isImporting {
@@ -1705,7 +1819,13 @@ private struct IOSSubscriptionImportSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        if hasUnsavedChanges {
+                            confirmDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isImporting ? "导入中..." : "导入") {
@@ -1718,6 +1838,14 @@ private struct IOSSubscriptionImportSheet: View {
                 errorMessage = nil
             }
         }
+        // An import under way finishes (or fails) in this sheet: it is not swiped away meanwhile either.
+        .interactiveDismissDisabled(isImporting)
+        .modifier(IOSDiscardChangesGuard(
+            hasUnsavedChanges: hasUnsavedChanges,
+            isConfirming: $confirmDiscard,
+            message: "填写的导入内容还没有导入，离开后会丢失。",
+            onDiscard: { dismiss() }
+        ))
     }
 
     private func fileSection(_ file: IOSImportedFile) -> some View {
@@ -1874,6 +2002,9 @@ private struct IOSLineEditorSheet: View {
     /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
     /// inputs, until there are none left.
     @State private var showsProblems = false
+    /// The form as it was when the sheet appeared; any difference is unsaved input.
+    @State private var openedForm: [String]?
+    @State private var confirmDiscard = false
 
     /// In the order of the protocol picker; shown by their shared display names.
     private static let supportedLineTypes: [String] = [
@@ -2121,7 +2252,10 @@ private struct IOSLineEditorSheet: View {
         return NavigationStack {
             Form {
                 if existingLine != nil, currentLine == nil {
-                    IOSDeletedElsewhereNotice(kindName: "线路")
+                    IOSDeletedElsewhereNotice(
+                        kindName: "线路",
+                        message: "这条线路已经不在配置库里了（被订阅刷新移除，或在别处删掉了）。保存时将另存为一条新的手动线路：换一个新的 ID，不再属于原来的订阅，填写的内容和密码都会带过去。"
+                    )
                 }
                 Section("基本信息") {
                     TextField(existingLine == nil ? "线路 ID（留空自动生成）" : "线路 ID", text: $id)
@@ -2175,13 +2309,51 @@ private struct IOSLineEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        if hasUnsavedChanges {
+                            confirmDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                 }
             }
         }
+        .onAppear {
+            if openedForm == nil {
+                openedForm = formFingerprint
+            }
+        }
+        .modifier(IOSDiscardChangesGuard(
+            hasUnsavedChanges: hasUnsavedChanges,
+            isConfirming: $confirmDiscard,
+            message: existingLine == nil ? "这条新线路还没有保存，离开后填写的内容会丢失。" : "这条线路的改动还没有保存，离开后会丢失。",
+            onDiscard: { dismiss() }
+        ))
+    }
+
+    /// Every input of the form, secrets included; compared with how the sheet opened.
+    private var formFingerprint: [String] {
+        let flags = [
+            enabled, tlsEnabled, tlsInsecure, ocNoUDP, tsAcceptRoutes, tsExitNodeAllowLAN, tsEphemeral,
+            sshUsesPrivateKey, isReplacingSSHKey
+        ].map { $0 ? "1" : "0" }.joined()
+        return [
+            id, name, type, flags, server, serverPortText, username, secretInput, uuid, method, flow,
+            tlsServerName, utlsFingerprint, transportType, transportPath, transportServiceName,
+            ocFlavor, ocAuthGroup, ocTokenMode, ocDomainsText, totpSecretInput, ocCookieInput,
+            tsControlURL, tsHostname, tsExitNode, tsDomainsText, tsAuthKeyInput,
+            wgLocalAddressText, wgPrivateKeyInput, wgPeerServer, wgPeerPortText, wgPeerPublicKey, wgAllowedIPsText,
+            sshPrivateKeyInput
+        ]
+    }
+
+    private var hasUnsavedChanges: Bool {
+        guard let openedForm else { return false }
+        return openedForm != formFingerprint
     }
 
     /// The line as the library holds it right now. `existingLine` is only what the sheet was opened with.
@@ -2399,10 +2571,12 @@ private struct IOSLineEditorSheet: View {
         lineType != XDialConstants.lineTypeVMess && lineType != XDialConstants.lineTypeVLESS
     }
 
-    /// The line being edited already has an SSH private key in the keychain.
+    /// The line being edited had an SSH private key in the keychain when the sheet opened. Judged by what the sheet
+    /// opened with, as the save's merge (`XDialEditorMerge.lineUpdate`) is: a key left alone stays whatever the
+    /// library holds for it by then.
     private var hasStoredSSHPrivateKey: Bool {
-        guard let stored = currentLine, stored.type == XDialConstants.lineTypeSSH,
-              let ref = stored.credentialRef, let secret = store.credentials[ref] else {
+        guard let opened = existingLine, opened.type == XDialConstants.lineTypeSSH,
+              let ref = opened.credentialRef, let secret = openedSecrets[ref] else {
             return false
         }
         return secret.contains("-----BEGIN")
@@ -2418,6 +2592,12 @@ private struct IOSLineEditorSheet: View {
 
         if !sshUsesPrivateKey {
             SecureField("密码（存于钥匙串）", text: $secretInput)
+            if hasStoredSSHPrivateKey {
+                // The line has one credential slot: saving with the password option replaces the key.
+                Label("这条线路已保存了私钥：用密码方式保存后，私钥会被删除。要继续用私钥请切回“私钥”。", systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(XDialTheme.connecting)
+            }
             // The compiler takes a secret with "-----BEGIN" for a private key, but a single-line field has already
             // lost the line breaks. Said while typing, in the shared rules' words (after a refused save the same
             // message is among the problems below).
@@ -2654,56 +2834,71 @@ private struct IOSLineEditorSheet: View {
 
     /// What a save would write, and what is wrong with it.
     private struct CheckedDraft {
-        /// The line as `upsertLine` / `createLine` would receive it (merged over the library's copy for an edit).
-        let line: XDialLine
-        /// The secrets to hand over with it, keyed by `*_ref` ("" deletes).
-        let credentials: [String: String]
+        /// The line and secrets as `upsertLine` / `createLine` receive them (`edit.isNew` tells which).
+        let edit: XDialLineEdit
         let problems: [XDialEditorProblem]
+        /// The line was deleted while the sheet was open: the save makes a new manual line of it.
+        let isCopyOfDeletedLine: Bool
     }
 
     /// Builds the line from the form exactly as a save would and asks the shared rules
     /// (`XDialEditorValidation.problems(for:credentials:in:isNew:)`) about it, with the keychain as it will be after
-    /// the save. The only checks made here are about turning text into values (a port that is not a number, a key
-    /// pasted into the key field that is not a key); everything else is the shared rules' verdict.
+    /// the save. Saving over the library's line is the shared three-way merge (`XDialEditorMerge.lineUpdate`): only
+    /// what was changed here, secrets included, goes over the line as the library holds it now. The only checks made
+    /// here are about turning text into values (a port that is not a number, a key pasted into the key field that is
+    /// not a key, a key-mode SSH line without any key); everything else is the shared rules' verdict.
     private func checkedDraft() -> CheckedDraft {
-        // Secrets to store, keyed by the `*_ref` field of the line that points at them. They go to the store
-        // together with the line and are written in one atomic save.
+        // What the secret fields hold, keyed by the `*_ref` of the form's line. An untouched field hands back exactly
+        // the secret it opened with (`secretValue`), and a stored SSH key that was not replaced is not in here at all:
+        // both count as "not retyped" for the merge.
         var typed: [String: String] = [:]
         var inputProblems: [InputProblem] = []
         let edited = makeLine(credentials: &typed, problems: &inputProblems)
 
-        let candidate: XDialLine
-        let changes: [String: String]
-        if let opened = existingLine, let current = currentLine {
-            // Only what was changed here goes over the line as the library holds it now.
-            candidate = IOSEditorMerge.merging(original: opened, edited: edited, current: current)
-            changes = credentialChanges(edited: edited, typed: typed, merged: candidate, current: current, opened: opened)
+        let edit: XDialLineEdit
+        var isCopyOfDeletedLine = false
+        if let opened = existingLine {
+            if let current = currentLine {
+                edit = XDialEditorMerge.lineUpdate(
+                    original: opened,
+                    openedSecrets: openedSecrets,
+                    edited: edited,
+                    editedSecrets: typed,
+                    current: current
+                )
+            } else {
+                // Gone meanwhile (a refresh removed it, or it was deleted elsewhere): saved as a new manual line with
+                // its own ID and its own copies of the secrets. Re-creating it under the old ID and references could
+                // write old secrets over a line that shares them, and the next refresh of its source would remove it
+                // again.
+                isCopyOfDeletedLine = true
+                edit = XDialEditorMerge.lineCopy(
+                    edited,
+                    editedSecrets: typed,
+                    fallbackSecrets: openedSecrets,
+                    newID: store.suggestedObjectID(basedOn: edited.name, kind: .line)
+                )
+            }
         } else {
-            candidate = edited
-            changes = typed
+            edit = XDialLineEdit(line: edited, credentials: typed, isNew: true)
         }
 
-        let effective = XDialEditorValidation.effectiveCredentials(stored: store.credentials, changes: changes)
         let shared = XDialEditorValidation.problems(
-            for: candidate,
-            credentials: effective,
+            for: edit.line,
+            credentials: edit.effectiveCredentials(over: store.credentials),
             in: store.library,
-            isNew: existingLine == nil
+            isNew: edit.isNew
         )
         // A field whose text could not even be read says so itself; what the shared rules make of the stand-in value
         // ("请填写端口") would only contradict it.
         let problems = inputProblems.map(\.problem) + shared.filter { problem in
             !inputProblems.contains { $0.replaces(problem) }
         }
-        return CheckedDraft(line: candidate, credentials: changes, problems: problems)
+        return CheckedDraft(edit: edit, problems: problems, isCopyOfDeletedLine: isCopyOfDeletedLine)
     }
 
     private func save() {
         errorMessage = nil
-        if existingLine != nil, currentLine == nil {
-            errorMessage = "这条线路已经不在配置库里了（被订阅刷新移除，或在别处删掉了），无法保存。"
-            return
-        }
         let checked = checkedDraft()
         guard checked.problems.isEmpty else {
             showsProblems = true
@@ -2711,11 +2906,14 @@ private struct IOSLineEditorSheet: View {
             return
         }
         do {
-            if existingLine != nil {
-                try store.upsertLine(checked.line, credentials: checked.credentials)
-            } else {
+            if checked.edit.isNew {
                 // Refuses an ID that a line, a group or the engine already uses instead of replacing it.
-                try store.createLine(checked.line, credentials: checked.credentials)
+                try store.createLine(checked.edit.line, credentials: checked.edit.credentials)
+            } else {
+                try store.upsertLine(checked.edit.line, credentials: checked.edit.credentials)
+            }
+            if checked.isCopyOfDeletedLine {
+                store.postNotice("原线路已不在配置库里，已另存为一条新的手动线路「\(checked.edit.line.name)」。")
             }
             dismiss()
         } catch {
@@ -2733,46 +2931,6 @@ private struct IOSLineEditorSheet: View {
             self.problem = XDialEditorProblem(field, message)
             self.replaces = replaces
         }
-    }
-
-    /// The secret slots this editor fills: the main credential, the Hysteria2 obfuscation password, the
-    /// OpenConnect TOTP secret and cookie, the Tailscale auth key and the WireGuard private key.
-    private static let credentialSlots: [@Sendable (XDialLine) -> String?] = [
-        { $0.credentialRef },
-        { $0.obfsPasswordRef },
-        { $0.openconnect?.totpCredentialRef },
-        { $0.openconnect?.cookieRef },
-        { $0.tailscale?.authKeyRef },
-        { $0.wireguard?.privateKeyRef }
-    ]
-
-    /// The secrets to hand `upsertLine` when saving over the line the library holds now. A secret that was not
-    /// retyped stays as stored (under whatever reference the library uses for it today); a reference the saved
-    /// line no longer has is deleted with an empty value (the store keeps one that another line still shares).
-    private func credentialChanges(
-        edited: XDialLine,
-        typed: [String: String],
-        merged: XDialLine,
-        current: XDialLine,
-        opened: XDialLine
-    ) -> [String: String] {
-        var changes: [String: String] = [:]
-        for slot in Self.credentialSlots {
-            guard let mergedRef = slot(merged)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                  let editedRef = slot(edited)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-                  let value = typed[editedRef] else {
-                continue
-            }
-            let sameReference = editedRef == slot(opened)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            if sameReference, value == openedSecrets[editedRef] {
-                continue
-            }
-            changes[mergedRef] = value
-        }
-        for staleRef in current.credentialRefs.subtracting(merged.credentialRefs) {
-            changes[staleRef] = ""
-        }
-        return changes
     }
 
     /// Builds the line from the form on top of the copy this sheet was opened with; `save` then carries only the
@@ -2840,6 +2998,16 @@ private struct IOSLineEditorSheet: View {
         return typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .line) : typedID
     }
 
+    /// What goes to the keychain for a secret input: the trimmed text, except that an input still holding exactly
+    /// the secret the sheet opened with hands that secret back unchanged. An untouched secret is never rewritten,
+    /// not even to drop surrounding blanks it came with (an import may have stored them).
+    private func secretValue(_ raw: String, ref: String) -> String {
+        if let opened = openedSecrets[ref], raw == opened {
+            return opened
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// The name a secret is stored under: the line's existing reference, or a new one derived from its ID.
     /// Trimmed, because the store matches secrets to the line by the trimmed name.
     private static func credentialRef(_ stored: String?, lineID: String, suffix: String) -> String {
@@ -2898,7 +3066,7 @@ private struct IOSLineEditorSheet: View {
                 line.credentialRef = nil
             } else {
                 line.credentialRef = secretRef
-                nextCreds[secretRef] = cleanUUID
+                nextCreds[secretRef] = secretValue(uuid, ref: secretRef)
             }
         case XDialConstants.lineTypeTUIC:
             // One credential slot per line: with a password the UUID has to stay inline (as the importer does);
@@ -2909,20 +3077,26 @@ private struct IOSLineEditorSheet: View {
             } else if cleanSecret.isEmpty {
                 line.uuid = nil
                 line.credentialRef = secretRef
-                nextCreds[secretRef] = cleanUUID
+                nextCreds[secretRef] = secretValue(uuid, ref: secretRef)
             } else {
                 line.uuid = cleanUUID
                 line.credentialRef = secretRef
-                nextCreds[secretRef] = cleanSecret
+                nextCreds[secretRef] = secretValue(secretInput, ref: secretRef)
             }
         case XDialConstants.lineTypeSSH where sshUsesPrivateKey:
-            if hasStoredSSHPrivateKey && !isReplacingSSHKey {
-                // An untouched stored key is left exactly as it is in the keychain.
-                break
-            }
             let pasted = sshPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if pasted.isEmpty {
-                line.credentialRef = nil
+                if hasStoredSSHPrivateKey {
+                    // Nothing pasted (also after "点此替换"): the stored key stays exactly as it is in the
+                    // keychain. Pressing "替换" alone must not delete it.
+                    break
+                }
+                // The form says "private key" but holds none. Leaving this box empty must not quietly drop
+                // what is stored (a password); a line without any credential is made with the password
+                // option left empty (same rule as the macOS editor).
+                problems.append(InputProblem(.secret, "请粘贴 SSH 私钥；不用私钥或密码登录请把认证方式切回“密码”并留空") {
+                    $0.field == .secret
+                })
                 break
             }
             let checked = XDialEditorValidation.normalizedSSHPrivateKey(sshPrivateKeyInput)
@@ -2937,7 +3111,7 @@ private struct IOSLineEditorSheet: View {
                 line.credentialRef = nil
             } else {
                 line.credentialRef = secretRef
-                nextCreds[secretRef] = cleanSecret
+                nextCreds[secretRef] = secretValue(secretInput, ref: secretRef)
             }
         }
 
@@ -3022,7 +3196,7 @@ private struct IOSLineEditorSheet: View {
         } else {
             let ref = Self.credentialRef(line.credentialRef, lineID: line.id, suffix: "secret")
             line.credentialRef = ref
-            nextCreds[ref] = cleanSecret
+            nextCreds[ref] = secretValue(secretInput, ref: ref)
         }
 
         var oc = line.openconnect ?? XDialOpenConnectOptions()
@@ -3034,17 +3208,17 @@ private struct IOSLineEditorSheet: View {
         updateFlag(&oc.noUDP, to: ocNoUDP)
         updateText(&oc.tokenMode, to: ocTokenMode.trimmingCharacters(in: .whitespacesAndNewlines))
         updateList(&oc.domains, to: parseCommaList(ocDomainsText))
-        if let totp = totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+        if !totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let ref = Self.credentialRef(oc.totpCredentialRef, lineID: line.id, suffix: "totp")
             oc.totpCredentialRef = ref
-            nextCreds[ref] = totp
+            nextCreds[ref] = secretValue(totpSecretInput, ref: ref)
         } else {
             oc.totpCredentialRef = nil
         }
-        if let cookie = ocCookieInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+        if !ocCookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let ref = Self.credentialRef(oc.cookieRef, lineID: line.id, suffix: "cookie")
             oc.cookieRef = ref
-            nextCreds[ref] = cookie
+            nextCreds[ref] = secretValue(ocCookieInput, ref: ref)
         } else {
             oc.cookieRef = nil
         }
@@ -3070,10 +3244,10 @@ private struct IOSLineEditorSheet: View {
         updateFlag(&ts.ephemeral, to: tsEphemeral)
         updateList(&ts.domains, to: parseCommaList(tsDomainsText))
 
-        if let authKey = tsAuthKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+        if !tsAuthKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let ref = Self.credentialRef(ts.authKeyRef, lineID: line.id, suffix: "ts-auth")
             ts.authKeyRef = ref
-            nextCreds[ref] = authKey
+            nextCreds[ref] = secretValue(tsAuthKeyInput, ref: ref)
         } else {
             ts.authKeyRef = nil
         }
@@ -3105,7 +3279,7 @@ private struct IOSLineEditorSheet: View {
         } else {
             let privateKeyRef = Self.credentialRef(wg.privateKeyRef, lineID: line.id, suffix: "wg-priv")
             wg.privateKeyRef = privateKeyRef
-            nextCreds[privateKeyRef] = privateKey
+            nextCreds[privateKeyRef] = secretValue(wgPrivateKeyInput, ref: privateKeyRef)
         }
 
         var firstPeer = wg.peers.first ?? XDialWireGuardPeer(server: peerServer, serverPort: peerPort, publicKey: peerPublicKey)
@@ -3145,6 +3319,34 @@ private struct IOSGroupEditorSheet: View {
     /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
     /// inputs, until there are none left.
     @State private var showsProblems = false
+    /// The form as it was when the sheet appeared (members / default selection follow the library while they are
+    /// untouched, see `libraryCopyChanged`); any difference is unsaved input.
+    @State private var openedForm: GroupForm?
+    @State private var confirmDiscard = false
+
+    private struct GroupForm: Equatable {
+        var id: String
+        var name: String
+        var mode: String
+        var members: [String]
+        var followSourceID: String
+        var selectedDefault: String
+        var testURL: String
+        var interval: String
+        var toleranceText: String
+    }
+
+    private var currentForm: GroupForm {
+        GroupForm(
+            id: id, name: name, mode: mode, members: members, followSourceID: followSourceID,
+            selectedDefault: selectedDefault, testURL: testURL, interval: interval, toleranceText: toleranceText
+        )
+    }
+
+    private var hasUnsavedChanges: Bool {
+        guard let openedForm else { return false }
+        return openedForm != currentForm
+    }
 
     init(store: AppStore, existingGroup: XDialLineGroup?) {
         self.store = store
@@ -3158,7 +3360,8 @@ private struct IOSGroupEditorSheet: View {
         _selectedDefault = State(initialValue: existingGroup?.selected ?? "")
         _testURL = State(initialValue: existingGroup?.testURL ?? (isNew ? "https://www.gstatic.com/generate_204" : ""))
         _interval = State(initialValue: existingGroup?.interval ?? (isNew ? "5m" : ""))
-        _toleranceText = State(initialValue: existingGroup?.toleranceMS.map(String.init) ?? (isNew ? "50" : ""))
+        // Empty is the engine's default (50 ms); nothing is pre-filled.
+        _toleranceText = State(initialValue: existingGroup?.toleranceMS.map(String.init) ?? "")
     }
 
     private var isURLTest: Bool {
@@ -3183,9 +3386,12 @@ private struct IOSGroupEditorSheet: View {
         guard let previous, let current else { return }
         if members == Self.uniqued(previous.members ?? []) {
             members = Self.uniqued(current.members ?? [])
+            // Followed, not typed: not an unsaved change.
+            openedForm?.members = members
         }
         if selectedDefault == (previous.selected ?? "") {
             selectedDefault = current.selected ?? ""
+            openedForm?.selectedDefault = selectedDefault
         }
     }
 
@@ -3254,7 +3460,15 @@ private struct IOSGroupEditorSheet: View {
             .navigationTitle(existingGroup == nil ? "新建线路组" : "编辑线路组")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        if hasUnsavedChanges {
+                            confirmDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                 }
@@ -3274,6 +3488,17 @@ private struct IOSGroupEditorSheet: View {
                 }
             }
         }
+        .onAppear {
+            if openedForm == nil {
+                openedForm = currentForm
+            }
+        }
+        .modifier(IOSDiscardChangesGuard(
+            hasUnsavedChanges: hasUnsavedChanges,
+            isConfirming: $confirmDiscard,
+            message: existingGroup == nil ? "这个新线路组还没有保存，离开后填写的内容会丢失。" : "这个线路组的改动还没有保存，离开后会丢失。",
+            onDiscard: { dismiss() }
+        ))
     }
 
     private func infoSection(_ problems: [XDialEditorProblem]) -> some View {
@@ -3313,11 +3538,11 @@ private struct IOSGroupEditorSheet: View {
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
             IOSFieldProblemRows(problems: problems, fields: [.testURL])
-            TextField("测速间隔（如 5m，最长 30m，留空用默认）", text: $interval)
+            TextField("测速间隔（如 5m，留空用默认）", text: $interval)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             IOSFieldProblemRows(problems: problems, fields: [.interval])
-            TextField("容差 ms（留空用默认）", text: $toleranceText)
+            TextField("容差 ms（留空使用默认 50 毫秒）", text: $toleranceText)
                 .keyboardType(.numberPad)
             IOSFieldProblemRows(problems: problems, fields: [.tolerance])
         } header: {
@@ -3341,13 +3566,13 @@ private struct IOSGroupEditorSheet: View {
         return Section {
             Picker("默认选中项", selection: $selectedDefault) {
                 if let staleReason, !resolvedMembers.contains(selectedDefault) {
-                    Text("已失效：\(catalog.displayName(selectedDefault))（\(staleReason)）").tag(selectedDefault)
+                    Text(catalog.staleLabel(selectedDefault, reason: staleReason)).tag(selectedDefault)
                 }
                 Text("自动（首个成员）").tag("")
                 ForEach(resolvedMembers, id: \.self) { memberID in
                     if let reason = defaultSelectionProblem(memberID) {
                         Text(memberID == selectedDefault
-                            ? "已失效：\(catalog.displayName(memberID))（\(reason)）"
+                            ? catalog.staleLabel(memberID, reason: reason)
                             : "\(catalog.displayName(memberID))（\(reason)）")
                             .tag(memberID)
                             .selectionDisabled(true)
@@ -3417,7 +3642,7 @@ private struct IOSGroupEditorSheet: View {
         if let group = catalog.groupByID[targetID] {
             return (group.name, "线路组 · \(group.modeDisplayName)")
         }
-        return (targetID, "")
+        return (IOSTargetCatalog.deletedExitName, "")
     }
 
     private func memberRow(_ memberID: String, index: Int, catalog: IOSTargetCatalog, problem: String?) -> some View {
@@ -3560,19 +3785,19 @@ private struct IOSGroupEditorSheet: View {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var problems: [XDialEditorProblem] = []
 
+        // The tolerance text as the shared rule reads it (empty or 0 = the default, stored as nil); text it cannot
+        // read is reported by the shared group check below (`toleranceText:`) and leaves the stored value alone.
         var parsedTolerance: UInt16?
-        let cleanTolerance = toleranceText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isURLTest, !cleanTolerance.isEmpty {
-            if let value = XDialEditorValidation.parsePort(cleanTolerance) {
-                parsedTolerance = value
-            } else {
-                problems.append(XDialEditorProblem(.tolerance, "容差格式不正确：应为 1–65535 之间的整数（毫秒）"))
-            }
+        var toleranceIsReadable = false
+        if isURLTest, case .success(let value) = XDialEditorValidation.normalizedTolerance(toleranceText) {
+            parsedTolerance = value
+            toleranceIsReadable = true
         }
+        let openedToleranceText = existingGroup?.toleranceMS.map(String.init) ?? ""
 
         // Built on the copy this sheet was opened with; only the differences go over the group as the library
-        // holds it NOW (see `IOSEditorMerge`): a node picked on the home screen moves `selected`, a refresh or a
-        // delete changes members, and none of that is undone by a save that did not touch it.
+        // holds it NOW (`XDialEditorMerge.mergingGroup`): a line picked on the home screen moves `selected`, a
+        // refresh or a delete changes members, and none of that is undone by a save that did not touch it.
         var group: XDialLineGroup
         if let opened = existingGroup {
             guard currentGroup != nil else {
@@ -3598,7 +3823,10 @@ private struct IOSGroupEditorSheet: View {
             }
             updateText(&group.testURL, to: testURL.trimmingCharacters(in: .whitespacesAndNewlines))
             updateText(&group.interval, to: interval.trimmingCharacters(in: .whitespacesAndNewlines))
-            if problems.isEmpty, group.toleranceMS != parsedTolerance {
+            // Rewritten only when the text was changed here: an untouched field keeps the stored value as it is.
+            if toleranceIsReadable,
+               toleranceText.trimmingCharacters(in: .whitespacesAndNewlines) != openedToleranceText,
+               group.toleranceMS != parsedTolerance {
                 group.toleranceMS = parsedTolerance
             }
         } else {
@@ -3609,13 +3837,18 @@ private struct IOSGroupEditorSheet: View {
         }
 
         if let opened = existingGroup, let current = currentGroup {
-            group = IOSEditorMerge.merging(original: opened, edited: group, current: current)
+            group = XDialEditorMerge.mergingGroup(original: opened, edited: group, current: current)
             // A `selected` the library set meanwhile would dangle on a group that is (now) url-test.
             if isURLTest, let selected = group.selected, modeChanged || !resolvedMembers.contains(selected) {
                 group.selected = nil
             }
         }
-        problems += XDialEditorValidation.problems(for: group, in: store.library, isNew: existingGroup == nil)
+        problems += XDialEditorValidation.problems(
+            for: group,
+            in: store.library,
+            isNew: existingGroup == nil,
+            toleranceText: isURLTest ? toleranceText : nil
+        )
         return (group, problems)
     }
 
@@ -3671,6 +3904,21 @@ private struct IOSRuleSetEditorSheet: View {
     /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
     /// inputs, until there are none left.
     @State private var showsProblems = false
+    /// The form as it was when the sheet appeared; any difference is unsaved input.
+    @State private var openedForm: [String]?
+    @State private var confirmDiscard = false
+
+    private var formFingerprint: [String] {
+        [
+            id, name, kind, domainsText, suffixesText, keywordsText, regexesText, ipCIDRsText, portsText,
+            portRangesText, remoteURL, remoteFormat, downloadDetour, updateInterval
+        ]
+    }
+
+    private var hasUnsavedChanges: Bool {
+        guard let openedForm else { return false }
+        return openedForm != formFingerprint
+    }
 
     init(store: AppStore, existingRuleSet: XDialRuleSet?) {
         self.store = store
@@ -3746,12 +3994,31 @@ private struct IOSRuleSetEditorSheet: View {
             .navigationTitle(existingRuleSet == nil ? "新建规则集" : "编辑规则集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        if hasUnsavedChanges {
+                            confirmDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                 }
             }
         }
+        .onAppear {
+            if openedForm == nil {
+                openedForm = formFingerprint
+            }
+        }
+        .modifier(IOSDiscardChangesGuard(
+            hasUnsavedChanges: hasUnsavedChanges,
+            isConfirming: $confirmDiscard,
+            message: existingRuleSet == nil ? "这个新规则集还没有保存，离开后填写的内容会丢失。" : "这个规则集的改动还没有保存，离开后会丢失。",
+            onDiscard: { dismiss() }
+        ))
     }
 
     /// The rule set as the library holds it right now. `existingRuleSet` is only what the sheet was opened with.
@@ -3800,7 +4067,9 @@ private struct IOSRuleSetEditorSheet: View {
             IOSExitPickerRow(title: "下载出口", valueLabel: catalog.downloadDetourLabel(downloadDetour)) {
                 showDetourPicker = true
             }
-            if let reason = catalog.downloadDetourProblem(downloadDetour) {
+            // Live hint until a refused save shows the shared rules' own words for it.
+            if !problems.contains(where: { $0.field == .downloadDetour }),
+               let reason = catalog.downloadDetourProblem(downloadDetour) {
                 Label("下载出口已失效（\(reason)），请改选一个可用出口。", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(XDialTheme.failed)
@@ -3838,7 +4107,8 @@ private struct IOSRuleSetEditorSheet: View {
         var problems: [XDialEditorProblem] = []
 
         // Built on the copy this sheet was opened with; only the differences go over the rule set as the library
-        // holds it NOW (see `IOSEditorMerge`), so a refresh that changed its content meanwhile is not undone.
+        // holds it NOW (`XDialEditorMerge.mergingRuleSet`), so a refresh that changed its content meanwhile is not
+        // undone.
         var rs: XDialRuleSet
         if let opened = existingRuleSet {
             guard currentRuleSet != nil else {
@@ -3894,7 +4164,7 @@ private struct IOSRuleSetEditorSheet: View {
         }
 
         if let opened = existingRuleSet, let current = currentRuleSet {
-            rs = IOSEditorMerge.merging(original: opened, edited: rs, current: current)
+            rs = XDialEditorMerge.mergingRuleSet(original: opened, edited: rs, current: current)
         }
         problems += XDialEditorValidation.problems(for: rs, in: store.library, isNew: existingRuleSet == nil)
         return (rs, problems)
@@ -4129,12 +4399,20 @@ private struct IOSTargetCatalog {
         self.groupByID = Dictionary(library.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
+    /// What an exit that left the library is called: it has no name any more, and its internal ID is never shown.
+    static let deletedExitName = "已删除的出口"
+
     func displayName(_ targetID: String) -> String {
         switch targetID {
         case XDialConstants.lineDirect: return "直连"
         case XDialConstants.lineBlock: return "阻断"
-        default: return lineByID[targetID]?.name ?? groupByID[targetID]?.name ?? targetID
+        default: return lineByID[targetID]?.name ?? groupByID[targetID]?.name ?? Self.deletedExitName
         }
+    }
+
+    /// A chosen value that can no longer be used: "已删除的出口" when it left the library, "已失效：名称（原因）" otherwise.
+    func staleLabel(_ targetID: String, reason: String) -> String {
+        isMissingTarget(targetID) ? Self.deletedExitName : "已失效：\(displayName(targetID))（\(reason)）"
     }
 
     func isMissingTarget(_ targetID: String) -> Bool {
@@ -4158,7 +4436,7 @@ private struct IOSTargetCatalog {
             return "未选择"
         }
         if let reason = unavailableReason(targetID) {
-            return "已失效：\(displayName(targetID))（\(reason)）"
+            return staleLabel(targetID, reason: reason)
         }
         switch targetID {
         case XDialConstants.lineDirect:
@@ -4190,7 +4468,7 @@ private struct IOSTargetCatalog {
             return "默认"
         }
         if let problem = downloadDetourProblem(targetID) {
-            return "已失效：\(displayName(targetID))（\(problem)）"
+            return staleLabel(targetID, reason: problem)
         }
         return exitLabel(targetID)
     }
@@ -4223,82 +4501,46 @@ private func editorProblemsBannerText(_ problems: [XDialEditorProblem]) -> Strin
     return "有 \(problems.count) 处需要修改，说明标在对应的输入框下面。第一处：\(first.message)"
 }
 
-// MARK: - Saving Over a Changed Library
-
-/// An editor sheet works on the copy of an object it was opened with, while the library can change underneath it
-/// (a subscription update, the CLI, a node picked on the home screen). Writing that copy back whole would undo
-/// those changes, and so would laying every form value over the library's current object. A save therefore
-/// carries over only what was changed in the sheet: every part still equal to the opening copy takes the value the
-/// library holds now. Same rule as the macOS editors (`EditorMerge` there).
-private enum IOSEditorMerge {
-    /// `edited`, with everything the sheet left as it was in `original` replaced by `current`. Objects are compared
-    /// field by field (nested ones too); lists count as one value.
-    static func merging<Value: Codable>(original: Value, edited: Value, current: Value) -> Value {
-        guard let originalTree = jsonTree(of: original),
-              let editedTree = jsonTree(of: edited),
-              let currentTree = jsonTree(of: current),
-              let mergedTree = merge(original: originalTree, edited: editedTree, current: currentTree),
-              JSONSerialization.isValidJSONObject(mergedTree),
-              let mergedData = try? JSONSerialization.data(withJSONObject: mergedTree),
-              let merged = try? JSONDecoder().decode(Value.self, from: mergedData) else {
-            return edited
-        }
-        return merged
-    }
-
-    private static func jsonTree<Value: Encodable>(of value: Value) -> Any? {
-        guard let data = try? JSONEncoder().encode(value) else {
-            return nil
-        }
-        return try? JSONSerialization.jsonObject(with: data)
-    }
-
-    private static func merge(original: Any?, edited: Any?, current: Any?) -> Any? {
-        if isEqual(edited, original) {
-            return current
-        }
-        if let originalFields = original as? [String: Any],
-           let editedFields = edited as? [String: Any],
-           let currentFields = current as? [String: Any] {
-            var merged: [String: Any] = [:]
-            for key in Set(originalFields.keys).union(editedFields.keys).union(currentFields.keys) {
-                if let value = merge(original: originalFields[key], edited: editedFields[key], current: currentFields[key]) {
-                    merged[key] = value
-                }
-            }
-            return merged
-        }
-        return edited
-    }
-
-    private static func isEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
-        switch (lhs, rhs) {
-        case (nil, nil):
-            return true
-        case let (lhs?, rhs?):
-            return (lhs as AnyObject).isEqual(rhs)
-        default:
-            return false
-        }
-    }
-}
-
 // MARK: - Deleted Elsewhere Notice
 
 /// First row of an editor sheet whose object is no longer in the library (removed by a subscription refresh or
 /// deleted somewhere else while the sheet was open). What was typed stays readable; saving is refused.
 private struct IOSDeletedElsewhereNotice: View {
     let kindName: String
+    /// What happens to the edits instead of the default "cannot be saved".
+    var message: String?
 
     var body: some View {
         Section {
             Label(
-                "这个\(kindName)已经不在配置库里了（被订阅刷新移除，或在别处删掉了），这里的修改无法保存。需要的话先记下内容，取消后重新新建。",
+                message ?? "这个\(kindName)已经不在配置库里了（被订阅刷新移除，或在别处删掉了），这里的修改无法保存。需要的话先记下内容，取消后重新新建。",
                 systemImage: "trash.slash"
             )
             .font(.callout)
             .foregroundStyle(XDialTheme.failed)
         }
+    }
+}
+
+// MARK: - Unsaved Changes
+
+/// An editor sheet holding unsaved input cannot be swiped away, and "取消" asks before throwing the input away
+/// (same "放弃修改？" question as on tvOS). Without unsaved input both close it straight away.
+private struct IOSDiscardChangesGuard: ViewModifier {
+    let hasUnsavedChanges: Bool
+    @Binding var isConfirming: Bool
+    let message: String
+    let onDiscard: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .interactiveDismissDisabled(hasUnsavedChanges)
+            .alert("放弃修改？", isPresented: $isConfirming) {
+                Button("放弃修改", role: .destructive, action: onDiscard)
+                Button("继续编辑", role: .cancel) {}
+            } message: {
+                Text(message)
+            }
     }
 }
 

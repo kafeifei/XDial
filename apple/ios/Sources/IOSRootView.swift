@@ -29,6 +29,11 @@ public struct IOSRootView: View {
     @State private var actionError: String?
     /// Outcome of a library recovery action, shown once the tabs are back.
     @State private var recoveryOutcome: String?
+    /// The unreadable credentials were reset (keychain item holding the backup): the home tab keeps a card up until
+    /// the user closes it or no line lacks its password / key any more.
+    @State private var credentialResetBackupAccount: String?
+    /// Bumped by that card's "去填写": the config tab shows the lines concerned.
+    @State private var missingCredentialsFocusRequest = 0
 
     enum IOSTab: Hashable {
         case home
@@ -72,9 +77,15 @@ public struct IOSRootView: View {
                 tabs
             } else {
                 // The store only holds a placeholder library: show nothing of it and allow no edits.
-                IOSLibraryRecoveryView(store: store) { outcome in
-                    recoveryOutcome = outcome
-                }
+                IOSLibraryRecoveryView(
+                    store: store,
+                    onRecovered: { outcome in
+                        recoveryOutcome = outcome
+                    },
+                    onCredentialsReset: { backupAccount in
+                        credentialResetBackupAccount = backupAccount
+                    }
+                )
             }
         }
         .onAppear {
@@ -82,6 +93,12 @@ public struct IOSRootView: View {
         }
         .onChange(of: selectedTab) { _, _ in
             actionError = nil
+        }
+        .onChange(of: store.linesMissingCredentials.isEmpty) { _, isEmpty in
+            // Every line has its password / key again: the follow-up card has done its job.
+            if isEmpty {
+                credentialResetBackupAccount = nil
+            }
         }
         .onChange(of: pendingOpenConnectChallengeKeys) { _, _ in
             syncOpenConnectAuthPresentation()
@@ -147,6 +164,11 @@ public struct IOSRootView: View {
                 openConnectAwaitingChallengeTags: openConnectAwaitingChallengeTags,
                 onOpenConnectAuth: { endpointTag in
                     openOpenConnectAuthManually(endpointTag: endpointTag)
+                },
+                credentialResetBackupAccount: $credentialResetBackupAccount,
+                onFillMissingCredentials: {
+                    missingCredentialsFocusRequest += 1
+                    selectedTab = .config
                 }
             )
             .modifier(IOSGlobalStatusInset(store: store, actionError: $actionError))
@@ -155,7 +177,11 @@ public struct IOSRootView: View {
             }
             .tag(IOSTab.home)
 
-            IOSConfigView(store: store, actionError: $actionError)
+            IOSConfigView(
+                store: store,
+                actionError: $actionError,
+                missingCredentialsFocusRequest: missingCredentialsFocusRequest
+            )
                 .modifier(IOSGlobalStatusInset(store: store, actionError: $actionError))
                 .tabItem {
                     Label("配置", systemImage: "slider.horizontal.3")
@@ -403,6 +429,9 @@ private struct IOSLibraryRecoveryView: View {
     let store: AppStore
     /// Called with a message worth keeping on screen after the tabs are back (backup file name, …).
     let onRecovered: (String) -> Void
+    /// Called after the unreadable credentials were reset and some lines now lack their password / key, with the
+    /// keychain item holding the backup. The follow-up stays on the home tab instead of a one-off alert.
+    let onCredentialsReset: (String) -> Void
 
     /// Last failure seen, kept on screen while a retry clears and re-evaluates `store.bootstrapFailure`.
     @State private var shownFailure: BootstrapFailure?
@@ -667,12 +696,17 @@ private struct IOSLibraryRecoveryView: View {
                 }
                 return
             }
-            // The store's notice names the lines that need their secrets again: shown once, in the alert.
+            // The store's notice names the lines that need their secrets again. With lines to fix it would be gone
+            // after one look, so the home tab carries a card for them instead (and the config tab marks them).
             let outcome = store.lastNotice
             store.clearNotice()
-            onRecovered(outcome ?? (backupAccount.isEmpty
-                ? "这次凭据读取成功了，没有清除任何内容，原来的密码都还在。"
-                : "损坏的凭据已清除，原数据另存为钥匙串条目「\(backupAccount)」。用到密码的线路需要重新填写。"))
+            if backupAccount.isEmpty {
+                onRecovered(outcome ?? "这次凭据读取成功了，没有清除任何内容，原来的密码都还在。")
+            } else if store.linesMissingCredentials.isEmpty {
+                onRecovered(outcome ?? "损坏的凭据已清除，原数据另存为钥匙串条目「\(backupAccount)」。当前没有线路需要重新填写密码。")
+            } else {
+                onCredentialsReset(backupAccount)
+            }
         } catch {
             actionError = error.localizedDescription
         }
@@ -906,6 +940,9 @@ private struct IOSHomeTabView: View {
     /// Endpoints whose "去认证" was pressed while the gateway had nothing to ask (see `IOSRootView`).
     let openConnectAwaitingChallengeTags: Set<String>
     let onOpenConnectAuth: (String) -> Void
+    /// Set after the unreadable credentials were reset (keychain item holding the backup); nil once closed.
+    @Binding var credentialResetBackupAccount: String?
+    let onFillMissingCredentials: () -> Void
 
     @State private var migrationReport: IOSMigrationReportPresentation?
     /// Last error seen per OpenConnect endpoint, kept until that endpoint connects or the tunnel goes away,
@@ -926,6 +963,13 @@ private struct IOSHomeTabView: View {
 
                     if store.isCommandStreamUnavailable {
                         commandStreamUnavailableCard
+                    }
+
+                    if let backupAccount = credentialResetBackupAccount {
+                        let missing = store.linesMissingCredentials
+                        if !missing.isEmpty {
+                            credentialResetCard(missing: missing, backupAccount: backupAccount)
+                        }
                     }
 
                     if let summary = store.migrationSummary {
@@ -976,7 +1020,7 @@ private struct IOSHomeTabView: View {
                                     scenario: scenario,
                                     // An empty fallback is "direct"; one that left the library has no name to show.
                                     finalLineName: targetNames[scenario.finalLineID.isEmpty ? XDialConstants.lineDirect : scenario.finalLineID]
-                                        ?? "已不存在的出口",
+                                        ?? "已删除的出口",
                                     isSelected: isSelected,
                                     appliedScenarioID: store.appliedScenarioID,
                                     phase: store.connectionPhase
@@ -1038,7 +1082,9 @@ private struct IOSHomeTabView: View {
     /// disconnected when the system hangs), so the button can never be stuck on "正在断开…".
     private var primaryAction: PrimaryAction {
         if store.isDisconnecting {
-            return .disconnecting
+            // A connect queued behind the stop (e.g. a scenario card tapped meanwhile) can still be called off:
+            // "取消" stops it from starting once the tunnel is down. Otherwise there is nothing to press.
+            return store.isConnectInFlight ? .cancel : .disconnecting
         }
         switch store.connectionPhase {
         case .connected, .reasserting:
@@ -1059,6 +1105,11 @@ private struct IOSHomeTabView: View {
     /// connect and while an automatic reconnect waits for its delay / the network; spell those states out.
     private var connectionStatusText: String {
         let phase = store.connectionPhase
+        if store.isDisconnecting {
+            // The tunnel phase may still read "已连接" at this point; a request in flight is a connect waiting for
+            // the stop to finish, not a reload of the running tunnel.
+            return store.isConnectInFlight ? "正在断开，随后重新连接…" : "正在断开…"
+        }
         if store.isConnectInFlight {
             switch phase {
             case .connected, .reasserting:
@@ -1188,12 +1239,55 @@ private struct IOSHomeTabView: View {
             Image(systemName: "antenna.radiowaves.left.and.right.slash")
                 .foregroundStyle(XDialTheme.connecting)
             VStack(alignment: .leading, spacing: 2) {
-                Text("实时状态暂不可用（流量、节点与认证提示可能不更新）")
+                Text("实时状态暂不可用（流量、线路状态与认证提示可能不更新）")
                     .font(.subheadline.weight(.semibold))
                 Text("隧道本身仍在运行，App 会在后台继续重试。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: Credentials reset follow-up
+
+    /// Stays up after "清除已保存的密码并继续" until closed or until every line has its password / key again; the
+    /// list follows what is still missing.
+    private func credentialResetCard(missing: [XDialLine], backupAccount: String) -> some View {
+        let preview = missing.prefix(5).map { "「\($0.name)」" }.joined(separator: "、")
+        let tail = missing.count > 5 ? " 等" : ""
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "key.slash")
+                    .foregroundStyle(XDialTheme.connecting)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(missing.count) 条线路需要重新填写密码或密钥")
+                        .font(.subheadline.weight(.semibold))
+                    Text("钥匙串里损坏的凭据已清除，线路本身都还在：\(preview)\(tail)。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("原数据另存为钥匙串条目「\(backupAccount)」。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 12) {
+                Spacer()
+                Button("知道了") {
+                    credentialResetBackupAccount = nil
+                }
+                .buttonStyle(.bordered)
+                Button("去填写") {
+                    onFillMissingCredentials()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .font(.caption.weight(.semibold))
+            .controlSize(.small)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1402,7 +1496,9 @@ private struct IOSHomeTabView: View {
                 ForEach(store.runtimeGroups) { group in
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("\(targetNames[group.tag] ?? group.tag) (\(group.members.count))")
+                            // Tags are library IDs; one the library no longer has (removed while the tunnel still runs
+                            // the old configuration) is never shown raw.
+                            Text("\(targetNames[group.tag] ?? "已删除的线路组") (\(group.members.count))")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             if store.connectionPhase.isConnected {
@@ -1425,7 +1521,7 @@ private struct IOSHomeTabView: View {
                                     HStack {
                                         Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
                                             .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                                        Text(targetNames[member.tag] ?? member.tag)
+                                        Text(targetNames[member.tag] ?? "已删除的出口")
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
                                         Spacer()
@@ -1491,7 +1587,7 @@ private struct IOSHomeTabView: View {
                                             HStack {
                                                 Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
                                                     .foregroundStyle(isPicked ? XDialTheme.accent : .secondary)
-                                                Text(targetNames[memberID] ?? memberID)
+                                                Text(targetNames[memberID] ?? "已删除的出口")
                                                     .foregroundStyle(unavailableReason == nil ? Color.primary : Color.secondary)
                                                     .lineLimit(1)
                                                 Spacer()
