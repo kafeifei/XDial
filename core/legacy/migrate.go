@@ -1146,7 +1146,7 @@ func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, 
 
 	if l.TFO {
 		if ln.Type == model.LineTypeAnyTLS {
-			m.addSkipped(fmt.Sprintf("线路 %s TFO", ln.Name), "AnyTLS 与 TCP Fast Open 不兼容，已自动移除 tcp_fast_open")
+			m.addSkipped(fmt.Sprintf("线路 %s TCP 快速打开（TFO）", ln.Name), "AnyTLS 线路不支持 TCP 快速打开（TFO），已去掉这一项")
 		} else {
 			if ln.Extra == nil {
 				ln.Extra = map[string]any{}
@@ -1322,7 +1322,7 @@ func (m *migrator) applyNativeOptions(ln *model.Line, newID string, raw json.Raw
 			}
 			if ln.Type == model.LineTypeAnyTLS && k == "tcp_fast_open" {
 				if b, ok := v.(bool); ok && b {
-					m.addSkipped(fmt.Sprintf("线路 %s TFO", ln.Name), "AnyTLS 与 TCP Fast Open 不兼容，已自动移除 tcp_fast_open")
+					m.addSkipped(fmt.Sprintf("线路 %s TCP 快速打开（TFO）", ln.Name), "AnyTLS 线路不支持 TCP 快速打开（TFO），已去掉这一项")
 				}
 				continue
 			}
@@ -1497,17 +1497,17 @@ func (m *migrator) migrateGroups() {
 				continue
 			}
 			if target == model.LineBlock {
-				m.addSkipped("线路组 "+g.Name+" 成员 block", "线路组不能包含阻断目标")
+				m.addSkipped("线路组 "+g.Name+" 成员 "+m.targetLabel(target), "线路组不能包含「阻断」，已移除该成员")
 				continue
 			}
 			if mode == model.GroupModeURLTest {
 				if target == model.LineDirect {
-					m.addSkipped("自动测速组 "+g.Name+" 成员 direct", "urltest 组不能包含直连")
+					m.addSkipped("自动测速组 "+g.Name+" 成员 "+m.targetLabel(target), "自动测速组不能包含「直连」，已移除该成员")
 					continue
 				}
 				lt := m.lineTypes[target]
 				if lt == model.LineTypeOpenConnect || lt == model.LineTypeTailscale {
-					m.addSkipped("自动测速组 "+g.Name+" 成员 "+m.targetLabel(target), "urltest 组不能包含 VPN/Tailscale 端点")
+					m.addSkipped("自动测速组 "+g.Name+" 成员 "+m.targetLabel(target), "自动测速组不能包含 OpenConnect 或 Tailscale 线路，已移除该成员")
 					continue
 				}
 			}
@@ -2709,7 +2709,7 @@ func (m *migrator) sanitizeLineDetours() {
 		targetIdx, isLine := lineIdx[detourStr]
 		_, isGrp := groupMap[detourStr]
 		if detourStr == model.LineBlock || detourStr == m.lib.Lines[i].ID || (!isLine && !isGrp) || (isLine && !m.lib.Lines[targetIdx].IsEnabled()) {
-			m.addSkipped("线路 "+m.lib.Lines[i].Name+" detour", "原前置代理不可用，已自动剥离 detour")
+			m.addSkipped("线路 "+m.lib.Lines[i].Name+" 前置代理", "原来的前置代理不可用，已去掉，该线路将直接连接")
 			delete(m.lib.Lines[i].Extra, "detour")
 			continue
 		}
@@ -2728,7 +2728,7 @@ func (m *migrator) sanitizeLineDetours() {
 			if m.lib.Lines[idx].Extra != nil {
 				if detour, ok := m.lib.Lines[idx].Extra["detour"].(string); ok && detour != "" {
 					if visiting[detour] == 1 {
-						m.addSkipped("线路 "+m.lib.Lines[idx].Name+" detour 循环", "检测到前置代理循环引用，已自动剥离 detour")
+						m.addSkipped("线路 "+m.lib.Lines[idx].Name+" 前置代理", "前置代理形成了循环引用，已去掉，该线路将直接连接")
 						delete(m.lib.Lines[idx].Extra, "detour")
 						visiting[id] = 2
 						return ""
@@ -2736,7 +2736,7 @@ func (m *migrator) sanitizeLineDetours() {
 					if visiting[detour] == 0 {
 						if cyc := dfs(detour); cyc != "" {
 							if cyc == id {
-								m.addSkipped("线路 "+m.lib.Lines[idx].Name+" detour 循环", "检测到前置代理循环引用，已自动剥离 detour")
+								m.addSkipped("线路 "+m.lib.Lines[idx].Name+" 前置代理", "前置代理形成了循环引用，已去掉，该线路将直接连接")
 								delete(m.lib.Lines[idx].Extra, "detour")
 								visiting[id] = 2
 								return ""
@@ -3217,7 +3217,7 @@ func (m *migrator) stripUncompilableClosureDetours(scIdx int) bool {
 		if len(ln.Extra) == 0 {
 			ln.Extra = nil
 		}
-		m.addSkipped("线路 "+ln.Name+" detour", "原前置代理无法通过引擎校验，已自动剥离 detour")
+		m.addSkipped("线路 "+ln.Name+" 前置代理", "原来的前置代理无法通过引擎校验，已去掉，该线路将直接连接")
 		stripped = true
 	}
 	return stripped
@@ -3243,7 +3243,7 @@ func (m *migrator) repairUnusableReferences() {
 			if len(ln.Extra) == 0 {
 				ln.Extra = nil
 			}
-			m.addSkipped("线路 "+ln.Name+" detour", "原前置代理不可用，已自动剥离 detour")
+			m.addSkipped("线路 "+ln.Name+" 前置代理", "原来的前置代理不可用，已去掉，该线路将直接连接")
 			changed = true
 		}
 		if changed {
@@ -3371,7 +3371,7 @@ func (m *migrator) dropUncompilableRules(scIdx int) {
 			sc.Rules = rules
 			return
 		}
-		m.addSkipped("场景 "+sc.Name+" 兜底出口 "+origFinal, fmt.Sprintf("无法通过引擎校验（%s），已回退为直连", compileFailureReason(baseErr)))
+		m.addSkipped("场景 "+sc.Name+" 兜底出口 "+m.targetLabel(origFinal), fmt.Sprintf("无法通过引擎校验（%s），已回退为直连", compileFailureReason(baseErr)))
 	}
 
 	skip := func(r model.ScenarioRule, err error) {

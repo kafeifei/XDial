@@ -286,7 +286,7 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 		reason := fmt.Sprintf("未命中本地可判定的规则；运行时可能命中远程规则集%s，否则走兜底出口", strings.Join(labels, "、"))
 		return buildResult(-1, "", reason, finalLineID, candidates), nil
 	}
-	res := buildResult(-1, "", "未命中任何规则，走场景兜底出口 final", finalLineID, nil)
+	res := buildResult(-1, "", "未命中任何规则，走场景兜底出口", finalLineID, nil)
 	res.IsFallback = true
 	return res, nil
 }

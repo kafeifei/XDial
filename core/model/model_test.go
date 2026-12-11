@@ -46,7 +46,7 @@ func TestValidateCycleAndEndpointConstraints(t *testing.T) {
 		t.Fatal("expected validation errors, got nil")
 	}
 	msg := err.Error()
-	for _, want := range []string{"循环引用", "不能包含 direct", "不能包含端点线路", "最多只能使用 1 条 OpenConnect"} {
+	for _, want := range []string{"循环引用", "自动测速组不能包含「直连」", "不能包含端点线路", "最多只能使用 1 条 OpenConnect"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("expected validation error containing %q, got: %s", want, msg)
 		}
@@ -314,7 +314,7 @@ func TestValidateRejectsDetourToBlockAndCachesGroupEnabledState(t *testing.T) {
 	}
 	msg := err.Error()
 	for _, want := range []string{
-		"extra.detour 不能指向 block",
+		"extra.detour: 不能是「阻断」，请改选一条线路或线路组，或去掉前置代理",
 		`引用的线路组 "g-disabled" 没有可用启用成员`,
 		`引用的线路组 "g-nested-disabled" 没有可用启用成员`,
 	} {
@@ -393,5 +393,39 @@ func TestWireGuardReservedIsANumberArrayAndReadsBothForms(t *testing.T) {
 	}
 	if omitted, _ := json.Marshal(WireGuardPeer{Server: "s"}); strings.Contains(string(omitted), "reserved") {
 		t.Fatalf("empty reserved must be omitted, got %s", omitted)
+	}
+}
+
+// The front proxy messages: the path names the front proxy (the app turns it into "线路「X」的前置
+// 代理："), the text says what is wrong in the user's words and keeps the words the app's reconnect
+// logic stops on ("不存在", "已停用").
+func TestValidateFrontProxyMessages(t *testing.T) {
+	lib := &Library{
+		SchemaVersion: CurrentSchemaVersion,
+		Lines: []Line{
+			{ID: "dangling", Name: "D", Type: LineTypeSOCKS, Server: "1.2.3.4", ServerPort: 1080, Extra: map[string]any{"detour": "gone-node"}},
+			{ID: "not-text", Name: "N", Type: LineTypeSOCKS, Server: "1.2.3.5", ServerPort: 1080, Extra: map[string]any{"detour": 7}},
+			{ID: "jump", Name: "J", Type: LineTypeSOCKS, Server: "1.2.3.6", ServerPort: 1080, Enabled: BoolPtr(false)},
+			{ID: "via-jump", Name: "V", Type: LineTypeSOCKS, Server: "1.2.3.7", ServerPort: 1080, Extra: map[string]any{"detour": "jump"}},
+		},
+		Scenarios: []Scenario{{ID: "sc", Name: "S", FinalLineID: "via-jump"}},
+		Settings:  Settings{ActiveScenarioID: "sc"},
+	}
+	err := lib.Validate()
+	if err == nil {
+		t.Fatal("expected validation errors")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		`lines[0].extra.detour: 引用的线路或线路组 "gone-node" 不存在，请重新选择或去掉前置代理`,
+		`lines[1].extra.detour: 必须是线路或线路组的 ID`,
+		`scenarios[0]: 引用的前置代理或下载出口线路 "jump" 已停用`,
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected %q in:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "detour 目标") || strings.Contains(msg, "前置或下载") {
+		t.Errorf("old wording left: %s", msg)
 	}
 }

@@ -557,6 +557,7 @@ type mergeState struct {
 	newLineIDs       map[string]bool   // the source's line IDs after this merge
 	engineDisabled   map[string]bool   // lines this merge disabled because the engine refused them
 	names            nameBook          // names of the library before the merge, for warnings
+	selectedBefore   map[string]string // each group's selection before the cleanup, by group ID
 
 	// scenariosFellBackToDirect counts the scenarios whose fallback exit the cleanup had to set to
 	// direct because nothing usable was left.
@@ -585,20 +586,37 @@ func unionIDSets(sets ...map[string]bool) map[string]bool {
 // place: stale references are pruned, credentials are merged and the library is validated. Lines that
 // carry a front proxy are then checked by the engine together with their whole chain (which only
 // exists in the merged library); if that disables a line the references are pruned once more.
+//
+// The cleanup runs a second time when the engine refuses a chain it left in place, and either run
+// may move a group's selection. The selections are taken once, before the first run, and the moves
+// are reported once, from what the user had selected to what the last run left selected: a
+// selection the first run only picked in passing is never presented as the user's.
 func settleMergedLibrary(outLib *model.Library, outCreds model.Credentials, st *mergeState) (chainWarnings, pruneWarnings []string, err error) {
-	pruneWarnings = pruneStaleReferences(outLib, st)
+	st.selectedBefore = groupSelections(outLib)
+	pruneWarnings, reselections := pruneStaleReferences(outLib, st)
 	pruneAndMergeCredentials(outLib, outCreds, st.oldRefs, st.newCreds)
 	if err := outLib.Validate(); err != nil {
 		return nil, nil, err
 	}
 	chainWarnings = disableEngineRejectedChains(outLib, outCreds, st.newLineIDs, st.engineDisabled)
 	if len(chainWarnings) > 0 {
-		pruneWarnings = mergeWarnings(pruneWarnings, pruneStaleReferences(outLib, st))
+		var again []string
+		again, reselections = pruneStaleReferences(outLib, st)
+		pruneWarnings = mergeWarnings(pruneWarnings, again)
 		if err := outLib.Validate(); err != nil {
 			return nil, nil, err
 		}
 	}
-	return chainWarnings, pruneWarnings, nil
+	return chainWarnings, mergeWarnings(pruneWarnings, reselections), nil
+}
+
+// groupSelections maps each group's ID to its selection.
+func groupSelections(lib *model.Library) map[string]string {
+	out := make(map[string]string, len(lib.Groups))
+	for _, g := range lib.Groups {
+		out[g.ID] = g.Selected
+	}
+	return out
 }
 
 // allLinesDisabledSummary is the headline warning for a source this merge left without a usable
@@ -1098,7 +1116,7 @@ func cloneExtraValue(v any) any {
 // unusable target that is one of the source's lines or a group that depends on them (see
 // sourceAffectedTargets). A reference to anything else, such as a manual line the user disabled, is
 // left exactly as it was, and so is a switched-off scenario rule whose exit still exists.
-func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
+func pruneStaleReferences(lib *model.Library, st *mergeState) (warnings, reselections []string) {
 	sourceID, oldSourceLineIDs, engineDisabled := st.sourceID, st.oldSourceLineIDs, st.engineDisabled
 	names := newNameBook()
 	for id, n := range st.names.targets {
@@ -1108,7 +1126,6 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		names.ruleSets[id] = n
 	}
 	names.add(lib)
-	var warnings []string
 
 	validTargets := map[string]bool{
 		model.LineDirect: true,
@@ -1152,11 +1169,12 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 	}
 	// reselect points a selector group whose selection is no longer among its usable members at
 	// its first usable member (or at nothing). Both passes below may move a selection, possibly
-	// twice; reportReselections tells the user once per group, from the selection before the merge
-	// (selectedBefore) to the one it ends up with.
-	selectedBefore := make(map[string]string, len(lib.Groups))
-	for _, g := range lib.Groups {
-		selectedBefore[g.ID] = g.Selected
+	// twice; reportReselections words each group's move once, from its selection before the
+	// cleanup (st.selectedBefore, taken once per merge by settleMergedLibrary) to the one it ends
+	// up with. They are returned apart (reselections) since a later run replaces them.
+	selectedBefore := st.selectedBefore
+	if selectedBefore == nil {
+		selectedBefore = groupSelections(lib)
 	}
 	reselect := func(grp *model.LineGroup, effective []string) {
 		if grp.Selected == "" || slices.Contains(effective, grp.Selected) {
@@ -1173,19 +1191,26 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 			switch {
 			case old == "" || old == grp.Selected:
 			case grp.Selected == "":
-				warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，组里已没有可选的节点", grp.Name, names.target(old), unusableReason(old)))
+				reselections = append(reselections, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，组里已没有可选的节点", grp.Name, names.target(old), unusableReason(old)))
 			default:
-				warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，已改选「%s」", grp.Name, names.target(old), unusableReason(old), names.target(grp.Selected)))
+				reselections = append(reselections, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，已改选「%s」", grp.Name, names.target(old), unusableReason(old), names.target(grp.Selected)))
 			}
 		}
 	}
-	// A line that loses its front proxy connects to its server directly from then on; that is only
-	// worth a warning for a line that is in use at all.
+	// A line that loses its front proxy connects to its server directly from then on. A disabled line
+	// is reported too: the user would otherwise only find out after enabling it again (when it no
+	// longer hides behind the front proxy). A detour that named nothing usable at all (target "") is
+	// dropped silently.
 	dropDetour := func(i int, target string) {
 		delete(lib.Lines[i].Extra, "detour")
-		if target != "" && lib.Lines[i].IsEnabled() {
-			warnings = append(warnings, fmt.Sprintf("线路「%s」的前置代理「%s」%s，已取消前置代理，该线路将直接连接", lib.Lines[i].Name, names.target(target), unusableReason(target)))
+		if target == "" {
+			return
 		}
+		consequence := "该线路将直接连接"
+		if !lib.Lines[i].IsEnabled() {
+			consequence = "该线路当前已停用，重新启用后将直接连接"
+		}
+		warnings = append(warnings, fmt.Sprintf("线路「%s」的前置代理「%s」%s，已取消前置代理，%s", lib.Lines[i].Name, names.target(target), unusableReason(target), consequence))
 	}
 
 	// Clean any line extra.detour pointing to direct, block, self, missing, or disabled targets
@@ -1476,7 +1501,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		}
 		sc.Rules = cleanRules
 	}
-	return warnings
+	return warnings, reselections
 }
 
 // sourceAffectedTargets returns the targets whose usability a merge of st.sourceID decides: the

@@ -1015,7 +1015,7 @@ proxies:
 	}
 	// Refresh sub-other with a disabled line so sourceFallback for sub-other is empty?
 	// Even simpler: pruneStaleReferences directly when sourceFallback == ""
-	pruneWarns := pruneStaleReferences(&model.Library{
+	pruneWarns, _ := pruneStaleReferences(&model.Library{
 		SchemaVersion: model.CurrentSchemaVersion,
 		Scenarios: []model.Scenario{
 			{

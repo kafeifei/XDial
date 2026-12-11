@@ -677,6 +677,17 @@ func TestMigrateDetourCyclesEmptyCycleGroupsAndUnsupportedNativeRules(t *testing
 		t.Fatalf("migrated library failed Validate(): %v", err)
 	}
 
+	// The report names the front proxy the way the app does.
+	if !skippedContaining(res, "线路 Hop 1 前置代理", "前置代理形成了循环引用，已去掉，该线路将直接连接") ||
+		!skippedContaining(res, "线路 Disabled Detour 前置代理", "原来的前置代理不可用，已去掉，该线路将直接连接") {
+		t.Errorf("front proxy entries, got %+v", res.Report.Skipped)
+	}
+	for _, item := range res.Report.Skipped {
+		if strings.Contains(item.Name+item.Reason, "detour") {
+			t.Errorf("internal name in the report: %+v", item)
+		}
+	}
+
 	// All direct/disabled/cross-cycle detours should have been stripped
 	for _, ln := range res.Library.Lines {
 		if _, hasDetour := ln.Extra["detour"]; hasDetour {
@@ -1078,7 +1089,7 @@ func TestMigrateDegradesUncompilableLinesAndScenariosInsteadOfFailing(t *testing
 	if _, hasDetour := lineByName["Chained Trojan"].Extra["detour"]; hasDetour {
 		t.Errorf("detour pointing at the disabled line must be stripped, got %v", lineByName["Chained Trojan"].Extra)
 	}
-	if !skippedContaining(res, "线路 Chained Trojan", "detour") {
+	if !skippedContaining(res, "线路 Chained Trojan 前置代理", "原来的前置代理") {
 		t.Errorf("expected a skipped entry for the stripped detour, got %+v", res.Report.Skipped)
 	}
 
@@ -1240,7 +1251,7 @@ func TestMigrateDisablesLinesTheEngineRefusesToInstantiate(t *testing.T) {
 	if extra := lineByName["Chained"].Extra; extra["tcp_multi_path"] != true || len(extra) != 1 {
 		t.Errorf("the chained line must lose only its detour, got %v", extra)
 	}
-	if !skippedContaining(res, "线路 Chained detour", "已自动剥离 detour") {
+	if !skippedContaining(res, "线路 Chained 前置代理", "已去掉，该线路将直接连接") {
 		t.Errorf("expected a skipped entry for the stripped detour, got %+v", res.Report.Skipped)
 	}
 
@@ -1401,5 +1412,53 @@ func TestRepairUnusableReferencesAfterDisablingLine(t *testing.T) {
 	}
 	if m.lib.Scenarios[1].FinalLineID != "follow" {
 		t.Errorf("a scenario whose exit is still usable must be left alone, got %q", m.lib.Scenarios[1].FinalLineID)
+	}
+}
+
+// What the migration drops from groups and lines is reported in the app's words: 阻断, 直连,
+// 自动测速组, TCP 快速打开（TFO）, never the internal block / direct / urltest / tcp_fast_open.
+func TestMigrateReportUsesTheAppsWords(t *testing.T) {
+	legacyJSON := `{
+  "schemaVersion": 3,
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "P1",
+      "profile": {
+        "lines": [
+          { "id": "l-a", "name": "A", "type": "socks", "server": "10.0.0.1", "server_port": 1080 },
+          { "id": "l-any", "name": "Any", "type": "anytls", "tfo": true, "anytls_server": "any.example.com", "anytls_port": 443, "anytls_password": "pw" }
+        ]
+      }
+    }
+  ],
+  "groups": [
+    { "id": "g-sel", "name": "Sel", "type": "selector", "group_members": ["l-a", "block"] },
+    { "id": "g-auto", "name": "Auto", "type": "urltest", "group_members": ["l-a", "direct"], "group_url": "https://www.gstatic.com/generate_204" }
+  ],
+  "scenarios": [ { "id": "s1", "name": "Main", "default_line_id": "g-auto" } ]
+}`
+	res, err := MigratePlaintext([]byte(legacyJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := res.Library.Validate(); err != nil {
+		t.Fatalf("migrated library failed Validate(): %v", err)
+	}
+	for _, want := range [][2]string{
+		{"线路组 Sel 成员 阻断", "线路组不能包含「阻断」，已移除该成员"},
+		{"自动测速组 Auto 成员 直连", "自动测速组不能包含「直连」，已移除该成员"},
+		{"线路 Any TCP 快速打开（TFO）", "AnyTLS 线路不支持 TCP 快速打开（TFO），已去掉这一项"},
+	} {
+		if !skippedContaining(res, want[0], want[1]) {
+			t.Errorf("expected %s：%s, got %+v", want[0], want[1], res.Report.Skipped)
+		}
+	}
+	for _, item := range res.Report.Skipped {
+		for _, internal := range []string{"block", "direct", "urltest", "tcp_fast_open", "detour"} {
+			if strings.Contains(item.Name+item.Reason, internal) {
+				t.Errorf("internal name %q in the report: %+v", internal, item)
+			}
+		}
 	}
 }

@@ -169,7 +169,7 @@ func (lib *Library) Validate() error {
 		switch grp.Mode {
 		case GroupModeSelector, GroupModeURLTest:
 		default:
-			add(p+".mode", fmt.Sprintf("不支持的线路组模式 %q（仅支持 selector / urltest）", grp.Mode))
+			add(p+".mode", fmt.Sprintf("不支持的线路组模式 %q（仅支持 selector 手动选择、urltest 自动测速）", grp.Mode))
 		}
 		if grp.FollowSourceID != "" && !sourceIDs[grp.FollowSourceID] {
 			add(p+".follow_source_id", fmt.Sprintf("引用了不存在的来源 %q", grp.FollowSourceID))
@@ -178,13 +178,15 @@ func (lib *Library) Validate() error {
 		groupByID[grp.ID] = grp
 	}
 
-	// Validate line extra.detour targets now that all line and group IDs are registered.
+	// Validate line extra.detour targets now that all line and group IDs are registered. The path
+	// already says it is the front proxy (the app shows "线路「X」的前置代理："), so the messages
+	// do not repeat it in front; they keep "不存在" for the reconnect logic and the app's ID removal.
 	for i, ln := range lib.Lines {
 		if rawDetour, hasDetour := ln.Extra["detour"]; hasDetour && rawDetour != nil {
 			p := fmt.Sprintf("lines[%d].extra.detour", i)
 			detour, ok := rawDetour.(string)
 			if !ok {
-				add(p, "detour 必须为字符串目标 ID")
+				add(p, "必须是线路或线路组的 ID")
 				continue
 			}
 			detour = strings.TrimSpace(detour)
@@ -192,9 +194,9 @@ func (lib *Library) Validate() error {
 				continue
 			}
 			if detour == LineBlock {
-				add(p, "extra.detour 不能指向 block")
+				add(p, "不能是「阻断」，请改选一条线路或线路组，或去掉前置代理")
 			} else if _, exists := targetIDs[detour]; !exists {
-				add(p, fmt.Sprintf("引用了不存在的 detour 目标 %q", detour))
+				add(p, fmt.Sprintf("引用的线路或线路组 %q 不存在，请重新选择或去掉前置代理", detour))
 			}
 		}
 	}
@@ -223,11 +225,11 @@ func (lib *Library) Validate() error {
 				continue
 			}
 			if m == LineBlock {
-				add(mp, "线路组不能包含 block")
+				add(mp, "线路组不能包含「阻断」")
 			}
 			if grp.Mode == GroupModeURLTest {
 				if m == LineDirect {
-					add(mp, "自动测速组（urltest）不能包含 direct")
+					add(mp, "自动测速组不能包含「直连」")
 				}
 				if kind == "line" && (lineByID[m].Type == LineTypeOpenConnect || lineByID[m].Type == LineTypeTailscale) {
 					add(mp, fmt.Sprintf("自动测速组不能包含端点线路 %q (%s)", m, lineByID[m].Type))
@@ -474,7 +476,7 @@ func (lib *Library) Validate() error {
 			if ln, ok := lineByID[id]; ok {
 				if !ln.IsEnabled() {
 					if contextPath != "" {
-						add(contextPath, fmt.Sprintf("引用的前置或下载出口线路 %q 已停用", id))
+						add(contextPath, fmt.Sprintf("引用的前置代理或下载出口线路 %q 已停用", id))
 					}
 					return
 				}
@@ -547,7 +549,7 @@ func validateLineFields(ln Line, path string, add func(string, string)) {
 		}
 		if ln.Type == LineTypeAnyTLS {
 			if tfo, ok := ln.Extra["tcp_fast_open"].(bool); ok && tfo {
-				add(path+".extra.tcp_fast_open", "AnyTLS 线路不支持开启 tcp_fast_open")
+				add(path+".extra.tcp_fast_open", "AnyTLS 线路不支持 TCP 快速打开（TFO）")
 			}
 		}
 	case LineTypeOpenConnect:

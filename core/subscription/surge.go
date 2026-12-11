@@ -212,7 +212,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		case "url-test", "fallback", "load-balance", "smart":
 			mode = model.GroupModeURLTest
 		default:
-			addWarning(fmt.Sprintf("Surge 策略组 %q 类型 %q 已按 selector 导入", g.name, g.typ))
+			addWarning(fmt.Sprintf("Surge 策略组 %q 类型 %q 已按「手动选择」导入", g.name, g.typ))
 		}
 
 		var members []string
@@ -226,7 +226,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 				continue
 			}
 			if mode == model.GroupModeURLTest && target == model.LineDirect {
-				addWarning(fmt.Sprintf("Surge 自动测速组 %q 已移除 DIRECT 成员", g.name))
+				addWarning(fmt.Sprintf("Surge 自动测速组 %q 不能包含直连，已移除其中的 DIRECT 成员", g.name))
 				continue
 			}
 			seenMem[target] = true

@@ -512,7 +512,7 @@ func TestExplainRemoteRuleSetsMakeTheFallbackUncertain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explain: %v", err)
 	}
-	if !res.IsFallback || len(res.CandidateRemoteRuleSets) != 0 || res.MatchedReason != "未命中任何规则，走场景兜底出口 final" {
+	if !res.IsFallback || len(res.CandidateRemoteRuleSets) != 0 || res.MatchedReason != "未命中任何规则，走场景兜底出口" {
 		t.Errorf("a scenario without remote rule sets must report a plain fallback: %+v", res)
 	}
 }

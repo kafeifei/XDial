@@ -316,7 +316,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		case "url-test", "urltest", "fallback", "load-balance", "smart":
 			mode = model.GroupModeURLTest
 		default:
-			addWarning(fmt.Sprintf("线路组 %q 类型 %q 已按 selector 导入", gName, g.Type))
+			addWarning(fmt.Sprintf("线路组 %q 类型 %q 已按「手动选择」导入", gName, g.Type))
 		}
 
 		var members []string
@@ -339,7 +339,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 				continue
 			}
 			if mode == model.GroupModeURLTest && target == model.LineDirect {
-				addWarning(fmt.Sprintf("测速组 %q 已移除 DIRECT 成员（urltest 不支持直连）", gName))
+				addWarning(fmt.Sprintf("自动测速组 %q 不能包含直连，已移除其中的 DIRECT 成员", gName))
 				continue
 			}
 			seenMem[target] = true
