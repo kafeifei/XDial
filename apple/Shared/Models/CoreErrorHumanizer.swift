@@ -403,7 +403,7 @@ public enum CoreErrorHumanizer {
         "rule_set_id": "规则集",
         "line_id": "出口",
         "download_detour": "下载出口",
-        "detour": "前置出口",
+        "detour": "前置代理",
         "public_key": "公钥",
         "private_key_ref": "私钥",
         "local_address": "本机地址",

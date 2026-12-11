@@ -25,7 +25,10 @@ import Foundation
 /// 4. `clearedRefs = clearedReferencesAfterReload(cleared: clearedRefs, line: latest, secrets: latestSecrets)`;
 /// 5. `baseLine = latest`, `openedSecrets = latestSecrets`, `loadedPeerSignatures = …(latest)`.
 ///
-/// Saving: `XDialEditorMerge.lineUpdate(original: baseLine, openedSecrets:
+/// Saving: first `typeChangedElsewhere(original: baseLine, openedSecrets: openedSecrets, current: current,
+/// currentSecrets: storedSecrets(of: current, …), edited: …, editedUsesSSHPrivateKey: …)`; a problem
+/// it returns blocks the save (the library changed the protocol or SSH login, the user did not:
+/// "载入最新值" first). Then `XDialEditorMerge.lineUpdate(original: baseLine, openedSecrets:
 /// XDialEditorReload.storedSecretsForMerge(opened: openedSecrets, currentLine: current,
 /// credentials: store.credentials), edited: …, current: current, clearedReferences:
 /// XDialEditorReload.clearedReferencesForMerge(cleared: clearedRefs, currentLine: current,
@@ -77,6 +80,66 @@ public enum XDialEditorReload {
         storedSecretsForMerge(opened: opened, currentLine: currentLine) { ref in
             !(credentials[ref] ?? "").isEmpty
         }
+    }
+
+    // MARK: Type changed elsewhere, not loaded
+
+    /// The problem that blocks a save when the library's object changed TYPE since the form was
+    /// filled (`original`: the opened or last loaded object) while the user kept the type the form
+    /// had: Trojan → SOCKS, an SSH login password → private key, a rule set inline → remote, a
+    /// group manual → auto test. Merging the user's edits onto it would make an object whose type
+    /// and contents disagree (a SOCKS line with a Trojan password, a remote rule set with domains
+    /// that never apply), so the save is not merged: the user loads the latest values first
+    /// ("载入最新值"), after which `original` is the library's object and this is `nil`. `nil` as
+    /// well when the user changed the type too (their explicit choice wins, as the merge does it),
+    /// and when the object is gone (`current == nil`, a save as new).
+    ///
+    /// Usage, in every editor's save check, before `XDialEditorMerge.lineUpdate` / `mergingRuleSet` /
+    /// `mergingGroup`: when it returns a problem, show it with the other problems (its field is the
+    /// type field: `.type` / `.kind` / `.mode`) and do not save.
+    ///
+    /// For a line: `openedSecrets` / `currentSecrets` are the `storedSecrets` of `original` /
+    /// `current` (they tell an SSH key from a password); `editedUsesSSHPrivateKey` is the form's SSH
+    /// login choice (`nil`: the form has none, taken as unchanged).
+    public static func typeChangedElsewhere(
+        original: XDialLine,
+        openedSecrets: [String: String],
+        current: XDialLine?,
+        currentSecrets: [String: String],
+        edited: XDialLine,
+        editedUsesSSHPrivateKey: Bool? = nil
+    ) -> XDialEditorProblem? {
+        guard let current, edited.type == original.type else {
+            return nil
+        }
+        if current.type != original.type {
+            return XDialEditorProblem(.type, "这条线路的类型已在别处改为「\(XDialConstants.lineTypeDisplayName(current.type))」，请先点上方「载入最新值」再修改")
+        }
+        guard original.type == XDialConstants.lineTypeSSH else {
+            return nil
+        }
+        let openedKey = usesSSHPrivateKey(original, secrets: openedSecrets)
+        let currentKey = usesSSHPrivateKey(current, secrets: currentSecrets)
+        guard openedKey != currentKey, (editedUsesSSHPrivateKey ?? openedKey) == openedKey else {
+            return nil
+        }
+        return XDialEditorProblem(.type, "这条线路的认证方式已在别处改为「\(currentKey ? "私钥登录" : "密码登录")」，请先点上方「载入最新值」再修改")
+    }
+
+    /// The same for a rule set (inline ↔ remote).
+    public static func typeChangedElsewhere(original: XDialRuleSet, current: XDialRuleSet?, edited: XDialRuleSet) -> XDialEditorProblem? {
+        guard let current, edited.kind == original.kind, current.kind != original.kind else {
+            return nil
+        }
+        return XDialEditorProblem(.kind, "这个规则集的类型已在别处改为「\(XDialConstants.ruleSetKindDisplayName(current.kind))」，请先点上方「载入最新值」再修改")
+    }
+
+    /// The same for a line group (manual selection ↔ auto test).
+    public static func typeChangedElsewhere(original: XDialLineGroup, current: XDialLineGroup?, edited: XDialLineGroup) -> XDialEditorProblem? {
+        guard let current, edited.mode == original.mode, current.mode != original.mode else {
+            return nil
+        }
+        return XDialEditorProblem(.mode, "这个线路组的类型已在别处改为「\(XDialConstants.groupModeDisplayName(current.mode))」，请先点上方「载入最新值」再修改")
     }
 
     // MARK: "不再使用" after a reload

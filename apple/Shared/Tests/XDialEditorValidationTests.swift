@@ -401,9 +401,9 @@ final class XDialEditorValidationTests: XCTestCase {
         XCTAssertEqual(problems(socks("taken"), isNew: false), [])
 
         XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("grp")] }), [])
-        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("a")] }), ["前置出口不能是这条线路自己"])
-        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("block")] }), ["前置出口不能是「阻断」"])
-        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("gone")] }), ["前置出口已被删除，请重新选择"])
+        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("a")] }), ["前置代理不能是这条线路自己"])
+        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("block")] }), ["前置代理不能是「阻断」"])
+        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("gone")] }), ["前置代理已被删除，请重新选择或去掉前置代理"])
 
         XCTAssertEqual(problems(socks("a") { $0.server = "127.0.0.1"; $0.serverPort = 7890 }).count, 1)
         XCTAssertEqual(problems(socks("a") { $0.server = "localhost"; $0.serverPort = 7890 }).count, 1)
@@ -776,7 +776,7 @@ final class XDialEditorValidationTests: XCTestCase {
         // Reached in another order: through the group first, so the front proxy is what reports it.
         XCTAssertEqual(
             V.scenarioProblems(XDialScenario(id: "s", name: "中转", finalLineID: "via"), in: reach).map(\.message),
-            ["线路「中转」的前置出口「日本 B」已停用，请启用它或给「中转」换一个前置出口"]
+            ["线路「中转」的前置代理「日本 B」已停用，请启用它或给「中转」换一个前置代理"]
         )
         // A rule that is switched off reaches nothing.
         XCTAssertEqual(
@@ -786,7 +786,7 @@ final class XDialEditorValidationTests: XCTestCase {
         // The same, in the editors of the line and of the rule set.
         XCTAssertEqual(
             V.lineProblems(reach.lines.first { $0.id == "hop" }!, credentials: ["ch": "pw"], in: reach).map(\.message),
-            ["前置出口「日本 B」已停用，请启用它或换一个前置出口"]
+            ["前置代理「日本 B」已停用，请启用它或换一个前置代理"]
         )
         var disabledHop = reach.lines.first { $0.id == "hop" }!
         disabledHop.enabled = false

@@ -267,19 +267,19 @@ public enum XDialEditorValidation {
 
         if let detour = line.detourTargetID {
             if detour == line.id {
-                add(.detour, "前置出口不能是这条线路自己")
+                add(.detour, "前置代理不能是这条线路自己")
             } else if detour == XDialConstants.lineBlock {
-                add(.detour, "前置出口不能是「阻断」")
+                add(.detour, "前置代理不能是「阻断」")
             } else if let detourLine = library.lines.first(where: { $0.id == detour }) {
                 // `core/model` refuses it as soon as a scenario reaches this line. A disabled line
                 // is reached by nothing, so its own detour does not matter.
                 if line.isEnabled, !detourLine.isEnabled {
-                    add(.detour, "前置出口「\(detourLine.name)」已停用，请启用它或换一个前置出口")
+                    add(.detour, "前置代理「\(detourLine.name)」已停用，请启用它或换一个前置代理")
                 }
             } else if detour != XDialConstants.lineDirect,
                       !library.groups.contains(where: { $0.id == detour }) {
                 // Deleted: there is no name to show, and its ID means nothing to the user.
-                add(.detour, "前置出口已被删除，请重新选择")
+                add(.detour, "前置代理已被删除，请重新选择或去掉前置代理")
             }
         }
 
@@ -950,7 +950,7 @@ public enum XDialEditorValidation {
                     case .exit:
                         break
                     case .detour(let owner):
-                        add(.rules, "线路「\(owner.name)」的前置出口「\(line.name)」已停用，请启用它或给「\(owner.name)」换一个前置出口")
+                        add(.rules, "线路「\(owner.name)」的前置代理「\(line.name)」已停用，请启用它或给「\(owner.name)」换一个前置代理")
                     case .download(let ruleIndex, let ruleSet):
                         add(.rules, "第 \(ruleIndex + 1) 条规则的规则集「\(ruleSet.name)」用来下载的出口「\(line.name)」已停用，请启用它或换一个下载出口")
                     }

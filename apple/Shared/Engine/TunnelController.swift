@@ -29,7 +29,9 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
     ///
     /// Only a refusal counts as "permission denied" (terminal: retrying would put the system dialog
     /// in front of the user again and again):
-    /// - the system says so ("permission denied", any `NE…` domain), or
+    /// - the system says so: `NEConfigurationErrorDomain` code 10 (by its code, the text follows the
+    ///   language), or, from any other `NE…` domain, the untranslated "permission denied" the system
+    ///   puts in the error (a fallback for codes not known here), or
     /// - `NEVPNError.configurationReadWriteFailed` while the configuration is being CREATED
     ///   (`creatingConfiguration`): that save is what shows the "add VPN configuration" dialog,
     ///   and refusing it arrives as this error on all three platforms.
@@ -42,9 +44,11 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
         let description = nsError.localizedDescription
         let isReadWriteFailure = nsError.domain == NEVPNErrorDomain
             && nsError.code == NEVPNError.Code.configurationReadWriteFailed.rawValue
-        // Other domains have been seen to carry the same refusal (NEConfigurationErrorDomain).
-        let saysPermissionDenied = nsError.domain.hasPrefix("NE")
-            && description.range(of: "permission denied", options: .caseInsensitive) != nil
+        // Other domains have been seen to carry the same refusal: NEConfigurationErrorDomain, code 10.
+        let isPermissionDeniedCode = nsError.domain == NetworkRecoveryCoordinator.neConfigurationErrorDomain
+            && nsError.code == NetworkRecoveryCoordinator.neConfigurationPermissionDeniedCode
+        let saysPermissionDenied = isPermissionDeniedCode
+            || (nsError.domain.hasPrefix("NE") && description.range(of: "permission denied", options: .caseInsensitive) != nil)
         if saysPermissionDenied || (isReadWriteFailure && creatingConfiguration) {
             return TunnelControllerError.vpnPermissionDenied(description)
         }
@@ -130,6 +134,9 @@ public protocol TunnelBackendControlling: AnyObject {
     var hasConfiguredProfile: Bool { get }
     var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)? { get set }
     var onExternalUserDisconnect: (@MainActor () -> Void)? { get set }
+    /// The error the system reported for the last disconnect that put the phase to `.failed`
+    /// (`fetchLastDisconnectError`), with its domain and code. `nil` by default.
+    var lastDisconnectError: NSError? { get }
 
     func prepare() async
     func startTunnel(singBoxJSON: String, scenarioID: String) async throws
@@ -149,6 +156,7 @@ public protocol TunnelBackendControlling: AnyObject {
 
 public extension TunnelBackendControlling {
     var hasConfiguredProfile: Bool { false }
+    var lastDisconnectError: NSError? { nil }
     var onExternalUserDisconnect: (@MainActor () -> Void)? {
         get { nil }
         set { _ = newValue }
@@ -431,6 +439,9 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     public var hasConfiguredProfile: Bool { manager != nil }
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
     public var onExternalUserDisconnect: (@MainActor () -> Void)?
+    /// Set right before the phase becomes `.failed` from a disconnect error, so the phase handler
+    /// sees it.
+    public private(set) var lastDisconnectError: NSError?
 
     private var manager: NETunnelProviderManager?
     /// Attempt ownership of "starting" / "stopping" and the expectation of a self-issued stop.
@@ -610,6 +621,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                         return
                     }
                     let msg = disconnectError.localizedDescription
+                    lastDisconnectError = disconnectError as NSError
                     phase = .failed(msg)
                     throw TunnelControllerError.startFailed(msg)
                 }
@@ -1067,6 +1079,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                         return
                     }
                     if let disconnectError {
+                        self.lastDisconnectError = disconnectError as NSError
                         self.phase = .failed(disconnectError.localizedDescription)
                         return
                     } else {
@@ -1112,6 +1125,10 @@ public final class TunnelController {
     public private(set) var lastHandshake: TunnelHandshakeResponse?
     public private(set) var usingSimulatedBackend: Bool
     public var hasConfiguredProfile: Bool { backend.hasConfiguredProfile }
+    /// The system's error behind the last `.failed` phase that came from a disconnect (see
+    /// `TunnelBackendControlling.lastDisconnectError`): judge it by domain and code
+    /// (`NetworkRecoveryCoordinator.isTerminalSystemError`), not by its localized text.
+    public var lastDisconnectError: NSError? { backend.lastDisconnectError }
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
     public var onExternalUserDisconnect: (@MainActor () -> Void)?
 

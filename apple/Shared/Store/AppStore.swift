@@ -275,6 +275,11 @@ public final class AppStore {
                     let dropMessage = message.isEmpty ? self.recoveryText(forShown: self.lastError) : message
                     self.recoveryCoordinator.handleUnexpectedTunnelDrop(
                         lastError: dropMessage,
+                        systemError: Self.systemError(
+                            behind: nil,
+                            message: message,
+                            lastDisconnectError: self.tunnelController.lastDisconnectError
+                        ),
                         hasInteractiveChallenge: hadChallenge
                     )
                 }
@@ -673,6 +678,30 @@ public final class AppStore {
             return failure.original
         }
         return shown
+    }
+
+    /// The system error behind a failure, to judge it by domain and code
+    /// (`NetworkRecoveryCoordinator.isTerminalSystemError`) instead of its localized text:
+    /// - `error` itself when it is one (an NE error thrown by a start, say);
+    /// - else `lastDisconnectError` (the backend's) when this failure reports it: the failure's
+    ///   text is its description (a session that went down), or `error` is the start that failed
+    ///   with it (`TunnelControllerError.startFailed` carrying that description).
+    /// `nil` otherwise: the failure is judged by its words (the core's text).
+    nonisolated static func systemError(behind error: Error?, message: String, lastDisconnectError: NSError?) -> Error? {
+        if let error, NetworkRecoveryCoordinator.isTerminalSystemError(error) != nil {
+            return error
+        }
+        guard let lastDisconnectError else {
+            return nil
+        }
+        let text = lastDisconnectError.localizedDescription
+        if message.trimmingCharacters(in: .whitespacesAndNewlines) == text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return lastDisconnectError
+        }
+        if case TunnelControllerError.startFailed(let started)? = error, started == text {
+            return lastDisconnectError
+        }
+        return nil
     }
 
     /// The text to judge `error` by: the core's original message where there is one (a humanized
@@ -3070,6 +3099,11 @@ public final class AppStore {
                     if request.isAutomaticRetry || reloadLostTheTunnel {
                         self.recoveryCoordinator.handleUnexpectedTunnelDrop(
                             lastError: original,
+                            systemError: Self.systemError(
+                                behind: error,
+                                message: original,
+                                lastDisconnectError: self.tunnelController.lastDisconnectError
+                            ),
                             hasInteractiveChallenge: activeOpenConnectChallenge != nil
                         )
                     }

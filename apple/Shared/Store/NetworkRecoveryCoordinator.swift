@@ -4,6 +4,7 @@ import Darwin.bsm
 #endif
 import Foundation
 import Network
+import NetworkExtension
 import Observation
 #if os(macOS)
 import AppKit
@@ -477,7 +478,9 @@ public final class NetworkRecoveryCoordinator {
         "系统扩展",
         "审批",
         "重启 Mac",
-        // Engine / server refusing the credentials.
+        // Engine / server refusing the credentials, in the engine's own (English) words: sing-box,
+        // OpenConnect. The SYSTEM's errors are not judged by their text, which depends on the language
+        // (zh-Hans turns "User Authentication failed." into "用户认证失败。"): see `isTerminalSystemError`.
         "authentication",
         "auth failed",
         "invalid credential",
@@ -486,6 +489,70 @@ public final class NetworkRecoveryCoordinator {
         // configuration" dialog; asking again and again behind their back must not happen.
         "允许添加 VPN 配置"
     ]
+
+    /// Whether a SYSTEM error ends automatic reconnection, judged by its domain and code: its
+    /// `localizedDescription` follows the app's language and must not be matched against words
+    /// (nor can it accidentally hit one of the core's Chinese keywords). `nil`: not a system error
+    /// known here, e.g. the tunnel extension's own errors, which carry the core's text and are judged
+    /// by `terminalFailureKeywords`.
+    ///
+    /// Terminal (retrying the same configuration cannot help):
+    /// - `NEVPNConnectionErrorDomain`: credentials rejected (`authenticationFailed`), client or server
+    ///   certificate invalid / not yet valid / expired, configuration invalid (`configurationFailed`)
+    ///   or gone (`configurationNotFound`), plugin missing or outdated (`pluginDisabled`);
+    /// - `NEVPNErrorDomain`: configuration invalid or not enabled;
+    /// - `NETunnelProviderErrorDomain`: the tunnel's network settings are invalid;
+    /// - `NEConfigurationErrorDomain` 10: "permission denied" (not allowed to manage VPN configurations).
+    /// Every other code of these domains, and URL / POSIX errors, are transient (network gone, server
+    /// unreachable or gone away, slept too long, plugin died…).
+    public nonisolated static func isTerminalSystemError(_ error: Error) -> Bool? {
+        let nsError = error as NSError
+        switch nsError.domain {
+        case NEVPNConnectionErrorDomain:
+            // Imported as a plain enum (no `.Code`), unlike `NEVPNError`.
+            let terminal: Set<NEVPNConnectionError> = [
+                .configurationFailed, .authenticationFailed,
+                .clientCertificateInvalid, .clientCertificateNotYetValid, .clientCertificateExpired,
+                .configurationNotFound, .pluginDisabled,
+                .serverCertificateInvalid, .serverCertificateNotYetValid, .serverCertificateExpired
+            ]
+            return NEVPNConnectionError(rawValue: nsError.code).map(terminal.contains) ?? false
+        case NEVPNErrorDomain:
+            return nsError.code == NEVPNError.Code.configurationInvalid.rawValue
+                || nsError.code == NEVPNError.Code.configurationDisabled.rawValue
+        case NETunnelProviderErrorDomain:
+            return nsError.code == NETunnelProviderError.Code.networkSettingsInvalid.rawValue
+        case neConfigurationErrorDomain:
+            return nsError.code == neConfigurationPermissionDeniedCode
+        case NSURLErrorDomain, NSPOSIXErrorDomain:
+            return false
+        default:
+            return nil
+        }
+    }
+
+    /// Not in the SDK headers; seen as `Error Domain=NEConfigurationErrorDomain Code=10 "permission denied"`
+    /// when the app may not manage VPN configurations.
+    public nonisolated static let neConfigurationErrorDomain = "NEConfigurationErrorDomain"
+    public nonisolated static let neConfigurationPermissionDeniedCode = 10
+
+    /// `classifyFailure(_:hasInteractiveAuthChallenge:)` for a failure whose cause is known as an
+    /// error: a system error (`isTerminalSystemError` not nil) is judged by its domain and code,
+    /// with `message` as the reason shown; anything else by the words of `message`.
+    public nonisolated static func classifyFailure(
+        _ message: String,
+        systemError: Error?,
+        hasInteractiveAuthChallenge: Bool = false
+    ) -> RecoveryFailureKind {
+        guard !hasInteractiveAuthChallenge,
+              let systemError,
+              let terminal = isTerminalSystemError(systemError) else {
+            return classifyFailure(message, hasInteractiveAuthChallenge: hasInteractiveAuthChallenge)
+        }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = trimmed.isEmpty ? systemError.localizedDescription : trimmed
+        return terminal ? .terminal(reason) : .transient(reason.isEmpty ? "隧道连接意外断开" : reason)
+    }
 
     public nonisolated static func classifyFailure(
         _ message: String,
@@ -513,6 +580,16 @@ public final class NetworkRecoveryCoordinator {
         lastError: String?,
         hasInteractiveChallenge: Bool = false
     ) {
+        handleUnexpectedTunnelDrop(lastError: lastError, systemError: nil, hasInteractiveChallenge: hasInteractiveChallenge)
+    }
+
+    /// The same, with the error behind the drop when it is known (`TunnelController.lastDisconnectError`):
+    /// a system error is judged by its domain and code (`isTerminalSystemError`), not its text.
+    public func handleUnexpectedTunnelDrop(
+        lastError: String?,
+        systemError: Error?,
+        hasInteractiveChallenge: Bool = false
+    ) {
         if explicitDisconnect {
             cancelPendingRetry()
             return
@@ -525,7 +602,7 @@ public final class NetworkRecoveryCoordinator {
         }
 
         let rawMessage = (lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        switch Self.classifyFailure(rawMessage, hasInteractiveAuthChallenge: hasInteractiveChallenge) {
+        switch Self.classifyFailure(rawMessage, systemError: systemError, hasInteractiveAuthChallenge: hasInteractiveChallenge) {
         case .terminal(let reason):
             cancelPendingRetry()
             isParked = true
