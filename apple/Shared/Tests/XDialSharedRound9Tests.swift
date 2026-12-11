@@ -174,7 +174,7 @@ final class XDialSharedRound9Tests: XCTestCase {
         }
 
         XCTAssertEqual(XDialEditorInputs.messageAfterRefresh(lineRemoved: true, sourceName: "机场"),
-                       "订阅「机场」里已经没有这条线路，刷新取不回它；这里的问题本机改不了，另存为手动线路也一样，需要这条线路的话请重新添加或导入")
+                       "刷新后这条线路已不在配置库里：订阅「机场」里已经没有叫这个名字的节点。如果只是订阅给它改了名，它会以新名字出现在线路列表里；确实没有了的话，需要时请重新添加或导入。这里列出的问题本机改不了，另存为手动线路也改不了")
         XCTAssertEqual(XDialEditorInputs.messageAfterRefresh(lineRemoved: false, sourceName: "机场"),
                        "订阅「机场」里的这条线路本身就是这样，刷新改变不了；可以停用或删除它")
         XCTAssertFalse(XDialEditorInputs.messageAfterRefresh(lineRemoved: true, sourceName: "机场").contains("删除"),

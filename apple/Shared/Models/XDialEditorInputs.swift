@@ -276,15 +276,20 @@ public enum XDialEditorInputs {
 
     /// After the line's subscription was refreshed from its form ("刷新订阅「X」"), when the problem
     /// is still there:
-    /// - `lineRemoved` (the subscription no longer has the line, the refresh removed it from the library, so
-    ///   there is nothing to delete; a save would make a manual copy that the same problems block):
-    ///   "订阅「机场」里已经没有这条线路，刷新取不回它；这里的问题本机改不了，另存为手动线路也一样，需要这条线路的话请
-    ///   重新添加或导入";
+    /// - `lineRemoved` (the refresh removed the line from the library, so there is nothing to delete; a
+    ///   save would make a manual copy that the same problems block). The subscription has no node of
+    ///   that name any more, which is also what a subscription RENAMING the node looks like (providers
+    ///   often change rate tags, "JP-01 | 1x" → "JP-01 | 1.5x": the line's ID follows the name, so the
+    ///   renamed node is a new line already in the list): "刷新后这条线路已不在配置库里：订阅「机场」里已经
+    ///   没有叫这个名字的节点。如果只是订阅给它改了名，它会以新名字出现在线路列表里；确实没有了的话，需要时请重新添加或
+    ///   导入。这里列出的问题本机改不了，另存为手动线路也改不了";
     /// - otherwise (the subscription's line is like that): "订阅「机场」里的这条线路本身就是这样，刷新改变不了；
     ///   可以停用或删除它".
     public static func messageAfterRefresh(lineRemoved: Bool, sourceName: String) -> String {
         lineRemoved
-            ? "订阅「\(sourceName)」里已经没有这条线路，刷新取不回它；这里的问题本机改不了，另存为手动线路也一样，需要这条线路的话请重新添加或导入"
+            ? "刷新后这条线路已不在配置库里：订阅「\(sourceName)」里已经没有叫这个名字的节点。"
+                + "如果只是订阅给它改了名，它会以新名字出现在线路列表里；确实没有了的话，需要时请重新添加或导入。"
+                + "这里列出的问题本机改不了，另存为手动线路也改不了"
             : "订阅「\(sourceName)」里的这条线路本身就是这样，刷新改变不了；可以停用或删除它"
     }
 }

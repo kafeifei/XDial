@@ -5644,3 +5644,58 @@ extension XDialSharedFixPackTests {
         h.store.prepareForHostExit()
     }
 }
+
+// MARK: - Round 10: one subscription warning report per source
+
+extension XDialSharedFixPackTests {
+    /// Two sources updating by themselves: one's once-only warning is not pushed out by the other's
+    /// update, and a manual refresh or import of another source does not clear it either.
+    @MainActor
+    func testSubscriptionWarningsAreKeptPerSourceAcrossAutomaticUpdates() async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = TestClock(start)
+        let h = makeHarness("warnings-per-source", urlSession: StubURLProtocol.makeSession(), clock: clock)
+        await h.store.bootstrap()
+        h.store.subscriptionAutoUpdateMinimumDelay = 3600
+
+        let urlA = "https://sub.example/r10-a-\(UUID().uuidString)"
+        let urlB = "https://sub.example/r10-b-\(UUID().uuidString)"
+        try h.store.upsertSource(XDialSource(id: "sub-a", name: "机场 A", kind: XDialConstants.sourceSubscription, url: urlA,
+                                             updatedAt: Int64(start.timeIntervalSince1970), autoUpdateIntervalMinutes: 60))
+        try h.store.upsertSource(XDialSource(id: "sub-b", name: "机场 B", kind: XDialConstants.sourceSubscription, url: urlB,
+                                             updatedAt: Int64(start.timeIntervalSince1970) + 1800, autoUpdateIntervalMinutes: 60))
+        StubURLProtocol.setResponse(urlA, status: 200, body: "a")
+        StubURLProtocol.setResponse(urlB, status: 200, body: "b")
+
+        // A updates by itself and says something only this once.
+        clock.advance(by: 3601)
+        h.bridge.update { $0.refreshWarnings = ["场景「家」原兜底出口已不可用，已回退为直连"] }
+        let first = await h.store.runDueSubscriptionAutoUpdates()
+        XCTAssertEqual(first, ["sub-a"])
+        // Half an hour later B updates by itself, with a warning of its own.
+        clock.advance(by: 1800)
+        h.bridge.update { $0.refreshWarnings = ["节点「x」的传输方式不受支持，已跳过"] }
+        let second = await h.store.runDueSubscriptionAutoUpdates()
+        XCTAssertEqual(second, ["sub-b"])
+        XCTAssertEqual(h.store.subscriptionWarningReports.map(\.sourceID), ["sub-b", "sub-a"])
+        XCTAssertEqual(h.store.subscriptionWarningReports.last?.warnings, ["场景「家」原兜底出口已不可用，已回退为直连"])
+        XCTAssertEqual(h.store.lastSubscriptionWarningReport?.sourceName, "机场 B")
+        XCTAssertEqual(h.store.lastSubscriptionWarningReport?.operation, .autoUpdated)
+
+        // A manual refresh of B without warnings clears B's only; so does an import of a new source.
+        h.bridge.update { $0.refreshWarnings = [] }
+        _ = try await h.store.refreshSubscription(sourceID: "sub-b", content: Data("b".utf8))
+        XCTAssertEqual(h.store.subscriptionWarningReports.map(\.sourceID), ["sub-a"])
+        h.bridge.update {
+            $0.importedLineCount = 1
+            $0.importWarnings = []
+        }
+        _ = try h.store.importSubscription(content: Data("nodes".utf8), sourceName: "文本节点")
+        XCTAssertEqual(h.store.lastSubscriptionWarningReport?.sourceID, "sub-a")
+
+        // The banner's "关闭" dismisses the report it shows.
+        h.store.clearSubscriptionWarningReport()
+        XCTAssertNil(h.store.lastSubscriptionWarningReport)
+        h.store.prepareForHostExit()
+    }
+}

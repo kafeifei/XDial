@@ -199,7 +199,9 @@ public enum AppStoreError: Error, LocalizedError, Sendable, Hashable {
 
 // MARK: - Warnings
 
-/// Complete warning list of one subscription import / refresh, for a "show all" view.
+/// Complete warning list of one source's subscription import / refresh (with the once-only warnings
+/// of its earlier automatic updates not dismissed yet: `SubscriptionWarningBoard`), for a "show all"
+/// view.
 public struct SubscriptionWarningReport: Sendable, Hashable {
     public enum Operation: String, Sendable, Hashable {
         case imported
@@ -222,6 +224,92 @@ public struct SubscriptionWarningReport: Sendable, Hashable {
     /// Short form used in notices: the first two warnings plus the total when there are more.
     public var summary: String? {
         WarningListFormatter.summary(warnings)
+    }
+}
+
+/// The subscription warnings not dismissed yet: one report per source, newest first
+/// (`AppStore.subscriptionWarningReports`). In memory only.
+///
+/// Many warnings are said ONCE: what a merge cleaned up (a scenario's exit moved to direct, a rule's
+/// exit changed, a front proxy taken off, a group's selection moved) is in that run's warnings and
+/// nowhere else, unlike the source's import warnings (`XDialSource.importWarnings`: skipped nodes,
+/// nodes the engine refused…), which every import / refresh of the source reports again while they
+/// hold. So one source's run never replaces or clears another source's report, and an automatic
+/// update keeps the once-only warnings of the source's earlier report until they are dismissed.
+struct SubscriptionWarningBoard: Sendable, Hashable {
+    private(set) var reports: [SubscriptionWarningReport] = []
+
+    /// An import / refresh of `sourceID` reported `warnings` (the core's list, in its order):
+    /// - by hand (`.imported`, `.refreshed`): the source's report becomes this run's, in front, or
+    ///   goes when the run reported none; the user just did this, the banner shows its result;
+    /// - automatic (`.autoUpdated`): the warnings of the source's earlier report that were once-only
+    ///   (not among `importWarningsBefore`, the source's import warnings before this update, which
+    ///   this run reports again where they still hold) and that this run does not repeat stay, ahead
+    ///   of this run's. With new warnings the report moves to the front as an automatic update's;
+    ///   without, the earlier report stays where it is, keeping only those once-only warnings.
+    mutating func record(
+        _ warnings: [String],
+        sourceID: String,
+        sourceName: String,
+        operation: SubscriptionWarningReport.Operation,
+        importWarningsBefore: [String]
+    ) {
+        let earlierIndex = reports.firstIndex { $0.sourceID == sourceID }
+        var kept: [String] = []
+        if operation == .autoUpdated, let earlierIndex {
+            let stillReported = Set(warnings)
+            let repeatedEveryRun = Set(importWarningsBefore)
+            kept = reports[earlierIndex].warnings.filter { !stillReported.contains($0) && !repeatedEveryRun.contains($0) }
+        }
+        if operation == .autoUpdated, warnings.isEmpty, let earlierIndex {
+            if kept.isEmpty {
+                reports.remove(at: earlierIndex)
+            } else {
+                reports[earlierIndex].warnings = kept
+            }
+            return
+        }
+        if let earlierIndex {
+            reports.remove(at: earlierIndex)
+        }
+        let combined = kept + warnings
+        guard !combined.isEmpty else {
+            return
+        }
+        reports.insert(
+            SubscriptionWarningReport(sourceID: sourceID, sourceName: sourceName, operation: operation, warnings: combined),
+            at: 0
+        )
+    }
+
+    /// Dismisses the newest report (the one a single banner shows).
+    mutating func dismissNewest() {
+        if !reports.isEmpty {
+            reports.removeFirst()
+        }
+    }
+
+    /// Dismisses what `seen` showed: its warnings leave its source's report, which goes once nothing
+    /// is left. Warnings an automatic update added meanwhile stay.
+    mutating func dismiss(_ seen: SubscriptionWarningReport) {
+        guard let index = reports.firstIndex(where: { $0.sourceID == seen.sourceID }) else {
+            return
+        }
+        let seenWarnings = Set(seen.warnings)
+        let left = reports[index].warnings.filter { !seenWarnings.contains($0) }
+        if left.isEmpty {
+            reports.remove(at: index)
+        } else {
+            reports[index].warnings = left
+        }
+    }
+
+    mutating func dismiss(sourceID: String) {
+        reports.removeAll { $0.sourceID == sourceID }
+    }
+
+    mutating func dismissAll() {
+        reports.removeAll()
     }
 }
 

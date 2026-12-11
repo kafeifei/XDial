@@ -38,7 +38,7 @@ public enum XDialLineRefresh {
         guard !sourceID.isEmpty, let source = library.sources.first(where: { $0.id == sourceID }) else {
             return nil
         }
-        if !(source.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !goTrimmed(source.url ?? "").isEmpty {
             return .subscription(sourceID: source.id, sourceName: source.name)
         }
         guard source.kind != XDialConstants.sourceManual, source.kind != XDialConstants.sourceSeed else {
@@ -57,7 +57,7 @@ public enum XDialLineRefresh {
     /// `core/subscription/parser.go` `normalizeSourceID`. An import whose name gives the ID of a
     /// source in the library replaces that source's lines.
     static func importedSourceID(forName name: String) -> String {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = goTrimmed(name)
         guard !trimmed.isEmpty else {
             return "sub-import"
         }
@@ -65,18 +65,71 @@ public enum XDialLineRefresh {
         return slug.isEmpty ? "sub-" + shortHash(trimmed, length: 6) : slug + "-" + shortHash(trimmed, length: 6)
     }
 
-    /// `sanitizeSlug`: lower case, every run of characters other than a–z / 0–9 one "-", no "-" at
-    /// either end, at most `maxLength` characters.
+    /// The ID the core gives a NEW source imported with the subscription link `url`
+    /// (`normalizeSourceID`: "sub-" and 8 hex digits of the link's SHA-256), `nil` for no link. An
+    /// import with a link first goes to the source that already has that link, whatever its ID
+    /// (`ImportAndApplyWithNotes`); only without one does this ID decide.
+    static func importedSourceID(forURL url: String) -> String? {
+        let trimmed = goTrimmed(url)
+        return trimmed.isEmpty ? nil : "sub-" + shortHash(trimmed, length: 8)
+    }
+
+    /// Go's `strings.TrimSpace`: without the characters `unicode.IsSpace` counts as space at either
+    /// end. Unlike `CharacterSet.whitespacesAndNewlines` that does not take U+200B (zero width
+    /// space), and it goes by Unicode scalar, never by grapheme (a space with a combining mark after
+    /// it is still trimmed, the mark stays).
+    static func goTrimmed(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        guard let first = scalars.firstIndex(where: { !isGoSpace($0) }),
+              let last = scalars.lastIndex(where: { !isGoSpace($0) }) else {
+            return ""
+        }
+        return String(String.UnicodeScalarView(scalars[first...last]))
+    }
+
+    /// `unicode.IsSpace`: '\t', '\n', '\v', '\f', '\r', ' ', U+0085, U+00A0, and the other
+    /// characters of category Z that Unicode calls White_Space (U+1680, U+2000–U+200A, U+2028,
+    /// U+2029, U+202F, U+205F, U+3000).
+    private static func isGoSpace(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x09...0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// What `strings.ToLower` turns `scalar` into when that is a–z / 0–9, `nil` otherwise (it then
+    /// separates the slug). Go lowers one scalar at a time by its simple mapping: A–Z, U+0130 (İ) →
+    /// "i" and U+212A (Kelvin sign) → "k" are the only scalars that become a–z / 0–9 without being
+    /// them already (`String.lowercased()` would make İ "i" plus a combining dot).
+    private static func goLowerSlugCharacter(_ scalar: Unicode.Scalar) -> Unicode.Scalar? {
+        switch scalar.value {
+        case 0x61...0x7A, 0x30...0x39:
+            return scalar
+        case 0x41...0x5A:
+            return Unicode.Scalar(scalar.value + 0x20)
+        case 0x130:
+            return "i"
+        case 0x212A:
+            return "k"
+        default:
+            return nil
+        }
+    }
+
+    /// `sanitizeSlug`: lower case (`goLowerSlugCharacter`), every run of other characters one "-",
+    /// no "-" at either end, at most `maxLength` characters.
     private static func sanitizedSlug(_ text: String, maxLength: Int) -> String {
         var slug = ""
         var pendingDash = false
-        for scalar in text.lowercased().unicodeScalars {
-            if ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) {
+        for scalar in text.unicodeScalars {
+            if let lowered = goLowerSlugCharacter(scalar) {
                 if pendingDash, !slug.isEmpty {
                     slug.append("-")
                 }
                 pendingDash = false
-                slug.unicodeScalars.append(scalar)
+                slug.unicodeScalars.append(lowered)
             } else {
                 pendingDash = true
             }

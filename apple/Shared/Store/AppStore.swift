@@ -42,15 +42,32 @@ public final class AppStore {
     public private(set) var pendingRuntimeChangesError: String?
     /// Warnings of the most recent successful compile of the scenario being connected / prepared.
     public private(set) var lastCompileWarnings: [String] = []
-    /// Complete warning list of the most recent subscription import / refresh that produced any.
-    /// Warnings only: what the import / refresh merely reports (`notes`) is in
-    /// `lastSubscriptionNotes`.
-    public private(set) var lastSubscriptionWarningReport: SubscriptionWarningReport?
+    /// The subscription warnings not dismissed yet, ONE REPORT PER SOURCE, newest first. Warnings
+    /// only: what an import / refresh merely reports (`notes`) is in `lastSubscriptionNotes`.
+    /// - An import or a manual refresh of a source replaces that source's report (or removes it when
+    ///   it reported nothing); other sources' reports stay.
+    /// - An automatic update keeps the once-only warnings of the source's earlier report (what a merge
+    ///   cleaned up is said only once) in front of its own; without new warnings it only drops what
+    ///   no longer holds (`SubscriptionWarningBoard`).
+    /// In memory only, like before. Show the newest (`lastSubscriptionWarningReport`) and, when there
+    /// are more, how many sources have warnings.
+    public var subscriptionWarningReports: [SubscriptionWarningReport] {
+        subscriptionWarningBoard.reports
+    }
+
+    /// The newest report of `subscriptionWarningReports` (what a single banner shows), `nil` for none.
+    /// Dismissing it (`clearSubscriptionWarningReport()` / `clearSubscriptionWarningReport(report)`)
+    /// shows the next source's, if any.
+    public var lastSubscriptionWarningReport: SubscriptionWarningReport? {
+        subscriptionWarningBoard.reports.first
+    }
+
+    private var subscriptionWarningBoard = SubscriptionWarningBoard()
     /// What the most recent subscription import / refresh that reported anything did, for
     /// information only (the source already existed and the user's changes were kept, new nodes
-    /// joined a group, migrated nodes were matched...). Kept apart from the warnings, cleared and
-    /// replaced like them: an import or a manual refresh without notes clears it, an automatic
-    /// update without notes leaves it. Show it as "提示" (e.g. behind "另有 M 条提示"), never as
+    /// joined a group, migrated nodes were matched...). Kept apart from the warnings, and unlike
+    /// them a single report (the most recent run's): an import or a manual refresh without notes
+    /// clears it, an automatic update without notes leaves it. Show it as "提示" (e.g. behind "另有 M 条提示"), never as
     /// warnings. `clearSubscriptionNotes()` once shown.
     public private(set) var lastSubscriptionNotes: SubscriptionNotesReport?
     /// Last automatic-update failure per source ID. Cleared when that source updates successfully.
@@ -1925,6 +1942,7 @@ public final class AppStore {
             sourceID: sourceID,
             sourceName: applied.source.name,
             operation: .imported,
+            importWarningsBefore: [],
             clearsWhenEmpty: true
         )
         var notice = "已导入 \(applied.importedLines) 条线路"
@@ -2001,26 +2019,28 @@ public final class AppStore {
         return scenarioID
     }
 
-    /// Warnings and notes are kept apart: each goes to its own report, and empty only clears one
-    /// when `clearsWhenEmpty` (an automatic update leaves what the user has not seen yet).
+    /// Warnings and notes are kept apart. Notes: the most recent run's (empty notes clear them only
+    /// when `clearsWhenEmpty`: an automatic update leaves what the user has not seen yet).
+    ///
+    /// Warnings go to the source's own report (`subscriptionWarningReports`); `importWarningsBefore`:
+    /// the source's import warnings before this run (an automatic update keeps the earlier report's
+    /// once-only warnings, `SubscriptionWarningBoard.record`).
     private func recordSubscriptionWarnings(
         _ warnings: [String],
         notes: [String],
         sourceID: String,
         sourceName: String,
         operation: SubscriptionWarningReport.Operation,
+        importWarningsBefore: [String],
         clearsWhenEmpty: Bool
     ) {
-        if !warnings.isEmpty {
-            lastSubscriptionWarningReport = SubscriptionWarningReport(
-                sourceID: sourceID,
-                sourceName: sourceName,
-                operation: operation,
-                warnings: warnings
-            )
-        } else if clearsWhenEmpty {
-            lastSubscriptionWarningReport = nil
-        }
+        subscriptionWarningBoard.record(
+            warnings,
+            sourceID: sourceID,
+            sourceName: sourceName,
+            operation: operation,
+            importWarningsBefore: importWarningsBefore
+        )
         if !notes.isEmpty {
             lastSubscriptionNotes = SubscriptionNotesReport(
                 sourceID: sourceID,
@@ -2033,8 +2053,29 @@ public final class AppStore {
         }
     }
 
+    /// Dismisses the newest report (`lastSubscriptionWarningReport`); the next source's, if any, is
+    /// the newest then. For a banner that was showing a report the user may have looked at a while
+    /// (a list sheet), prefer `clearSubscriptionWarningReport(report)`: a report that came in
+    /// meanwhile stays.
     public func clearSubscriptionWarningReport() {
-        lastSubscriptionWarningReport = nil
+        subscriptionWarningBoard.dismissNewest()
+    }
+
+    /// Dismisses what `report` showed: those warnings leave its source's report (which goes when
+    /// nothing is left); what an automatic update added meanwhile, and every other source's report,
+    /// stay.
+    public func clearSubscriptionWarningReport(_ report: SubscriptionWarningReport) {
+        subscriptionWarningBoard.dismiss(report)
+    }
+
+    /// Dismisses the report of the source `sourceID`.
+    public func clearSubscriptionWarningReports(sourceID: String) {
+        subscriptionWarningBoard.dismiss(sourceID: sourceID)
+    }
+
+    /// Dismisses every source's report.
+    public func clearAllSubscriptionWarningReports() {
+        subscriptionWarningBoard.dismissAll()
     }
 
     public func clearSubscriptionNotes() {
@@ -2121,6 +2162,7 @@ public final class AppStore {
             sourceID: sourceID,
             sourceName: sourceName,
             operation: isAutomatic ? .autoUpdated : .refreshed,
+            importWarningsBefore: source.importWarnings ?? [],
             clearsWhenEmpty: !isAutomatic
         )
         // The result only, as for imports: warnings and notes are in their own banners.
