@@ -365,11 +365,83 @@ public extension XDialLibrary {
         return slug
     }
 
+    /// `sourceIDSlug`: the source part every generated line, group and rule-set ID starts with.
+    static func sourceIDSlug(_ sourceID: String) -> String {
+        let slug = subscriptionSlug(sourceID, maxLength: 20)
+        return slug.isEmpty ? "sub" : slug
+    }
+
     /// `ownedGroupIDPrefix`: the prefix of every group ID the importer generates for a source
     /// (`<slug of the source ID, 20 characters>-grp-`).
     static func ownedGroupIDPrefix(forSourceID sourceID: String) -> String {
-        let slug = subscriptionSlug(sourceID, maxLength: 20)
-        return (slug.isEmpty ? "sub" : slug) + "-grp-"
+        sourceIDSlug(sourceID) + "-grp-"
+    }
+
+    /// `shortHash`: the first `length` hex digits of the SHA-256 of the UTF-8 bytes of `text`.
+    static func subscriptionShortHash(_ text: String, length: Int) -> String {
+        let hex = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        return length > 0 && length < hex.count ? String(hex.prefix(length)) : hex
+    }
+
+    /// `groupIDBase`: the ID the importer gives a group called `name` of the source, before a
+    /// collision suffix: `<source slug>-grp-<name slug, 32>-<sha256(sourceID + "\0group\0" + name), 6>`
+    /// (without the name part when the name has no slug characters), cut to 120 characters.
+    static func generatedGroupIDBase(sourceID: String, name: String) -> String {
+        let nameSlug = subscriptionSlug(name, maxLength: 32)
+        let hash = subscriptionShortHash(sourceID + "\u{0}group\u{0}" + name, length: 6)
+        let base = nameSlug.isEmpty
+            ? "\(sourceIDSlug(sourceID))-grp-\(hash)"
+            : "\(sourceIDSlug(sourceID))-grp-\(nameSlug)-\(hash)"
+        // `capGeneratedID` (all of it is ASCII, so characters are bytes).
+        guard base.count > 120 else {
+            return base
+        }
+        var capped = String(base.prefix(120))
+        while capped.hasSuffix("-") {
+            capped.removeLast()
+        }
+        return capped
+    }
+
+    /// `isGeneratedIDFrom`: `id` is `base` itself or `base` with a collision suffix `-<digits>`.
+    static func isGeneratedID(_ id: String, from base: String) -> Bool {
+        if id == base {
+            return true
+        }
+        guard id.hasPrefix(base + "-") else {
+            return false
+        }
+        let rest = id.unicodeScalars.dropFirst(base.unicodeScalars.count + 1)
+        return !rest.isEmpty && rest.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
+    }
+
+    /// `isGeneratedGroupOf`: `group` carries exactly the ID the importer gives a group with its name
+    /// for the source: a proxy group of the subscription or the default auto-test group (hashed on
+    /// their own name), or the default selector, which is named like the source and hashed on that
+    /// name plus " 节点选择". A group the user renamed no longer verifies.
+    static func isGeneratedGroup(_ group: XDialLineGroup, ofSourceID sourceID: String) -> Bool {
+        let name = goTrimSpace(group.name)
+        return isGeneratedID(group.id, from: generatedGroupIDBase(sourceID: sourceID, name: name))
+            || isGeneratedID(group.id, from: generatedGroupIDBase(sourceID: sourceID, name: name + " 节点选择"))
+    }
+
+    /// `strings.TrimSpace`: trims Unicode White_Space at both ends (what Go's `unicode.IsSpace` is).
+    private static func goTrimSpace(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+              let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else {
+            return ""
+        }
+        return String(scalars[first...last])
+    }
+
+    /// `generatedGroupOwner`: the source of this library a parse of which generates exactly the ID of
+    /// `group`, or `nil` when none verifies (a renamed group, or one that was never generated).
+    func generatedGroupOwner(_ group: XDialLineGroup) -> String? {
+        sources.first { source in
+            group.id.hasPrefix(Self.ownedGroupIDPrefix(forSourceID: source.id))
+                && Self.isGeneratedGroup(group, ofSourceID: source.id)
+        }?.id
     }
 
     /// `generatedScenarioID`: the ID of the scenario the importer generates for a source. A source
@@ -420,13 +492,16 @@ public extension XDialLibrary {
     /// `core/subscription/merge.go`, rule for rule:
     ///
     /// 1. `follow_source_id == sourceID` (the default group of a lines-only import): owned.
-    /// 2. Otherwise, when it follows another source, or its ID does not start with
-    ///    `ownedGroupIDPrefix(forSourceID:)`: not owned (a group of the user's own, whatever it holds).
-    /// 3. Otherwise (a static group of a full Clash / Surge import, recognized by its ID prefix):
-    ///    owned when it holds a line of this source, or holds no line of anyone else (only
-    ///    `direct` / `block`, other groups, IDs that no longer exist). A group whose lines all come
-    ///    from elsewhere is not: the prefix carries only the first 20 slug characters of the source
-    ///    ID, so another source may share it.
+    /// 2. It follows another source, or its ID does not start with
+    ///    `ownedGroupIDPrefix(forSourceID:)`, or its ID is exactly what ANOTHER source of the library
+    ///    generates for its name (`generatedGroupOwner`; the prefix carries only the first 20 slug
+    ///    characters of the source ID, so two sources may share it): not owned.
+    /// 3. Its ID is exactly what this source generates for its name (`isGeneratedGroup`: the name,
+    ///    or the name plus " 节点选择" for the default selector, hashed with the full source ID):
+    ///    owned, whatever it holds.
+    /// 4. No source verifies (the user renamed the group): owned when it holds a line of this
+    ///    source, or holds no line of anyone else (only `direct` / `block`, other groups, IDs that no
+    ///    longer exist).
     func isGroupOwned(_ group: XDialLineGroup, bySourceID sourceID: String) -> Bool {
         ownedGroupIDs(forSourceID: sourceID).contains(group.id)
     }
@@ -454,6 +529,13 @@ public extension XDialLibrary {
                 continue
             }
             guard followed.isEmpty, group.id.hasPrefix(prefix) else {
+                continue
+            }
+            if let owner = generatedGroupOwner(group) {
+                // Proven by the hash: this source's, or another one's with the same prefix.
+                if owner == sourceID {
+                    owned.insert(group.id)
+                }
                 continue
             }
             var hasOwnLine = false

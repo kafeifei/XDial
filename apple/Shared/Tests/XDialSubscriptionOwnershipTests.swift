@@ -330,4 +330,141 @@ final class XDialSubscriptionOwnershipTests: XCTestCase {
         legacyLibrary.scenarios.append(XDialScenario(id: XDialLibrary.ownedScenarioID(forSourceID: longB), name: "B 场景"))
         XCTAssertEqual(legacyLibrary.ownedScenario(forSourceID: longB)?.name, "B 场景")
     }
+
+    // MARK: Round 3, item 13 — the group ID's hash decides
+
+    /// Group names of every shape: no slug characters at all, mixed, longer than 32 slug characters,
+    /// the two scalars Go lowercases to ASCII, emoji.
+    private let clashWithManyGroupNames = """
+    proxies:
+      - {name: "香港 01", type: trojan, server: hk1.example.com, port: 443, password: "pw-1"}
+      - {name: "日本 01", type: ss, server: jp1.example.com, port: 8388, cipher: aes-256-gcm, password: "pw-3"}
+    proxy-groups:
+      - {name: "节点选择", type: select, proxies: ["香港 01", "日本 01", DIRECT]}
+      - {name: "Auto Select ✈️", type: url-test, proxies: ["香港 01", "日本 01"], url: "https://www.gstatic.com/generate_204", interval: 300}
+      - {name: "A Very Long Group Name That Goes Well Beyond Thirty-Two Characters", type: select, proxies: ["香港 01"]}
+      - {name: "\u{0130}stanbul \u{212A}elvin", type: select, proxies: ["日本 01"]}
+      - {name: "--Edge--Case--", type: select, proxies: [DIRECT]}
+    rules:
+      - MATCH,节点选择
+    """
+
+    /// The Swift derivation of a group's ID must give, byte for byte, what the Go parser generates:
+    /// otherwise the hash proves nothing and every generated group falls back to the member rule.
+    func testGeneratedGroupIDsAreReproducedByteForByte() throws {
+        let bridge = LibboxCoreBridge()
+        let sourceIDs = [
+            "sub-1a2b3c4d",
+            "MyAirport",
+            "my.sub_v2:main",
+            "a",
+            "a-very-long-source-identifier-that-goes-well-beyond-forty-eight-characters",
+            "UPPER_lower.MiXeD:with-many__separators..and--a-long-tail-0123456789"
+        ]
+        for sourceID in sourceIDs {
+            let full = try bridge.parseSubscription(
+                content: Data(clashWithManyGroupNames.utf8),
+                sourceID: sourceID,
+                sourceName: "机场",
+                sourceURL: "",
+                linesOnly: false
+            )
+            XCTAssertEqual(full.groups.count, 5, sourceID)
+            for group in full.groups {
+                XCTAssertEqual(XDialLibrary.generatedGroupIDBase(sourceID: sourceID, name: group.name), group.id, "\(sourceID)「\(group.name)」")
+                XCTAssertTrue(XDialLibrary.isGeneratedGroup(group, ofSourceID: sourceID), "\(sourceID)「\(group.name)」")
+            }
+
+            // Lines only: the default selector is named like the source and hashed on that name plus
+            // " 节点选择"; the auto-test group on its own name.
+            let linesOnly = try bridge.parseSubscription(
+                content: Data(clashWithManyGroupNames.utf8),
+                sourceID: sourceID,
+                sourceName: "机场 Premium",
+                sourceURL: "",
+                linesOnly: true
+            )
+            XCTAssertFalse(linesOnly.groups.isEmpty, sourceID)
+            for group in linesOnly.groups {
+                XCTAssertTrue(XDialLibrary.isGeneratedGroup(group, ofSourceID: sourceID), "\(sourceID)「\(group.name)」\(group.id)")
+            }
+            let selector = try XCTUnwrap(linesOnly.groups.first { $0.name == "机场 Premium" }, "\(linesOnly.groups.map(\.name))")
+            XCTAssertEqual(XDialLibrary.generatedGroupIDBase(sourceID: sourceID, name: "机场 Premium 节点选择"), selector.id)
+        }
+
+        // The collision suffix, and nothing else, may follow the base.
+        let base = XDialLibrary.generatedGroupIDBase(sourceID: "sub-1", name: "节点选择")
+        XCTAssertTrue(XDialLibrary.isGeneratedID(base, from: base))
+        XCTAssertTrue(XDialLibrary.isGeneratedID(base + "-2", from: base))
+        XCTAssertTrue(XDialLibrary.isGeneratedID(base + "-12", from: base))
+        XCTAssertFalse(XDialLibrary.isGeneratedID(base + "-", from: base))
+        XCTAssertFalse(XDialLibrary.isGeneratedID(base + "-2a", from: base))
+        XCTAssertFalse(XDialLibrary.isGeneratedID(base + "x", from: base))
+        // The hash covers the full source ID, beyond the 20 characters of the prefix.
+        XCTAssertNotEqual(
+            XDialLibrary.generatedGroupIDBase(sourceID: "my-long-subscription-name-aaaaaa", name: "节点选择"),
+            XDialLibrary.generatedGroupIDBase(sourceID: "my-long-subscription-name-bbbbbb", name: "节点选择")
+        )
+    }
+
+    /// Two sources whose IDs share the first 20 slug characters, both imported for real with the same
+    /// groups. Go's `sourceGroupIDs`: a group whose ID verifies against one source is that source's,
+    /// whatever it holds (②, ③); only a group no source verifies (renamed) falls back to its members (④).
+    func testTheHashTellsSourcesSharingAPrefixApart() throws {
+        let bridge = LibboxCoreBridge()
+        let sourceA = "my-long-subscription-name-aaaaaa"
+        let sourceB = "my-long-subscription-name-bbbbbb"
+        XCTAssertEqual(XDialLibrary.ownedGroupIDPrefix(forSourceID: sourceA), XDialLibrary.ownedGroupIDPrefix(forSourceID: sourceB))
+        let parsedA = try bridge.parseSubscription(content: Data(clashSubscription.utf8), sourceID: sourceA, sourceName: "A", sourceURL: "", linesOnly: false)
+        let parsedB = try bridge.parseSubscription(content: Data(clashSubscription.utf8), sourceID: sourceB, sourceName: "B", sourceURL: "", linesOnly: false)
+        XCTAssertTrue(Set(parsedA.groups.map(\.id)).isDisjoint(with: parsedB.groups.map(\.id)))
+
+        var library = XDialLibrary.defaultLibrary()
+        library.sources = [parsedA.source, parsedB.source]
+        library.lines = parsedA.lines + parsedB.lines + [
+            XDialLine(id: "mine", name: "我的", type: XDialConstants.lineTypeSOCKS, server: "mine.example", serverPort: 1080)
+        ]
+        library.groups = parsedA.groups + parsedB.groups
+        func group(_ parsed: SubscriptionImportResult, _ name: String) -> XDialLineGroup {
+            parsed.groups.first { $0.name == name }!
+        }
+
+        // "国内" holds only DIRECT and a group, no line: it used to count for both sources.
+        XCTAssertEqual(library.groupsOwned(bySourceID: sourceA).map(\.id), parsedA.groups.map(\.id))
+        XCTAssertEqual(library.groupsOwned(bySourceID: sourceB).map(\.id), parsedB.groups.map(\.id))
+        XCTAssertEqual(library.generatedGroupOwner(group(parsedB, "国内")), sourceB)
+        XCTAssertFalse(library.isGroupOwned(group(parsedB, "国内"), bySourceID: sourceA))
+
+        // ②: B's group now holding only A's nodes is still B's, not A's.
+        let bAuto = group(parsedB, "自动选择")
+        let aLineIDs = parsedA.lines.map(\.id)
+        library.groups[library.groups.firstIndex { $0.id == bAuto.id }!].members = aLineIDs
+        // ③: A's group now holding only a line of the user's own is still A's.
+        let aSelect = group(parsedA, "节点选择")
+        library.groups[library.groups.firstIndex { $0.id == aSelect.id }!].members = ["mine"]
+        XCTAssertEqual(library.groupsOwned(bySourceID: sourceA).map(\.id), parsedA.groups.map(\.id))
+        XCTAssertEqual(library.groupsOwned(bySourceID: sourceB).map(\.id), parsedB.groups.map(\.id))
+
+        // ④: renamed, the hash no longer verifies; the members decide as before.
+        let aAuto = group(parsedA, "自动选择")
+        let aAutoIndex = library.groups.firstIndex { $0.id == aAuto.id }!
+        library.groups[aAutoIndex].name = "我的自动"
+        XCTAssertNil(library.generatedGroupOwner(library.groups[aAutoIndex]))
+        XCTAssertTrue(library.isGroupOwned(library.groups[aAutoIndex], bySourceID: sourceA), "含本来源线路")
+        XCTAssertFalse(library.isGroupOwned(library.groups[aAutoIndex], bySourceID: sourceB), "只含外来线路")
+        library.groups[aAutoIndex].members = parsedB.lines.map(\.id)
+        XCTAssertFalse(library.isGroupOwned(library.groups[aAutoIndex], bySourceID: sourceA))
+        XCTAssertTrue(library.isGroupOwned(library.groups[aAutoIndex], bySourceID: sourceB))
+        library.groups[aAutoIndex].members = [XDialConstants.lineDirect]
+        XCTAssertTrue(library.isGroupOwned(library.groups[aAutoIndex], bySourceID: sourceA), "不含任何外来线路")
+        XCTAssertTrue(library.isGroupOwned(library.groups[aAutoIndex], bySourceID: sourceB))
+
+        // Deleting A leaves every group B generated, the line-less "国内" included.
+        library.groups[aAutoIndex].name = aAuto.name
+        library.groups[aAutoIndex].members = aAuto.members
+        library.groups[library.groups.firstIndex { $0.id == bAuto.id }!].members = bAuto.members
+        let afterDeletingA = library.applying(library.sourceDeletionPlan(sourceID: sourceA))
+        XCTAssertEqual(Set(afterDeletingA.groups.map(\.id)), Set(parsedB.groups.map(\.id)))
+        XCTAssertEqual(afterDeletingA.groupsOwned(bySourceID: sourceB).map(\.id), parsedB.groups.map(\.id))
+    }
 }

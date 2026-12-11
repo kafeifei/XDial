@@ -532,6 +532,44 @@ public struct XDialLine: Codable, Sendable, Hashable, Identifiable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// The references the compiler actually reads for this line's protocol, trimmed: the main
+    /// secret (not for WireGuard / Tailscale), the Hysteria2 obfuscation password when an
+    /// obfuscation type is set, the OpenConnect token secret and cookie, the Tailscale auth key, the
+    /// WireGuard private key and pre-shared keys. A reference left on a field the protocol does not
+    /// use is not in here (it is in `credentialRefs`).
+    ///
+    /// The compiler refuses a line whose reference here has no stored value ("缺少凭据"), whether
+    /// the protocol needs that secret or not. `AppStore.linesMissingCredentials` and the editor rules
+    /// ("请重新填写…：之前保存的值已经不在钥匙串里") look at exactly these references.
+    public var credentialRefsInUse: Set<String> {
+        var candidates: [String?] = []
+        switch type {
+        case XDialConstants.lineTypeWireGuard:
+            candidates.append(wireguard?.privateKeyRef)
+            candidates += wireguard?.peers.map(\.preSharedKeyRef) ?? []
+        case XDialConstants.lineTypeTailscale:
+            candidates.append(tailscale?.authKeyRef)
+        case XDialConstants.lineTypeOpenConnect:
+            candidates += [credentialRef, openconnect?.totpCredentialRef, openconnect?.cookieRef]
+        case XDialConstants.lineTypeHysteria2:
+            candidates.append(credentialRef)
+            if !(obfsType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                candidates.append(obfsPasswordRef)
+            }
+        default:
+            candidates.append(credentialRef)
+        }
+        var refs: Set<String> = []
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                refs.insert(trimmed)
+            }
+        }
+        return refs
+    }
+
+    /// Every reference this line holds, trimmed, whether its protocol reads it or not (what keeps a
+    /// secret in the keychain). See `credentialRefsInUse` for the ones the compiler reads.
     public var credentialRefs: Set<String> {
         var refs: Set<String> = []
         let candidates: [String?] = [
@@ -548,6 +586,36 @@ public struct XDialLine: Codable, Sendable, Hashable, Identifiable {
             }
         }
         return refs
+    }
+
+    /// Clears every `*_ref` field of this line that holds `ref`: the line stops using that secret
+    /// (the secret itself is not touched). Blank `ref` does nothing.
+    public mutating func removeCredentialReference(_ ref: String) {
+        let target = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            return
+        }
+        func holds(_ value: String?) -> Bool {
+            value?.trimmingCharacters(in: .whitespacesAndNewlines) == target
+        }
+        if holds(credentialRef) { credentialRef = nil }
+        if holds(obfsPasswordRef) { obfsPasswordRef = nil }
+        if var oc = openconnect {
+            if holds(oc.totpCredentialRef) { oc.totpCredentialRef = nil }
+            if holds(oc.cookieRef) { oc.cookieRef = nil }
+            openconnect = oc
+        }
+        if var ts = tailscale, holds(ts.authKeyRef) {
+            ts.authKeyRef = nil
+            tailscale = ts
+        }
+        if var wg = wireguard {
+            if holds(wg.privateKeyRef) { wg.privateKeyRef = "" }
+            for index in wg.peers.indices where holds(wg.peers[index].preSharedKeyRef) {
+                wg.peers[index].preSharedKeyRef = nil
+            }
+            wireguard = wg
+        }
     }
 }
 
@@ -1641,6 +1709,12 @@ public struct ExplainReport: Codable, Sendable, Hashable {
     /// than the saved configuration the verdict was computed from (edits not applied yet, or another
     /// scenario running): the real traffic may go elsewhere. `nil` when the two agreed.
     public var runtimeDivergenceNote: String?
+    /// The core already wrote `matchedCondition` and `dnsResolutionDescription` with names
+    /// ("命中规则集「Local」域名后缀 local.example", "经出口「Proxy」隧道加密 DoH 解析") and sent the
+    /// names itself (`selected_line_name`, `matched_rule_set_name`, `candidate_remote_rule_set_names`).
+    /// Older cores wrote IDs there ("命中规则集 rs-local 域名后缀 …"), which `AppStore` then
+    /// replaces by names; with this set it leaves the prose alone. Not encoded.
+    public internal(set) var coreProseUsesNames: Bool = false
 
     /// How sure the verdict is and where it comes from.
     public enum Verdict: Sendable, Hashable {
@@ -1754,6 +1828,7 @@ public struct ExplainReport: Codable, Sendable, Hashable {
         case matchedRuleIndex = "matched_rule_index"
         case matchedReason = "matched_reason"
         case selectedLineID = "selected_line_id"
+        case selectedLineName = "selected_line_name"
         case selectedLineType = "selected_line_type"
         case dnsPerspective = "dns_perspective"
         case candidateRemoteRuleSets = "candidate_remote_rule_sets"
@@ -1827,12 +1902,20 @@ public struct ExplainReport: Codable, Sendable, Hashable {
         self.routeTargetID = try goContainer.decodeIfPresent(String.self, forKey: .selectedLineID)
             ?? container.decodeIfPresent(String.self, forKey: .routeTargetID)
             ?? XDialConstants.lineDirect
+        // The core's own name for the exit first (`selected_line_name`, the ID when the object has
+        // no name), then the name an encoded report carries.
+        let coreRouteTargetName = try goContainer.decodeIfPresent(String.self, forKey: .selectedLineName)
         let decodedRouteTargetName = try container.decodeIfPresent(String.self, forKey: .routeTargetName)
-        if let decodedRouteTargetName, !decodedRouteTargetName.isEmpty {
+        if let coreRouteTargetName, !coreRouteTargetName.isEmpty {
+            self.routeTargetName = coreRouteTargetName
+        } else if let decodedRouteTargetName, !decodedRouteTargetName.isEmpty {
             self.routeTargetName = decodedRouteTargetName
         } else {
             self.routeTargetName = self.routeTargetID
         }
+        // Only a core that names things itself sends `selected_line_name` (always, also for
+        // direct); the other two name fields share their keys with an encoded report.
+        self.coreProseUsesNames = goContainer.contains(.selectedLineName)
 
         self.dnsServerTag = try container.decodeIfPresent(String.self, forKey: .dnsServerTag) ?? ""
         self.dnsResolutionDescription = try goContainer.decodeIfPresent(String.self, forKey: .dnsPerspective)

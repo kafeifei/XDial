@@ -109,11 +109,11 @@ public struct XDialRemoteDNSSetting: Sendable, Hashable {
 /// | all | name not empty; type is one of the 13 known | model validation |
 /// | all (new) | ID well-formed, not reserved, not taken | model validation |
 /// | all | every `*_ref` the compiler reads for this type has a non-empty secret | compiler: "缺少凭据" |
-/// | all | `extra.detour` names an existing line / group (not itself, not `block`) | model validation |
+/// | all | `extra.detour` names an existing line / group (not itself, not `block`); for an enabled line, not a disabled line | model validation (a disabled detour is refused once a scenario reaches the line) |
 /// | proxies¹ | server: host name or IP only (no scheme, path, blank, `host:port`); IPv6 with or without brackets | engine dials it verbatim |
 /// | proxies¹ | port 1–65535 (never defaulted) | model validation |
 /// | proxies¹ | not the app's own mixed inbound (`127.0.0.1:<local_mixed_port>`) | model validation |
-/// | Shadowsocks | method required and supported; password required unless method is `none`; 2022 methods need Base64 keys of the right size; plugin is empty / `obfs-local` / `v2ray-plugin` | engine: unknown method / missing password / decode key / plugin not found |
+/// | Shadowsocks | method required and supported (any letter case: the compiler lower-cases it); password required unless method is `none`; 2022 methods need Base64 keys of the right size; plugin is empty / `obfs-local` / `v2ray-plugin` | engine: unknown method / missing password / decode key / plugin not found |
 /// | Trojan, AnyTLS | password required | the engine starts without one, but no server accepts an empty password |
 /// | Hysteria2 | password OPTIONAL; with an obfs type (`salamander` / `gecko`) the obfs password is required | engine: "missing obfs password" / "unknown obfs type" |
 /// | VMess, VLESS | UUID required (plain field or credential); ANY text is accepted | upstream maps non-UUID text to a UUIDv5, as V2Ray does |
@@ -123,14 +123,14 @@ public struct XDialRemoteDNSSetting: Sendable, Hashable {
 /// | SOCKS, HTTP | user name and password optional | — |
 /// | SSH | password or key optional; a secret containing `-----BEGIN` must be one complete, multi-line PEM private key (so a key pasted into a single-line password field is caught) | compiler treats it as a key; engine: parse private key |
 /// | SS, Trojan, VMess, VLESS, Hy2, TUIC, SOCKS | network empty / tcp / udp | engine: unknown network |
-/// | types with TLS² | uTLS fingerprint is a known one | engine: unknown uTLS fingerprint |
-/// | types with TLS² | REALITY on: public key (Base64URL, 32 bytes, no padding), short ID (hex, even length, at most 16 digits) and a uTLS fingerprint | engine: invalid public_key / decode short_id / uTLS is required; a longer short ID CRASHES sing-box 1.14.8 |
+/// | types with TLS² | uTLS fingerprint empty or a known one | engine: unknown uTLS fingerprint |
+/// | types with TLS² | REALITY on: public key (Base64URL, 32 bytes, no padding) and short ID (hex, even length, at most 16 digits); the fingerprint may be empty (the compiler uses `chrome`) | engine: invalid public_key / decode short_id; a longer short ID CRASHES sing-box 1.14.8 |
 /// | Trojan, VMess, VLESS | transport type empty / ws / grpc / http / httpupgrade / quic; quic needs TLS | engine: unknown transport type / TLS required |
 /// | SS, Trojan, VMess, VLESS | multiplex protocol empty / smux / yamux / h2mux | engine: unknown protocol |
 /// | AnyTLS | `extra.tcp_fast_open` not true | model validation |
 /// | OpenConnect | server required: `host`, `host:port` or `https://host[:port][/path]` (no other scheme, no blanks); port optional; flavor empty / anyconnect / gp / fortinet / f5 / pulse / nc; a token mode needs a token secret; DPD interval is a duration | engine: server must be an HTTPS host / unsupported flavor / software token requires a secret |
 /// | Tailscale | control URL empty or http(s); auth key optional | interactive login works without a key |
-/// | WireGuard | local addresses present, each a CIDR prefix; private key present, Base64 of 32 bytes; at least one peer; per peer: server (host / IP), port, public key (Base64, 32 bytes), allowed IPs present and valid, pre-shared key (if any) Base64 of 32 bytes, reserved empty or 3 bytes | engine: missing private key / decode … key / missing allowed ips / invalid reserved value; address must be a prefix |
+/// | WireGuard | local addresses present, each an IP or a CIDR prefix; private key present, Base64 of 32 bytes; at least one peer; per peer: server (host / IP), port, public key (Base64, 32 bytes), allowed IPs present, each an IP or a CIDR prefix, pre-shared key (if any) Base64 of 32 bytes, reserved empty or 3 bytes | engine: missing private key / decode … key / missing allowed ips / invalid reserved value; bare IPs are completed to /32, /128 by the compiler |
 ///
 /// ¹ Shadowsocks, Trojan, VMess, VLESS, Hysteria2, TUIC, AnyTLS, SOCKS, HTTP, SSH.
 /// ² Trojan, VMess, VLESS, HTTP (optional TLS) and Hysteria2, TUIC, AnyTLS (always TLS).
@@ -146,16 +146,19 @@ public struct XDialRemoteDNSSetting: Sendable, Hashable {
 /// - **Groups**: name; mode selector / urltest; at least one member or an auto-include source; members
 ///   exist, are not `block` and not the group itself; no cycles; urltest groups hold no `direct`,
 ///   OpenConnect or Tailscale line; the default of a selector is one of its members; test URL http(s);
-///   test interval a positive duration of at most 30 minutes (the engine refuses an interval above its
-///   idle timeout, which the compiler leaves at the 30-minute default).
+///   test interval any positive duration (the compiler raises the group's idle timeout to at least
+///   the interval); tolerance as typed (`normalizedTolerance`, passed as `toleranceText`): empty or
+///   0 = default 50 ms, otherwise 1–65535 ms.
 /// - **Rule sets**: name; inline: at least one condition, valid CIDRs / regexes / ports / port ranges;
-///   remote: http(s) URL, format empty / binary / source, download exit exists (not `block`), update
-///   interval a positive duration.
+///   remote: http(s) URL, format empty / binary / source, download exit exists (not `block`, not a
+///   disabled line), update interval a positive duration.
 /// - **Sources**: name; URL empty or http(s); auto-update interval empty / 0 (off) or 15–43200
 ///   minutes, and only together with a URL.
 /// - **Scenarios**: name; fallback exit exists and is not a disabled line; every rule's rule set and
 ///   exit exist, enabled rules do not point at a disabled line; at most one OpenConnect and one
-///   Tailscale line in reach; no reachable group without a usable member.
+///   Tailscale line in reach; no reachable group without a usable member; no disabled line reached
+///   as a front proxy (`extra.detour`) or as the download exit of a remote rule set of an enabled
+///   rule (same walk as `core/model/validate.go`).
 /// - **Remote DNS** (`normalizedRemoteDNS`): empty = default (stored as `nil`); otherwise a host name,
 ///   an IP, `host:port` or an `https://` URL; the path gets its leading `/`.
 public enum XDialEditorValidation {
@@ -163,7 +166,9 @@ public enum XDialEditorValidation {
 
     public static let autoUpdateMinimumMinutes = 15
     public static let autoUpdateMaximumMinutes = 43_200
-    /// Upstream `DefaultURLTestIdleTimeout`: a urltest interval above it stops the engine from starting.
+    /// Upstream `DefaultURLTestIdleTimeout` (30 minutes). No longer a limit for the test interval:
+    /// the compiler raises the group's `idle_timeout` to at least the interval. Kept for callers
+    /// that still pass it to `durationProblem(_:label:maximum:)`.
     public static let urlTestMaximumInterval: TimeInterval = 30 * 60
 
     public static let proxyLineTypes: Set<String> = [
@@ -208,8 +213,13 @@ public enum XDialEditorValidation {
         lineProblems(line, credentials: credentials, in: library, isNew: isNew)
     }
 
-    public static func problems(for group: XDialLineGroup, in library: XDialLibrary, isNew: Bool = false) -> [XDialEditorProblem] {
-        groupProblems(group, in: library, isNew: isNew)
+    public static func problems(
+        for group: XDialLineGroup,
+        in library: XDialLibrary,
+        isNew: Bool = false,
+        toleranceText: String? = nil
+    ) -> [XDialEditorProblem] {
+        groupProblems(group, in: library, isNew: isNew, toleranceText: toleranceText)
     }
 
     public static func problems(for ruleSet: XDialRuleSet, in library: XDialLibrary, isNew: Bool = false) -> [XDialEditorProblem] {
@@ -260,8 +270,13 @@ public enum XDialEditorValidation {
                 add(.detour, "前置出口不能是这条线路自己")
             } else if detour == XDialConstants.lineBlock {
                 add(.detour, "前置出口不能是「阻断」")
+            } else if let detourLine = library.lines.first(where: { $0.id == detour }) {
+                // `core/model` refuses it as soon as a scenario reaches this line. A disabled line
+                // is reached by nothing, so its own detour does not matter.
+                if line.isEnabled, !detourLine.isEnabled {
+                    add(.detour, "前置出口「\(detourLine.name)」已停用，请启用它或换一个前置出口")
+                }
             } else if detour != XDialConstants.lineDirect,
-                      !library.lines.contains(where: { $0.id == detour }),
                       !library.groups.contains(where: { $0.id == detour }) {
                 add(.detour, "前置出口「\(detour)」不存在，请重新选择")
             }
@@ -433,9 +448,7 @@ public enum XDialEditorValidation {
                 if !isRealityShortID(shortID) {
                     add(.reality, "REALITY Short ID 格式不正确：应为偶数个十六进制字符，最多 16 个")
                 }
-                if nonEmpty(tls.utlsFingerprint) == nil {
-                    add(.reality, "REALITY 需要 uTLS 指纹，请选择一个（常用 chrome）")
-                }
+                // No fingerprint is fine: the compiler uses `chrome` then (the engine needs one).
             }
         }
 
@@ -522,12 +535,10 @@ public enum XDialEditorValidation {
         if addresses.isEmpty {
             add(.wireGuardLocalAddress, "请填写 WireGuard 本机地址（如 10.0.0.2/32）")
         }
-        for address in addresses where !isCIDRPrefix(address) {
-            if isIPAddress(address) {
-                add(.wireGuardLocalAddress, "本机地址「\(address)」格式不正确：要带前缀长度，如 \(normalizedWireGuardAddress(address) ?? address)")
-            } else {
-                add(.wireGuardLocalAddress, "本机地址「\(address)」格式不正确：应为 CIDR，如 10.0.0.2/32")
-            }
+        // A bare IP is fine: the compiler turns it into a single-host prefix (/32, /128), as it does
+        // for allowed IPs.
+        for address in addresses where !isCIDRPrefix(address) && !isIPAddress(address) {
+            add(.wireGuardLocalAddress, "本机地址「\(address)」格式不正确：应为 IP 或 CIDR，如 10.0.0.2/32")
         }
 
         let privateRef = trimmed(options.privateKeyRef)
@@ -585,12 +596,24 @@ public enum XDialEditorValidation {
 
     // MARK: Groups
 
-    public static func groupProblems(_ group: XDialLineGroup, in library: XDialLibrary, isNew: Bool = false) -> [XDialEditorProblem] {
+    /// What is wrong with `group`. `toleranceText` is what the tolerance field holds as typed (the
+    /// model's `toleranceMS` cannot hold a bad value); pass it to have it checked with the rest
+    /// (`toleranceProblem`), `nil` skips that check. Only an auto-test group uses a tolerance.
+    public static func groupProblems(
+        _ group: XDialLineGroup,
+        in library: XDialLibrary,
+        isNew: Bool = false,
+        toleranceText: String? = nil
+    ) -> [XDialEditorProblem] {
         var problems: [XDialEditorProblem] = []
         func add(_ field: XDialEditorProblem.Field, _ message: String) {
             problems.append(XDialEditorProblem(field, message))
         }
         if isNew, let problem = newObjectIDProblem(group.id, kind: .group, in: library) {
+            problems.append(problem)
+        }
+        if group.mode == XDialConstants.groupModeURLTest, let toleranceText,
+           let problem = toleranceProblem(toleranceText) {
             problems.append(problem)
         }
         if trimmed(group.name).isEmpty {
@@ -650,8 +673,10 @@ public enum XDialEditorValidation {
             if let testURL = nonEmpty(group.testURL), let problem = httpURLProblem(testURL, label: "测速地址") {
                 add(.testURL, problem)
             }
+            // Any positive duration: the compiler raises `idle_timeout` to at least the interval,
+            // so a long interval no longer stops the engine from starting.
             if let interval = nonEmpty(group.interval),
-               let problem = durationProblem(interval, label: "测速间隔", maximum: urlTestMaximumInterval) {
+               let problem = durationProblem(interval, label: "测速间隔") {
                 add(.interval, problem)
             }
         } else if let selected = nonEmpty(group.selected) {
@@ -741,8 +766,12 @@ public enum XDialEditorValidation {
             if let detour = nonEmpty(ruleSet.downloadDetour), detour != XDialConstants.lineDirect {
                 if detour == XDialConstants.lineBlock {
                     add(.downloadDetour, "下载出口不能是「阻断」")
-                } else if !library.lines.contains(where: { $0.id == detour }),
-                          !library.groups.contains(where: { $0.id == detour }) {
+                } else if let line = library.lines.first(where: { $0.id == detour }) {
+                    // `core/model` refuses it as soon as an enabled rule of a scenario uses this set.
+                    if !line.isEnabled {
+                        add(.downloadDetour, "下载出口「\(line.name)」已停用，请启用它或换一个下载出口")
+                    }
+                } else if !library.groups.contains(where: { $0.id == detour }) {
                     add(.downloadDetour, "下载出口已不存在，请重新选择")
                 }
             }
@@ -815,6 +844,36 @@ public enum XDialEditorValidation {
         return .success(minutes)
     }
 
+    // MARK: Group tolerance
+
+    /// What the engine uses when a group sets no tolerance (sing-box urltest default), in ms.
+    public static let defaultToleranceMS: UInt16 = 50
+
+    static let toleranceFormatMessage = "容差格式不正确：应为 1–65535 之间的整数（毫秒），留空使用默认 50 毫秒"
+
+    /// The tolerance field of an auto-test group, as typed: empty or `0` = the default (stored as
+    /// `nil`), `1`–`65535` = that many milliseconds; anything else (signs, blanks inside, units,
+    /// non-ASCII digits, too large) is a problem.
+    public static func normalizedTolerance(_ text: String) -> Result<UInt16?, XDialEditorProblem> {
+        let clean = trimmed(text)
+        if clean.isEmpty {
+            return .success(nil)
+        }
+        guard clean.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+              let value = UInt16(clean) else {
+            return .failure(XDialEditorProblem(.tolerance, toleranceFormatMessage))
+        }
+        return .success(value == 0 ? nil : value)
+    }
+
+    /// `normalizedTolerance` as a yes/no: the problem, or `nil` when the text is fine.
+    public static func toleranceProblem(_ text: String) -> XDialEditorProblem? {
+        if case .failure(let problem) = normalizedTolerance(text) {
+            return problem
+        }
+        return nil
+    }
+
     // MARK: Scenarios
 
     public static func scenarioProblems(_ scenario: XDialScenario, in library: XDialLibrary, isNew: Bool = false) -> [XDialEditorProblem] {
@@ -856,36 +915,57 @@ public enum XDialEditorValidation {
         }
 
         // Everything the scenario can reach: enabled rules, download exits of their remote rule
-        // sets, the fallback exit, group members and line detours.
+        // sets, the fallback exit, group members and line detours. Same walk as the scenario check
+        // of `core/model/validate.go`: a disabled line reached as somebody's detour or as a
+        // download exit is an error there ("引用的前置或下载出口线路 … 已停用"); one reached as a
+        // rule's exit or the fallback exit is reported above; disabled group members are skipped.
+        enum Via {
+            case exit
+            case detour(of: XDialLine)
+            case download(ruleIndex: Int, ruleSet: XDialRuleSet)
+        }
         var visited: Set<String> = []
         var reachableLines: [XDialLine] = []
         var reachableGroups: [XDialLineGroup] = []
-        func visit(_ id: String) {
+        func visit(_ id: String, via: Via) {
             guard !id.isEmpty, id != XDialConstants.lineDirect, id != XDialConstants.lineBlock,
                   visited.insert(id).inserted else {
                 return
             }
             if let line = lineByID[id] {
-                guard line.isEnabled else { return }
+                guard line.isEnabled else {
+                    switch via {
+                    case .exit:
+                        break
+                    case .detour(let owner):
+                        add(.rules, "线路「\(owner.name)」的前置出口「\(line.name)」已停用，请启用它或给「\(owner.name)」换一个前置出口")
+                    case .download(let ruleIndex, let ruleSet):
+                        add(.rules, "第 \(ruleIndex + 1) 条规则的规则集「\(ruleSet.name)」用来下载的出口「\(line.name)」已停用，请启用它或换一个下载出口")
+                    }
+                    return
+                }
                 reachableLines.append(line)
                 if let detour = line.detourTargetID {
-                    visit(detour)
+                    visit(detour, via: .detour(of: line))
                 }
             } else if let group = groupByID[id] {
                 reachableGroups.append(group)
                 for member in library.effectiveGroupMembers(group) {
-                    visit(member)
+                    if let memberLine = lineByID[member], !memberLine.isEnabled {
+                        continue
+                    }
+                    visit(member, via: .exit)
                 }
             }
         }
-        for rule in scenario.rules where rule.isEnabled {
-            visit(rule.lineID)
+        for (index, rule) in scenario.rules.enumerated() where rule.isEnabled {
+            visit(rule.lineID, via: .exit)
             if let ruleSet = ruleSetByID[rule.ruleSetID], ruleSet.kind == XDialConstants.ruleSetRemote,
                let detour = nonEmpty(ruleSet.downloadDetour) {
-                visit(detour)
+                visit(detour, via: .download(ruleIndex: index, ruleSet: ruleSet))
             }
         }
-        visit(finalID)
+        visit(finalID, via: .exit)
 
         let openConnectCount = reachableLines.filter { $0.type == XDialConstants.lineTypeOpenConnect }.count
         if openConnectCount > 1 {

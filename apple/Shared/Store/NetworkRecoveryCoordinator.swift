@@ -440,6 +440,53 @@ public final class NetworkRecoveryCoordinator {
 
     // MARK: - Failure Classification
 
+    /// Words that make a failure TERMINAL: retrying the same configuration cannot help, the user has
+    /// to change something (or approve something) first. Matched case-insensitively anywhere in the
+    /// failure text. Everything else is transient and retried with back-off.
+    ///
+    /// Most of these are the core's (Go) Chinese wording, so keep this table in step with it. Each
+    /// entry names where its text comes from; `XDialSharedRound3Tests` checks the table against the
+    /// core's current messages. Pass the core's ORIGINAL text, not a humanized one:
+    /// `CoreErrorHumanizer` keeps these words for library problems but rewrites engine errors.
+    public nonisolated static let terminalFailureKeywords: [String] = [
+        // `core/xdialbox/bridge.go`: "生成的 sing-box 配置校验未通过: …" (the engine refused the
+        // compiled configuration); Swift `CoreBridge`: "配置校验失败".
+        "校验",
+        // `core/xdialbox/bridge.go`: "解析配置失败: …", "解析凭据失败: …" (unreadable library).
+        "解析配置失败",
+        "解析凭据失败",
+        // `core/compiler/compile.go`: "规则集 %q 不存在", "引用的目标 %q 不存在";
+        // `core/model/validate.go`: "兜底出口 %q 不存在", "出口 %q 不存在", "引用了不存在的…".
+        "不存在",
+        "找不到场景",          // validate.go FindScenario: "找不到场景 %q"
+        "没有可用场景",        // validate.go FindScenario: "配置中没有可用场景"
+        // A disabled line in use. compile.go: "引用的线路 %q 已停用"; validate.go: "兜底出口线路 %q 已停用",
+        // "启用规则引用的出口线路 %q 已停用", "引用的前置或下载出口线路 %q 已停用".
+        "已停用",
+        // The same, as older cores and tunnel extensions still in the field word it.
+        "已禁用",
+        "成员为空",            // compile.go: "线路组 %q 成员为空"
+        "没有可用启用成员",    // validate.go: "场景 %q 引用的线路组 %q 没有可用启用成员"
+        "循环引用",            // validate.go: "线路或线路组存在循环引用：a -> b -> a"
+        // compile.go: "%s 缺少凭据 %q", "WireGuard 线路 %s 缺少 wireguard 配置";
+        // tunnel extension: "缺少已编译的 sing-box 配置，无法启动隧道".
+        "缺少",
+        // compile.go: "不支持的代理线路类型 %q", "不支持的端点类型 %q"; validate.go: "不支持的线路类型 %q" …
+        "不支持的",
+        // macOS system extension (Swift): waiting for approval, needs a restart.
+        "系统扩展",
+        "审批",
+        "重启 Mac",
+        // Engine / server refusing the credentials.
+        "authentication",
+        "auth failed",
+        "invalid credential",
+        "permission denied",
+        // `TunnelControllerError.vpnPermissionDenied`: the user refused the system's "add VPN
+        // configuration" dialog; asking again and again behind their back must not happen.
+        "允许添加 VPN 配置"
+    ]
+
     public nonisolated static func classifyFailure(
         _ message: String,
         hasInteractiveAuthChallenge: Bool = false
@@ -450,25 +497,7 @@ public final class NetworkRecoveryCoordinator {
             return .terminal(reason)
         }
 
-        let terminalKeywords = [
-            "校验",
-            "不存在",
-            "已禁用",
-            "成员为空",
-            "循环引用",
-            "系统扩展",
-            "审批",
-            "重启 Mac",
-            "authentication",
-            "auth failed",
-            "invalid credential",
-            "permission denied",
-            "缺少",
-            // The user refused the system's "add VPN configuration" dialog: asking again and again
-            // behind their back is exactly what must not happen.
-            "允许添加 VPN 配置"
-        ]
-        for keyword in terminalKeywords {
+        for keyword in terminalFailureKeywords {
             if trimmed.localizedCaseInsensitiveContains(keyword) {
                 return .terminal(trimmed)
             }

@@ -727,102 +727,95 @@ final class XDialSharedTests: XCTestCase {
         await store.disconnect()
     }
 
-    func testExplainReportDecodesRealGoExplainResultJSON() throws {
-        let goLayer2JSON = """
-        {
-          "target": "https://api.github.com/repos",
-          "parsed_host": "api.github.com",
-          "parsed_port": 443,
-          "scenario_id": "work",
-          "scenario_name": "办公",
-          "matched_rule_index": 0,
-          "matched_rule_set_id": "rs-dev",
-          "matched_reason": "命中第 1 条场景规则（规则集 rs-dev：匹配 domain_suffix github.com）",
-          "selected_line_id": "hk-proxy",
-          "selected_line_type": "vless",
-          "is_fallback": false,
-          "dns_server_tag": "dns-via-hk-proxy",
-          "dns_perspective": "经出口线路 hk-proxy 加密远端解析（DoH）",
-          "candidate_remote_rule_sets": ["rs-remote-ads"]
-        }
-        """.data(using: .utf8)!
+    // Real output of the current core: `xdial explain <library> <target> --scenario <id> --json`
+    // (core/compiler/explain.go) on a library with the line hk-proxy「香港」, the inline rule set
+    // rs-dev「开发」(github.com) and the remote rule sets rs-ads「广告」, rs-media「流媒体」.
+    // Scenario work「办公」: rs-ads -> block, rs-dev -> hk-proxy, rs-media -> hk-proxy, final hk-proxy.
+    // Scenario plain「普通」: rs-dev -> hk-proxy, final direct.
+    static let goExplainRuleMatchedBehindARemoteSet = """
+    {"target": "api.github.com", "parsed_host": "api.github.com", "scenario_id": "work", "scenario_name": "办公", "matched_rule_index": 1, "matched_rule_set_id": "rs-dev", "matched_rule_set_name": "开发", "matched_reason": "命中规则集「开发」域名后缀 github.com", "selected_line_id": "hk-proxy", "selected_line_name": "香港", "selected_line_type": "trojan", "is_fallback": false, "dns_server_tag": "dns-via-hk-proxy", "dns_perspective": "经出口「香港」隧道加密 DoH 解析", "candidate_remote_rule_sets": ["rs-ads"], "candidate_remote_rule_set_names": ["广告"]}
+    """
+    static let goExplainRuleMatched = """
+    {"target": "api.github.com", "parsed_host": "api.github.com", "scenario_id": "plain", "scenario_name": "普通", "matched_rule_index": 0, "matched_rule_set_id": "rs-dev", "matched_rule_set_name": "开发", "matched_reason": "命中规则集「开发」域名后缀 github.com", "selected_line_id": "hk-proxy", "selected_line_name": "香港", "selected_line_type": "trojan", "is_fallback": false, "dns_server_tag": "dns-via-hk-proxy", "dns_perspective": "经出口「香港」隧道加密 DoH 解析"}
+    """
+    static let goExplainFallbackIP = """
+    {"target": "8.8.8.8", "parsed_ip": "8.8.8.8", "scenario_id": "plain", "scenario_name": "普通", "matched_rule_index": -1, "matched_reason": "未命中任何规则，走场景兜底出口 final", "selected_line_id": "direct", "selected_line_name": "直连", "selected_line_type": "direct", "is_fallback": true, "dns_server_tag": "dns-direct", "dns_perspective": "直连本地 DNS（经物理网络默认接口）（目标为字面 IP，连接时无需 DNS 解析）"}
+    """
+    static let goExplainUncertain = """
+    {"target": "example.org", "parsed_host": "example.org", "scenario_id": "work", "scenario_name": "办公", "matched_rule_index": -1, "matched_reason": "未命中本地可判定的规则；运行时可能命中远程规则集「广告」、「流媒体」，否则走兜底出口", "selected_line_id": "hk-proxy", "selected_line_name": "香港", "selected_line_type": "trojan", "is_fallback": false, "dns_server_tag": "dns-via-hk-proxy", "dns_perspective": "经出口「香港」隧道加密 DoH 解析", "candidate_remote_rule_sets": ["rs-ads", "rs-media"], "candidate_remote_rule_set_names": ["广告", "流媒体"]}
+    """
+    // The same verdict as an older core wrote it: IDs in the prose, no name fields.
+    static let olderCoreExplainRuleMatchedBehindARemoteSet = """
+    {"target": "api.github.com", "parsed_host": "api.github.com", "scenario_id": "work", "scenario_name": "办公", "matched_rule_index": 1, "matched_rule_set_id": "rs-dev", "matched_reason": "命中规则集 rs-dev 域名后缀 github.com", "selected_line_id": "hk-proxy", "selected_line_type": "trojan", "is_fallback": false, "dns_server_tag": "dns-via-hk-proxy", "dns_perspective": "经出口 hk-proxy 隧道加密 DoH 解析", "candidate_remote_rule_sets": ["rs-ads"]}
+    """
 
-        let report = try JSONDecoder().decode(ExplainReport.self, from: goLayer2JSON)
+    func testExplainReportDecodesRealGoExplainResultJSON() throws {
+        let report = try JSONDecoder().decode(ExplainReport.self, from: Data(Self.goExplainRuleMatchedBehindARemoteSet.utf8))
         XCTAssertEqual(report.scenarioID, "work")
         XCTAssertEqual(report.scenarioName, "办公")
         XCTAssertEqual(report.targetKind, "domain")
         XCTAssertEqual(report.routeTargetID, "hk-proxy")
+        XCTAssertEqual(report.routeTargetName, "香港", "核心给的出口名称优先")
         XCTAssertEqual(report.matchedRuleSetID, "rs-dev")
-        XCTAssertEqual(report.matchedCondition, "命中第 1 条场景规则（规则集 rs-dev：匹配 domain_suffix github.com）")
+        XCTAssertEqual(report.matchedRuleSetName, "开发")
+        XCTAssertEqual(report.matchedCondition, "命中规则集「开发」域名后缀 github.com")
         XCTAssertEqual(report.dnsServerTag, "dns-via-hk-proxy")
-        XCTAssertEqual(report.dnsResolutionDescription, "经出口线路 hk-proxy 加密远端解析（DoH）")
+        XCTAssertEqual(report.dnsResolutionDescription, "经出口「香港」隧道加密 DoH 解析")
+        XCTAssertTrue(report.coreProseUsesNames)
         XCTAssertFalse(report.isFallback)
         // A remote rule set ordered before the matching rule makes the verdict uncertain: a state of
         // its own, no longer a note with raw IDs.
-        XCTAssertEqual(report.candidateRemoteRuleSetIDs, ["rs-remote-ads"])
+        XCTAssertEqual(report.candidateRemoteRuleSetIDs, ["rs-ads"])
+        XCTAssertEqual(report.candidateRemoteRuleSetNames, ["广告"])
         XCTAssertTrue(report.isUncertain)
         XCTAssertEqual(report.verdict, .uncertain)
-        XCTAssertFalse(report.notes.contains(where: { $0.contains("rs-remote-ads") }))
-        XCTAssertEqual(report.uncertaintyExplanation?.contains("「rs-remote-ads」"), true)
+        XCTAssertFalse(report.notes.contains(where: { $0.contains("rs-ads") }))
+        XCTAssertEqual(report.uncertaintyExplanation?.contains("「广告」"), true)
+        XCTAssertEqual(report.uncertainSummary, "不确定：可能命中远程规则集「广告」，否则走「香港」")
 
-        // Go's real text for "nothing matched, nothing in the way" (core/compiler/explain.go).
-        let goFallbackIPJSON = """
-        {
-          "target": "8.8.8.8",
-          "parsed_ip": "8.8.8.8",
-          "scenario_id": "work",
-          "scenario_name": "办公",
-          "matched_rule_index": -1,
-          "matched_reason": "未命中任何规则，走场景兜底出口 final",
-          "selected_line_id": "direct",
-          "selected_line_type": "direct",
-          "is_fallback": true,
-          "dns_server_tag": "none",
-          "dns_perspective": "目标为字面量 IP，无需 DNS 解析"
-        }
-        """.data(using: .utf8)!
+        let matched = try JSONDecoder().decode(ExplainReport.self, from: Data(Self.goExplainRuleMatched.utf8))
+        XCTAssertEqual(matched.verdict, .ruleMatched)
+        XCTAssertEqual(matched.verdictLabel, "规则命中")
 
-        let ipReport = try JSONDecoder().decode(ExplainReport.self, from: goFallbackIPJSON)
+        // Nothing matched, nothing in the way.
+        let ipReport = try JSONDecoder().decode(ExplainReport.self, from: Data(Self.goExplainFallbackIP.utf8))
         XCTAssertEqual(ipReport.targetKind, "ip")
         XCTAssertEqual(ipReport.routeTargetID, "direct")
+        XCTAssertEqual(ipReport.routeTargetName, "直连")
         XCTAssertTrue(ipReport.isFallback)
         XCTAssertEqual(ipReport.verdict, .fallback)
         XCTAssertNil(ipReport.uncertaintyExplanation)
 
         // The third state: nothing decidable offline matched, but remote rule sets are in the way.
         // `is_fallback` is false, the exit shown is only where the target ends if none of them hits.
-        let goUncertainJSON = """
-        {
-          "target": "example.org",
-          "parsed_host": "example.org",
-          "scenario_id": "work",
-          "scenario_name": "办公",
-          "matched_rule_index": -1,
-          "matched_reason": "未命中本地可判定的规则；运行时可能命中远程规则集 rs-ads、rs-media，否则走兜底出口",
-          "selected_line_id": "hk-proxy",
-          "selected_line_type": "vless",
-          "is_fallback": false,
-          "dns_server_tag": "dns-via-hk-proxy",
-          "dns_perspective": "经出口线路 hk-proxy 加密远端解析（DoH）",
-          "candidate_remote_rule_sets": ["rs-ads", "rs-media"]
-        }
-        """.data(using: .utf8)!
-        var uncertain = try JSONDecoder().decode(ExplainReport.self, from: goUncertainJSON)
+        let uncertain = try JSONDecoder().decode(ExplainReport.self, from: Data(Self.goExplainUncertain.utf8))
         XCTAssertFalse(uncertain.isFallback)
         XCTAssertEqual(uncertain.verdict, .uncertain)
         XCTAssertEqual(uncertain.verdictLabel, "结果不确定")
-        uncertain.candidateRemoteRuleSetNames = ["广告", "流媒体"]
         XCTAssertEqual(uncertain.candidateRemoteRuleSetsDescription, "「广告」「流媒体」")
         XCTAssertEqual(uncertain.uncertaintyExplanation?.contains("兜底出口"), true)
+        XCTAssertEqual(uncertain.uncertainSummary, "不确定：可能命中远程规则集「广告」「流媒体」，否则走兜底出口「香港」")
 
         // A core that predates `is_fallback` must not call the uncertain verdict a fallback either.
         let legacyUncertain = try JSONDecoder().decode(
             ExplainReport.self,
-            from: Data(String(decoding: goUncertainJSON, as: UTF8.self)
-                .replacingOccurrences(of: "\"is_fallback\": false,", with: "").utf8)
+            from: Data(Self.goExplainUncertain.replacingOccurrences(of: "\"is_fallback\": false, ", with: "").utf8)
         )
         XCTAssertFalse(legacyUncertain.isFallback)
         XCTAssertEqual(legacyUncertain.verdict, .uncertain)
+
+        // An older core: IDs in the prose, no names; nothing claims the prose is readable.
+        let older = try JSONDecoder().decode(ExplainReport.self, from: Data(Self.olderCoreExplainRuleMatchedBehindARemoteSet.utf8))
+        XCTAssertFalse(older.coreProseUsesNames)
+        XCTAssertEqual(older.routeTargetName, "hk-proxy")
+        XCTAssertNil(older.matchedRuleSetName)
+
+        // A report encoded by the app and decoded again keeps its names and does not pretend to be
+        // a core payload.
+        let reencoded = try JSONDecoder().decode(ExplainReport.self, from: JSONEncoder().encode(report))
+        XCTAssertEqual(reencoded.routeTargetName, "香港")
+        XCTAssertEqual(reencoded.candidateRemoteRuleSetNames, ["广告"])
+        XCTAssertFalse(reencoded.coreProseUsesNames)
     }
 
     func testLibraryStoreEnforces0600PermissionsAndBlocksUnloadedOverwrite() throws {
@@ -1345,11 +1338,26 @@ private final class GatedTunnelBackend: TunnelBackendControlling {
         activeScenarioID = scenarioID
     }
 
+    /// Hold the next stops in `.disconnecting` until `releaseStopGate()`.
+    var shouldGateStop = false
+    var stopGate: CheckedContinuation<Void, Never>?
+
+    func releaseStopGate() {
+        let cont = stopGate
+        stopGate = nil
+        cont?.resume()
+    }
+
     func stopTunnel() async {
         wasStoppedDuringGate = true
         activeScenarioID = nil
         activeRuntimeFingerprint = nil
         phase = .disconnecting
+        if shouldGateStop {
+            await withCheckedContinuation { cont in
+                stopGate = cont
+            }
+        }
         phase = .disconnected
     }
 
@@ -1521,6 +1529,9 @@ private final class ConfigurableCoreBridge: CoreDriving, @unchecked Sendable {
         var lastRefreshContent: Data?
         /// When set, a refresh blocks (off the main actor) until the semaphore is signalled.
         var refreshGate: DispatchSemaphore?
+
+        /// When set, `explainTarget` answers with this core payload (decoded like the real bridge).
+        var explainJSON: String?
     }
 
     private let lock = NSLock()
@@ -1608,6 +1619,9 @@ private final class ConfigurableCoreBridge: CoreDriving, @unchecked Sendable {
     }
 
     func explainTarget(_ library: XDialLibrary, scenarioID: String, target: String) throws -> ExplainReport {
+        if let json = state.explainJSON {
+            return try JSONDecoder().decode(ExplainReport.self, from: Data(json.utf8))
+        }
         let scenario = library.scenarios.first(where: { $0.id == scenarioID })
         let targetID = scenario?.finalLineID ?? XDialConstants.lineDirect
         return ExplainReport(
@@ -3829,6 +3843,121 @@ final class XDialSharedFixPackTests: XCTestCase {
         XCTAssertTrue(outcome.map(AppStoreError.isUserCancellation) ?? false)
         XCTAssertEqual(gated.startCount, startsBefore)
         XCTAssertEqual(h.store.connectionPhase, .disconnected)
+        XCTAssertTrue(h.coordinator.explicitDisconnect)
+        h.store.prepareForHostExit()
+    }
+
+    /// Round 3, item 14: the core's names are used as they come; only an older core's prose, which
+    /// names things by ID, is rewritten.
+    @MainActor
+    func testExplainUsesTheCoresNamesAndRewritesOnlyOlderProse() async throws {
+        let bridge = ConfigurableCoreBridge()
+        let h = makeHarness("explain-names", bridge: bridge)
+        await h.store.bootstrap()
+        // The library names things differently from the payload: the payload's names must win.
+        var hk = trojanLine("hk-proxy")
+        hk.name = "香港（库里）"
+        try h.store.upsertLine(hk)
+        var next = h.store.library
+        next.ruleSets.append(XDialRuleSet(id: "rs-dev", name: "开发（库里）", domainSuffixes: ["github.com"]))
+        next.ruleSets.append(XDialRuleSet(id: "rs-ads", name: "广告（库里）", kind: XDialConstants.ruleSetRemote, url: "https://example.com/ads.srs"))
+        next.scenarios.append(XDialScenario(
+            id: "work",
+            name: "办公",
+            rules: [XDialScenarioRule(ruleSetID: "rs-ads", lineID: "block"), XDialScenarioRule(ruleSetID: "rs-dev", lineID: "hk-proxy")],
+            finalLineID: "hk-proxy"
+        ))
+        try h.store.saveLibrary(next)
+
+        bridge.update { $0.explainJSON = XDialSharedTests.goExplainRuleMatchedBehindARemoteSet }
+        let current = try h.store.explain(target: "api.github.com", scenarioID: "work")
+        XCTAssertEqual(current.matchedCondition, "命中规则集「开发」域名后缀 github.com")
+        XCTAssertEqual(current.dnsResolutionDescription, "经出口「香港」隧道加密 DoH 解析")
+        XCTAssertEqual(current.routeTargetName, "香港")
+        XCTAssertEqual(current.matchedRuleSetName, "开发")
+        XCTAssertEqual(current.candidateRemoteRuleSetNames, ["广告"])
+
+        // An older core: the app puts the names in from the library.
+        bridge.update { $0.explainJSON = XDialSharedTests.olderCoreExplainRuleMatchedBehindARemoteSet }
+        let older = try h.store.explain(target: "api.github.com", scenarioID: "work")
+        XCTAssertEqual(older.matchedCondition, "命中规则集「开发（库里）」域名后缀 github.com")
+        XCTAssertEqual(older.dnsResolutionDescription, "经出口「香港（库里）」隧道加密 DoH 解析")
+        XCTAssertEqual(older.routeTargetName, "香港（库里）")
+        XCTAssertEqual(older.matchedRuleSetName, "开发（库里）")
+        XCTAssertEqual(older.candidateRemoteRuleSetNames, ["广告（库里）"])
+        h.store.prepareForHostExit()
+    }
+
+    /// Round 3, item 9: the engine refusing the configuration when the tunnel starts is shown as a
+    /// Chinese sentence naming the line, with the engine's own words kept as the detail.
+    @MainActor
+    func testAnEngineErrorFromTheTunnelIsShownInWordsNamingTheLine() async throws {
+        let h = makeHarness("engine-words", backend: .gated)
+        let gated = try XCTUnwrap(h.gated)
+        await h.store.bootstrap()
+        try h.store.upsertLine(trojanLine("node-a"))
+        try h.store.upsertScenario(XDialScenario(id: "pro", name: "Pro", finalLineID: "node-a"))
+        gated.failNextStartError = TunnelControllerError.startFailed(
+            "start or reload service: start outbound/trojan[node-a]: dial tcp: lookup node-a.example: no such host"
+        )
+        do {
+            try await h.store.connect(scenarioID: "pro")
+            XCTFail("The start was expected to fail")
+        } catch {}
+        let shown = try XCTUnwrap(h.store.lastError)
+        XCTAssertTrue(shown.contains("引擎拒绝了这份配置：线路「NODE-A」（Trojan）无法使用，请检查它的设置"), shown)
+        XCTAssertTrue(shown.hasSuffix("\n引擎原文：dial tcp: lookup node-a.example: no such host"), shown)
+        XCTAssertFalse(shown.contains("start outbound/"), shown)
+        XCTAssertEqual(h.store.runtimeLastError, shown)
+        h.store.prepareForHostExit()
+    }
+
+    /// Round 3, item 1: a connect queued behind a disconnect that is still settling counts as in
+    /// flight (`isConnectInFlight`, `isConnecting` is still false). Toggling then means "stop and
+    /// drop that connect", never "queue one more".
+    @MainActor
+    func testToggleWhileAConnectWaitsBehindADisconnectCancelsItInsteadOfQueueingAnother() async throws {
+        let h = makeHarness("toggle-behind-disconnect", backend: .gated)
+        let gated = try XCTUnwrap(h.gated)
+        await h.store.bootstrap()
+        try await h.store.connect()
+        XCTAssertTrue(h.store.connectionPhase.isConnected)
+        let startsBefore = gated.startCount
+
+        // The stop hangs in "disconnecting".
+        gated.shouldGateStop = true
+        let stopping = Task { @MainActor in await h.store.disconnect() }
+        let held = await pollUntil { gated.stopGate != nil }
+        XCTAssertTrue(held)
+        XCTAssertTrue(h.store.isDisconnecting)
+        XCTAssertFalse(h.store.connectionPhase.isActive)
+
+        // "Connect" meanwhile waits for the stop to land.
+        let queued = Task { @MainActor () -> Error? in
+            do {
+                try await h.store.connect()
+                return nil
+            } catch {
+                return error
+            }
+        }
+        let waiting = await pollUntil { h.store.isConnectInFlight }
+        XCTAssertTrue(waiting)
+
+        // The button again: stop, and the queued connect is cancelled.
+        gated.shouldGateStop = false
+        try await h.store.toggleConnection()
+        gated.releaseStopGate()
+        await stopping.value
+        let outcome = await queued.value
+        XCTAssertTrue(outcome.map(AppStoreError.isUserCancellation) ?? false, "\(String(describing: outcome))")
+        XCTAssertFalse(h.store.isConnectInFlight)
+
+        // Nothing starts afterwards.
+        let startedAgain = await pollUntil(maxTicks: 15) { gated.startCount > startsBefore }
+        XCTAssertFalse(startedAgain)
+        XCTAssertEqual(h.store.connectionPhase, .disconnected)
+        XCTAssertFalse(h.store.isDisconnecting)
         XCTAssertTrue(h.coordinator.explicitDisconnect)
         h.store.prepareForHostExit()
     }

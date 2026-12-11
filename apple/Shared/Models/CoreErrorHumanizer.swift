@@ -21,13 +21,24 @@ public enum CoreErrorHumanizer {
     ///
     /// `library` must be the library the error is about, since positions are resolved against it.
     public static func humanize(_ raw: String, library: XDialLibrary) -> String? {
+        if let engine = humanizeEngineError(raw, library: library) {
+            return engine
+        }
+        if let missing = humanizeMissingCredential(raw, library: library) {
+            return missing
+        }
+        if let (lead, wrapped) = splitWrapper(raw), let readable = humanize(wrapped, library: library) {
+            // "刷新订阅后配置校验失败：场景「工作」的兜底出口：…"; a list goes on after a comma.
+            return readable.hasPrefix("配置有 ") ? "\(lead)，\(readable)" : "\(lead)：\(readable)"
+        }
         let segments = splitIssues(raw)
         var readable: [String] = []
         let names = NameIndex(library: library)
         for segment in segments {
             if let (path, message) = splitPath(segment), let subject = describe(path: path, library: library) {
                 let text = namingQuotedIDs(in: message, names: names)
-                readable.append(subject.isEmpty ? text : "\(subject)：\(text)")
+                // "场景「工作」：场景「工作」引用的…" says the same thing twice.
+                readable.append(subject.isEmpty || text.hasPrefix(subject) ? text : "\(subject)：\(text)")
             } else {
                 readable.append(namingQuotedIDs(in: segment, names: names))
             }
@@ -43,6 +54,156 @@ public enum CoreErrorHumanizer {
             lines.append("…… 另有 \(readable.count - maximumListedIssues) 个问题")
         }
         return "配置有 \(readable.count) 个问题：\n" + lines.joined(separator: "\n")
+    }
+
+    // MARK: Missing secrets
+
+    /// The compiler refusing a line whose secret has no stored value
+    /// (`core/compiler/compile.go` `resolveCredential`: "线路 hk (trojan) 缺少凭据 \"hk:pw\"",
+    /// "WireGuard 私钥 wg 缺少凭据 \"…\"", "OpenConnect Token oc 缺少凭据 \"…\"" …): the line by
+    /// name and what to do. The reference is looked up in the library, so the label's wording does
+    /// not matter. `nil` when `raw` is not such an error or no line holds the reference.
+    static func humanizeMissingCredential(_ raw: String, library: XDialLibrary) -> String? {
+        guard let marker = raw.range(of: "缺少凭据 \""),
+              let close = raw[marker.upperBound...].firstIndex(of: "\"") else {
+            return nil
+        }
+        let ref = String(raw[marker.upperBound..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let holders = library.lines.filter { $0.credentialRefs.contains(ref) }
+        let before = raw[..<marker.lowerBound]
+        // The label carries the line's ID ("线路 hk (trojan)", "WireGuard 私钥 wg"): prefer that line
+        // when several share the secret.
+        guard let line = holders.first(where: { before.contains(" \($0.id) ") })
+                ?? holders.first else {
+            return nil
+        }
+        // Keeps "缺少": `NetworkRecoveryCoordinator.classifyFailure` stops retrying on it.
+        return "线路「\(line.name)」缺少密码或密钥：之前保存的值已经不在钥匙串里，请在线路设置里重新填写后再连接"
+    }
+
+    // MARK: Engine errors
+
+    /// What the engine (sing-box) says when it refuses a compiled configuration, either when the
+    /// core checks it before handing it over
+    ///
+    ///     生成的 sing-box 配置校验未通过: validate sing-box instance: initialize outbound[3]: …
+    ///     生成的 sing-box 配置校验未通过: decode sing-box config: endpoints[0].peers[1].allowed_ips: …
+    ///
+    /// or when the tunnel starts it (`start or reload service: start outbound/urltest[grp]: …`).
+    /// Not translated phrase by phrase (the causes are open-ended English): one Chinese sentence
+    /// saying the engine refused it, naming the line or group when the error carries its tag
+    /// (`outbound/<type>[<tag>]`, `endpoint/<type>[<tag>]`; tags are the library's IDs), and the
+    /// engine's own innermost words as the detail. Whatever stood in front of the engine's text
+    /// ("启动隧道失败：") stays in front. `nil` when `raw` is not an engine error.
+    public static func humanizeEngineError(_ raw: String, library: XDialLibrary) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = engineMarkers.compactMap({ text.range(of: $0)?.lowerBound }).min() else {
+            return nil
+        }
+        var lead = String(text[text.startIndex..<start]).trimmingCharacters(in: .whitespaces)
+        if lead.hasSuffix(":") || lead.hasSuffix("：") {
+            lead.removeLast()
+            lead = lead.trimmingCharacters(in: .whitespaces)
+        }
+        // The core's own wrapper says nothing the sentence below does not.
+        if lead == compileCheckWrapper {
+            lead = ""
+        }
+        let engineText = String(text[start...])
+        let cause = innermostEngineCause(engineText)
+
+        var sentence = "引擎拒绝了这份配置"
+        if let subject = engineSubject(in: engineText, library: library) {
+            sentence += "：\(subject)无法使用，请检查它的设置"
+        } else {
+            sentence += "，请检查最近改动的线路、线路组或规则集设置"
+        }
+        if !lead.isEmpty {
+            sentence = "\(lead)：\(sentence)"
+        }
+        return cause.isEmpty ? sentence : "\(sentence)\n引擎原文：\(cause)"
+    }
+
+    private static let compileCheckWrapper = "生成的 sing-box 配置校验未通过"
+
+    /// Where the engine's own text begins.
+    private static let engineMarkers = [
+        compileCheckWrapper,
+        "validate sing-box instance: ",
+        "decode sing-box config: ",
+        "start or reload service: ",
+        "start service: ",
+        "initialize outbound[",
+        "initialize endpoint[",
+        "initialize inbound[",
+        "start outbound/",
+        "start endpoint/",
+    ]
+
+    /// `engineText` without the stages it went through: "validate sing-box instance: initialize
+    /// outbound[3]: missing password" -> "missing password".
+    static func innermostEngineCause(_ engineText: String) -> String {
+        var text = engineText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let plainStages = [
+            compileCheckWrapper + ": ",
+            "validate sing-box instance: ",
+            "decode sing-box config: ",
+            "start or reload service: ",
+            "start service: ",
+        ]
+        // "initialize outbound[3]: ", "start outbound/urltest[grp]: ", "outbounds[3].", ...
+        let bracketedStages = ["initialize outbound[", "initialize endpoint[", "initialize inbound[",
+                               "start outbound/", "start endpoint/", "start inbound/",
+                               "outbounds[", "endpoints[", "inbounds["]
+        var changed = true
+        while changed {
+            changed = false
+            for stage in plainStages where text.hasPrefix(stage) {
+                text = String(text.dropFirst(stage.count))
+                changed = true
+            }
+            for stage in bracketedStages where text.hasPrefix(stage) {
+                guard let close = text.firstIndex(of: "]") else {
+                    continue
+                }
+                var rest = text[text.index(after: close)...]
+                if rest.hasPrefix(":") || rest.hasPrefix(".") {
+                    rest = rest.dropFirst()
+                }
+                let trimmedRest = rest.trimmingCharacters(in: .whitespaces)
+                if !trimmedRest.isEmpty {
+                    text = trimmedRest
+                    changed = true
+                }
+            }
+        }
+        return text
+    }
+
+    /// "线路「香港」（Trojan）" / "线路组「自动」" for the first `[tag]` in `engineText` that is the ID
+    /// of a line or group of `library`; `nil` when there is none (positions like `outbound[3]` do
+    /// not say which object they are).
+    static func engineSubject(in engineText: String, library: XDialLibrary) -> String? {
+        var index = engineText.startIndex
+        while let open = engineText[index...].firstIndex(of: "[") {
+            guard let close = engineText[open...].firstIndex(of: "]") else {
+                break
+            }
+            let tag = String(engineText[engineText.index(after: open)..<close])
+            index = engineText.index(after: close)
+            guard !tag.isEmpty, !tag.allSatisfy(\.isNumber) else {
+                continue
+            }
+            if let line = library.lines.first(where: { $0.id == tag }) {
+                let name = line.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return "线路「\(name.isEmpty ? tag : name)」（\(XDialConstants.lineTypeDisplayName(line.type))）"
+            }
+            if let group = library.groups.first(where: { $0.id == tag }) {
+                let name = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return "线路组「\(name.isEmpty ? tag : name)」"
+            }
+        }
+        return nil
     }
 
     // MARK: Splitting
@@ -80,6 +241,26 @@ public enum CoreErrorHumanizer {
 
     private static func startsWithLibraryPath(_ text: String) -> Bool {
         splitPath(text) != nil
+    }
+
+    /// The core wrapping a validation error ("刷新订阅后配置校验失败：scenarios[1]…",
+    /// "合并订阅后配置校验失败：…", "解析配置失败: lines[0]…"): the wrapper and what it wraps, when
+    /// the wrapped text starts with a library path. `nil` when `raw` itself starts with one or wraps
+    /// nothing of the kind.
+    static func splitWrapper(_ raw: String) -> (lead: String, wrapped: String)? {
+        guard !startsWithLibraryPath(raw) else {
+            return nil
+        }
+        let separators = ["：", ": "].compactMap { raw.range(of: $0) }
+        guard let separator = separators.min(by: { $0.lowerBound < $1.lowerBound }) else {
+            return nil
+        }
+        let lead = raw[raw.startIndex..<separator.lowerBound].trimmingCharacters(in: .whitespaces)
+        let wrapped = raw[separator.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard !lead.isEmpty, startsWithLibraryPath(wrapped) else {
+            return nil
+        }
+        return (lead, wrapped)
     }
 
     /// "lines[3].server_port: 端口不能为空" -> (["lines[3]", "server_port"], "端口不能为空").
@@ -284,15 +465,21 @@ public enum CoreErrorHumanizer {
             if tail.trimmingCharacters(in: .whitespaces).hasSuffix("ID") {
                 return nil
             }
+            // The word closest to the quote decides: in "场景「工作」引用的线路组 "g"" it is 线路组.
+            let hints: [(word: String, names: [String: String])] = [
+                ("规则集", ruleSets), ("场景", scenarios), ("来源", sources),
+                ("出口", targets), ("线路", targets), ("成员", targets), ("选中项", targets), ("目标", targets),
+            ]
+            var closest: (end: String.Index, names: [String: String])?
+            for hint in hints {
+                if let range = tail.range(of: hint.word, options: .backwards),
+                   closest.map({ range.upperBound > $0.end }) ?? true {
+                    closest = (range.upperBound, hint.names)
+                }
+            }
             let resolved: String?
-            if tail.contains("规则集") {
-                resolved = ruleSets[id]
-            } else if tail.contains("场景") {
-                resolved = scenarios[id]
-            } else if tail.contains("来源") {
-                resolved = sources[id]
-            } else if ["出口", "线路", "成员", "选中项", "目标"].contains(where: tail.contains) {
-                resolved = targets[id]
+            if let closest {
+                resolved = closest.names[id]
             } else {
                 // No hint: only a name that is unambiguous across all kinds may be used.
                 let candidates = [targets[id], ruleSets[id], scenarios[id], sources[id]].compactMap { $0 }

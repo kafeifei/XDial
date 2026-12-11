@@ -196,7 +196,16 @@ final class XDialEditorValidationTests: XCTestCase {
         // Reality alone switches TLS on in the compiler, so it is checked even with `enabled` unset.
         XCTAssertEqual(
             messages(vless(XDialTLSOptions(reality: XDialRealityOptions(enabled: true)))),
-            ["请填写 REALITY 公钥", "REALITY 需要 uTLS 指纹，请选择一个（常用 chrome）"]
+            ["请填写 REALITY 公钥"]
+        )
+        // No fingerprint: the compiler uses chrome (round 3); an unknown one is still refused.
+        assertClean(vless(XDialTLSOptions(reality: XDialRealityOptions(enabled: true, publicKey: realityKey, shortID: "ab12"))))
+        XCTAssertEqual(
+            messages(vless(XDialTLSOptions(
+                utlsFingerprint: "netscape",
+                reality: XDialRealityOptions(enabled: true, publicKey: realityKey, shortID: "ab12")
+            ))),
+            ["uTLS 指纹「netscape」不受支持（常用：chrome、firefox、safari、ios、random）"]
         )
         // Standard Base64 (with padding) is not what the engine decodes.
         XCTAssertEqual(
@@ -330,9 +339,14 @@ final class XDialEditorValidationTests: XCTestCase {
             messages(wireGuard(), ["priv": key31]),
             ["WireGuard 私钥格式不正确：应为 Base64 编码的 32 字节密钥（44 个字符）"]
         )
+        // Round 3: bare IPs are completed to /32, /128 by the compiler, local addresses and allowed IPs alike.
+        assertClean(wireGuard { $0.localAddress = ["10.0.0.2", "fd00::2"]; $0.peers[0].allowedIPs = ["10.1.0.1", "::/0"] }, ["priv": key32])
         XCTAssertEqual(
-            messages(wireGuard { $0.localAddress = ["10.0.0.2"] }, ["priv": key32]),
-            ["本机地址「10.0.0.2」格式不正确：要带前缀长度，如 10.0.0.2/32"]
+            messages(wireGuard { $0.localAddress = ["10.0.0.2/33", "wg.local"] }, ["priv": key32]),
+            [
+                "本机地址「10.0.0.2/33」格式不正确：应为 IP 或 CIDR，如 10.0.0.2/32",
+                "本机地址「wg.local」格式不正确：应为 IP 或 CIDR，如 10.0.0.2/32"
+            ]
         )
         XCTAssertEqual(messages(wireGuard { $0.localAddress = [] }, ["priv": key32]), ["请填写 WireGuard 本机地址（如 10.0.0.2/32）"])
         XCTAssertEqual(messages(wireGuard { $0.peers = [] }, ["priv": key32]), ["请填写 WireGuard Peer（服务器、端口和公钥）"])
@@ -583,12 +597,35 @@ final class XDialEditorValidationTests: XCTestCase {
             problems(XDialLineGroup(id: "new", name: "测速", mode: XDialConstants.groupModeURLTest, members: ["a"], testURL: "gstatic.com/generate_204", interval: "300")),
             ["测速地址格式不正确：要以 http:// 或 https:// 开头", "测速间隔格式不正确：要带单位，如 300s、5m、1h"]
         )
+        // Round 3: any positive interval; the compiler raises idle_timeout to match.
         XCTAssertEqual(
             problems(XDialLineGroup(id: "new", name: "测速", mode: XDialConstants.groupModeURLTest, members: ["a"], interval: "1h")),
-            ["测速间隔不能超过 30 分钟"]
+            []
+        )
+        XCTAssertEqual(
+            problems(XDialLineGroup(id: "new", name: "测速", mode: XDialConstants.groupModeURLTest, members: ["a"], interval: "-5m")),
+            ["测速间隔格式不正确：必须大于 0"]
         )
         // Test parameters of a selector are not read.
         XCTAssertEqual(problems(XDialLineGroup(id: "new", name: "选", members: ["a"], interval: "300")), [])
+
+        // Tolerance as typed (round 3, item 5): checked with the group, only for auto test.
+        let urlTest = XDialLineGroup(id: "new", name: "测速", mode: XDialConstants.groupModeURLTest, members: ["a"])
+        let toleranceMessage = "容差格式不正确：应为 1–65535 之间的整数（毫秒），留空使用默认 50 毫秒"
+        for text in ["", " ", "0", "1", "50", "65535", " 120 "] {
+            XCTAssertEqual(V.groupProblems(urlTest, in: library, toleranceText: text).map(\.message), [], text)
+        }
+        for text in ["65536", "-1", "+5", "5ms", "1.5", "１０", "5 0", "abc"] {
+            XCTAssertEqual(V.groupProblems(urlTest, in: library, toleranceText: text).map(\.message), [toleranceMessage], text)
+            XCTAssertEqual(V.toleranceProblem(text)?.field, .tolerance, text)
+        }
+        XCTAssertEqual(V.groupProblems(XDialLineGroup(id: "new", name: "选", members: ["a"]), in: library, toleranceText: "abc"), [])
+        XCTAssertEqual(V.problems(for: urlTest, in: library, toleranceText: "70000").map(\.message), [toleranceMessage])
+        XCTAssertEqual(try V.normalizedTolerance("").get(), nil)
+        XCTAssertEqual(try V.normalizedTolerance("0").get(), nil)
+        XCTAssertEqual(try V.normalizedTolerance("00150").get(), 150)
+        XCTAssertEqual(try V.normalizedTolerance("65535").get(), 65535)
+        XCTAssertEqual(V.defaultToleranceMS, 50)
     }
 
     func testRuleSetAndSourceRules() {
@@ -709,6 +746,46 @@ final class XDialEditorValidationTests: XCTestCase {
             V.scenarioProblems(XDialScenario(id: "s", name: "空壳", finalLineID: "dead"), in: withDeadGroup).map(\.message),
             ["线路组「空壳」没有可用的成员，请给它添加线路或换一个出口"]
         )
+
+        // Round 3, item 3: what `core/model` refuses for a disabled line reached as a front proxy or
+        // as a download exit, field by field instead of one library-wide error on save.
+        var reach = library
+        reach.lines.append(XDialLine(
+            id: "hop", name: "中转", type: XDialConstants.lineTypeTrojan, server: "hop.example", serverPort: 443,
+            credentialRef: "ch", extra: ["detour": .string("b")]
+        ))
+        reach.ruleSets.append(XDialRuleSet(
+            id: "dl", name: "广告", kind: XDialConstants.ruleSetRemote, url: "https://rules.example/ad.srs", downloadDetour: "b"
+        ))
+        reach.groups.append(XDialLineGroup(id: "via", name: "经中转", members: ["hop", "b"]))
+        XCTAssertEqual(
+            V.scenarioProblems(XDialScenario(id: "s", name: "中转", rules: [rule("dl", "direct")], finalLineID: "via"), in: reach).map(\.message),
+            [
+                "第 1 条规则的规则集「广告」用来下载的出口「日本 B」已停用，请启用它或换一个下载出口",
+            ]
+        )
+        // Reached in another order: through the group first, so the front proxy is what reports it.
+        XCTAssertEqual(
+            V.scenarioProblems(XDialScenario(id: "s", name: "中转", finalLineID: "via"), in: reach).map(\.message),
+            ["线路「中转」的前置出口「日本 B」已停用，请启用它或给「中转」换一个前置出口"]
+        )
+        // A rule that is switched off reaches nothing.
+        XCTAssertEqual(
+            V.scenarioProblems(XDialScenario(id: "s", name: "关", rules: [rule("dl", "direct", enabled: false)], finalLineID: "a"), in: reach),
+            []
+        )
+        // The same, in the editors of the line and of the rule set.
+        XCTAssertEqual(
+            V.lineProblems(reach.lines.first { $0.id == "hop" }!, credentials: ["ch": "pw"], in: reach).map(\.message),
+            ["前置出口「日本 B」已停用，请启用它或换一个前置出口"]
+        )
+        var disabledHop = reach.lines.first { $0.id == "hop" }!
+        disabledHop.enabled = false
+        XCTAssertEqual(V.lineProblems(disabledHop, credentials: ["ch": "pw"], in: reach), [])
+        XCTAssertEqual(
+            V.ruleSetProblems(reach.ruleSets.first { $0.id == "dl" }!, in: reach).map(\.message),
+            ["下载出口「日本 B」已停用，请启用它或换一个下载出口"]
+        )
     }
 
     func testProblemValueAndCredentialOverlay() {
@@ -812,6 +889,105 @@ final class XDialEditorValidationTests: XCTestCase {
             }
             for source in result.library.sources {
                 XCTAssertEqual(XDialEditorValidation.sourceProblems(source, in: result.library).map(\.message), [], "\(label) 来源「\(source.name)」")
+            }
+        }
+    }
+
+    /// Round 3, item 8: more shapes, Surge included. Every imported object either passes the editor
+    /// rules or is a line the importer switched off and said why (a warning naming it). The shapes
+    /// the compiler now completes itself (REALITY without a fingerprint, a test interval above 30
+    /// minutes, bare WireGuard addresses, a TUIC node with only a UUID) must simply pass.
+    func testMoreImportedShapesPassOrAreDisabledWithAReason() throws {
+        let bridge = LibboxCoreBridge()
+        let surge = """
+        [General]
+        loglevel = notify
+
+        [Proxy]
+        SS = ss, ss.example.com, 8388, encrypt-method=aes-256-gcm, password=ss-password
+        SS obfs = ss, ss2.example.com, 8388, encrypt-method=chacha20-ietf-poly1305, password=ss-password, obfs=http, obfs-host=bing.com
+        Trojan = trojan, tr.example.com, 443, password=tr-pass, sni=tr.example.com
+        VMess = vmess, vm.example.com, 443, username=\(uuid), ws=true, ws-path=/ws, tls=true, sni=vm.example.com
+        Hy2 = hysteria2, hy.example.com, 443, password=hy-pass, sni=hy.example.com
+        TUIC = tuic, tuic.example.com, 8443, uuid=\(uuid), password=tuic-pass, alpn=h3
+        TUIC uuid only = tuic, tuic2.example.com, 8443, uuid=\(uuid)
+        SOCKS = socks5, socks.example.com, 1080, username=user, password=pass
+        HTTP = http, http.example.com, 8080
+
+        [Proxy Group]
+        慢测 = url-test, SS, Trojan, VMess, url=http://www.gstatic.com/generate_204, interval=3600, tolerance=80
+        手动 = select, SS, Trojan, 慢测, DIRECT
+
+        [Rule]
+        DOMAIN-SUFFIX,corp.example,DIRECT
+        IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+        FINAL,手动
+        """
+
+        let clash = """
+        proxies:
+          - {name: "VLESS 无指纹", type: vless, server: vl.example.com, port: 443, uuid: \(uuid), tls: true, flow: xtls-rprx-vision, servername: www.apple.com, reality-opts: {public-key: \(realityKey), short-id: 01ab}}
+          - {name: "SS obfs", type: ss, server: ss.example.com, port: 8388, cipher: aes-256-gcm, password: "ss-password", plugin: obfs, plugin-opts: {mode: http, host: bing.com}}
+          - {name: "SS v2ray", type: ss, server: ss3.example.com, port: 443, cipher: aes-128-gcm, password: "ss-password", plugin: v2ray-plugin, plugin-opts: {mode: websocket, host: v2.example.com, path: /ws, tls: true}}
+          - {name: "SS 大写", type: ss, server: ss4.example.com, port: 8388, cipher: AES-256-GCM, password: "ss-password"}
+          - {name: "WG 多 Peer", type: wireguard, ip: 10.0.0.2, ipv6: "fd00::2", private-key: \(key32), peers: [{server: wg1.example.com, port: 51820, public-key: \(key32), allowed-ips: ["0.0.0.0/0"]}, {server: wg2.example.com, port: 51821, public-key: \(key32), pre-shared-key: \(key32), allowed-ips: ["10.1.0.1", "::/0"]}]}
+          - {name: "TUIC 只有 UUID", type: tuic, server: tuic.example.com, port: 8443, uuid: \(uuid)}
+          - {name: "Trojan", type: trojan, server: tr.example.com, port: 443, password: "tr-pass"}
+        proxy-groups:
+          - {name: "慢测", type: url-test, proxies: ["VLESS 无指纹", "SS obfs", "Trojan"], url: "https://www.gstatic.com/generate_204", interval: 3600, tolerance: 80}
+          - {name: "手动", type: select, proxies: ["慢测", "SS v2ray", "WG 多 Peer", "TUIC 只有 UUID", DIRECT]}
+        rules:
+          - DOMAIN-SUFFIX,corp.example,DIRECT
+          - MATCH,手动
+        """
+
+        let mustPass: [String: Set<String>] = [
+            "surge": ["SS", "Trojan", "VMess", "Hy2", "TUIC", "TUIC uuid only", "SOCKS", "HTTP"],
+            "clash": ["VLESS 无指纹", "SS 大写", "WG 多 Peer", "TUIC 只有 UUID", "Trojan"],
+        ]
+        for (label, content, minimumLines) in [("surge", surge, 8), ("clash", clash, 6)] {
+            let result = try bridge.importSubscriptionToLibrary(
+                library: .defaultLibrary(),
+                credentials: [:],
+                content: Data(content.utf8),
+                sourceName: "导入-\(label)",
+                sourceURL: "",
+                linesOnly: false
+            )
+            let library = result.library
+            XCTAssertGreaterThanOrEqual(library.lines.count, minimumLines, "\(label): \(result.warnings)")
+            let warnings = result.warnings + library.sources.flatMap { $0.importWarnings ?? [] }
+            for line in library.lines {
+                let problems = XDialEditorValidation.lineProblems(line, credentials: result.credentials, in: library).map(\.message)
+                if problems.isEmpty {
+                    if mustPass[label]?.contains(line.name) == true {
+                        XCTAssertTrue(line.isEnabled, "\(label) 线路「\(line.name)」应当启用：\(warnings)")
+                    }
+                    continue
+                }
+                XCTAssertFalse(line.isEnabled, "\(label) 线路「\(line.name)」(\(line.type)) 没过共享校验却仍启用：\(problems)")
+                XCTAssertTrue(
+                    warnings.contains { $0.contains("「\(line.name)」") },
+                    "\(label) 线路「\(line.name)」被停用但没有说明原因：\(warnings)"
+                )
+                XCTAssertFalse(mustPass[label]?.contains(line.name) == true, "\(label) 线路「\(line.name)」应当通过：\(problems)")
+            }
+            for name in mustPass[label] ?? [] {
+                XCTAssertTrue(library.lines.contains { $0.name == name }, "\(label) 缺少线路「\(name)」：\(warnings)")
+            }
+            for group in library.groups {
+                XCTAssertEqual(XDialEditorValidation.groupProblems(group, in: library).map(\.message), [], "\(label) 线路组「\(group.name)」")
+            }
+            let slow = try XCTUnwrap(library.groups.first { $0.name == "慢测" }, "\(label): \(library.groups.map(\.name))")
+            XCTAssertEqual(slow.mode, XDialConstants.groupModeURLTest)
+            for ruleSet in library.ruleSets {
+                XCTAssertEqual(XDialEditorValidation.ruleSetProblems(ruleSet, in: library).map(\.message), [], "\(label) 规则集「\(ruleSet.name)」")
+            }
+            for scenario in library.scenarios {
+                XCTAssertEqual(XDialEditorValidation.scenarioProblems(scenario, in: library).map(\.message), [], "\(label) 场景「\(scenario.name)」")
+            }
+            for source in library.sources {
+                XCTAssertEqual(XDialEditorValidation.sourceProblems(source, in: library).map(\.message), [], "\(label) 来源「\(source.name)」")
             }
         }
     }

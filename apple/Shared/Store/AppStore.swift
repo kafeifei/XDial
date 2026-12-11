@@ -151,7 +151,8 @@ public final class AppStore {
     @ObservationIgnored private var lastNotifiedCompileWarnings: [String] = []
     @ObservationIgnored private var autoUpdateTimerTask: Task<Void, Never>?
     @ObservationIgnored private var isAutoUpdatePassRunning = false
-    @ObservationIgnored private var autoUpdateRetryNotBefore: [String: Date] = [:]
+    /// Observed: `subscriptionAutoUpdateRetryDate(forSourceID:)` is shown by the hosts.
+    private var autoUpdateRetryNotBefore: [String: Date] = [:]
     @ObservationIgnored private var autoUpdateFailureCounts: [String: Int] = [:]
 
     /// Base / cap of the command-stream reconnect backoff. Internal so tests can shorten them.
@@ -238,7 +239,7 @@ public final class AppStore {
                    !self.isDisconnecting,
                    !self.recoveryCoordinator.explicitDisconnect {
                     self.recoveryCoordinator.handleUnexpectedTunnelDrop(
-                        lastError: self.lastError,
+                        lastError: self.recoveryText(forShown: self.lastError),
                         hasInteractiveChallenge: hadChallenge
                     )
                 }
@@ -248,15 +249,14 @@ public final class AppStore {
                 self.resetRuntimeSessionState()
                 self.recoveryCoordinator.recordObservedTunnelState(online: false)
                 if !message.isEmpty {
-                    self.lastError = message
-                    self.runtimeLastError = message
+                    self.showRuntimeFailure(original: message)
                 }
                 if wasActive,
                    self.isBootstrapped,
                    !self.isConnecting,
                    !self.isDisconnecting,
                    !self.recoveryCoordinator.explicitDisconnect {
-                    let dropMessage = message.isEmpty ? self.lastError : message
+                    let dropMessage = message.isEmpty ? self.recoveryText(forShown: self.lastError) : message
                     self.recoveryCoordinator.handleUnexpectedTunnelDrop(
                         lastError: dropMessage,
                         hasInteractiveChallenge: hadChallenge
@@ -289,7 +289,15 @@ public final class AppStore {
         self.recoveryCoordinator.onParked = { [weak self] reason in
             guard let self else { return }
             let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-            let detail = trimmed.isEmpty ? "隧道连接意外断开" : trimmed
+            // The reason is the original text (see `recoveryText`); show what was shown for it.
+            let detail: String
+            if trimmed.isEmpty {
+                detail = "隧道连接意外断开"
+            } else if let failure = self.lastRuntimeFailure, failure.original == trimmed {
+                detail = failure.shown
+            } else {
+                detail = self.readableRuntimeMessage(trimmed)
+            }
             self.automaticReconnectStoppedReason = detail
             // Skip the banner text when the tunnel is somehow back already.
             guard !self.connectionPhase.isConnected else { return }
@@ -585,6 +593,52 @@ public final class AppStore {
         lastNotice = trimmed
     }
 
+    /// What to show for a runtime failure: an engine error (sing-box refusing the configuration at
+    /// check or start time, in English) becomes one Chinese sentence naming the line or group, with
+    /// the engine's words kept as the detail (`CoreErrorHumanizer.humanizeEngineError`); anything
+    /// else is shown as it is. Only for display: recovery decisions keep using the original text.
+    private func readableRuntimeMessage(_ message: String) -> String {
+        // The engine's tags are the IDs of the configuration it runs; the saved library names
+        // them just as well unless the object was deleted since.
+        for candidate in [appliedConfiguration?.library, library].compactMap({ $0 })
+        where CoreErrorHumanizer.engineSubject(in: message, library: candidate) != nil {
+            return CoreErrorHumanizer.humanizeEngineError(message, library: candidate) ?? message
+        }
+        return CoreErrorHumanizer.humanizeEngineError(message, library: library) ?? message
+    }
+
+    /// The last runtime failure put into `lastError` in readable form, with the original text it was
+    /// made from. Recovery decisions (`NetworkRecoveryCoordinator.classifyFailure`) look for the
+    /// core's own words, which the readable form may no longer contain.
+    @ObservationIgnored private var lastRuntimeFailure: (shown: String, original: String)?
+
+    /// Shows a runtime failure (`lastError`, `runtimeLastError`) readably and remembers its original.
+    private func showRuntimeFailure(original: String, readableFrom displayText: String? = nil) {
+        let readable = readableRuntimeMessage(displayText ?? original)
+        lastError = readable
+        runtimeLastError = readable
+        lastRuntimeFailure = (readable, original.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// The text to judge a failure by when all there is to go on is `lastError`: the original of a
+    /// runtime failure this store showed, `lastError` itself otherwise (it changed since).
+    private func recoveryText(forShown shown: String?) -> String? {
+        if let failure = lastRuntimeFailure, failure.shown == shown {
+            return failure.original
+        }
+        return shown
+    }
+
+    /// The text to judge `error` by: the core's original message where there is one (a humanized
+    /// core error may have lost the words `classifyFailure` looks for, e.g. "校验"), its description
+    /// otherwise.
+    nonisolated static func recoveryText(for error: Error) -> String {
+        if let coreError = error as? CoreBridgeError, let raw = coreError.rawCoreMessage {
+            return raw
+        }
+        return error.localizedDescription
+    }
+
     /// Shows `message` as the current error (`lastError`). With `affectsRuntime` it also counts as a
     /// runtime failure (`runtimeLastError`, which e.g. turns the macOS menu bar icon into its
     /// failure state); leave it off for problems that do not concern the tunnel. Blank text is ignored.
@@ -871,9 +925,16 @@ public final class AppStore {
     /// Lines that reference a credential (password, key, token, cookie) the keychain does not hold:
     /// they cannot connect until it is entered again. Empty in normal operation; non-empty after
     /// `resetUnreadableCredentials()` or when a secret was removed behind the app's back.
+    ///
+    /// Same judgement as the compiler and the editor rules: a reference the line's protocol reads
+    /// (`XDialLine.credentialRefsInUse`) with no non-empty stored value, also for protocols whose
+    /// password is optional (SOCKS, HTTP, SSH, Hysteria2, OpenConnect…): the compiler refuses such a
+    /// line ("缺少凭据") until the secret is typed again or the field is cleared on purpose. An
+    /// editor save that leaves the field untouched keeps the reference (`XDialEditorMerge.lineUpdate`),
+    /// so the line stays in this list.
     public var linesMissingCredentials: [XDialLine] {
         library.lines.filter { line in
-            line.credentialRefs.contains { (credentials[$0] ?? "").isEmpty }
+            line.credentialRefsInUse.contains { (credentials[$0] ?? "").isEmpty }
         }
     }
 
@@ -1382,19 +1443,25 @@ public final class AppStore {
     ///   of the line's `*_ref` fields (`credentialRef`, `obfsPasswordRef`, OpenConnect
     ///   `totpCredentialRef` / `cookieRef`, Tailscale `authKeyRef`, WireGuard `privateKeyRef` and
     ///   each peer's `preSharedKeyRef`). The caller sets those fields on `line`; nothing is
-    ///   generated here. An empty value DELETES that credential. Credentials not mentioned are left
-    ///   as they are.
+    ///   generated here. A non-empty value stores that secret; an empty value clears it (below).
     ///
     /// A key the line does not reference is rejected with
     /// `AppStoreError.lineCredentialNotReferenced` and nothing is saved: a secret stored under a
-    /// name no field points at would be silently unused. For a delete, a reference the PREVIOUS
-    /// version of the line had is accepted too (the usual "field cleared, secret removed" edit), and
-    /// a credential another line still shares is kept.
+    /// name no field points at would be silently unused. For a clear, a reference the PREVIOUS
+    /// version of the line had is accepted too (the usual "field cleared, secret removed" edit).
     ///
-    /// A reference the previous version of the line had and the new one no longer has (the type
-    /// changed, obfuscation was switched off, ...) takes its credential with it even when the caller
-    /// does not mention it, unless another line still uses it.
+    /// Clearing (empty value):
+    /// - a reference only this line uses: the secret is deleted;
+    /// - a reference another line shares: the secret STAYS (the other line still needs it) and this
+    ///   line lets go of it instead (`XDialLine.removeCredentialReference`, so its field is emptied).
+    ///
+    /// Credentials not mentioned are NOT simply left alone. What happens to them is decided by the
+    /// save itself (`persistLibrary`): a reference the previous version of the line had and the new
+    /// one no longer has (the type changed, obfuscation was switched off, a field was emptied, ...)
+    /// takes its credential with it unless another line still uses it; references kept by the new
+    /// version keep their stored secret.
     public func upsertLine(_ line: XDialLine, credentials lineCredentials: [String: String]) throws {
+        var line = line
         let currentRefs = line.credentialRefs
         let previousRefs = library.lines.first(where: { $0.id == line.id })?.credentialRefs ?? []
         let refsOfOtherLines = library.lines.reduce(into: Set<String>()) { refs, other in
@@ -1415,7 +1482,10 @@ public final class AppStore {
             }
             if !isDelete {
                 nextCreds[ref] = value
-            } else if currentRefs.contains(ref) || !refsOfOtherLines.contains(ref) {
+            } else if refsOfOtherLines.contains(ref) {
+                // Shared: only this line stops using it.
+                line.removeCredentialReference(ref)
+            } else {
                 nextCreds.removeValue(forKey: ref)
             }
         }
@@ -1907,6 +1977,26 @@ public final class AppStore {
         return scheduled
     }
 
+    /// When the automatic update of this source is retried after failing, or `nil` when it is not
+    /// backing off (it has not failed since its last success, auto-update is off, no such source).
+    /// Why it failed is in `subscriptionAutoUpdateErrors[sourceID]`; both clear on the next success
+    /// (automatic or manual) and when auto-update is switched off.
+    ///
+    /// Relation to `nextSubscriptionAutoUpdateDate(forSourceID:)`: that one is when the next
+    /// automatic update of the source runs, whatever the reason: the later of its regular schedule
+    /// (last update + interval) and this retry date. So while backing off it equals this date unless
+    /// the regular schedule comes later anyway; use this one to say "下次重试 …" and that one for
+    /// "下次自动更新 …". A past date means the retry is due and runs with the next pass.
+    public func subscriptionAutoUpdateRetryDate(forSourceID sourceID: String) -> Date? {
+        guard isBootstrapped,
+              let source = library.sources.first(where: { $0.id == sourceID }),
+              autoUpdateInterval(for: source) != nil,
+              (autoUpdateFailureCounts[sourceID] ?? 0) > 0 else {
+            return nil
+        }
+        return autoUpdateRetryNotBefore[sourceID]
+    }
+
     /// When the next automatic subscription update is due (a past date means "due now"), or `nil`
     /// when no source has auto-update configured.
     public func nextSubscriptionAutoUpdateDate() -> Date? {
@@ -1987,7 +2077,9 @@ public final class AppStore {
             return
         }
         let eligible = Set(library.sources.filter { autoUpdateInterval(for: $0) != nil }.map(\.id))
-        autoUpdateRetryNotBefore = autoUpdateRetryNotBefore.filter { eligible.contains($0.key) }
+        if autoUpdateRetryNotBefore.keys.contains(where: { !eligible.contains($0) }) {
+            autoUpdateRetryNotBefore = autoUpdateRetryNotBefore.filter { eligible.contains($0.key) }
+        }
         autoUpdateFailureCounts = autoUpdateFailureCounts.filter { eligible.contains($0.key) }
         if subscriptionAutoUpdateErrors.keys.contains(where: { !eligible.contains($0) }) {
             subscriptionAutoUpdateErrors = subscriptionAutoUpdateErrors.filter { eligible.contains($0.key) }
@@ -2126,8 +2218,12 @@ public final class AppStore {
         clearAppliedRuntimeState()
     }
 
+    /// The main button: stops when the tunnel is up or a connect is in flight, connects otherwise.
+    /// "In flight" includes a connect queued behind a disconnect that is still settling
+    /// (`isConnectInFlight`), the same test the hosts use to show "取消": pressing it then stops
+    /// and cancels that queued connect instead of queueing yet another one.
     public func toggleConnection() async throws {
-        if tunnelController.phase.isActive || isConnecting {
+        if tunnelController.phase.isActive || isConnectInFlight {
             await disconnect()
         } else {
             try await connect()
@@ -2277,9 +2373,20 @@ public final class AppStore {
             enriched.scenarioName = lib.scenarios.first(where: { $0.id == explainedScenarioID })?.name ?? ""
         }
         if !enriched.candidateRemoteRuleSetIDs.isEmpty {
-            enriched.candidateRemoteRuleSetNames = enriched.candidateRemoteRuleSetIDs.map { ruleSetNames[$0] ?? $0 }
+            // The core's names where it sent them (index for index), the library's otherwise.
+            let coreNames = enriched.candidateRemoteRuleSetNames
+            enriched.candidateRemoteRuleSetNames = enriched.candidateRemoteRuleSetIDs.enumerated().map { index, id in
+                let coreName = index < coreNames.count ? coreNames[index].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                return coreName.isEmpty ? (ruleSetNames[id] ?? id) : coreName
+            }
         }
-        // The core's reason names rule sets by ID; the user knows them by name.
+        // A current core writes its prose with names already; the rewriting below is for older
+        // cores, whose prose names things by ID.
+        guard !enriched.coreProseUsesNames else {
+            enriched.runtimeDivergenceNote = explainRuntimeDivergenceNote(forScenarioID: explainedScenarioID)
+            return enriched
+        }
+        // An older core's reason names rule sets by ID; the user knows them by name.
         if let reason = enriched.matchedCondition, !reason.isEmpty {
             var readable = reason
             let candidateIDs = enriched.candidateRemoteRuleSetIDs
@@ -2775,8 +2882,8 @@ public final class AppStore {
                     throw AppStoreError.connectCancelledByDisconnect
                 }
                 if !(error is CancellationError) {
-                    self.lastError = error.localizedDescription
-                    self.runtimeLastError = error.localizedDescription
+                    let original = Self.recoveryText(for: error)
+                    self.showRuntimeFailure(original: original, readableFrom: error.localizedDescription)
                     // An automatic reload that failed AND took the tunnel down with it (the reload
                     // could not be rolled back, or the fresh start that replaced it failed) is an
                     // unexpected drop like any other. The phase change itself was not handled as
@@ -2786,7 +2893,7 @@ public final class AppStore {
                         && connectionPhase != .disconnecting
                     if request.isAutomaticRetry || reloadLostTheTunnel {
                         self.recoveryCoordinator.handleUnexpectedTunnelDrop(
-                            lastError: error.localizedDescription,
+                            lastError: original,
                             hasInteractiveChallenge: activeOpenConnectChallenge != nil
                         )
                     }

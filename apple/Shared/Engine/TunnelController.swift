@@ -16,25 +16,48 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
     /// The system did not let the app add (or change) its VPN configuration: the user answered
     /// "Don't Allow" in the system dialog, or dismissed it. Carries the system's own text.
     case vpnPermissionDenied(String)
+    /// Saving the EXISTING VPN configuration (done on every connect) failed to read or write the
+    /// system preferences. Not a refusal: an ordinary failure that may pass, so automatic
+    /// reconnection may retry it. Carries the system's own text.
+    case vpnConfigurationSaveFailed(String)
 
     /// What `vpnPermissionDenied` says. `NetworkRecoveryCoordinator.classifyFailure` treats it as
     /// terminal: retrying would only put the system dialog in front of the user again and again.
     public static let vpnPermissionDeniedMessage = "需要允许添加 VPN 配置才能连接，请再点一次连接并在系统弹窗里选择允许"
 
-    /// Translates what saving the VPN configuration to the system preferences threw. A refused
-    /// permission dialog arrives as `NEVPNError.configurationReadWriteFailed` ("permission denied")
-    /// on all three platforms; everything else is passed through.
-    public static func mappingPreferencesSaveError(_ error: Error) -> Error {
+    /// Translates what saving the VPN configuration to the system preferences threw.
+    ///
+    /// Only a refusal counts as "permission denied" (terminal: retrying would put the system dialog
+    /// in front of the user again and again):
+    /// - the system says so ("permission denied", any `NE…` domain), or
+    /// - `NEVPNError.configurationReadWriteFailed` while the configuration is being CREATED
+    ///   (`creatingConfiguration`): that save is what shows the "add VPN configuration" dialog,
+    ///   and refusing it arrives as this error on all three platforms.
+    ///
+    /// Every connect also saves the EXISTING configuration (scenario, on-demand state); a read/write
+    /// failure there is an ordinary, possibly passing failure (`vpnConfigurationSaveFailed`) that
+    /// automatic reconnection may retry. Everything else is passed through.
+    public static func mappingPreferencesSaveError(_ error: Error, creatingConfiguration: Bool) -> Error {
         let nsError = error as NSError
         let description = nsError.localizedDescription
         let isReadWriteFailure = nsError.domain == NEVPNErrorDomain
             && nsError.code == NEVPNError.Code.configurationReadWriteFailed.rawValue
         // Other domains have been seen to carry the same refusal (NEConfigurationErrorDomain).
-        let saysPermissionDenied = description.range(of: "permission denied", options: .caseInsensitive) != nil
-        if isReadWriteFailure || (nsError.domain.hasPrefix("NE") && saysPermissionDenied) {
+        let saysPermissionDenied = nsError.domain.hasPrefix("NE")
+            && description.range(of: "permission denied", options: .caseInsensitive) != nil
+        if saysPermissionDenied || (isReadWriteFailure && creatingConfiguration) {
             return TunnelControllerError.vpnPermissionDenied(description)
         }
+        if isReadWriteFailure {
+            return TunnelControllerError.vpnConfigurationSaveFailed(description)
+        }
         return error
+    }
+
+    /// Same as `mappingPreferencesSaveError(_:creatingConfiguration:)` for the creation of the
+    /// configuration (the old behaviour of this signature).
+    public static func mappingPreferencesSaveError(_ error: Error) -> Error {
+        mappingPreferencesSaveError(error, creatingConfiguration: true)
     }
 
     public var errorDescription: String? {
@@ -60,6 +83,11 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
             return "\(Self.vpnPermissionDeniedMessage)（系统信息：\(trimmed)）"
         case .envelopeUpdateFailed(let message):
             return "同步运行配置快照失败：\(message)"
+        case .vpnConfigurationSaveFailed(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty
+                ? "暂时无法保存 VPN 配置，请稍后再试"
+                : "暂时无法保存 VPN 配置（系统信息：\(trimmed)），请稍后再试"
         }
     }
 }
@@ -431,8 +459,11 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
         registerStatusObserverIfNeeded()
         let manager: NETunnelProviderManager
+        // Whether the failing step was creating the configuration (the save that shows the system's
+        // "add VPN configuration" dialog) rather than updating the one that exists.
+        var isCreatingConfiguration = false
         do {
-            let ensured = try await ensureManager(scenarioID: scenarioID)
+            let ensured = try await ensureManager(scenarioID: scenarioID, creating: &isCreatingConfiguration)
             guard self.ledger.isCurrent(attemptID) else { return }
             if ensured.freshlySaved {
                 manager = ensured.manager
@@ -440,8 +471,9 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 manager = try await updateAndSaveManager(ensured.manager, scenarioID: scenarioID)
             }
         } catch {
-            // The user refusing the "add VPN configuration" dialog ends up here.
-            throw TunnelControllerError.mappingPreferencesSaveError(error)
+            // The user refusing the "add VPN configuration" dialog ends up here, and so does an
+            // ordinary preferences failure while updating the existing configuration.
+            throw TunnelControllerError.mappingPreferencesSaveError(error, creatingConfiguration: isCreatingConfiguration)
         }
         guard self.ledger.isCurrent(attemptID) else { return }
         persistStartEnvelopeIfSupported(
@@ -715,7 +747,12 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
     }
 
-    private func ensureManager(scenarioID: String) async throws -> (manager: NETunnelProviderManager, freshlySaved: Bool) {
+    /// `creating` is set right before a new configuration is saved, so a failure can tell that save
+    /// (the permission dialog) from the rest.
+    private func ensureManager(
+        scenarioID: String,
+        creating: inout Bool
+    ) async throws -> (manager: NETunnelProviderManager, freshlySaved: Bool) {
         if let manager {
             return (manager, false)
         }
@@ -725,6 +762,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             return (existing, false)
         }
 
+        creating = true
         let created = NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = BuildIdentity.tunnelBundleID
