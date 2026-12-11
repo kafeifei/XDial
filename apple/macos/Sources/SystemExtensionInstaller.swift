@@ -11,6 +11,10 @@ public enum SystemExtensionState: Sendable, Equatable {
     case deactivating
     case needsUserApproval
     case activated
+    /// A deactivation request completed: the extension is no longer loaded.
+    case deactivated
+    /// macOS accepted the deactivation but only carries it out at the next restart.
+    case deactivationPendingReboot
     case failed(String)
 
     public var summaryLabel: String {
@@ -25,6 +29,10 @@ public enum SystemExtensionState: Sendable, Equatable {
             return "等待系统设置审批"
         case .activated:
             return "已激活"
+        case .deactivated:
+            return "已停用"
+        case .deactivationPendingReboot:
+            return "已停用，重启后生效"
         case .failed(let message):
             return "失败：\(message)"
         }
@@ -71,10 +79,41 @@ private struct ExtensionPropertySnapshot: Sendable {
 @MainActor
 @Observable
 public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProviding {
+    /// How a deactivation request ended.
+    public enum DeactivationOutcome: Equatable, Sendable {
+        case completed
+        /// Accepted, but macOS only removes the extension at the next restart.
+        case pendingReboot
+        case failed(String)
+
+        public var message: String {
+            switch self {
+            case .completed:
+                return "系统扩展已停用。下次连接前需要重新激活，并在系统设置中批准。"
+            case .pendingReboot:
+                return "系统扩展的停用已登记，要重启 Mac 后才生效；重启之前它仍留在系统里。"
+            case .failed(let reason):
+                return "系统扩展没有停用：\(reason)"
+            }
+        }
+
+        public var isFailure: Bool {
+            if case .failed = self {
+                return true
+            }
+            return false
+        }
+    }
+
     public private(set) var state: SystemExtensionState = .unknown
-    public private(set) var statusDetail: String = "点击“检查系统扩展”以注册或更新网络扩展"
+    /// Names the buttons of the workspace window's extension card ("激活 / 更新扩展", "刷新状态").
+    public private(set) var statusDetail: String = "尚未查询系统扩展状态。在“诊断与通用”点“激活 / 更新扩展”可注册或更新网络扩展，点“刷新状态”只做查询。"
     public private(set) var needsApprovalHint: Bool = false
     public private(set) var downgradeWarning: String?
+    /// How the most recent deactivation request ended. `state` and `statusDetail` move on with the next
+    /// status refresh; this stays until another activation or deactivation is requested, so the outcome
+    /// can be read next to the button that asked for it.
+    public private(set) var lastDeactivationOutcome: DeactivationOutcome?
 
     public var statusSummaryForDoctor: String {
         state.summaryLabel
@@ -185,10 +224,17 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             needsApprovalHint = false
             activeRequest = nil
             pendingOperation = nil
-            state = .unknown
+            // A deactivation this app asked for is a known state, which the query just confirmed; it
+            // does not go back to "未检查".
             if matching.contains(where: { $0.isUninstalling }) {
+                if state != .deactivationPendingReboot {
+                    state = .unknown
+                }
                 statusDetail = "系统扩展正在卸载中，请等待完成或重启 Mac"
             } else {
+                if state != .deactivated {
+                    state = .unknown
+                }
                 statusDetail = "系统扩展尚未激活或已在系统设置中停用"
             }
         } catch {
@@ -223,6 +269,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             return
         }
         downgradeWarning = nil
+        lastDeactivationOutcome = nil
         _ = downgradeWarningBox.take()
 
         let request = OSSystemExtensionRequest.activationRequest(
@@ -238,10 +285,14 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         OSSystemExtensionManager.shared.submitRequest(request)
     }
 
+    /// Submits a deactivation request. The caller is expected to have stopped the tunnel first (the
+    /// extension is what runs it) and to have told the user what this costs; the outcome arrives in
+    /// `lastDeactivationOutcome`.
     public func deactivateExtension() {
         if activeRequest != nil, pendingOperation == .deactivation {
             return
         }
+        lastDeactivationOutcome = nil
         if !activationContinuations.isEmpty {
             let cancelError = NSError(
                 domain: "com.kafeifei.xdial.sysex",
@@ -361,8 +412,20 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
 
         switch op {
         case .deactivation:
-            state = .unknown
-            statusDetail = "系统扩展已停用"
+            let outcome: DeactivationOutcome
+            switch result {
+            case .completed:
+                outcome = .completed
+                state = .deactivated
+            case .willCompleteAfterReboot:
+                outcome = .pendingReboot
+                state = .deactivationPendingReboot
+            @unknown default:
+                outcome = .completed
+                state = .deactivated
+            }
+            lastDeactivationOutcome = outcome
+            statusDetail = outcome.message
             resumeActivationWaiters(throwing: NSError(
                 domain: "com.kafeifei.xdial.sysex",
                 code: Int(OSSystemExtensionError.requestCanceled.rawValue),
@@ -407,9 +470,38 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             return
         }
 
+        let failedOperation = pendingOperation
         activeRequest = nil
         pendingOperation = nil
         needsApprovalHint = false
+
+        if failedOperation == .deactivation {
+            let nsError = error as NSError
+            let notInstalled = nsError.domain == OSSystemExtensionErrorDomain
+                && nsError.code == OSSystemExtensionError.extensionNotFound.rawValue
+            let outcome = DeactivationOutcome.failed(
+                notInstalled ? "系统里没有找到已安装的扩展（可能本来就没有激活，或已经停用）" : error.localizedDescription
+            )
+            lastDeactivationOutcome = outcome
+            // Nothing was removed, so what the extension really is right now has to be asked again;
+            // the reason stays readable in `lastDeactivationOutcome`.
+            state = .unknown
+            statusDetail = outcome.message
+            let errorCode = nsError.code
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.refreshStatus()
+                // A connect that came in while the request was pending is still waiting. The refresh let
+                // it through if the extension turned out to be active; otherwise it is told now instead
+                // of being left hanging.
+                self.resumeActivationWaiters(throwing: NSError(
+                    domain: "com.kafeifei.xdial.sysex",
+                    code: errorCode,
+                    userInfo: [NSLocalizedDescriptionKey: "系统扩展当前不可用（停用请求没有完成），请重新连接"]
+                ))
+            }
+            return
+        }
 
         if let warning = downgradeWarningBox.take() {
             downgradeWarning = warning

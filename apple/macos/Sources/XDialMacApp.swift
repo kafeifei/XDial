@@ -127,6 +127,9 @@ public final class LibraryRecoveryModel {
         case retry
         case skipLegacyMigration
         case backupAndReset
+        /// The saved credentials cannot be decoded (`BootstrapFailure.canResetCredentials`): set them
+        /// aside in the keychain, start without them and keep the library.
+        case resetCredentials
     }
 
     @ObservationIgnored private let store: AppStore
@@ -134,6 +137,9 @@ public final class LibraryRecoveryModel {
     private(set) var errorMessage: String?
     /// Where the unreadable library file was moved to. Kept until the user dismisses the notice.
     private(set) var backupURL: URL?
+    /// What `resetUnreadableCredentials()` did: where the damaged data went and which lines need their
+    /// secrets again. Kept until the user dismisses it, since the lines stay unusable until then.
+    private(set) var credentialResetNotice: String?
 
     public init(store: AppStore) {
         self.store = store
@@ -162,6 +168,19 @@ public final class LibraryRecoveryModel {
                     // one-line notice (file name only) would just say the same thing twice.
                     store.clearNotice()
                 }
+            case .resetCredentials:
+                let backupAccount = try await store.resetUnreadableCredentials()
+                // Empty: the credentials turned out readable (or gone) and loading simply went on.
+                guard !backupAccount.isEmpty else { break }
+                // The store's notice names the lines to fix; it becomes the standing one here, so it
+                // is not shown a second time in the transient notice bar.
+                // (It is only written once loading went through.)
+                let storeNotice = store.isBootstrapped ? store.lastNotice : nil
+                credentialResetNotice = storeNotice
+                    ?? "钥匙串里的凭据数据已损坏，已重置（原数据另存为钥匙串条目「\(backupAccount)」）。请为用到密码的线路重新填写密码或密钥。"
+                if storeNotice != nil {
+                    store.clearNotice()
+                }
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -170,6 +189,10 @@ public final class LibraryRecoveryModel {
 
     func dismissBackupNotice() {
         backupURL = nil
+    }
+
+    func dismissCredentialResetNotice() {
+        credentialResetNotice = nil
     }
 
     func revealBackupInFinder() {
@@ -186,6 +209,10 @@ public final class LibraryRecoveryModel {
 /// Endpoints are handled one at a time, in the order the engine reports them. A challenge presents by
 /// itself only while `AppStore.shouldAutoPresentOpenConnectAuth` says so, which leaves out every endpoint
 /// whose authentication the user put off.
+///
+/// The workspace window shows one sheet, alert or dialog at a time. While another one is up the
+/// authentication sheet waits its turn, and a challenge only counts as presented once its sheet is really
+/// on screen (`sheetDidAppear`): one that was asked for but never came up is asked for again.
 @MainActor
 @Observable
 public final class OpenConnectAuthPresenter {
@@ -219,6 +246,10 @@ public final class OpenConnectAuthPresenter {
     @ObservationIgnored private var isObserving = false
     /// Running while a sheet that just closed is still on its way out.
     @ObservationIgnored private var turnaroundTask: Task<Void, Never>?
+    /// The workspace window has another sheet, alert or dialog up (an editor, a delete confirmation, …).
+    @ObservationIgnored private var isWorkspacePresentingOther = false
+    /// The sheet for `target` is on screen, not merely asked for.
+    @ObservationIgnored private var isSheetOnScreen = false
 
     public init(store: AppStore) {
         self.store = store
@@ -237,6 +268,33 @@ public final class OpenConnectAuthPresenter {
         turnaroundTask = nil
     }
 
+    /// Reported by the workspace window whenever one of its other sheets, alerts or dialogs comes up or
+    /// goes away.
+    public func workspacePresentationDidChange(isPresentingOther: Bool) {
+        guard isWorkspacePresentingOther != isPresentingOther else { return }
+        isWorkspacePresentingOther = isPresentingOther
+        if isPresentingOther {
+            // The authentication sheet was asked for but the other one got there first. Take the
+            // request back, so it is made again (and seen) once the window is free.
+            if target != nil, !isSheetOnScreen {
+                target = nil
+            }
+        } else if isObserving {
+            // Whatever just closed gets the time to finish closing before the next sheet comes up.
+            reconcileAfterTurnaround()
+        }
+    }
+
+    /// Reported by the workspace window when the authentication sheet for `endpointTag` is on screen.
+    /// Only now is its challenge recorded as presented.
+    public func sheetDidAppear(endpointTag: String) {
+        guard target?.endpointTag == endpointTag else { return }
+        isSheetOnScreen = true
+        if let challenge = store.openConnectEndpoints.first(where: { $0.endpointTag == endpointTag })?.authChallenge {
+            store.markOpenConnectAuthPresented(endpointTag: endpointTag, challengeID: challenge.id)
+        }
+    }
+
     /// For `.sheet(item:)`. SwiftUI writes `nil` through it when the sheet is closed from the inside (Esc,
     /// the sheet's own "取消", any `dismiss()`); the presenter taking a sheet down itself never goes
     /// through here. That is how "the user closed it" is told apart from "there was nothing left to show".
@@ -246,6 +304,7 @@ public final class OpenConnectAuthPresenter {
             set: { next in
                 guard next == nil, let closed = self.target else { return }
                 self.target = nil
+                self.isSheetOnScreen = false
                 // Closed without an answer: not now. Without this the gateway's next challenge, a few
                 // seconds later, would bring the sheet straight back. (Idempotent after "取消".)
                 self.store.deferOpenConnectAuth(endpointTag: closed.endpointTag)
@@ -267,12 +326,13 @@ public final class OpenConnectAuthPresenter {
         }
         if let pending, let challenge = pending.authChallenge {
             store.clearOpenConnectAuthPresentation(endpointTag: pending.endpointTag)
-            if target == nil, turnaroundTask == nil {
-                present(endpointTag: pending.endpointTag, challengeID: challenge.id, requestedByUser: true)
+            if target == nil, turnaroundTask == nil, !isWorkspacePresentingOther {
+                present(endpointTag: pending.endpointTag, requestedByUser: true)
             } else {
-                // A sheet is up or just closing. This endpoint is no longer postponed, so it comes up in
-                // its turn; if it is the one already showing, it only needs to be in front.
-                if target?.endpointTag == pending.endpointTag {
+                // A sheet is up or just closing (this presenter's, or another one of the window). This
+                // endpoint is no longer postponed, so it comes up in its turn; if it is the one already
+                // showing, it only needs to be in front.
+                if target?.endpointTag == pending.endpointTag, isSheetOnScreen {
                     store.markOpenConnectAuthPresented(endpointTag: pending.endpointTag, challengeID: challenge.id)
                 }
                 revealWorkspace?()
@@ -294,8 +354,10 @@ public final class OpenConnectAuthPresenter {
         return .waitingForChallenge
     }
 
-    private func present(endpointTag: String, challengeID: String, requestedByUser: Bool) {
-        store.markOpenConnectAuthPresented(endpointTag: endpointTag, challengeID: challengeID)
+    /// Asks the workspace window for the sheet. The challenge is marked as presented by
+    /// `sheetDidAppear`, when the sheet is really there.
+    private func present(endpointTag: String, requestedByUser: Bool) {
+        isSheetOnScreen = false
         target = Target(endpointTag: endpointTag)
         // A challenge that arrives by itself opens the window (and takes the foreground) only when the
         // window is not there to show it; a window that is already on screen is not pulled in front of
@@ -328,15 +390,20 @@ public final class OpenConnectAuthPresenter {
             let challenge = endpoints.first { $0.endpointTag == target.endpointTag }?.authChallenge
             if let challenge {
                 // The next step of a multi-step login replaces the challenge inside the open sheet.
-                store.markOpenConnectAuthPresented(endpointTag: target.endpointTag, challengeID: challenge.id)
+                if isSheetOnScreen {
+                    store.markOpenConnectAuthPresented(endpointTag: target.endpointTag, challengeID: challenge.id)
+                }
             } else {
                 // Answered, cancelled, or gone with the tunnel: nothing left to show for this endpoint.
                 self.target = nil
+                isSheetOnScreen = false
                 reconcileAfterTurnaround()
             }
             return
         }
         guard turnaroundTask == nil else { return }
+        // Another sheet or dialog has the window; `workspacePresentationDidChange` comes back here.
+        guard !isWorkspacePresentingOther else { return }
 
         for endpoint in endpoints {
             guard let challenge = endpoint.authChallenge,
@@ -346,7 +413,7 @@ public final class OpenConnectAuthPresenter {
                   ) else {
                 continue
             }
-            present(endpointTag: endpoint.endpointTag, challengeID: challenge.id, requestedByUser: false)
+            present(endpointTag: endpoint.endpointTag, requestedByUser: false)
             return
         }
     }
@@ -390,6 +457,8 @@ final class MacAppRuntimeCoordinator {
     @ObservationIgnored let libraryRecovery: LibraryRecoveryModel
     @ObservationIgnored let openConnectAuth: OpenConnectAuthPresenter
     @ObservationIgnored let controlServer: ControlSocketServer
+    /// Whether the control socket is listening, for the diagnostics page and the menu bar.
+    @ObservationIgnored let controlService: ControlServiceStatus
     @ObservationIgnored let singleInstanceLock = HostSingleInstanceLock()
     @ObservationIgnored let windowLifecycle = WorkspaceWindowLifecycleController()
     let menuBarPresence = MenuBarPresenceController()
@@ -414,7 +483,9 @@ final class MacAppRuntimeCoordinator {
         self.updateManager = UpdateReleaseManager(currentBuildNumber: Int(BuildIdentity.appBuildNumber))
         self.libraryRecovery = LibraryRecoveryModel(store: store)
         self.openConnectAuth = OpenConnectAuthPresenter(store: store)
-        self.controlServer = ControlSocketServer(store: store, extensionStatusProvider: installer)
+        let controlServer = ControlSocketServer(store: store, extensionStatusProvider: installer)
+        self.controlServer = controlServer
+        self.controlService = ControlServiceStatus(server: controlServer)
     }
 
     func startIfNeeded() {
@@ -452,7 +523,9 @@ final class MacAppRuntimeCoordinator {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            try? self.controlServer.start()
+            // A failure is kept in `controlService`, which the diagnostics page and the menu bar show:
+            // without the socket the `xdial` command line cannot reach this app at all.
+            self.controlService.start()
             self.extensionInstaller.unregisterLegacyDaemonIfPresent()
             if AppInstallLocationHelper.isInApplicationsFolder() {
                 await self.extensionInstaller.refreshStatus()
@@ -523,7 +596,7 @@ final class MacAppRuntimeCoordinator {
         menuBarPresence.stop()
         windowLifecycle.stop()
         store.prepareForHostExit()
-        controlServer.stop()
+        controlService.stop()
         singleInstanceLock.release()
     }
 
@@ -537,7 +610,7 @@ final class MacAppRuntimeCoordinator {
         menuBarPresence.stop()
         windowLifecycle.stop()
         store.prepareForHostExit()
-        controlServer.stop()
+        controlService.stop()
         singleInstanceLock.release()
     }
 }
@@ -633,6 +706,7 @@ struct XDialMacApp: App {
                 extensionInstaller: coordinator.extensionInstaller,
                 updateManager: coordinator.updateManager,
                 recovery: coordinator.libraryRecovery,
+                controlService: coordinator.controlService,
                 onOpenWorkspace: openWorkspaceWindow,
                 onOpenOpenConnectAuth: { endpointTag in
                     coordinator.requestOpenConnectAuthentication(endpointTag: endpointTag)
@@ -658,6 +732,7 @@ struct XDialMacApp: App {
                 updateManager: coordinator.updateManager,
                 recovery: coordinator.libraryRecovery,
                 openConnectAuth: coordinator.openConnectAuth,
+                controlService: coordinator.controlService,
                 deepLink: $coordinator.pendingDeepLink,
                 onBeforeRelocateRelaunch: {
                     coordinator.prepareForRelaunch()

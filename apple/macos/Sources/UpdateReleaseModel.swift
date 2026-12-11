@@ -717,6 +717,9 @@ public final class UpdateReleaseManager {
     public private(set) var lastCheckedAt: Date?
     public private(set) var isChecking = false
     public private(set) var checkError: String?
+    /// Advanced whenever the conclusion on record stops describing what the user is looking at (the
+    /// channel changed). A check that was already on the wire then discards its answer.
+    @ObservationIgnored private var checkEpoch = 0
 
     public let currentVersion: String
     public let currentBuildNumber: Int?
@@ -777,11 +780,38 @@ public final class UpdateReleaseManager {
         return decision
     }
 
+    /// Forgets the conclusion of the last check.
+    public func discardLastCheck() {
+        checkEpoch += 1
+        lastDecision = nil
+        lastCheckedAt = nil
+        checkError = nil
+    }
+
+    /// The update channel changed. What is on record ("已是最新", a download offer, an error) describes
+    /// the previous channel, so it is dropped and the new channel is checked right away.
+    public func checkAfterChannelChange(to channel: UpdateChannel) async {
+        discardLastCheck()
+        let epoch = checkEpoch
+        // A check of the previous channel may still be on the wire, and `checkForUpdates` does not
+        // start a second one. Its answer is discarded; wait for it to get out of the way.
+        while isChecking {
+            try? await Task.sleep(for: .milliseconds(100))
+            if Task.isCancelled {
+                return
+            }
+        }
+        // The channel was switched again while waiting: that switch runs its own check.
+        guard epoch == checkEpoch else { return }
+        await checkForUpdates(channel: channel)
+    }
+
     public func checkForUpdates(
         manifestURL: URL? = nil,
         channel: UpdateChannel
     ) async {
         guard !isChecking else { return }
+        let epoch = checkEpoch
 
         if BuildIdentity.isDevelopmentIdentity {
             self.lastDecision = .identityIsolated(
@@ -815,10 +845,12 @@ public final class UpdateReleaseManager {
                 channel: channel,
                 currentBuildNumber: currentBuildNumber
             )
+            guard epoch == checkEpoch else { return }
             self.lastDecision = decision
             self.lastCheckedAt = Date()
             self.checkError = nil
         } catch {
+            guard epoch == checkEpoch else { return }
             checkError = error.localizedDescription
         }
     }

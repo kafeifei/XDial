@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Observation
 
 public enum ControlSocketError: Error, LocalizedError, Sendable {
     case socketPathTooLong(String)
@@ -13,14 +14,22 @@ public enum ControlSocketError: Error, LocalizedError, Sendable {
         case .socketPathTooLong(let path):
             return "控制 Socket 路径过长（超过 Unix Socket 长度限制）：\(path)"
         case .socketCreationFailed(let code):
-            return "创建控制 Socket 失败 (errno=\(code))"
+            return "创建控制 Socket 失败（\(Self.describe(errno: code))）"
         case .bindFailed(let code, let path):
-            return "绑定控制 Socket 失败 \(path) (errno=\(code))"
+            return "绑定控制 Socket 失败 \(path)（\(Self.describe(errno: code))）"
         case .listenFailed(let code):
-            return "监听控制 Socket 失败 (errno=\(code))"
+            return "监听控制 Socket 失败（\(Self.describe(errno: code))）"
         case .chmodFailed(let code, let path):
-            return "设置控制 Socket 权限失败 \(path) (errno=\(code))"
+            return "设置控制 Socket 权限失败 \(path)（\(Self.describe(errno: code))）"
         }
+    }
+
+    /// The system's own words for an errno next to the number, e.g. "errno=13：Permission denied".
+    private static func describe(errno code: Int32) -> String {
+        guard let text = strerror(code) else {
+            return "errno=\(code)"
+        }
+        return "errno=\(code)：\(String(cString: text))"
     }
 }
 
@@ -416,11 +425,14 @@ public final class ControlSocketServer: @unchecked Sendable {
             semaphore.signal()
         }
 
+        // The request is not cancelled here: it keeps running on the main actor and usually still
+        // completes (a connect waiting for the system extension, a slow gateway). Only the answer is
+        // given up on, so the wording must not claim that the host is stuck.
         if semaphore.wait(timeout: .now() + 30) == .timedOut {
             return encodeResponseLine(.failure(
                 code: "request_timeout",
-                message: "宿主处理控制请求超时（30s）",
-                hint: "请检查宿主应用主线程或网络扩展状态"
+                message: "宿主未能在 30 秒内完成该请求，操作仍在后台进行",
+                hint: "请稍后用 xdial status 查看结果"
             ))
         }
         return encodeResponseLine(box.get())
@@ -468,6 +480,9 @@ public final class ControlSocketServer: @unchecked Sendable {
         }
 
         let params = request.params ?? [:]
+        if Self.methodsRequiringLibrary.contains(request.method), !store.isBootstrapped {
+            return libraryNotLoadedResponse()
+        }
         switch request.method {
         case "status":
             return .success(buildStatusPayload())
@@ -616,6 +631,20 @@ public final class ControlSocketServer: @unchecked Sendable {
             ]))
 
         case "reload":
+            guard store.isBootstrapped else {
+                // The library never loaded. Re-reading the file alone would skip the migration and
+                // recovery steps of the bootstrap, so run the whole bootstrap again and report what
+                // it really ended with.
+                await store.retryBootstrap()
+                guard store.isBootstrapped else {
+                    return .failure(
+                        code: "reload_failed",
+                        message: "配置库仍未加载：\(libraryNotLoadedReason())",
+                        hint: "请根据原因修复后再执行 xdial reload，或在 XDial 应用里按提示恢复配置库"
+                    )
+                }
+                return .success(buildStatusPayload())
+            }
             do {
                 try store.reloadFromDisk()
                 return .success(buildStatusPayload())
@@ -631,13 +660,6 @@ public final class ControlSocketServer: @unchecked Sendable {
             return .success(await buildDoctorPayload())
 
         case "library_export":
-            guard store.isBootstrapped else {
-                return .failure(
-                    code: "library_not_loaded",
-                    message: "配置库尚未成功加载，无法导出",
-                    hint: "请执行 xdial doctor 查看配置库加载失败的原因"
-                )
-            }
             let exportedLibrary = store.library
             let exportedValue: AnyCodableValue
             do {
@@ -658,13 +680,6 @@ public final class ControlSocketServer: @unchecked Sendable {
             ]))
 
         case "library_import":
-            guard store.isBootstrapped else {
-                return .failure(
-                    code: "library_not_loaded",
-                    message: "配置库尚未成功加载，已拒绝导入以保护现有数据",
-                    hint: "请执行 xdial doctor 查看配置库加载失败的原因"
-                )
-            }
             guard boolParam("replace", in: params) == true else {
                 return .failure(
                     code: "replace_required",
@@ -758,6 +773,39 @@ public final class ControlSocketServer: @unchecked Sendable {
                 hint: "支持的方法：status, connect, disconnect, switch, select, urltest, logs, reload, doctor, library_export, library_import"
             )
         }
+    }
+
+    // MARK: - Library Availability
+
+    /// Methods that read or act on the configuration library. Until it is loaded the store only holds
+    /// a placeholder library, so these are refused up front instead of answering from the placeholder
+    /// ("找不到场景") or failing somewhere deeper. `status`, `doctor`, `logs`, `reload` and `disconnect`
+    /// stay available: they are how the caller finds out what is wrong, recovers, or stops a tunnel
+    /// that is still running.
+    private static let methodsRequiringLibrary: Set<String> = [
+        "connect", "switch", "select", "urltest", "library_export", "library_import"
+    ]
+
+    /// Why the library is not loaded, in one line. Only meaningful while `!store.isBootstrapped`.
+    @MainActor
+    private func libraryNotLoadedReason() -> String {
+        guard let failure = store.bootstrapFailure else {
+            return "配置库仍在加载中"
+        }
+        let detail = DiagnosticRedactor.redact(failure.message)
+        return detail.isEmpty ? failure.title : "\(failure.title)：\(detail)"
+    }
+
+    @MainActor
+    private func libraryNotLoadedResponse() -> ControlSocketResponse {
+        let stillLoading = store.bootstrapFailure == nil
+        return .failure(
+            code: "library_not_loaded",
+            message: "配置库尚未加载，无法执行该操作：\(libraryNotLoadedReason())",
+            hint: stillLoading
+                ? "请稍后重试，可用 xdial status 查看 library_loaded"
+                : "请先执行 xdial reload 重新加载，或在 XDial 应用里按提示恢复配置库"
+        )
     }
 
     // MARK: - Library Transfer Helpers
@@ -903,9 +951,16 @@ public final class ControlSocketServer: @unchecked Sendable {
             appliedScenarioValue = .string(applied)
         }
 
+        // While the library is not loaded every library-derived field below describes a placeholder.
+        // `library_loaded` says so, and `library_error` carries the reason (also while still loading).
+        let libraryLoaded = store.isBootstrapped
+        let libraryError: AnyCodableValue = libraryLoaded ? .null : .string(libraryNotLoadedReason())
+
         return .object([
             "app_version": .string(BuildIdentity.appMarketingVersion),
             "build_number": .string(BuildIdentity.appBuildNumber),
+            "library_loaded": .bool(libraryLoaded),
+            "library_error": libraryError,
             "phase": .string(phaseText),
             "active_scenario_id": .string(store.activeScenarioID),
             "active_scenario_name": .string(activeScenario?.name ?? ""),
@@ -943,7 +998,7 @@ public final class ControlSocketServer: @unchecked Sendable {
             .object([
                 "name": .string("library_bootstrapped"),
                 "ok": .bool(store.isBootstrapped),
-                "detail": .string(store.isBootstrapped ? "配置库已加载" : "配置库尚未完成初始化")
+                "detail": .string(store.isBootstrapped ? "配置库已加载" : libraryNotLoadedReason())
             ]),
             .object([
                 "name": .string("control_socket_listening"),
@@ -1020,6 +1075,67 @@ public final class ControlSocketServer: @unchecked Sendable {
             return nil
         }
         return Int(intValue)
+    }
+}
+
+/// Whether the control socket is up, for the user interface. Starting it can fail (a path that cannot be
+/// created, a directory with the wrong owner), and the `xdial` command line then finds no host at all;
+/// that has to be visible in the app instead of only surfacing as "宿主未运行" in a terminal.
+@MainActor
+@Observable
+public final class ControlServiceStatus {
+    public enum State: Equatable, Sendable {
+        case notStarted
+        case listening
+        case failed(String)
+    }
+
+    public private(set) var state: State = .notStarted
+    /// The user closed the notice about the current failure. The state itself stays on the diagnostics
+    /// page; a failure of a later attempt is announced again.
+    public private(set) var isFailureAcknowledged = false
+    public let socketPath: String
+    @ObservationIgnored private let server: ControlSocketServer
+
+    public init(server: ControlSocketServer) {
+        self.server = server
+        self.socketPath = server.socketURL.path
+    }
+
+    /// Why the socket is not listening, when starting it failed.
+    public var failureReason: String? {
+        if case .failed(let reason) = state {
+            return reason
+        }
+        return nil
+    }
+
+    /// The failure to announce: `failureReason` until the user closed the notice.
+    public var unacknowledgedFailureReason: String? {
+        isFailureAcknowledged ? nil : failureReason
+    }
+
+    public func acknowledgeFailure() {
+        isFailureAcknowledged = true
+    }
+
+    /// Starts the listener (again) and records how that went.
+    @discardableResult
+    public func start() -> Bool {
+        isFailureAcknowledged = false
+        do {
+            try server.start()
+            state = .listening
+            return true
+        } catch {
+            state = .failed(error.localizedDescription)
+            return false
+        }
+    }
+
+    public func stop() {
+        server.stop()
+        state = .notStarted
     }
 }
 

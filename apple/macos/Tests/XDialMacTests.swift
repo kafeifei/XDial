@@ -98,6 +98,8 @@ final class ControlSocketServerTests: XCTestCase {
         let statusData = try XCTUnwrap(statusResp["data"] as? [String: Any])
         XCTAssertEqual(statusData["phase"] as? String, "disconnected")
         XCTAssertEqual(statusData["active_scenario_id"] as? String, "default")
+        XCTAssertEqual(statusData["library_loaded"] as? Bool, true)
+        XCTAssertTrue(statusData["library_error"] is NSNull)
 
         // 2. connect
         let connectResp = try await Self.sendSocketRequest(
@@ -290,6 +292,166 @@ final class ControlSocketServerTests: XCTestCase {
         let readyExtCheck = try XCTUnwrap(readyChecks.first(where: { ($0["name"] as? String) == "tunnel_extension_identity" }))
         XCTAssertEqual(readyExtCheck["ok"] as? Bool, true)
         XCTAssertTrue((readyExtCheck["detail"] as? String)?.contains("已激活") == true)
+    }
+
+    /// While the library is not loaded the store holds a placeholder. `status` must say so, the methods
+    /// that need the library must refuse with `library_not_loaded`, and `reload` must run the bootstrap
+    /// again and report what it really ended with.
+    @MainActor
+    func testLibraryNotLoadedIsReportedRefusedAndRecoveredByReload() async throws {
+        let vaultURL = tempDirectory.appendingPathComponent("library-unreadable.enc")
+        try Data("this is not a library vault".utf8).write(to: vaultURL)
+        let secretStore = InMemorySecretStore()
+        let libraryStore = LibraryStore(
+            fileURL: vaultURL,
+            legacyProfilesURL: nil,
+            secretStore: secretStore,
+            keychainAccessGroup: nil
+        )
+        let store = AppStore(
+            libraryStore: libraryStore,
+            secretStore: secretStore,
+            coreBridge: MockMacCoreBridge(),
+            tunnelController: TunnelController(backend: SimulatedTunnelBackend())
+        )
+        let server = ControlSocketServer(socketURL: socketURL, store: store)
+        try server.start()
+        defer { server.stop() }
+
+        // 1. Before the bootstrap has run at all: still loading, nothing to answer from.
+        let loadingStatus = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"status","params":{}}"#
+        )
+        XCTAssertEqual(loadingStatus["ok"] as? Bool, true)
+        let loadingData = try XCTUnwrap(loadingStatus["data"] as? [String: Any])
+        XCTAssertEqual(loadingData["library_loaded"] as? Bool, false)
+        XCTAssertFalse((loadingData["library_error"] as? String ?? "").isEmpty)
+
+        // 2. The bootstrap fails on the unreadable file.
+        await store.bootstrap()
+        XCTAssertFalse(store.isBootstrapped)
+        let failure = try XCTUnwrap(store.bootstrapFailure)
+
+        let failedStatus = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"status","params":{}}"#
+        )
+        XCTAssertEqual(failedStatus["ok"] as? Bool, true)
+        let failedData = try XCTUnwrap(failedStatus["data"] as? [String: Any])
+        XCTAssertEqual(failedData["library_loaded"] as? Bool, false)
+        XCTAssertTrue((failedData["library_error"] as? String)?.contains(failure.title) == true)
+
+        // 3. Everything that needs the library is refused the same way, with the reason and the way out.
+        let refusedRequests = [
+            #"{"method":"connect","params":{}}"#,
+            #"{"method":"connect","params":{"scenario_id":"default"}}"#,
+            #"{"method":"switch","params":{"scenario_id":"default"}}"#,
+            #"{"method":"select","params":{"group_id":"g","outbound_id":"o"}}"#,
+            #"{"method":"urltest","params":{}}"#,
+            #"{"method":"library_export","params":{}}"#,
+            #"{"method":"library_import","params":{"replace":true,"library":{}}}"#
+        ]
+        for request in refusedRequests {
+            let response = try await Self.sendSocketRequest(socketPath: socketURL.path, line: request)
+            XCTAssertEqual(response["ok"] as? Bool, false, request)
+            let error = try XCTUnwrap(response["error"] as? [String: Any], request)
+            XCTAssertEqual(error["code"] as? String, "library_not_loaded", request)
+            XCTAssertTrue((error["message"] as? String)?.contains(failure.title) == true, request)
+            XCTAssertTrue((error["hint"] as? String)?.contains("xdial reload") == true, request)
+        }
+
+        // 4. Finding out what is wrong and stopping a tunnel stay possible.
+        for request in [
+            #"{"method":"doctor","params":{}}"#,
+            #"{"method":"logs","params":{}}"#,
+            #"{"method":"disconnect","params":{}}"#
+        ] {
+            let response = try await Self.sendSocketRequest(socketPath: socketURL.path, line: request)
+            XCTAssertEqual(response["ok"] as? Bool, true, request)
+        }
+        let doctorResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"doctor","params":{}}"#
+        )
+        let doctorData = try XCTUnwrap(doctorResp["data"] as? [String: Any])
+        let checks = try XCTUnwrap(doctorData["checks"] as? [[String: Any]])
+        let libraryCheck = try XCTUnwrap(checks.first(where: { ($0["name"] as? String) == "library_bootstrapped" }))
+        XCTAssertEqual(libraryCheck["ok"] as? Bool, false)
+        XCTAssertTrue((libraryCheck["detail"] as? String)?.contains(failure.title) == true)
+
+        // 5. reload re-runs the bootstrap; with the file still unreadable it says so instead of "ok".
+        let failedReload = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"reload","params":{}}"#
+        )
+        XCTAssertEqual(failedReload["ok"] as? Bool, false)
+        let reloadError = try XCTUnwrap(failedReload["error"] as? [String: Any])
+        XCTAssertEqual(reloadError["code"] as? String, "reload_failed")
+        XCTAssertFalse(store.isBootstrapped)
+
+        // 6. Once the cause is gone, reload brings the library up and the refused methods work again.
+        try FileManager.default.removeItem(at: vaultURL)
+        let recoveredReload = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"reload","params":{}}"#
+        )
+        XCTAssertEqual(recoveredReload["ok"] as? Bool, true)
+        let recoveredData = try XCTUnwrap(recoveredReload["data"] as? [String: Any])
+        XCTAssertEqual(recoveredData["library_loaded"] as? Bool, true)
+        XCTAssertTrue(recoveredData["library_error"] is NSNull)
+        XCTAssertTrue(store.isBootstrapped)
+
+        let connectResp = try await Self.sendSocketRequest(
+            socketPath: socketURL.path,
+            line: #"{"method":"connect","params":{"scenario_id":"default"}}"#
+        )
+        XCTAssertEqual(connectResp["ok"] as? Bool, true)
+    }
+
+    /// A control socket that cannot be started must leave a visible trace: the reason is kept, it is
+    /// announced until the user closes the notice, and a failed retry is announced again.
+    @MainActor
+    func testControlServiceStatusKeepsStartFailureVisible() throws {
+        let secretStore = InMemorySecretStore()
+        let store = AppStore(
+            libraryStore: LibraryStore(
+                fileURL: tempDirectory.appendingPathComponent("library-service.enc"),
+                legacyProfilesURL: nil,
+                secretStore: secretStore,
+                keychainAccessGroup: nil
+            ),
+            secretStore: secretStore,
+            coreBridge: MockMacCoreBridge(),
+            tunnelController: TunnelController(backend: SimulatedTunnelBackend())
+        )
+
+        // Longer than `sun_path` can hold: refused before anything is bound.
+        let tooLongURL = socketDirectory.appendingPathComponent(
+            String(repeating: "s", count: 120) + ".sock",
+            isDirectory: false
+        )
+        let failing = ControlServiceStatus(server: ControlSocketServer(socketURL: tooLongURL, store: store))
+        XCTAssertEqual(failing.state, .notStarted)
+        XCTAssertEqual(failing.socketPath, tooLongURL.path)
+        XCTAssertFalse(failing.start())
+        let reason = try XCTUnwrap(failing.failureReason)
+        XCTAssertTrue(reason.contains("路径过长"), reason)
+        XCTAssertEqual(failing.unacknowledgedFailureReason, reason)
+
+        failing.acknowledgeFailure()
+        XCTAssertNil(failing.unacknowledgedFailureReason)
+        XCTAssertEqual(failing.failureReason, reason, "closing the notice must not hide the state")
+
+        XCTAssertFalse(failing.start())
+        XCTAssertNotNil(failing.unacknowledgedFailureReason, "a failed retry is announced again")
+
+        let working = ControlServiceStatus(server: ControlSocketServer(socketURL: socketURL, store: store))
+        XCTAssertTrue(working.start())
+        XCTAssertEqual(working.state, .listening)
+        XCTAssertNil(working.failureReason)
+        working.stop()
+        XCTAssertEqual(working.state, .notStarted)
     }
 
     @MainActor

@@ -6,6 +6,8 @@ public struct MenuBarView: View {
     @Bindable var extensionInstaller: SystemExtensionInstaller
     var updateManager: UpdateReleaseManager? = nil
     let recovery: LibraryRecoveryModel
+    /// Whether the control socket is listening; a failure is offered as a prompt.
+    var controlService: ControlServiceStatus? = nil
     let onOpenWorkspace: () -> Void
     /// "去认证" for one OpenConnect endpoint (by endpoint tag).
     var onOpenOpenConnectAuth: ((String) -> Void)? = nil
@@ -22,6 +24,7 @@ public struct MenuBarView: View {
         extensionInstaller: SystemExtensionInstaller,
         updateManager: UpdateReleaseManager? = nil,
         recovery: LibraryRecoveryModel,
+        controlService: ControlServiceStatus? = nil,
         onOpenWorkspace: @escaping () -> Void,
         onOpenOpenConnectAuth: ((String) -> Void)? = nil,
         onOpenTailscaleAuth: ((String) -> Void)? = nil
@@ -30,6 +33,7 @@ public struct MenuBarView: View {
         self.extensionInstaller = extensionInstaller
         self.updateManager = updateManager
         self.recovery = recovery
+        self.controlService = controlService
         self.onOpenWorkspace = onOpenWorkspace
         self.onOpenOpenConnectAuth = onOpenOpenConnectAuth
         self.onOpenTailscaleAuth = onOpenTailscaleAuth
@@ -84,7 +88,8 @@ public struct MenuBarView: View {
         if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
             PendingRuntimeChangesBanner(
                 compact: true,
-                isApplying: store.isBusy,
+                // Only a connect-type request is "applying"; a subscription refresh keeps the store busy too.
+                isApplying: store.isConnectInFlight,
                 scenarioSwitch: store.pendingScenarioSwitch,
                 errorMessage: store.pendingRuntimeChangesError
             ) {
@@ -142,6 +147,31 @@ public struct MenuBarView: View {
             )
         }
 
+        if let notice = recovery.credentialResetNotice, store.isBootstrapped {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(notice, systemImage: "key.slash")
+                    .font(.caption.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                HStack(spacing: 12) {
+                    // Only while some line still lacks its secret: the notice may say none does.
+                    if !store.linesMissingCredentials.isEmpty {
+                        Button("去填写密码") {
+                            openWorkspaceAndDismiss()
+                        }
+                    }
+                    Button("知道了") {
+                        recovery.dismissCredentialResetNotice()
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+
         if let backupURL = recovery.backupURL, store.isBootstrapped {
             VStack(alignment: .leading, spacing: 4) {
                 Label("无法读取的配置库已备份，当前是全新的配置库", systemImage: "externaldrive.badge.checkmark")
@@ -166,6 +196,15 @@ public struct MenuBarView: View {
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+
+        if controlService?.unacknowledgedFailureReason != nil {
+            interactivePromptButton(
+                title: "命令行控制接口没有启动，xdial 命令连不上本应用（点击查看原因）",
+                systemImage: "terminal",
+                tint: XDialTheme.connecting,
+                action: openWorkspaceAndDismiss
+            )
         }
 
         if !AppInstallLocationHelper.isInApplicationsFolder() {
@@ -268,7 +307,7 @@ public struct MenuBarView: View {
             let isSelected = scenario.id == store.activeScenarioID
             ScenarioOrbCard(
                 scenario: scenario,
-                finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
+                finalLineName: targetNames[scenario.finalLineID] ?? "已失效的出口",
                 isSelected: isSelected,
                 appliedScenarioID: store.appliedScenarioID,
                 phase: store.connectionPhase
@@ -329,8 +368,9 @@ public struct MenuBarView: View {
                     runtimeGroupRow(group, targetNames: targetNames)
                 }
             } else {
+                let exits = ExitAvailabilityTable(library: store.library)
                 ForEach(scenarioGroups) { group in
-                    configuredGroupRow(group, targetNames: targetNames)
+                    configuredGroupRow(group, targetNames: targetNames, exits: exits)
                 }
             }
         }
@@ -339,9 +379,9 @@ public struct MenuBarView: View {
     private func runtimeGroupRow(_ group: RuntimeGroupSnapshot, targetNames: [String: String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("\(targetNames[group.tag] ?? group.tag) (\(group.members.count))")
+                Text("\(targetNames[group.tag] ?? "已不在配置库里的线路组") (\(group.members.count))")
                     .font(.caption.weight(.semibold))
-                Text(group.type)
+                Text(XDialConstants.groupModeDisplayName(group.type))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -394,7 +434,7 @@ public struct MenuBarView: View {
                     Image(systemName: group.selected == member.tag ? "checkmark.circle.fill" : "circle")
                         .font(.caption)
                         .foregroundStyle(group.selected == member.tag ? XDialTheme.accent : .secondary)
-                    Text(targetNames[member.tag] ?? member.tag)
+                    Text(targetNames[member.tag] ?? "已不在配置库里的线路")
                         .font(.caption)
                         .lineLimit(1)
                     Spacer()
@@ -412,7 +452,11 @@ public struct MenuBarView: View {
         }
     }
 
-    private func configuredGroupRow(_ group: XDialLineGroup, targetNames: [String: String]) -> some View {
+    private func configuredGroupRow(
+        _ group: XDialLineGroup,
+        targetNames: [String: String],
+        exits: ExitAvailabilityTable
+    ) -> some View {
         let members = store.library.effectiveGroupMembers(group)
         let currentTarget = group.selected.flatMap { members.contains($0) ? $0 : nil }
         let statusLabel: String = {
@@ -429,7 +473,7 @@ public struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(group.name) (\(members.count))")
                         .font(.caption.weight(.medium))
-                    Text("模式：\(group.mode) · 当前：\(currentTarget.map { targetNames[$0] ?? $0 } ?? "自动")")
+                    Text("模式：\(group.modeDisplayName) · 当前：\(currentTarget.map { targetNames[$0] ?? "已失效的成员" } ?? "自动")")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -444,15 +488,24 @@ public struct MenuBarView: View {
                 Picker("预选节点", selection: Binding(
                     get: { currentTarget ?? "" },
                     set: { newMember in
-                        guard !newMember.isEmpty else { return }
+                        guard !newMember.isEmpty, newMember != currentTarget else { return }
+                        // Backstop behind the greyed-out entries.
+                        if let reason = exits.reason(for: newMember) {
+                            localActionError = "「\(targetNames[newMember] ?? "这个成员")」\(reason)，不能选它"
+                            return
+                        }
                         Task { await selectMember(groupTag: group.id, outboundTag: newMember) }
                     }
                 )) {
                     if currentTarget == nil {
                         Text("自动（首个成员）").tag("")
                     }
+                    // The shared exit judgement: members that cannot carry traffic are listed with the
+                    // reason and not offered; the current pick stays readable, marked "已失效".
                     ForEach(members, id: \.self) { memberID in
-                        Text(targetNames[memberID] ?? memberID).tag(memberID)
+                        Text(exits.optionTitle(targetNames[memberID] ?? "已失效的成员", id: memberID, selectedID: currentTarget ?? ""))
+                            .tag(memberID)
+                            .selectionDisabled(exits.reason(for: memberID) != nil && memberID != currentTarget)
                     }
                 }
                 .pickerStyle(.menu)
@@ -700,7 +753,7 @@ private struct MenuBarEndpointAuthBannersView: View {
         // Every OpenConnect endpoint keeps a standing row here. The authentication sheet comes up by itself
         // only for a fresh challenge; once the user put it off, this row is the way back to it.
         ForEach(store.openConnectEndpoints) { endpoint in
-            let name = store.library.displayName(forTargetID: endpoint.endpointTag)
+            let name = store.endpointLineName(endpoint.endpointTag)
             if store.isOpenConnectAuthDeferred(endpointTag: endpoint.endpointTag) {
                 // Holds between the gateway's repeated challenges too, so the row does not flicker.
                 MenuBarInteractivePromptButton(
@@ -722,7 +775,7 @@ private struct MenuBarEndpointAuthBannersView: View {
         }
         if let tsAuth = store.activeTailscaleAuthURL {
             MenuBarInteractivePromptButton(
-                title: "Tailscale 需要登录授权（\(store.library.displayName(forTargetID: tsAuth.endpointTag))）",
+                title: "Tailscale 需要登录授权（\(store.endpointLineName(tsAuth.endpointTag))）",
                 systemImage: "person.badge.key.fill",
                 tint: XDialTheme.connecting,
                 action: {
@@ -738,8 +791,7 @@ private struct MenuBarEndpointAuthBannersView: View {
 
     private func openConnectStatusRow(_ endpoint: OpenConnectRuntimeSnapshot) -> some View {
         let failure = (endpoint.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let state = endpoint.stateText.isEmpty ? endpoint.state : endpoint.stateText
-        let text = "OpenConnect「\(store.library.displayName(forTargetID: endpoint.endpointTag))」：\(failure.isEmpty ? state : failure)"
+        let text = "OpenConnect「\(store.endpointLineName(endpoint.endpointTag))」：\(failure.isEmpty ? endpoint.statusDescription : failure)"
         return HStack(spacing: 6) {
             Image(systemName: failure.isEmpty ? "lock.shield" : "exclamationmark.triangle.fill")
                 .font(.caption2)
@@ -766,28 +818,42 @@ struct ConnectionControlState {
         /// reconnection or the CLI).
         case cancel
         case disconnect
+        /// The tunnel is on its way down and nothing is queued behind it. There is nothing to press:
+        /// "连接" here would start a connection on top of a stop that has not finished.
+        case waitForDisconnect
     }
 
     let action: Action
     let statusText: String
     let statusColor: Color
-    /// Only starting a connection can be unavailable; stopping never is.
+    /// Starting a connection can be unavailable, and so is everything while the tunnel is going down;
+    /// stopping never is.
     let isDisabled: Bool
 
     init(store: AppStore) {
         let phase = store.connectionPhase
         let inFlight = store.isConnectInFlight
 
-        if phase.isConnected || phase == .reasserting {
+        // `isDisconnecting` is the store's own, bounded notion of "a stop is under way" (it gives up
+        // after a few seconds, so the button can never stay on "正在断开…" for good).
+        if store.isDisconnecting {
+            // A connect queued behind the stop can still be called off; otherwise there is nothing to press.
+            action = inFlight ? .cancel : .waitForDisconnect
+        } else if phase.isConnected || phase == .reasserting {
             action = .disconnect
         } else if inFlight || phase == .connecting {
             action = .cancel
         } else {
             action = .connect
         }
-        isDisabled = action == .connect && (store.isBusy || !store.isBootstrapped)
+        isDisabled = action == .waitForDisconnect
+            || (action == .connect && (store.isBusy || !store.isBootstrapped))
 
-        if phase.isConnected {
+        if store.isDisconnecting {
+            // With a connect queued behind the stop, that connect starts once the tunnel is down.
+            statusText = inFlight ? "正在断开，随后重新连接…" : "正在断开…"
+            statusColor = XDialTheme.connecting
+        } else if phase.isConnected {
             // A request in flight while the tunnel is up is a reload (scenario switch, applied changes).
             statusText = inFlight ? "已连接，正在重载配置…" : phase.localizedLabel
             statusColor = XDialTheme.phaseColor(phase)
@@ -823,6 +889,8 @@ struct ConnectionControlState {
             return "取消"
         case .disconnect:
             return "断开"
+        case .waitForDisconnect:
+            return "正在断开…"
         }
     }
 
@@ -834,6 +902,8 @@ struct ConnectionControlState {
             return "取消连接"
         case .disconnect:
             return "断开隧道"
+        case .waitForDisconnect:
+            return "正在断开…"
         }
     }
 
@@ -1017,6 +1087,11 @@ struct LibraryRecoveryPanel: View {
                     confirming = .backupAndReset
                 }
             }
+            if failure.canResetCredentials {
+                Button(recovery.runningAction == .resetCredentials ? "正在清除并加载…" : "清除已保存的密码并继续…") {
+                    confirming = .resetCredentials
+                }
+            }
         }
         .controlSize(compact ? .small : .regular)
         .disabled(recovery.isRunning)
@@ -1063,6 +1138,8 @@ struct LibraryRecoveryPanel: View {
             return "确认跳过旧版迁移？"
         case .backupAndReset:
             return "确认备份并重置配置库？"
+        case .resetCredentials:
+            return "确认清除已保存的密码？"
         }
     }
 
@@ -1074,6 +1151,8 @@ struct LibraryRecoveryPanel: View {
             return "会创建一份全新的空白配置库并立即使用。旧版配置库文件不会被改动或删除，但里面的线路、规则和场景不会带过来，以后也不会再自动迁移，需要的话只能重新导入订阅或手动配置。"
         case .backupAndReset:
             return "无法读取的配置库文件会被改名备份到原来的文件夹（不会删除），然后创建一份全新的空白配置库并立即使用。原来的线路、线路组、规则集和场景不会出现在新库里，需要重新导入或配置。"
+        case .resetCredentials:
+            return "钥匙串里保存的密码数据已经损坏，读不出来。继续后：线路、线路组、规则集和场景都原样保留；所有线路保存过的密码、密钥、令牌都要重新填写，填好之前这些线路连不上；损坏的原数据会先原样另存为一个钥匙串条目（不会删除），然后清空并继续加载配置库。"
         }
     }
 
@@ -1085,6 +1164,8 @@ struct LibraryRecoveryPanel: View {
             return "跳过迁移，从全新配置开始"
         case .backupAndReset:
             return "备份并重置"
+        case .resetCredentials:
+            return "清除密码并继续"
         }
     }
 }

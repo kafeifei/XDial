@@ -8,6 +8,8 @@ struct IOSConfigView: View {
 
     @State private var showImportSheet = false
     @State private var showFileImporter = false
+    /// A picked file waiting in the import form for its name / options and the final "导入".
+    @State private var pendingFileImport: IOSImportedFile?
     @State private var editingSource: XDialSource?
     @State private var editingLine: LineSheetTarget?
     @State private var editingGroup: GroupSheetTarget?
@@ -84,7 +86,7 @@ struct IOSConfigView: View {
             }
             let sourceName = line.sourceID.flatMap { sourceNamesByID[$0] } ?? ""
             return line.name.localizedCaseInsensitiveContains(query)
-                || line.type.localizedCaseInsensitiveContains(query)
+                || line.typeDisplayName.localizedCaseInsensitiveContains(query)
                 || (line.server?.localizedCaseInsensitiveContains(query) ?? false)
                 || sourceName.localizedCaseInsensitiveContains(query)
         }
@@ -109,6 +111,9 @@ struct IOSConfigView: View {
             .navigationTitle("配置")
             .sheet(isPresented: $showImportSheet) {
                 IOSSubscriptionImportSheet(store: store)
+            }
+            .sheet(item: $pendingFileImport) { file in
+                IOSSubscriptionImportSheet(store: store, file: file)
             }
             .sheet(item: $editingSource) { source in
                 IOSSourceEditorSheet(store: store, source: source)
@@ -171,12 +176,13 @@ struct IOSConfigView: View {
                 Label("导入订阅（URL 或文本）", systemImage: "square.and.arrow.down")
             }
 
+            // Same form as the URL / text import: picking a file only fills it in, nothing is imported before
+            // "导入" is pressed there (which is also where a busy store is explained).
             Button {
                 showFileImporter = true
             } label: {
                 Label("从本地文件导入订阅 / 配置", systemImage: "doc.badge.plus")
             }
-            .disabled(store.isBusy)
 
             ForEach(store.library.sources) { source in
                 HStack {
@@ -193,14 +199,12 @@ struct IOSConfigView: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             } else {
-                                Text(sourceKindLabel(source.kind, hasURL: false))
+                                Text(source.kindDisplayName)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            if let interval = source.autoUpdateIntervalMinutes, interval > 0 {
-                                Text("自动更新：每 \(interval) 分钟（App 打开时检查）")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                            if (source.autoUpdateIntervalMinutes ?? 0) > 0 {
+                                IOSSourceAutoUpdateLine(store: store, source: source)
                             }
                             if let updatedText = sourceUpdatedText(source) {
                                 Text(updatedText)
@@ -239,23 +243,17 @@ struct IOSConfigView: View {
             }
         } header: {
             Text("订阅来源 (\(store.library.sources.count))")
-        } footer: {
-            if let text = nextAutoUpdateText {
-                Text(text)
-            }
         }
     }
 
-    /// The store schedules automatic updates itself (only while the app is open); this just shows when the
-    /// earliest one is due.
-    private var nextAutoUpdateText: String? {
-        guard let due = store.nextSubscriptionAutoUpdateDate() else {
-            return nil
+    /// The fallback exit by name ("" is direct), with what is wrong with it when it can no longer be used.
+    private static func fallbackExitName(_ scenario: XDialScenario, in library: XDialLibrary) -> String {
+        let targetID = scenario.finalLineID.isEmpty ? XDialConstants.lineDirect : scenario.finalLineID
+        guard let reason = library.exitAvailability(forTargetID: targetID).reason else {
+            return library.displayName(forTargetID: targetID)
         }
-        if due <= Date() {
-            return "有订阅已到自动更新时间，App 打开期间会自动刷新。"
-        }
-        return "下次自动更新：\(due.formatted(date: .abbreviated, time: .shortened))（只在 App 打开时进行）。"
+        let isGone = library.lines.allSatisfy { $0.id != targetID } && library.groups.allSatisfy { $0.id != targetID }
+        return isGone ? "已失效（\(reason)）" : "已失效：\(library.displayName(forTargetID: targetID))（\(reason)）"
     }
 
     private var scenariosSection: some View {
@@ -269,7 +267,7 @@ struct IOSConfigView: View {
                             .foregroundStyle(XDialTheme.accent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scenario.name)
-                            Text("兜底：\(store.library.displayName(forTargetID: scenario.finalLineID)) · \(scenario.rules.count) 条规则")
+                            Text("兜底出口：\(Self.fallbackExitName(scenario, in: store.library)) · \(scenario.ruleCountSummary)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -313,10 +311,10 @@ struct IOSConfigView: View {
                         Menu {
                             Button("全部类型") { lineTypeFilter = "" }
                             ForEach(availableLineTypesInLibrary, id: \.self) { lineType in
-                                Button(lineType) { lineTypeFilter = lineType }
+                                Button(XDialConstants.lineTypeDisplayName(lineType)) { lineTypeFilter = lineType }
                             }
                         } label: {
-                            Label(lineTypeFilter.isEmpty ? "类型：全部" : "类型：\(lineTypeFilter)", systemImage: "line.3.horizontal.decrease.circle")
+                            Label(lineTypeFilter.isEmpty ? "类型：全部" : "类型：\(XDialConstants.lineTypeDisplayName(lineTypeFilter))", systemImage: "line.3.horizontal.decrease.circle")
                                 .font(.caption)
                         }
                         .buttonStyle(.borderless)
@@ -368,7 +366,7 @@ struct IOSConfigView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
-                            Text("\(line.type)\(line.server.map { " · \($0)\(line.serverPort.map { ":\($0)" } ?? "")" } ?? "")")
+                            Text("\(line.typeDisplayName)\(line.server.map { " · \($0)\(line.serverPort.map { ":\($0)" } ?? "")" } ?? "")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -410,7 +408,7 @@ struct IOSConfigView: View {
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(.primary)
                             let effectiveCount = store.library.effectiveGroupMembers(group).count
-                            Text("\(group.mode) · 成员 \(effectiveCount)\(group.followSourceID != nil ? "（自动收录）" : "")")
+                            Text("\(group.modeDisplayName) · 成员 \(effectiveCount)\(group.followSourceID != nil ? "（自动收录）" : "")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -476,7 +474,7 @@ struct IOSConfigView: View {
 
     private func ruleSetSummary(_ rs: XDialRuleSet) -> String {
         if rs.kind == XDialConstants.ruleSetRemote {
-            return rs.url ?? "remote"
+            return "\(rs.kindDisplayName) · \(rs.url ?? "未填地址")"
         }
         let parts = [
             rs.domains.map { "域名 \($0.count)" },
@@ -487,7 +485,7 @@ struct IOSConfigView: View {
             rs.ports.map { "端口 \($0.count)" },
             rs.portRanges.map { "端口段 \($0.count)" }
         ].compactMap { $0 }
-        return parts.isEmpty ? "内联规则" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "\(rs.kindDisplayName) · 没有条件" : "\(rs.kindDisplayName) · " + parts.joined(separator: " · ")
     }
 
     private func createScenario() {
@@ -499,6 +497,10 @@ struct IOSConfigView: View {
             icon: nil,
             finalLineID: XDialConstants.lineDirect
         )
+        if let problem = XDialEditorValidation.problems(for: sc, in: store.library, isNew: true).firstMessage {
+            actionError = problem
+            return
+        }
         do {
             try store.createScenario(sc)
             actionError = nil
@@ -507,6 +509,8 @@ struct IOSConfigView: View {
         }
     }
 
+    /// Reads the picked file (the picker's access to it does not outlive this call) and opens the import form
+    /// with it. The import itself only happens when the user confirms there.
     private func handleImportedFile(_ result: Result<[URL], Error>) {
         actionError = nil
         switch result {
@@ -521,15 +525,14 @@ struct IOSConfigView: View {
                         }
                         return try Data(contentsOf: url)
                     }.value
-                    let fallbackName = url.deletingPathExtension().lastPathComponent
-                    let cleanName = fallbackName.isEmpty ? "本地导入" : fallbackName
-                    _ = try await store.importSubscriptionAsync(
-                        content: data,
-                        name: cleanName,
-                        activateAfterImport: true
+                    let baseName = url.deletingPathExtension().lastPathComponent
+                    pendingFileImport = IOSImportedFile(
+                        fileName: url.lastPathComponent,
+                        suggestedName: baseName.isEmpty ? "本地导入" : baseName,
+                        data: data
                     )
                 } catch {
-                    actionError = error.localizedDescription
+                    actionError = "读取文件失败：\(error.localizedDescription)"
                 }
             }
         case .failure(let error):
@@ -671,6 +674,51 @@ struct IOSConfigView: View {
     }
 }
 
+// MARK: - Source Row Helpers
+
+/// A file picked for import, already read into memory.
+private struct IOSImportedFile: Identifiable {
+    let id = UUID()
+    let fileName: String
+    let suggestedName: String
+    let data: Data
+}
+
+/// One line about a source's automatic update: how often, and when this source is next due. The time is the
+/// store's own (`nextSubscriptionAutoUpdateDate(forSourceID:)`), so it includes the back-off after a failed
+/// attempt and the 15-minute floor. Re-evaluated every half minute so "即将更新" shows up without a tap.
+private struct IOSSourceAutoUpdateLine: View {
+    let store: AppStore
+    let source: XDialSource
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let schedule = describe(now: context.date)
+            Text(schedule.text)
+                .font(.caption2)
+                .foregroundStyle(schedule.isProblem ? XDialTheme.failed : Color.secondary)
+        }
+    }
+
+    private func describe(now: Date) -> (text: String, isProblem: Bool) {
+        // A library written by an older build or by hand may hold less than the floor; the store then runs at
+        // the floor, so that is what gets described.
+        let floorMinutes = Int(AppStore.subscriptionAutoUpdateMinimumInterval / 60)
+        let minutes = max(source.autoUpdateIntervalMinutes ?? 0, floorMinutes)
+        guard let next = store.nextSubscriptionAutoUpdateDate(forSourceID: source.id) else {
+            // With an interval set, the store has no due date only when there is no http(s) link to download.
+            return ("设了每 \(minutes) 分钟自动更新，但没有可下载的订阅链接，不会执行", true)
+        }
+        let prefix = "每 \(minutes) 分钟自动更新（App 打开时）"
+        if next <= now {
+            return ("\(prefix) · 即将更新", false)
+        }
+        // After a failure this is the retry time the store backed off to.
+        let label = store.subscriptionAutoUpdateErrors[source.id] == nil ? "下次" : "下次重试"
+        return ("\(prefix) · \(label) \(next.formatted(date: .abbreviated, time: .shortened))", false)
+    }
+}
+
 // MARK: - Deletion Confirmation
 
 /// A delete the user asked for, waiting for confirmation. `action == nil` means the delete is refused (the object
@@ -742,14 +790,24 @@ private struct IOSDeletionAlert: ViewModifier {
 
 /// Draft-based editor: every change (name, icon, exits, rule list) stays in `draft` until "保存";
 /// leaving with unsaved changes asks before discarding. A failed save keeps the draft and leaves the library untouched.
+///
+/// A save writes the whole scenario. So when the library's copy changes while there are unsaved edits (a
+/// subscription update rewrote its rules, a forced delete rewrote an exit), the user is told and decides which
+/// side wins; when it is deleted, the draft stays and can be saved as a new scenario.
 private struct IOSScenarioEditorView: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    private let scenarioID: String
+    /// Changes when a draft whose scenario was deleted is saved as a new one.
+    @State private var scenarioID: String
     @State private var draft: XDialScenario
     /// The scenario as currently stored in the library (what "还原" goes back to).
     @State private var baseline: XDialScenario
+    /// The library's copy changed under unsaved edits and the user has not said yet which side wins.
+    @State private var hasUnresolvedExternalUpdate = false
+    /// The scenario was deleted from the library while this editor held unsaved edits.
+    @State private var isDeletedElsewhere = false
+    @State private var showExternalUpdateDialog = false
     @State private var newRuleSetID = ""
     @State private var newTargetID = XDialConstants.lineDirect
     @State private var newRuleInvert = false
@@ -760,6 +818,9 @@ private struct IOSScenarioEditorView: View {
     @State private var errorMessage: String?
     @State private var noticeMessage: String?
     @State private var exitPicker: ExitPickerTarget?
+    /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
+    /// inputs, until there are none left.
+    @State private var showsProblems = false
     @FocusState private var isNameFieldFocused: Bool
 
     /// Which exit the picker sheet is choosing.
@@ -779,7 +840,7 @@ private struct IOSScenarioEditorView: View {
 
     init(store: AppStore, scenario: XDialScenario) {
         self.store = store
-        self.scenarioID = scenario.id
+        _scenarioID = State(initialValue: scenario.id)
         _draft = State(initialValue: scenario)
         _baseline = State(initialValue: scenario)
     }
@@ -804,16 +865,24 @@ private struct IOSScenarioEditorView: View {
         return normalized
     }
 
+    /// What the shared scenario rules say about the draft as it would be saved.
+    private func draftProblems() -> [XDialEditorProblem] {
+        var candidate = draft
+        candidate.name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return XDialEditorValidation.problems(for: candidate, in: store.library)
+    }
+
     var body: some View {
         let catalog = IOSTargetCatalog(library: store.library)
         let ruleSetNames = store.library.ruleSetNameMap()
+        let problems = showsProblems ? draftProblems() : []
         return Form {
             statusSection
-            basicsSection(catalog: catalog)
-            rulesSection(catalog: catalog, ruleSetNames: ruleSetNames)
+            basicsSection(catalog: catalog, problems: problems)
+            rulesSection(catalog: catalog, ruleSetNames: ruleSetNames, problems: problems)
             addRuleSection(catalog: catalog)
 
-            if store.library.scenarios.count > 1 {
+            if store.library.scenarios.count > 1, !isDeletedElsewhere {
                 Section {
                     Button("删除此场景", role: .destructive) {
                         showDeleteConfirm = true
@@ -833,10 +902,10 @@ private struct IOSScenarioEditorView: View {
             }
             ToolbarItemGroup(placement: .confirmationAction) {
                 EditButton()
-                Button("保存") {
+                Button(isDeletedElsewhere ? "另存" : "保存") {
                     save()
                 }
-                .disabled(!isDirty)
+                .disabled(!isDirty && !isDeletedElsewhere)
             }
         }
         .onAppear {
@@ -850,16 +919,26 @@ private struct IOSScenarioEditorView: View {
             }
         }
         .onChange(of: store.library.scenarios.first(where: { $0.id == scenarioID })) { _, persisted in
-            guard let persisted else {
-                close()
-                return
+            libraryCopyChanged(to: persisted)
+        }
+        .onChange(of: problems.isEmpty) { _, isEmpty in
+            if isEmpty, showsProblems {
+                // Everything the refused save complained about has been fixed.
+                showsProblems = false
+                errorMessage = nil
             }
-            // Library changed underneath (subscription refresh, another editor): follow it unless the user has
-            // unsaved edits, in which case only the "saved" reference moves.
-            if !isDirty {
-                draft = persisted
+        }
+        .confirmationDialog("此场景已在别处更新", isPresented: $showExternalUpdateDialog, titleVisibility: .visible) {
+            Button("保留我的修改并保存（覆盖）") {
+                hasUnresolvedExternalUpdate = false
+                save()
             }
-            baseline = persisted
+            Button("用最新的（放弃我的修改）", role: .destructive) {
+                revert()
+            }
+            Button("继续编辑", role: .cancel) {}
+        } message: {
+            Text("保存会用这一页的内容整体覆盖配置库里刚更新过的版本。")
         }
         .sheet(item: $exitPicker) { target in
             IOSExitPickerSheet(
@@ -894,6 +973,39 @@ private struct IOSScenarioEditorView: View {
         }
     }
 
+    /// The library's copy of this scenario changed or went away (subscription update, forced delete, …). Our own
+    /// save lands here as well, by then with nothing unsaved.
+    private func libraryCopyChanged(to persisted: XDialScenario?) {
+        // On the way out (the scenario was deleted from this very page, or the edits were discarded).
+        guard !isClosing else { return }
+        guard let persisted else {
+            if isDirty {
+                // Unsaved work must not vanish with the scenario: keep the draft and say what happened.
+                isDeletedElsewhere = true
+                hasUnresolvedExternalUpdate = false
+            } else if !isDeletedElsewhere {
+                close()
+            }
+            return
+        }
+        let hadUnsavedEdits = isDirty || isDeletedElsewhere
+        isDeletedElsewhere = false
+        baseline = persisted
+        guard hadUnsavedEdits else {
+            // Nothing of the user's at stake: just follow the library.
+            draft = persisted
+            return
+        }
+        // Unsaved edits stay; "保存" would overwrite what just changed, so that needs a decision (unless the
+        // other side happened to arrive at the same content).
+        hasUnresolvedExternalUpdate = Self.comparable(draft) != Self.comparable(persisted)
+    }
+
+    /// Unsaved edits sit on top of a copy the library has replaced since, and nobody has decided yet which wins.
+    private var needsExternalUpdateDecision: Bool {
+        hasUnresolvedExternalUpdate && isDirty
+    }
+
     private var deleteConfirmMessage: String {
         var message = "确定要删除场景「\(baseline.name)」吗？"
         if store.activeScenarioID == scenarioID {
@@ -908,9 +1020,14 @@ private struct IOSScenarioEditorView: View {
 
     @ViewBuilder
     private var statusSection: some View {
+        if isDeletedElsewhere {
+            deletedElsewhereSection
+        } else if needsExternalUpdateDecision {
+            externalUpdateSection
+        }
         if isDirty || errorMessage != nil || noticeMessage != nil {
             Section {
-                if isDirty {
+                if isDirty, !isDeletedElsewhere {
                     HStack {
                         Label("有未保存的修改", systemImage: "pencil.circle.fill")
                             .font(.callout)
@@ -922,7 +1039,8 @@ private struct IOSScenarioEditorView: View {
                         .buttonStyle(.borderless)
                     }
                 }
-                if let errorMessage {
+                if let errorMessage, !showsProblems {
+                    // Problems found by the shared rules are shown next to the inputs instead.
                     Text(errorMessage)
                         .font(.callout)
                         .foregroundStyle(XDialTheme.failed)
@@ -932,17 +1050,54 @@ private struct IOSScenarioEditorView: View {
                         .foregroundStyle(XDialTheme.connected)
                 }
             } footer: {
-                if isDirty {
+                if isDirty, !isDeletedElsewhere {
                     Text("改动只在本页暂存，点右上角「保存」才写入配置库；点「取消」或「还原」可放弃。")
                 }
             }
         }
     }
 
-    private func basicsSection(catalog: IOSTargetCatalog) -> some View {
-        Section("基本信息") {
+    /// The library's copy changed under unsaved edits: one of the two has to give way.
+    private var externalUpdateSection: some View {
+        Section {
+            Label("此场景已在别处更新", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(XDialTheme.connecting)
+            Button("用最新的（放弃我的修改）", role: .destructive) {
+                revert()
+            }
+            Button("保留我的修改（保存时覆盖）") {
+                hasUnresolvedExternalUpdate = false
+            }
+        } footer: {
+            Text("你编辑期间，配置库里的这个场景被改过了（比如订阅自动更新）。保存会用这一页的内容整体覆盖那个版本，所以请先选一个。")
+        }
+    }
+
+    /// The scenario is gone from the library but the draft is still here.
+    private var deletedElsewhereSection: some View {
+        Section {
+            Label("此场景已在别处被删除", systemImage: "trash.slash.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(XDialTheme.failed)
+            Button("另存为新场景") {
+                saveAsNewScenario()
+            }
+            Button("放弃修改", role: .destructive) {
+                close()
+            }
+        } footer: {
+            Text("配置库里已经没有这个场景了，你的修改还留在这一页。可以把它另存为一个新场景，或者放弃。")
+        }
+    }
+
+    private func basicsSection(catalog: IOSTargetCatalog, problems: [XDialEditorProblem]) -> some View {
+        // An empty fallback is "direct" to the compiler and to the shared rules.
+        let fallbackID = draft.finalLineID.isEmpty ? XDialConstants.lineDirect : draft.finalLineID
+        return Section("基本信息") {
             TextField("名称", text: $draft.name)
                 .focused($isNameFieldFocused)
+            IOSFieldProblemRows(problems: problems, fields: [.objectID, .name])
 
             Picker("图标", selection: Binding(
                 get: { ScenarioIconCatalog.pickerSelectionKey(for: draft.icon) },
@@ -957,18 +1112,24 @@ private struct IOSScenarioEditorView: View {
                 }
             }
 
-            IOSExitPickerRow(title: "兜底出口", valueLabel: catalog.exitLabel(draft.finalLineID)) {
+            IOSExitPickerRow(title: "兜底出口", valueLabel: catalog.exitLabel(fallbackID)) {
                 isNameFieldFocused = false
                 exitPicker = .fallback
             }
-            if let problem = catalog.routeTargetProblem(draft.finalLineID) {
-                staleHint("兜底出口已失效：\(problem)。请改选一个可用出口。")
+            if let reason = catalog.unavailableReason(fallbackID) {
+                staleHint("兜底出口已失效：\(reason)。请改选一个可用出口。")
             }
+            IOSFieldProblemRows(problems: problems, fields: [.finalTarget])
         }
     }
 
-    private func rulesSection(catalog: IOSTargetCatalog, ruleSetNames: [String: String]) -> some View {
+    private func rulesSection(
+        catalog: IOSTargetCatalog,
+        ruleSetNames: [String: String],
+        problems: [XDialEditorProblem]
+    ) -> some View {
         Section("规则列表（自上而下匹配）") {
+            IOSFieldProblemRows(problems: problems, fields: [.rules])
             if draft.rules.isEmpty {
                 Text("当前场景暂无规则，所有流量均走兜底出口。")
                     .font(.caption)
@@ -1077,8 +1238,11 @@ private struct IOSScenarioEditorView: View {
             if knownRuleSetName == nil {
                 staleHint("规则集已失效（库里已不存在），请删除这条规则。")
             }
-            if let problem = catalog.routeTargetProblem(rule.lineID) {
-                staleHint("出口已失效：\(problem)。请改选一个可用出口。")
+            if let reason = catalog.unavailableReason(rule.lineID) {
+                // A stopped rule does not route anything; only an exit that is gone altogether blocks the save.
+                staleHint(rule.isEnabled || catalog.isMissingTarget(rule.lineID)
+                    ? "出口已失效：\(reason)。请改选一个可用出口。"
+                    : "出口已失效：\(reason)。这条规则停用着，暂不影响保存；启用前请改选出口。")
             }
         }
         .padding(.vertical, 2)
@@ -1172,9 +1336,12 @@ private struct IOSScenarioEditorView: View {
         noticeMessage = nil
     }
 
+    /// Drops the draft for what the library holds now ("还原", and "用最新的" after a change made elsewhere).
     private func revert() {
         isNameFieldFocused = false
         draft = baseline
+        hasUnresolvedExternalUpdate = false
+        showsProblems = false
         errorMessage = nil
         noticeMessage = nil
     }
@@ -1198,18 +1365,28 @@ private struct IOSScenarioEditorView: View {
     private func save() {
         isNameFieldFocused = false
         noticeMessage = nil
+        if isDeletedElsewhere {
+            saveAsNewScenario()
+            return
+        }
+        if needsExternalUpdateDecision {
+            // Saving overwrites what changed elsewhere: ask first.
+            showExternalUpdateDialog = true
+            return
+        }
         var candidate = draft
         candidate.name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let problem = localProblem(in: candidate) {
-            errorMessage = problem
-            showSaveFailure = true
+        let problems = XDialEditorValidation.problems(for: candidate, in: store.library)
+        guard problems.isEmpty else {
+            refuse(problems)
             return
         }
         do {
             try store.upsertScenario(candidate)
             draft = candidate
             baseline = candidate
+            showsProblems = false
             errorMessage = nil
             noticeMessage = store.connectionPhase.isConnected && store.hasPendingRuntimeChanges
                 ? "场景已保存。当前连接仍在用旧配置，点底部「立即应用」后生效。"
@@ -1220,28 +1397,40 @@ private struct IOSScenarioEditorView: View {
         }
     }
 
-    /// Plain-language pre-check for the mistakes the core validator would reject with index-based paths.
-    private func localProblem(in candidate: XDialScenario) -> String? {
-        guard !candidate.name.isEmpty else {
-            return "场景名称不能为空"
+    /// The scenario this draft belonged to was deleted: store the draft under a new ID and keep editing that one.
+    private func saveAsNewScenario() {
+        isNameFieldFocused = false
+        noticeMessage = nil
+        var candidate = draft
+        candidate.name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.id = store.suggestedObjectID(basedOn: candidate.name, kind: .scenario)
+        let problems = XDialEditorValidation.problems(for: candidate, in: store.library, isNew: true)
+        guard problems.isEmpty else {
+            refuse(problems)
+            return
         }
-        let catalog = IOSTargetCatalog(library: store.library)
-        if let problem = catalog.routeTargetProblem(candidate.finalLineID) {
-            return "兜底出口已失效（\(problem)），请先改选一个可用出口。"
+        do {
+            try store.createScenario(candidate)
+            scenarioID = candidate.id
+            draft = candidate
+            baseline = candidate
+            isDeletedElsewhere = false
+            hasUnresolvedExternalUpdate = false
+            showsProblems = false
+            errorMessage = nil
+            noticeMessage = "已另存为新场景「\(candidate.name)」。要用它，到「连接」页的网络场景里切换。"
+        } catch {
+            errorMessage = editorSaveFailureMessage(error, store: store)
+            showSaveFailure = true
         }
-        let ruleSetNames = store.library.ruleSetNameMap()
-        for (index, rule) in candidate.rules.enumerated() {
-            if ruleSetNames[rule.ruleSetID] == nil {
-                return "第 \(index + 1) 条规则引用的规则集已不存在，请删除这条规则。"
-            }
-            if catalog.isMissingTarget(rule.lineID) {
-                return "第 \(index + 1) 条规则的出口已不存在，请改选一个可用出口。"
-            }
-            if rule.isEnabled, let problem = catalog.routeTargetProblem(rule.lineID) {
-                return "第 \(index + 1) 条规则的出口已失效（\(problem)），请改选出口或先停用这条规则。"
-            }
-        }
-        return nil
+    }
+
+    /// A save the shared scenario rules (`XDialEditorValidation.problems(for:)`) refused: every problem goes next to
+    /// its input, and the alert says what to fix first.
+    private func refuse(_ problems: [XDialEditorProblem]) {
+        showsProblems = true
+        errorMessage = problems.summary
+        showSaveFailure = true
     }
 }
 
@@ -1256,10 +1445,8 @@ private struct IOSSourceEditorSheet: View {
     @State private var url: String
     @State private var intervalText: String
     @State private var errorMessage: String?
-
-    /// Shared scheduler lower bound: sources are only checked while the app is open / returns to foreground.
-    private static let minimumAutoUpdateMinutes = 15
-    private static let maximumAutoUpdateMinutes = 43_200
+    /// A save was refused by the shared rules: the problems are worked out live and shown next to the inputs.
+    @State private var showsProblems = false
 
     init(store: AppStore, source: XDialSource) {
         self.store = store
@@ -1273,17 +1460,34 @@ private struct IOSSourceEditorSheet: View {
         !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// The source as the library holds it right now. `source` is only what the sheet was opened with: a refresh
+    /// that finishes while the sheet is open moves `updatedAt` and the warnings on.
+    private var currentSource: XDialSource? {
+        store.library.sources.first { $0.id == source.id }
+    }
+
     var body: some View {
-        NavigationStack {
+        let shown = currentSource ?? source
+        let problems = showsProblems ? checkedDraft().problems : []
+        return NavigationStack {
             Form {
+                if currentSource == nil {
+                    IOSDeletedElsewhereNotice(kindName: "来源")
+                }
                 Section {
                     LabeledContent("来源 ID", value: source.id)
-                    LabeledContent("类型", value: sourceKindLabel(resolvedKind, hasURL: hasURL))
+                    LabeledContent(
+                        "类型",
+                        value: XDialConstants.sourceKindDisplayName(Self.resolvedKind(shown.kind, hasURL: hasURL), hasURL: hasURL)
+                    )
+                    IOSFieldProblemRows(problems: problems, fields: [.objectID, .kind])
                     TextField("名称", text: $name)
+                    IOSFieldProblemRows(problems: problems, fields: [.name])
                     TextField("订阅链接（https://…，可留空）", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                    IOSFieldProblemRows(problems: problems, fields: [.url])
                 } header: {
                     Text("来源信息")
                 } footer: {
@@ -1296,17 +1500,23 @@ private struct IOSSourceEditorSheet: View {
                     Section {
                         TextField("留空或 0 = 不自动更新", text: $intervalText)
                             .keyboardType(.numberPad)
+                        IOSFieldProblemRows(problems: problems, fields: [.autoUpdateInterval])
                     } header: {
-                        Text("自动更新间隔（分钟，App 打开时检查，最小 \(Self.minimumAutoUpdateMinutes)）")
+                        Text("自动更新间隔（分钟，App 打开时检查，\(XDialEditorValidation.autoUpdateMinimumMinutes)–\(XDialEditorValidation.autoUpdateMaximumMinutes)）")
                     } footer: {
                         Text("只在 App 运行或回到前台时检查是否到期，App 没打开期间不会后台更新。")
                     }
                 }
 
-                if formattedSourceUpdateTime(source) != nil || store.subscriptionAutoUpdateErrors[source.id] != nil {
+                if formattedSourceUpdateTime(shown) != nil
+                    || (shown.autoUpdateIntervalMinutes ?? 0) > 0
+                    || store.subscriptionAutoUpdateErrors[source.id] != nil {
                     Section("更新状态") {
-                        if let updated = formattedSourceUpdateTime(source) {
+                        if let updated = formattedSourceUpdateTime(shown) {
                             LabeledContent("上次更新", value: updated)
+                        }
+                        if currentSource != nil, (shown.autoUpdateIntervalMinutes ?? 0) > 0 {
+                            IOSSourceAutoUpdateLine(store: store, source: shown)
                         }
                         if let failure = store.subscriptionAutoUpdateErrors[source.id] {
                             Text("上次自动更新失败：\(failure)")
@@ -1316,7 +1526,7 @@ private struct IOSSourceEditorSheet: View {
                     }
                 }
 
-                if let warnings = source.importWarnings, !warnings.isEmpty {
+                if let warnings = shown.importWarnings, !warnings.isEmpty {
                     Section("导入提示") {
                         ForEach(warnings, id: \.self) { warning in
                             Text(warning)
@@ -1327,6 +1537,17 @@ private struct IOSSourceEditorSheet: View {
                 }
             }
             .modifier(IOSEditorErrorBanner(message: $errorMessage))
+            .onChange(of: problems) { _, current in
+                guard showsProblems else { return }
+                if current.isEmpty {
+                    // Everything the refused save complained about has been fixed.
+                    showsProblems = false
+                    errorMessage = nil
+                } else {
+                    // The banner follows what is still wrong.
+                    errorMessage = editorProblemsBannerText(current)
+                }
+            }
             .navigationTitle("编辑订阅来源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1342,56 +1563,74 @@ private struct IOSSourceEditorSheet: View {
 
     /// `core/subscription` marks a source "subscription" when it has a URL and "imported" when it does not;
     /// keep that pairing when the link is added or removed here. Manual / seed sources keep their kind.
-    private var resolvedKind: String {
-        switch source.kind {
+    private static func resolvedKind(_ kind: String, hasURL: Bool) -> String {
+        switch kind {
         case XDialConstants.sourceSubscription, XDialConstants.sourceImported, "":
             return hasURL ? XDialConstants.sourceSubscription : XDialConstants.sourceImported
         default:
-            return source.kind
+            return kind
         }
+    }
+
+    /// The source as a save would write it, and what the shared source rules say about it. Written on top of the
+    /// source as the library holds it NOW, and only where something was changed here: writing back the copy this
+    /// sheet was opened with would undo a refresh that finished meanwhile (its `updatedAt` and warnings would be
+    /// the old ones again, and the source would at once be "due"). `nil` when the source is gone.
+    private func checkedDraft() -> (source: XDialSource?, problems: [XDialEditorProblem]) {
+        guard var updated = currentSource else {
+            return (nil, [])
+        }
+        var problems: [XDialEditorProblem] = []
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Only read while there is a link (the field is hidden otherwise and a link-less source keeps no interval).
+        var parsedInterval: Int?
+        if !cleanURL.isEmpty {
+            switch XDialEditorValidation.normalizedAutoUpdateMinutes(intervalText) {
+            case .success(let minutes):
+                parsedInterval = minutes
+            case .failure(let problem):
+                problems.append(problem)
+                parsedInterval = source.autoUpdateIntervalMinutes
+            }
+        }
+
+        if cleanName != source.name {
+            updated.name = cleanName
+        }
+        if cleanURL != (source.url ?? "") {
+            updated.url = cleanURL.nilIfEmpty
+        }
+        let openedInterval = source.autoUpdateIntervalMinutes.flatMap { $0 > 0 ? $0 : nil }
+        if parsedInterval != openedInterval {
+            updated.autoUpdateIntervalMinutes = parsedInterval
+        }
+        let resultHasURL = !(updated.url ?? "").isEmpty
+        if !resultHasURL {
+            // No link means nothing to fetch: drop the interval instead of leaving a stale value behind.
+            updated.autoUpdateIntervalMinutes = nil
+        }
+        updated.kind = Self.resolvedKind(updated.kind, hasURL: resultHasURL)
+
+        let typedFields = Set(problems.map(\.field))
+        problems += XDialEditorValidation.problems(for: updated, in: store.library)
+            .filter { !typedFields.contains($0.field) }
+        return (updated, problems)
     }
 
     private func save() {
         errorMessage = nil
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
-            errorMessage = "来源名称不能为空"
+        let checked = checkedDraft()
+        guard let updated = checked.source else {
+            errorMessage = "这个来源已经不在配置库里了（在别处被删除），无法保存。"
             return
         }
-
-        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanURL.isEmpty, cleanURL != (source.url ?? ""),
-           let problem = httpURLProblem(cleanURL, label: "订阅链接") {
-            errorMessage = problem
+        guard checked.problems.isEmpty else {
+            showsProblems = true
+            errorMessage = editorProblemsBannerText(checked.problems)
             return
         }
-
-        var parsedInterval: Int?
-        if !cleanURL.isEmpty {
-            let cleanIntervalText = intervalText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanIntervalText.isEmpty {
-                guard let minutes = Int(cleanIntervalText), minutes >= 0 else {
-                    errorMessage = "自动更新间隔必须是整数分钟（留空或 0 表示不自动更新）"
-                    return
-                }
-                // An untouched legacy value below the new minimum is left as is; only new input is range-checked.
-                let isUnchanged = minutes == (source.autoUpdateIntervalMinutes ?? 0)
-                if minutes > 0, !isUnchanged,
-                   !(Self.minimumAutoUpdateMinutes...Self.maximumAutoUpdateMinutes).contains(minutes) {
-                    errorMessage = "自动更新间隔需在 \(Self.minimumAutoUpdateMinutes)–\(Self.maximumAutoUpdateMinutes) 分钟之间（留空或 0 表示不自动更新）"
-                    return
-                }
-                parsedInterval = minutes > 0 ? minutes : nil
-            }
-        }
-
-        var updated = source
-        updated.name = cleanName
-        updated.kind = resolvedKind
-        updated.url = cleanURL.nilIfEmpty
-        // No link means nothing to fetch: drop the interval instead of leaving a stale value behind.
-        updated.autoUpdateIntervalMinutes = parsedInterval
-
         do {
             try store.upsertSource(updated)
             dismiss()
@@ -1403,48 +1642,46 @@ private struct IOSSourceEditorSheet: View {
 
 // MARK: - Subscription Import Sheet
 
+/// One form for all three ways in: a link, pasted text, or a file picked beforehand (`file`). Nothing is
+/// imported until "导入" is pressed here.
 private struct IOSSubscriptionImportSheet: View {
     @Bindable var store: AppStore
+    let file: IOSImportedFile?
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name = ""
+    @State private var name: String
     @State private var url = ""
     @State private var rawText = ""
     @State private var useText = false
     @State private var linesOnly = false
+    /// This sheet's own import is running (`store.isBusy` alone is also true for someone else's refresh).
+    @State private var isImporting = false
     @State private var errorMessage: String?
 
-    private var canImport: Bool {
-        guard !store.isBusy else { return false }
-        let hasName = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let payload = useText ? rawText : url
-        let hasPayload = !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasName && hasPayload
+    init(store: AppStore, file: IOSImportedFile? = nil) {
+        self.store = store
+        self.file = file
+        _name = State(initialValue: file?.suggestedName ?? "")
     }
+
+    private var hasRequiredInput: Bool {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if file != nil {
+            return true
+        }
+        let payload = useText ? rawText : url
+        return !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static let activationNote = "配置库里还只有未改动的默认场景时，导入后会自动选用导入的结果；否则不改当前选中的场景。"
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextField("来源名称", text: $name)
-                    Toggle("粘贴文本而非链接", isOn: $useText)
-                    if useText {
-                        TextEditor(text: $rawText)
-                            .frame(minHeight: 150)
-                            .font(.caption.monospaced())
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    } else {
-                        TextField("https://...", text: $url)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                    }
-                } footer: {
-                    Text((useText
-                        ? "粘贴的内容只导入这一次，之后不能刷新。"
-                        : "用链接导入的来源以后可以刷新、自动更新。")
-                        + "配置库里还只有未改动的默认场景时，导入后会自动选用导入的结果；否则不改当前选中的场景。")
+                if let file {
+                    fileSection(file)
+                } else {
+                    linkOrTextSection
                 }
 
                 Section {
@@ -1454,19 +1691,27 @@ private struct IOSSubscriptionImportSheet: View {
                         ? "只导入节点，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。"
                         : "除了节点，还会导入订阅自带的线路组和分流规则（规则集），并创建一个可直接使用的同名场景。")
                 }
+
+                if store.isBusy && !isImporting {
+                    Section {
+                        Label("正在进行另一项导入或刷新，等它完成后才能导入。", systemImage: "hourglass")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .modifier(IOSEditorErrorBanner(message: $errorMessage))
-            .navigationTitle("导入订阅")
+            .navigationTitle(file == nil ? "导入订阅" : "导入文件")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(store.isBusy ? "导入中..." : "导入") {
+                    Button(isImporting ? "导入中..." : "导入") {
                         Task { await runImport() }
                     }
-                    .disabled(!canImport)
+                    .disabled(!hasRequiredInput || store.isBusy)
                 }
             }
             .onChange(of: useText) { _, _ in
@@ -1475,25 +1720,70 @@ private struct IOSSubscriptionImportSheet: View {
         }
     }
 
+    private func fileSection(_ file: IOSImportedFile) -> some View {
+        Section {
+            TextField("来源名称", text: $name)
+            LabeledContent("文件", value: file.fileName)
+            LabeledContent("大小", value: file.data.count.formatted(.byteCount(style: .file)))
+        } footer: {
+            Text("文件内容只导入这一次，之后不能刷新。" + Self.activationNote)
+        }
+    }
+
+    private var linkOrTextSection: some View {
+        Section {
+            TextField("来源名称", text: $name)
+            Toggle("粘贴文本而非链接", isOn: $useText)
+            if useText {
+                TextEditor(text: $rawText)
+                    .frame(minHeight: 150)
+                    .font(.caption.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            } else {
+                TextField("https://...", text: $url)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+            }
+        } footer: {
+            Text((useText
+                ? "粘贴的内容只导入这一次，之后不能刷新。"
+                : "用链接导入的来源以后可以刷新、自动更新。")
+                + Self.activationNote)
+        }
+    }
+
     private func runImport() async {
         errorMessage = nil
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only the input of the selected way in is used; the others never leak into the source.
+        var content: Data?
+        var cleanURL = ""
+        if let file {
+            content = file.data
+        } else if useText {
+            content = Data(rawText.utf8)
+        } else {
+            cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let problem = XDialEditorValidation.httpURLProblem(cleanURL, label: "订阅链接") {
+                errorMessage = problem
+                return
+            }
+        }
+
+        isImporting = true
+        defer { isImporting = false }
         do {
-            let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Only the field of the selected mode is used; the other one never leaks into the source.
-            if useText {
+            if let content {
                 _ = try await store.importSubscriptionAsync(
-                    content: Data(rawText.utf8),
+                    content: content,
                     name: cleanName,
                     sourceURL: nil,
                     linesOnly: linesOnly,
                     activateAfterImport: true
                 )
             } else {
-                let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let problem = httpURLProblem(cleanURL, label: "订阅链接") {
-                    errorMessage = problem
-                    return
-                }
                 _ = try await store.importSubscription(
                     fromURL: cleanURL,
                     name: cleanName,
@@ -1513,6 +1803,9 @@ private struct IOSSubscriptionImportSheet: View {
 private struct IOSLineEditorSheet: View {
     @Bindable var store: AppStore
     let existingLine: XDialLine?
+    /// The line's secrets as they were when the sheet opened: a secret that was not retyped is not written back,
+    /// so one a subscription update rotated meanwhile survives the save.
+    private let openedSecrets: [String: String]
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -1571,22 +1864,32 @@ private struct IOSLineEditorSheet: View {
     @State private var sshPrivateKeyInput = ""
     @State private var isReplacingSSHKey = false
 
-    @State private var errorMessage: String?
+    /// Switching protocols emptied a password / UUID / key that had been filled in; said out loud in the form.
+    @State private var clearedCredentialsOnTypeChange = false
+    /// The kind of TLS block the SNI / insecure / fingerprint inputs currently describe. It stays put while a
+    /// protocol without TLS is selected, so going there and back does not lose what was typed.
+    @State private var tlsInputsFamily: TLSFamily
 
-    private static let supportedLineTypes: [(id: String, title: String)] = [
-        (XDialConstants.lineTypeShadowsocks, "Shadowsocks"),
-        (XDialConstants.lineTypeTrojan, "Trojan"),
-        (XDialConstants.lineTypeVMess, "VMess"),
-        (XDialConstants.lineTypeVLESS, "VLESS"),
-        (XDialConstants.lineTypeHysteria2, "Hysteria2"),
-        (XDialConstants.lineTypeTUIC, "TUIC"),
-        (XDialConstants.lineTypeAnyTLS, "AnyTLS"),
-        (XDialConstants.lineTypeSOCKS, "SOCKS5"),
-        (XDialConstants.lineTypeHTTP, "HTTP"),
-        (XDialConstants.lineTypeSSH, "SSH"),
-        (XDialConstants.lineTypeOpenConnect, "OpenConnect / AnyConnect"),
-        (XDialConstants.lineTypeTailscale, "Tailscale"),
-        (XDialConstants.lineTypeWireGuard, "WireGuard")
+    @State private var errorMessage: String?
+    /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
+    /// inputs, until there are none left.
+    @State private var showsProblems = false
+
+    /// In the order of the protocol picker; shown by their shared display names.
+    private static let supportedLineTypes: [String] = [
+        XDialConstants.lineTypeShadowsocks,
+        XDialConstants.lineTypeTrojan,
+        XDialConstants.lineTypeVMess,
+        XDialConstants.lineTypeVLESS,
+        XDialConstants.lineTypeHysteria2,
+        XDialConstants.lineTypeTUIC,
+        XDialConstants.lineTypeAnyTLS,
+        XDialConstants.lineTypeSOCKS,
+        XDialConstants.lineTypeHTTP,
+        XDialConstants.lineTypeSSH,
+        XDialConstants.lineTypeOpenConnect,
+        XDialConstants.lineTypeTailscale,
+        XDialConstants.lineTypeWireGuard
     ]
 
     /// sing-box `option.OpenConnect.Flavor` enum.
@@ -1643,6 +1946,55 @@ private struct IOSLineEditorSheet: View {
         lineType != XDialConstants.lineTypeHysteria2 && lineType != XDialConstants.lineTypeTUIC
     }
 
+    /// Shadowsocks and the transport-capable protocols read `multiplex`.
+    private static func readsMultiplex(_ lineType: String) -> Bool {
+        lineType == XDialConstants.lineTypeShadowsocks || supportsTransport(lineType)
+    }
+
+    /// Which `tls` block a protocol reads. The proxy protocols share one (SNI, fingerprint, …); OpenConnect uses
+    /// the block for its gateway certificate; the rest read none. Settings never cross from one kind to another.
+    private enum TLSFamily {
+        case proxy
+        case openConnect
+        case none
+    }
+
+    private static func tlsFamily(_ lineType: String) -> TLSFamily {
+        if lineType == XDialConstants.lineTypeOpenConnect {
+            return .openConnect
+        }
+        return tlsMode(for: lineType) == .unsupported ? .none : .proxy
+    }
+
+    /// What the UUID / password inputs start with for `type`: the stored secret of `line` (a line of that very
+    /// protocol), or nothing. A stored SSH private key is never loaded into an input.
+    private static func credentialInputs(
+        for line: XDialLine?,
+        type: String,
+        credentials: [String: String]
+    ) -> (uuid: String, secret: String, sshUsesPrivateKey: Bool) {
+        let storedCred = line?.credentialRef.flatMap { credentials[$0] } ?? ""
+        switch type {
+        case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
+            // The compiler prefers the inline `uuid` and falls back to the credential.
+            return (line?.uuid?.nilIfEmpty ?? storedCred, "", false)
+        case XDialConstants.lineTypeTUIC:
+            if let explicitUUID = line?.uuid?.nilIfEmpty {
+                return (explicitUUID, storedCred, false)
+            }
+            return (storedCred, "", false)
+        case XDialConstants.lineTypeTailscale, XDialConstants.lineTypeWireGuard:
+            return ("", "", false)
+        case XDialConstants.lineTypeSSH:
+            // `core/compiler` treats an SSH credential containing "-----BEGIN" as a private key, anything else
+            // as a password. A key is multi-line and must not be shown: it never goes into the password field.
+            let isKey = storedCred.contains("-----BEGIN")
+            return ("", isKey ? "" : storedCred, isKey)
+        default:
+            return ("", storedCred, false)
+        }
+    }
+
     private static func usesUUID(_ lineType: String) -> Bool {
         lineType == XDialConstants.lineTypeVMess
             || lineType == XDialConstants.lineTypeVLESS
@@ -1673,12 +2025,21 @@ private struct IOSLineEditorSheet: View {
         (tls?.enabled ?? false) || (tls?.reality?.enabled ?? false)
     }
 
+    /// Whether the TLS switch starts on. A line that already is a TLS-capable proxy keeps its state when the
+    /// protocol changes to another one of them (its `tls` block is carried over on save).
     private static func initialTLSEnabled(existingLine: XDialLine?, type: String) -> Bool {
         if tlsMode(for: type) == .forced {
             return true
         }
-        if let existingLine, existingLine.type == type {
-            return effectiveTLSEnabled(existingLine.tls)
+        if let existingLine {
+            switch tlsMode(for: existingLine.type) {
+            case .forced:
+                return true
+            case .optional:
+                return effectiveTLSEnabled(existingLine.tls)
+            case .unsupported:
+                break
+            }
         }
         return defaultTLSEnabled(for: type)
     }
@@ -1689,41 +2050,34 @@ private struct IOSLineEditorSheet: View {
         let line = existingLine
         let initialType = line?.type ?? XDialConstants.lineTypeVLESS
 
+        var opened: [String: String] = [:]
+        for ref in line?.credentialRefs ?? [] {
+            if let value = store.credentials[ref] {
+                opened[ref] = value
+            }
+        }
+        self.openedSecrets = opened
+
         _id = State(initialValue: line?.id ?? "")
         _name = State(initialValue: line?.name ?? "")
         _type = State(initialValue: initialType)
         _enabled = State(initialValue: line?.enabled ?? true)
         _server = State(initialValue: line?.server ?? "")
-        _serverPortText = State(initialValue: line?.serverPort.map(String.init) ?? (line == nil ? "443" : ""))
+        // A new line starts with the protocol's usual port where it has one; never filled in at save time.
+        _serverPortText = State(
+            initialValue: line?.serverPort.map(String.init)
+                ?? (line == nil ? XDialEditorValidation.defaultPortText(forLineType: initialType) : "")
+        )
         _username = State(initialValue: line?.username ?? "")
         _method = State(initialValue: line?.method ?? (line == nil ? "aes-256-gcm" : ""))
         _flow = State(initialValue: line?.flow ?? "")
 
-        let storedCred = line?.credentialRef.flatMap { store.credentials[$0] } ?? ""
-        // `core/compiler` treats an SSH credential containing "-----BEGIN" as a private key, anything else as a password.
-        let storedIsSSHKey = initialType == XDialConstants.lineTypeSSH && storedCred.contains("-----BEGIN")
-        _sshUsesPrivateKey = State(initialValue: storedIsSSHKey)
-        if initialType == XDialConstants.lineTypeVMess || initialType == XDialConstants.lineTypeVLESS {
-            // The compiler prefers the inline `uuid` and falls back to the credential.
-            _uuid = State(initialValue: line?.uuid?.nilIfEmpty ?? storedCred)
-            _secretInput = State(initialValue: "")
-        } else if initialType == XDialConstants.lineTypeTUIC {
-            if let explicitUUID = line?.uuid?.nilIfEmpty {
-                _uuid = State(initialValue: explicitUUID)
-                _secretInput = State(initialValue: storedCred)
-            } else {
-                _uuid = State(initialValue: storedCred)
-                _secretInput = State(initialValue: "")
-            }
-        } else if initialType == XDialConstants.lineTypeTailscale || initialType == XDialConstants.lineTypeWireGuard {
-            _uuid = State(initialValue: "")
-            _secretInput = State(initialValue: "")
-        } else {
-            _uuid = State(initialValue: "")
-            // A stored private key is multi-line and must not be shown: it never goes into the password field.
-            _secretInput = State(initialValue: storedIsSSHKey ? "" : storedCred)
-        }
+        let credentialInputs = Self.credentialInputs(for: line, type: initialType, credentials: store.credentials)
+        _uuid = State(initialValue: credentialInputs.uuid)
+        _secretInput = State(initialValue: credentialInputs.secret)
+        _sshUsesPrivateKey = State(initialValue: credentialInputs.sshUsesPrivateKey)
 
+        _tlsInputsFamily = State(initialValue: Self.tlsFamily(initialType))
         _tlsEnabled = State(initialValue: Self.initialTLSEnabled(existingLine: line, type: initialType))
         _tlsServerName = State(initialValue: line?.tls?.serverName ?? "")
         _tlsInsecure = State(initialValue: line?.tls?.insecure ?? false)
@@ -1763,40 +2117,60 @@ private struct IOSLineEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let problems = showsProblems ? checkedDraft().problems : []
+        return NavigationStack {
             Form {
+                if existingLine != nil, currentLine == nil {
+                    IOSDeletedElsewhereNotice(kindName: "线路")
+                }
                 Section("基本信息") {
                     TextField(existingLine == nil ? "线路 ID（留空自动生成）" : "线路 ID", text: $id)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .disabled(existingLine != nil)
+                    IOSFieldProblemRows(problems: problems, fields: [.objectID])
                     TextField("显示名称", text: $name)
+                    IOSFieldProblemRows(problems: problems, fields: [.name])
                     Picker("协议类型", selection: $type) {
-                        ForEach(Self.supportedLineTypes, id: \.id) { item in
-                            Text(item.title).tag(item.id)
+                        ForEach(Self.supportedLineTypes, id: \.self) { lineType in
+                            Text(XDialConstants.lineTypeDisplayName(lineType)).tag(lineType)
                         }
                     }
-                    .onChange(of: type) { _, nextType in
-                        tlsEnabled = Self.initialTLSEnabled(existingLine: existingLine, type: nextType)
-                        errorMessage = nil
+                    .onChange(of: type) { previousType, nextType in
+                        protocolChanged(from: previousType, to: nextType)
                     }
+                    IOSFieldProblemRows(problems: problems, fields: [.type])
                     Toggle("启用该线路", isOn: $enabled)
                 }
 
+                otherProblemsSection(problems)
+                protocolChangeNotes
+
                 if type == XDialConstants.lineTypeOpenConnect {
-                    openConnectSection
+                    openConnectSection(problems)
                     openConnectTLSSection
                 } else if type == XDialConstants.lineTypeTailscale {
-                    tailscaleSection
+                    tailscaleSection(problems)
                 } else if type == XDialConstants.lineTypeWireGuard {
-                    wireGuardSection
+                    wireGuardSection(problems)
                 } else {
-                    proxySection
-                    tlsSection
-                    transportSection
+                    proxySection(problems)
+                    tlsSection(problems)
+                    transportSection(problems)
                 }
             }
             .modifier(IOSEditorErrorBanner(message: $errorMessage))
+            .onChange(of: problems) { _, current in
+                guard showsProblems else { return }
+                if current.isEmpty {
+                    // Everything the refused save complained about has been fixed.
+                    showsProblems = false
+                    errorMessage = nil
+                } else {
+                    // The banner follows what is still wrong.
+                    errorMessage = editorProblemsBannerText(current)
+                }
+            }
             .navigationTitle(existingLine == nil ? "新建线路" : "编辑线路")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1805,6 +2179,114 @@ private struct IOSLineEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
+                }
+            }
+        }
+    }
+
+    /// The line as the library holds it right now. `existingLine` is only what the sheet was opened with.
+    private var currentLine: XDialLine? {
+        guard let existingLine else { return nil }
+        return store.library.lines.first { $0.id == existingLine.id }
+    }
+
+    /// What a save builds on (`currentLine`); the opened copy only stands in once the line is gone.
+    private var storedLine: XDialLine? {
+        currentLine ?? existingLine
+    }
+
+    /// A different protocol never inherits secrets: the password / UUID / key inputs are emptied (a Trojan
+    /// password must not quietly become an SSH password), and so are TLS inputs that belong to another kind of
+    /// TLS block. Going back to the protocol the line is stored with reloads what is stored.
+    private func protocolChanged(from previousType: String, to nextType: String) {
+        errorMessage = nil
+        // The usual port of the old protocol follows the protocol; a port the user typed stays.
+        serverPortText = XDialEditorValidation.portTextAfterTypeChange(serverPortText, from: previousType, to: nextType)
+        let stored = storedLine
+        let returnsToStoredType = stored?.type == nextType
+
+        let hadCredentialInput = !secretInput.isEmpty || !uuid.isEmpty || !sshPrivateKeyInput.isEmpty
+        let inputs = Self.credentialInputs(
+            for: returnsToStoredType ? stored : nil,
+            type: nextType,
+            credentials: store.credentials
+        )
+        uuid = inputs.uuid
+        secretInput = inputs.secret
+        sshUsesPrivateKey = inputs.sshUsesPrivateKey
+        sshPrivateKeyInput = ""
+        isReplacingSSHKey = false
+        // Stays up across further switches: until the stored protocol is selected again, nothing typed or
+        // stored before is in the inputs.
+        clearedCredentialsOnTypeChange = !returnsToStoredType && (hadCredentialInput || clearedCredentialsOnTypeChange)
+
+        let nextFamily = Self.tlsFamily(nextType)
+        if nextFamily != .none, nextFamily != tlsInputsFamily {
+            // Another kind of TLS block (a proxy's TLS vs. an OpenConnect gateway certificate): show what the
+            // stored line has of that kind, or start clean.
+            let storedTLS = stored.flatMap { Self.tlsFamily($0.type) == nextFamily ? $0.tls : nil }
+            tlsServerName = storedTLS?.serverName ?? ""
+            tlsInsecure = storedTLS?.insecure ?? false
+            utlsFingerprint = storedTLS?.utlsFingerprint ?? ""
+            tlsEnabled = Self.initialTLSEnabled(existingLine: stored, type: nextType)
+            tlsInputsFamily = nextFamily
+        } else if stored == nil || Self.tlsMode(for: nextType) == .forced {
+            tlsEnabled = Self.initialTLSEnabled(existingLine: stored, type: nextType)
+        }
+    }
+
+    /// Stored settings the selected protocol does not take over and that saving therefore drops; surfaced so the
+    /// cleanup is not silent. (TLS, transport and multiplex move along between protocols that both read them.)
+    private var droppedSettingsNote: String? {
+        guard let stored = storedLine, stored.type != type else { return nil }
+        var notes: [String] = []
+        var dropped: [String] = []
+        if stored.tls != nil, !Self.carriesTLS(from: stored.type, to: type) {
+            dropped.append("TLS")
+        }
+        if stored.transport != nil, !Self.carriesTransport(from: stored.type, to: type) {
+            dropped.append("传输层")
+        }
+        if stored.multiplex != nil, !Self.carriesMultiplex(from: stored.type, to: type) {
+            dropped.append("多路复用")
+        }
+        if !dropped.isEmpty {
+            notes.append("换到这个协议后，此线路原有的 \(dropped.joined(separator: "、")) 设置不再适用，保存后会清除。")
+        }
+        // `extra` is merged verbatim into the engine configuration; only the detour is protocol-agnostic.
+        let extraKeys = (stored.extra ?? [:]).keys.filter { $0 != "detour" }.sorted()
+        if !extraKeys.isEmpty {
+            notes.append("原协议的附加参数（\(extraKeys.joined(separator: "、"))）不适用于新协议，保存后会清除。")
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: "\n")
+    }
+
+    private static func carriesTLS(from storedType: String, to nextType: String) -> Bool {
+        tlsFamily(storedType) == .proxy && tlsFamily(nextType) == .proxy
+    }
+
+    private static func carriesTransport(from storedType: String, to nextType: String) -> Bool {
+        supportsTransport(storedType) && supportsTransport(nextType)
+    }
+
+    private static func carriesMultiplex(from storedType: String, to nextType: String) -> Bool {
+        readsMultiplex(storedType) && readsMultiplex(nextType)
+    }
+
+    @ViewBuilder
+    private var protocolChangeNotes: some View {
+        let dropped = droppedSettingsNote
+        if clearedCredentialsOnTypeChange || dropped != nil {
+            Section {
+                if clearedCredentialsOnTypeChange {
+                    Label("换了协议：之前填的密码 / UUID / 私钥不会带到新协议，请重新填写。", systemImage: "key.slash")
+                        .font(.callout)
+                        .foregroundStyle(XDialTheme.connecting)
+                }
+                if let dropped {
+                    Label(dropped, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(XDialTheme.connecting)
                 }
             }
         }
@@ -1819,29 +2301,83 @@ private struct IOSLineEditorSheet: View {
         }
     }
 
+    /// Fields the form has an input for with the current protocol; problems about any other field are listed in
+    /// `otherProblemsSection`.
+    private var inlineProblemFields: Set<XDialEditorProblem.Field> {
+        var fields: Set<XDialEditorProblem.Field> = [.objectID, .name, .type]
+        switch type {
+        case XDialConstants.lineTypeOpenConnect:
+            fields.formUnion([.server, .port, .secret, .openConnectToken, .openConnectCookie, .openConnectFlavor])
+        case XDialConstants.lineTypeTailscale:
+            fields.formUnion([.tailscaleControlURL, .tailscaleAuthKey])
+        case XDialConstants.lineTypeWireGuard:
+            fields.formUnion([.wireGuardLocalAddress, .wireGuardPrivateKey, .wireGuardPeer])
+        default:
+            fields.formUnion([.server, .port, .secret])
+            if Self.usesUUID(type) {
+                fields.insert(.uuid)
+            }
+            if type == XDialConstants.lineTypeVLESS {
+                fields.insert(.flow)
+            }
+            if type == XDialConstants.lineTypeShadowsocks {
+                fields.insert(.method)
+            }
+            if Self.tlsMode(for: type) != .unsupported {
+                fields.formUnion([.tls, .reality])
+            }
+            if Self.supportsTransport(type) {
+                fields.insert(.transport)
+            }
+        }
+        return fields
+    }
+
+    /// Problems about settings this form has no input for (they came with a subscription or from the CLI).
     @ViewBuilder
-    private var proxySection: some View {
+    private func otherProblemsSection(_ problems: [XDialEditorProblem]) -> some View {
+        let inline = inlineProblemFields
+        let others = problems.filter { !inline.contains($0.field) }
+        if !others.isEmpty {
+            Section {
+                IOSFieldProblemRows(problems: others, fields: Set(others.map(\.field)))
+            } header: {
+                Text("还需要修改")
+            } footer: {
+                Text("这几项在本页没有对应的输入框（来自订阅或命令行）：请在 Mac 版或命令行里改，或者更新订阅。")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func proxySection(_ problems: [XDialEditorProblem]) -> some View {
         Section("服务器与凭据") {
             TextField("服务器地址", text: $server)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.server])
             TextField("端口", text: $serverPortText)
                 .keyboardType(.numberPad)
+            IOSFieldProblemRows(problems: problems, fields: [.port])
 
             if Self.usesUUID(type) {
                 TextField("UUID（存于钥匙串）", text: $uuid)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                // VMess / VLESS keep the UUID in the credential slot and have no password field.
+                IOSFieldProblemRows(problems: problems, fields: Self.hasPasswordField(type) ? [.uuid] : [.uuid, .secret])
             }
             if type == XDialConstants.lineTypeVLESS {
                 TextField("Flow（可选，如 xtls-rprx-vision）", text: $flow)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                IOSFieldProblemRows(problems: problems, fields: [.flow])
             }
             if type == XDialConstants.lineTypeShadowsocks {
                 TextField("加密方式 (method)", text: $method)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                IOSFieldProblemRows(problems: problems, fields: [.method])
             }
             if Self.usesUsername(type) {
                 TextField("用户名（可选）", text: $username)
@@ -1849,24 +2385,31 @@ private struct IOSLineEditorSheet: View {
                     .autocorrectionDisabled()
             }
             if type == XDialConstants.lineTypeSSH {
-                sshCredentialFields
-            } else if type != XDialConstants.lineTypeVMess && type != XDialConstants.lineTypeVLESS {
+                sshCredentialFields(showsLiveKeyHint: !showsProblems)
+                IOSFieldProblemRows(problems: problems, fields: [.secret])
+            } else if Self.hasPasswordField(type) {
                 SecureField(secretFieldTitle, text: $secretInput)
+                IOSFieldProblemRows(problems: problems, fields: [.secret])
             }
         }
     }
 
+    /// VMess / VLESS have only the UUID; SSH has its own password / key inputs.
+    private static func hasPasswordField(_ lineType: String) -> Bool {
+        lineType != XDialConstants.lineTypeVMess && lineType != XDialConstants.lineTypeVLESS
+    }
+
     /// The line being edited already has an SSH private key in the keychain.
     private var hasStoredSSHPrivateKey: Bool {
-        guard let existingLine, existingLine.type == XDialConstants.lineTypeSSH,
-              let ref = existingLine.credentialRef, let stored = store.credentials[ref] else {
+        guard let stored = currentLine, stored.type == XDialConstants.lineTypeSSH,
+              let ref = stored.credentialRef, let secret = store.credentials[ref] else {
             return false
         }
-        return stored.contains("-----BEGIN")
+        return secret.contains("-----BEGIN")
     }
 
     @ViewBuilder
-    private var sshCredentialFields: some View {
+    private func sshCredentialFields(showsLiveKeyHint: Bool) -> some View {
         Picker("认证方式", selection: $sshUsesPrivateKey) {
             Text("密码").tag(false)
             Text("私钥").tag(true)
@@ -1875,6 +2418,15 @@ private struct IOSLineEditorSheet: View {
 
         if !sshUsesPrivateKey {
             SecureField("密码（存于钥匙串）", text: $secretInput)
+            // The compiler takes a secret with "-----BEGIN" for a private key, but a single-line field has already
+            // lost the line breaks. Said while typing, in the shared rules' words (after a refused save the same
+            // message is among the problems below).
+            if showsLiveKeyHint, XDialEditorValidation.looksLikeSSHPrivateKey(secretInput),
+               let problem = XDialEditorValidation.normalizedSSHPrivateKey(secretInput).problem {
+                Label("SSH 私钥格式不正确：\(problem)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(XDialTheme.failed)
+            }
         } else if hasStoredSSHPrivateKey && !isReplacingSSHKey {
             // A saved key is never echoed back; the user can only replace it.
             Button {
@@ -1909,11 +2461,12 @@ private struct IOSLineEditorSheet: View {
     }
 
     @ViewBuilder
-    private var tlsSection: some View {
+    private func tlsSection(_ problems: [XDialEditorProblem]) -> some View {
         switch Self.tlsMode(for: type) {
         case .forced:
             Section {
                 tlsDetailFields
+                IOSFieldProblemRows(problems: problems, fields: [.tls, .reality])
             } header: {
                 Text("TLS")
             } footer: {
@@ -1925,6 +2478,7 @@ private struct IOSLineEditorSheet: View {
                 if tlsEnabled {
                     tlsDetailFields
                 }
+                IOSFieldProblemRows(problems: problems, fields: [.tls, .reality])
             }
         case .unsupported:
             if type == XDialConstants.lineTypeSOCKS,
@@ -1953,7 +2507,7 @@ private struct IOSLineEditorSheet: View {
     }
 
     @ViewBuilder
-    private var transportSection: some View {
+    private func transportSection(_ problems: [XDialEditorProblem]) -> some View {
         if Self.supportsTransport(type) {
             Section("传输层") {
                 Picker("传输协议", selection: $transportType) {
@@ -1973,26 +2527,31 @@ private struct IOSLineEditorSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+                IOSFieldProblemRows(problems: problems, fields: [.transport])
             }
         }
     }
 
     @ViewBuilder
-    private var openConnectSection: some View {
+    private func openConnectSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("OpenConnect / AnyConnect") {
             TextField("网关地址 (server)", text: $server)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.server])
             TextField("端口（默认 443）", text: $serverPortText)
                 .keyboardType(.numberPad)
+            IOSFieldProblemRows(problems: problems, fields: [.port])
             TextField("用户名（可选）", text: $username)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             SecureField("密码（可选，存于钥匙串）", text: $secretInput)
+            IOSFieldProblemRows(problems: problems, fields: [.secret])
             SecureField("TOTP 密钥（可选，存于钥匙串）", text: $totpSecretInput)
             SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.openConnectCookie])
             Picker("网关类型 (flavor)", selection: $ocFlavor) {
                 if !Self.openConnectFlavors.contains(where: { $0.id == ocFlavor }) {
                     Text("\(ocFlavor)（原值）").tag(ocFlavor)
@@ -2001,12 +2560,14 @@ private struct IOSLineEditorSheet: View {
                     Text(item.title).tag(item.id)
                 }
             }
+            IOSFieldProblemRows(problems: problems, fields: [.openConnectFlavor])
             TextField("认证组 (auth_group)", text: $ocAuthGroup)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             TextField("Token 模式（totp / oidc 等）", text: $ocTokenMode)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.openConnectToken])
             Toggle("禁用 UDP (no_udp)", isOn: $ocNoUDP)
             TextField("内网域名后缀（逗号分隔）", text: $ocDomainsText)
                 .textInputAutocapitalization(.never)
@@ -2034,7 +2595,7 @@ private struct IOSLineEditorSheet: View {
     }
 
     @ViewBuilder
-    private var tailscaleSection: some View {
+    private func tailscaleSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("Tailscale 端点") {
             TextField("设备主机名（可选）", text: $tsHostname)
                 .textInputAutocapitalization(.never)
@@ -2043,7 +2604,9 @@ private struct IOSLineEditorSheet: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
+            IOSFieldProblemRows(problems: problems, fields: [.tailscaleControlURL])
             SecureField("Auth Key（留空则走浏览器扫码登录）", text: $tsAuthKeyInput)
+            IOSFieldProblemRows(problems: problems, fields: [.tailscaleAuthKey])
             TextField("Exit Node（可选，出口节点的 Tailscale IP 或主机名）", text: $tsExitNode)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -2057,12 +2620,14 @@ private struct IOSLineEditorSheet: View {
     }
 
     @ViewBuilder
-    private var wireGuardSection: some View {
+    private func wireGuardSection(_ problems: [XDialEditorProblem]) -> some View {
         Section {
             TextField("本机地址 CIDR（逗号分隔）", text: $wgLocalAddressText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.wireGuardLocalAddress])
             SecureField("私钥（必填，存于钥匙串）", text: $wgPrivateKeyInput)
+            IOSFieldProblemRows(problems: problems, fields: [.wireGuardPrivateKey])
             TextField("Peer 服务器地址（必填）", text: $wgPeerServer)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -2074,6 +2639,7 @@ private struct IOSLineEditorSheet: View {
             TextField("Allowed IPs（逗号分隔）", text: $wgAllowedIPsText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.wireGuardPeer])
         } header: {
             Text("WireGuard 端点")
         } footer: {
@@ -2086,68 +2652,169 @@ private struct IOSLineEditorSheet: View {
 
     // MARK: Save
 
+    /// What a save would write, and what is wrong with it.
+    private struct CheckedDraft {
+        /// The line as `upsertLine` / `createLine` would receive it (merged over the library's copy for an edit).
+        let line: XDialLine
+        /// The secrets to hand over with it, keyed by `*_ref` ("" deletes).
+        let credentials: [String: String]
+        let problems: [XDialEditorProblem]
+    }
+
+    /// Builds the line from the form exactly as a save would and asks the shared rules
+    /// (`XDialEditorValidation.problems(for:credentials:in:isNew:)`) about it, with the keychain as it will be after
+    /// the save. The only checks made here are about turning text into values (a port that is not a number, a key
+    /// pasted into the key field that is not a key); everything else is the shared rules' verdict.
+    private func checkedDraft() -> CheckedDraft {
+        // Secrets to store, keyed by the `*_ref` field of the line that points at them. They go to the store
+        // together with the line and are written in one atomic save.
+        var typed: [String: String] = [:]
+        var inputProblems: [InputProblem] = []
+        let edited = makeLine(credentials: &typed, problems: &inputProblems)
+
+        let candidate: XDialLine
+        let changes: [String: String]
+        if let opened = existingLine, let current = currentLine {
+            // Only what was changed here goes over the line as the library holds it now.
+            candidate = IOSEditorMerge.merging(original: opened, edited: edited, current: current)
+            changes = credentialChanges(edited: edited, typed: typed, merged: candidate, current: current, opened: opened)
+        } else {
+            candidate = edited
+            changes = typed
+        }
+
+        let effective = XDialEditorValidation.effectiveCredentials(stored: store.credentials, changes: changes)
+        let shared = XDialEditorValidation.problems(
+            for: candidate,
+            credentials: effective,
+            in: store.library,
+            isNew: existingLine == nil
+        )
+        // A field whose text could not even be read says so itself; what the shared rules make of the stand-in value
+        // ("请填写端口") would only contradict it.
+        let problems = inputProblems.map(\.problem) + shared.filter { problem in
+            !inputProblems.contains { $0.replaces(problem) }
+        }
+        return CheckedDraft(line: candidate, credentials: changes, problems: problems)
+    }
+
     private func save() {
         errorMessage = nil
-        var nextLib = store.library
-        var nextCreds = store.credentials
+        if existingLine != nil, currentLine == nil {
+            errorMessage = "这条线路已经不在配置库里了（被订阅刷新移除，或在别处删掉了），无法保存。"
+            return
+        }
+        let checked = checkedDraft()
+        guard checked.problems.isEmpty else {
+            showsProblems = true
+            errorMessage = editorProblemsBannerText(checked.problems)
+            return
+        }
         do {
-            let line = try makeLine(credentials: &nextCreds)
-            if let index = nextLib.lines.firstIndex(where: { $0.id == line.id }) {
-                nextLib.lines[index] = line
+            if existingLine != nil {
+                try store.upsertLine(checked.line, credentials: checked.credentials)
             } else {
-                nextLib.lines.append(line)
+                // Refuses an ID that a line, a group or the engine already uses instead of replacing it.
+                try store.createLine(checked.line, credentials: checked.credentials)
             }
-
-            // Library and keychain are written in one `saveLibrary` call so a line never exists without its secrets.
-            // (`store.createLine` cannot be used here: its secret parameters do not cover the Tailscale auth key
-            // and the WireGuard private key. The new-line ID check in `makeLine` uses the same shared helper.)
-            // Prune old credential keys from `existingLine` that are no longer referenced anywhere in `nextLib`.
-            if let oldLine = existingLine {
-                let stillReferenced = nextLib.lines.reduce(into: Set<String>()) { acc, item in
-                    acc.formUnion(item.credentialRefs)
-                }
-                for ref in oldLine.credentialRefs where !stillReferenced.contains(ref) {
-                    nextCreds.removeValue(forKey: ref)
-                }
-            }
-
-            try store.saveLibrary(nextLib, credentials: nextCreds)
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = editorSaveFailureMessage(error, store: store)
         }
     }
 
-    /// Builds the line to store. When the protocol is unchanged the existing line is edited in place, so every field
-    /// this editor does not show (multiplex, ALPN, REALITY, obfs, extra, additional peers, …) survives untouched and
-    /// flags are only rewritten when their effective value changed. Changing the protocol starts from a clean line.
-    private func makeLine(credentials nextCreds: inout [String: String]) throws -> XDialLine {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
-            throw IOSEditorValidationError("请填写线路名称")
-        }
+    /// A form value that could not be turned into what the line stores. `replaces` names what the shared rules say
+    /// about the stand-in value that is stored instead (nothing, or 0).
+    private struct InputProblem {
+        let problem: XDialEditorProblem
+        let replaces: @Sendable (XDialEditorProblem) -> Bool
 
-        let lineID: String
-        if let existingLine {
-            lineID = existingLine.id
-        } else {
-            // New line: an ID typed by the user is used as is and a clash is reported (never renamed behind their
-            // back, never overwriting the object that owns it); left empty, a free ID is derived from the name.
-            let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
-            lineID = typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .line) : typedID
-            if let owner = store.library.conflictDescription(forID: lineID, kind: .line) {
-                throw AppStoreError.objectIDConflict(kind: .line, id: lineID, existing: owner)
-            }
+        init(_ field: XDialEditorProblem.Field, _ message: String, replaces: @escaping @Sendable (XDialEditorProblem) -> Bool) {
+            self.problem = XDialEditorProblem(field, message)
+            self.replaces = replaces
         }
+    }
+
+    /// The secret slots this editor fills: the main credential, the Hysteria2 obfuscation password, the
+    /// OpenConnect TOTP secret and cookie, the Tailscale auth key and the WireGuard private key.
+    private static let credentialSlots: [@Sendable (XDialLine) -> String?] = [
+        { $0.credentialRef },
+        { $0.obfsPasswordRef },
+        { $0.openconnect?.totpCredentialRef },
+        { $0.openconnect?.cookieRef },
+        { $0.tailscale?.authKeyRef },
+        { $0.wireguard?.privateKeyRef }
+    ]
+
+    /// The secrets to hand `upsertLine` when saving over the line the library holds now. A secret that was not
+    /// retyped stays as stored (under whatever reference the library uses for it today); a reference the saved
+    /// line no longer has is deleted with an empty value (the store keeps one that another line still shares).
+    private func credentialChanges(
+        edited: XDialLine,
+        typed: [String: String],
+        merged: XDialLine,
+        current: XDialLine,
+        opened: XDialLine
+    ) -> [String: String] {
+        var changes: [String: String] = [:]
+        for slot in Self.credentialSlots {
+            guard let mergedRef = slot(merged)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                  let editedRef = slot(edited)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                  let value = typed[editedRef] else {
+                continue
+            }
+            let sameReference = editedRef == slot(opened)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            if sameReference, value == openedSecrets[editedRef] {
+                continue
+            }
+            changes[mergedRef] = value
+        }
+        for staleRef in current.credentialRefs.subtracting(merged.credentialRefs) {
+            changes[staleRef] = ""
+        }
+        return changes
+    }
+
+    /// Builds the line from the form on top of the copy this sheet was opened with; `save` then carries only the
+    /// differences over to the line as the library holds it now. With the protocol unchanged every field this
+    /// editor does not show (multiplex, ALPN, REALITY, obfs, extra, additional peers, …) survives untouched and
+    /// flags are only rewritten when their effective value changed. A changed protocol starts from a clean line and
+    /// takes over only what the new protocol reads as well. Nothing is refused here: empty inputs stay empty and
+    /// the shared rules say what is missing.
+    private func makeLine(credentials lineCredentials: inout [String: String], problems: inout [InputProblem]) -> XDialLine {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var line: XDialLine
-        if let existingLine, existingLine.type == type {
-            line = existingLine
-        } else {
-            line = XDialLine(id: lineID, name: cleanName, sourceID: existingLine?.sourceID, type: type)
-            if let detour = existingLine?.extra?["detour"] {
-                line.extra = ["detour": detour]
+        if let opened = existingLine {
+            if opened.type == type {
+                line = opened
+            } else {
+                // Leftovers of the old protocol must not travel (`extra` is merged verbatim into the sing-box
+                // outbound and would be rejected there): only the protocol-agnostic parts carry over.
+                line = XDialLine(id: opened.id, name: cleanName, sourceID: opened.sourceID, type: type)
+                if let detour = opened.extra?["detour"] {
+                    line.extra = ["detour": detour]
+                }
+                if Self.carriesMultiplex(from: opened.type, to: type) {
+                    line.multiplex = opened.multiplex
+                }
+                if Self.carriesTLS(from: opened.type, to: type) {
+                    var tls = opened.tls
+                    if !Self.supportsUTLS(type) {
+                        // QUIC: neither a uTLS fingerprint nor REALITY applies.
+                        tls?.utlsFingerprint = nil
+                        tls?.reality = nil
+                    }
+                    line.tls = tls
+                }
+                if Self.carriesTransport(from: opened.type, to: type) {
+                    line.transport = opened.transport
+                }
             }
+        } else {
+            // New line: an ID typed by the user is used as is (the shared rules check its form and that it is free);
+            // left empty, a free ID is derived from the name.
+            line = XDialLine(id: newLineID(name: cleanName), name: cleanName, type: type)
         }
         line.name = cleanName
         if line.isEnabled != enabled {
@@ -2156,41 +2823,64 @@ private struct IOSLineEditorSheet: View {
 
         switch type {
         case XDialConstants.lineTypeOpenConnect:
-            try applyOpenConnectFields(to: &line, credentials: &nextCreds)
+            applyOpenConnectFields(to: &line, credentials: &lineCredentials, problems: &problems)
         case XDialConstants.lineTypeTailscale:
-            try applyTailscaleFields(to: &line, credentials: &nextCreds)
+            applyTailscaleFields(to: &line, credentials: &lineCredentials)
         case XDialConstants.lineTypeWireGuard:
-            try applyWireGuardFields(to: &line, credentials: &nextCreds)
+            applyWireGuardFields(to: &line, credentials: &lineCredentials, problems: &problems)
         default:
-            try applyProxyFields(to: &line, credentials: &nextCreds)
+            applyProxyFields(to: &line, credentials: &lineCredentials, problems: &problems)
         }
         return line
     }
 
-    private func parsedPort(_ text: String, label: String) throws -> UInt16 {
-        guard let port = UInt16(text.trimmingCharacters(in: .whitespacesAndNewlines)), port > 0 else {
-            throw IOSEditorValidationError("请输入有效的\(label)（1-65535）")
-        }
-        return port
+    /// The ID a new line is saved under: what was typed, or one derived from the name.
+    private func newLineID(name cleanName: String) -> String {
+        let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .line) : typedID
     }
 
-    private func applyProxyFields(to line: inout XDialLine, credentials nextCreds: inout [String: String]) throws {
-        let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanServer.isEmpty else {
-            throw IOSEditorValidationError("请填写服务器地址")
+    /// The name a secret is stored under: the line's existing reference, or a new one derived from its ID.
+    /// Trimmed, because the store matches secrets to the line by the trimmed name.
+    private static func credentialRef(_ stored: String?, lineID: String, suffix: String) -> String {
+        stored?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "line:\(lineID):\(suffix)"
+    }
+
+    /// The port field: an empty field stores no port (the shared rules then say whether one is needed); text that
+    /// is not a port is reported and stores none either.
+    private static func parsePortField(
+        _ text: String,
+        label: String,
+        field: XDialEditorProblem.Field,
+        problems: inout [InputProblem],
+        replaces: @escaping @Sendable (XDialEditorProblem) -> Bool
+    ) -> UInt16? {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        if let port = XDialEditorValidation.parsePort(clean) {
+            return port
         }
-        line.server = cleanServer
-        line.serverPort = try parsedPort(serverPortText, label: "端口号")
+        if let message = XDialEditorValidation.portProblem(clean, label: label) {
+            problems.append(InputProblem(field, message, replaces: replaces))
+        }
+        return nil
+    }
+
+    private func applyProxyFields(
+        to line: inout XDialLine,
+        credentials nextCreds: inout [String: String],
+        problems: inout [InputProblem]
+    ) {
+        line.server = server.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        line.serverPort = Self.parsePortField(serverPortText, label: "端口", field: .port, problems: &problems) {
+            $0.field == .port
+        }
 
         if Self.usesUsername(type) {
             updateText(&line.username, to: username.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         if type == XDialConstants.lineTypeShadowsocks {
-            let cleanMethod = method.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanMethod.isEmpty else {
-                throw IOSEditorValidationError("请填写 Shadowsocks 加密方式")
-            }
-            line.method = cleanMethod
+            updateText(&line.method, to: method.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         if type == XDialConstants.lineTypeVLESS {
             updateText(&line.flow, to: flow.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -2199,42 +2889,51 @@ private struct IOSLineEditorSheet: View {
         // Secrets live in the keychain (`credential_ref`), the same shape `core/subscription` produces.
         let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSecret = secretInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let secretRef = line.credentialRef?.nilIfEmpty ?? "line:\(line.id):secret"
+        let secretRef = Self.credentialRef(line.credentialRef, lineID: line.id, suffix: "secret")
 
         switch type {
         case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
-            guard !cleanUUID.isEmpty else {
-                throw IOSEditorValidationError("请填写 UUID")
-            }
             line.uuid = nil
-            line.credentialRef = secretRef
-            nextCreds[secretRef] = cleanUUID
-        case XDialConstants.lineTypeTUIC:
-            guard !cleanUUID.isEmpty else {
-                throw IOSEditorValidationError("请填写 UUID")
+            if cleanUUID.isEmpty {
+                line.credentialRef = nil
+            } else {
+                line.credentialRef = secretRef
+                nextCreds[secretRef] = cleanUUID
             }
+        case XDialConstants.lineTypeTUIC:
             // One credential slot per line: with a password the UUID has to stay inline (as the importer does);
-            // without one the UUID itself goes to the keychain.
-            line.credentialRef = secretRef
-            if cleanSecret.isEmpty {
+            // without one the UUID itself goes to the keychain. Without a UUID there is nothing to store.
+            if cleanUUID.isEmpty {
                 line.uuid = nil
+                line.credentialRef = nil
+            } else if cleanSecret.isEmpty {
+                line.uuid = nil
+                line.credentialRef = secretRef
                 nextCreds[secretRef] = cleanUUID
             } else {
                 line.uuid = cleanUUID
+                line.credentialRef = secretRef
                 nextCreds[secretRef] = cleanSecret
             }
         case XDialConstants.lineTypeSSH where sshUsesPrivateKey:
-            if !(hasStoredSSHPrivateKey && !isReplacingSSHKey) {
-                // A newly pasted key; an untouched stored key is left exactly as it is in the keychain.
-                line.credentialRef = secretRef
-                nextCreds[secretRef] = try normalizedSSHPrivateKey(sshPrivateKeyInput)
+            if hasStoredSSHPrivateKey && !isReplacingSSHKey {
+                // An untouched stored key is left exactly as it is in the keychain.
+                break
+            }
+            let pasted = sshPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if pasted.isEmpty {
+                line.credentialRef = nil
+                break
+            }
+            let checked = XDialEditorValidation.normalizedSSHPrivateKey(sshPrivateKeyInput)
+            line.credentialRef = secretRef
+            nextCreds[secretRef] = checked.pem ?? pasted
+            if let problem = checked.problem {
+                // Text in the key field that does not even start like a key would pass as a password.
+                problems.append(InputProblem(.secret, "SSH 私钥格式不正确：\(problem)") { $0.field == .secret })
             }
         default:
             if cleanSecret.isEmpty {
-                if type == XDialConstants.lineTypeTrojan
-                    || (type == XDialConstants.lineTypeShadowsocks && line.method?.lowercased() != "none") {
-                    throw IOSEditorValidationError("请填写密码")
-                }
                 line.credentialRef = nil
             } else {
                 line.credentialRef = secretRef
@@ -2305,17 +3004,15 @@ private struct IOSLineEditorSheet: View {
         }
     }
 
-    private func applyOpenConnectFields(to line: inout XDialLine, credentials nextCreds: inout [String: String]) throws {
-        let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanServer.isEmpty else {
-            throw IOSEditorValidationError("请填写 OpenConnect 网关地址")
-        }
-        line.server = cleanServer
-        let cleanPortText = serverPortText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanPortText.isEmpty {
-            line.serverPort = nil
-        } else {
-            line.serverPort = try parsedPort(cleanPortText, label: "端口号")
+    private func applyOpenConnectFields(
+        to line: inout XDialLine,
+        credentials nextCreds: inout [String: String],
+        problems: inout [InputProblem]
+    ) {
+        line.server = server.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        // Optional for OpenConnect: empty means 443 or the port in the gateway address.
+        line.serverPort = Self.parsePortField(serverPortText, label: "端口", field: .port, problems: &problems) {
+            $0.field == .port
         }
         updateText(&line.username, to: username.trimmingCharacters(in: .whitespacesAndNewlines))
 
@@ -2323,7 +3020,7 @@ private struct IOSLineEditorSheet: View {
         if cleanSecret.isEmpty {
             line.credentialRef = nil
         } else {
-            let ref = line.credentialRef?.nilIfEmpty ?? "line:\(line.id):secret"
+            let ref = Self.credentialRef(line.credentialRef, lineID: line.id, suffix: "secret")
             line.credentialRef = ref
             nextCreds[ref] = cleanSecret
         }
@@ -2338,14 +3035,14 @@ private struct IOSLineEditorSheet: View {
         updateText(&oc.tokenMode, to: ocTokenMode.trimmingCharacters(in: .whitespacesAndNewlines))
         updateList(&oc.domains, to: parseCommaList(ocDomainsText))
         if let totp = totpSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-            let ref = oc.totpCredentialRef?.nilIfEmpty ?? "line:\(line.id):totp"
+            let ref = Self.credentialRef(oc.totpCredentialRef, lineID: line.id, suffix: "totp")
             oc.totpCredentialRef = ref
             nextCreds[ref] = totp
         } else {
             oc.totpCredentialRef = nil
         }
         if let cookie = ocCookieInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-            let ref = oc.cookieRef?.nilIfEmpty ?? "line:\(line.id):cookie"
+            let ref = Self.credentialRef(oc.cookieRef, lineID: line.id, suffix: "cookie")
             oc.cookieRef = ref
             nextCreds[ref] = cookie
         } else {
@@ -2363,15 +3060,9 @@ private struct IOSLineEditorSheet: View {
         }
     }
 
-    private func applyTailscaleFields(to line: inout XDialLine, credentials nextCreds: inout [String: String]) throws {
-        let cleanControlURL = tsControlURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanControlURL.isEmpty, cleanControlURL != (line.tailscale?.controlURL ?? ""),
-           let problem = httpURLProblem(cleanControlURL, label: "Control URL") {
-            throw IOSEditorValidationError(problem)
-        }
-
+    private func applyTailscaleFields(to line: inout XDialLine, credentials nextCreds: inout [String: String]) {
         var ts = line.tailscale ?? XDialTailscaleOptions()
-        updateText(&ts.controlURL, to: cleanControlURL)
+        updateText(&ts.controlURL, to: tsControlURL.trimmingCharacters(in: .whitespacesAndNewlines))
         updateText(&ts.hostname, to: tsHostname.trimmingCharacters(in: .whitespacesAndNewlines))
         updateFlag(&ts.acceptRoutes, to: tsAcceptRoutes)
         updateText(&ts.exitNode, to: tsExitNode.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -2380,7 +3071,7 @@ private struct IOSLineEditorSheet: View {
         updateList(&ts.domains, to: parseCommaList(tsDomainsText))
 
         if let authKey = tsAuthKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-            let ref = ts.authKeyRef?.nilIfEmpty ?? "line:\(line.id):ts-auth"
+            let ref = Self.credentialRef(ts.authKeyRef, lineID: line.id, suffix: "ts-auth")
             ts.authKeyRef = ref
             nextCreds[ref] = authKey
         } else {
@@ -2389,41 +3080,33 @@ private struct IOSLineEditorSheet: View {
         line.tailscale = ts
     }
 
-    private func applyWireGuardFields(to line: inout XDialLine, credentials nextCreds: inout [String: String]) throws {
-        guard let addresses = parseCommaList(wgLocalAddressText) else {
-            throw IOSEditorValidationError("请填写本机地址（如 10.0.0.2/32）")
-        }
+    private func applyWireGuardFields(
+        to line: inout XDialLine,
+        credentials nextCreds: inout [String: String],
+        problems: inout [InputProblem]
+    ) {
+        let addresses = parseCommaList(wgLocalAddressText) ?? []
         let privateKey = wgPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !privateKey.isEmpty else {
-            throw IOSEditorValidationError("请填写 WireGuard 私钥，没有私钥无法建立连接")
-        }
-        guard isWireGuardKey(privateKey) else {
-            throw IOSEditorValidationError("私钥格式不对：应为 Base64 编码的 32 字节密钥（44 个字符）")
-        }
         let peerServer = wgPeerServer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !peerServer.isEmpty else {
-            throw IOSEditorValidationError("请填写 Peer 服务器地址")
-        }
-        let peerPort = try parsedPort(wgPeerPortText, label: " Peer 端口号")
+        // An unreadable peer port is stored as 0, which the shared rules report as a missing port ("请填写…端口
+        // （1–65535）"): that message gives way to the one saying what is wrong with the text.
+        let peerPort = Self.parsePortField(wgPeerPortText, label: "Peer 端口", field: .wireGuardPeer, problems: &problems) {
+            $0.field == .wireGuardPeer && $0.message.hasPrefix("请填写") && $0.message.contains("端口（1–65535）")
+        } ?? 0
         let peerPublicKey = wgPeerPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !peerPublicKey.isEmpty else {
-            throw IOSEditorValidationError("请填写 Peer 公钥")
-        }
-        guard isWireGuardKey(peerPublicKey) else {
-            throw IOSEditorValidationError("Peer 公钥格式不对：应为 Base64 编码的 32 字节密钥（44 个字符）")
-        }
-        guard let allowedIPs = parseCommaList(wgAllowedIPsText) else {
-            throw IOSEditorValidationError("请填写 Allowed IPs（全部流量走隧道填 \(Self.defaultWireGuardAllowedIPs)）")
-        }
+        let allowedIPs = parseCommaList(wgAllowedIPsText)
 
         var wg = line.wireguard ?? XDialWireGuardOptions(localAddress: addresses, privateKeyRef: "", peers: [])
         if wg.localAddress != addresses {
             wg.localAddress = addresses
         }
-        let privateKeyRef = wg.privateKeyRef.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ?? "line:\(line.id):wg-priv"
-        wg.privateKeyRef = privateKeyRef
-        nextCreds[privateKeyRef] = privateKey
+        if privateKey.isEmpty {
+            wg.privateKeyRef = ""
+        } else {
+            let privateKeyRef = Self.credentialRef(wg.privateKeyRef, lineID: line.id, suffix: "wg-priv")
+            wg.privateKeyRef = privateKeyRef
+            nextCreds[privateKeyRef] = privateKey
+        }
 
         var firstPeer = wg.peers.first ?? XDialWireGuardPeer(server: peerServer, serverPort: peerPort, publicKey: peerPublicKey)
         firstPeer.server = peerServer
@@ -2459,13 +3142,9 @@ private struct IOSGroupEditorSheet: View {
     @State private var toleranceText: String
     @State private var candidateSearchText = ""
     @State private var errorMessage: String?
-
-    private struct MemberInfo {
-        let title: String
-        let subtitle: String
-        /// Non-nil when the member cannot stay in the group as configured.
-        let problem: String?
-    }
+    /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
+    /// inputs, until there are none left.
+    @State private var showsProblems = false
 
     init(store: AppStore, existingGroup: XDialLineGroup?) {
         self.store = store
@@ -2474,12 +3153,7 @@ private struct IOSGroupEditorSheet: View {
         _id = State(initialValue: existingGroup?.id ?? "")
         _name = State(initialValue: existingGroup?.name ?? "")
         _mode = State(initialValue: existingGroup?.mode ?? XDialConstants.groupModeSelector)
-        var orderedMembers: [String] = []
-        var seen = Set<String>()
-        for member in existingGroup?.members ?? [] where seen.insert(member).inserted {
-            orderedMembers.append(member)
-        }
-        _members = State(initialValue: orderedMembers)
+        _members = State(initialValue: Self.uniqued(existingGroup?.members ?? []))
         _followSourceID = State(initialValue: existingGroup?.followSourceID ?? "")
         _selectedDefault = State(initialValue: existingGroup?.selected ?? "")
         _testURL = State(initialValue: existingGroup?.testURL ?? (isNew ? "https://www.gstatic.com/generate_204" : ""))
@@ -2491,70 +3165,89 @@ private struct IOSGroupEditorSheet: View {
         mode == XDialConstants.groupModeURLTest
     }
 
-    private static func isInteractiveEndpoint(_ line: XDialLine) -> Bool {
-        line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale
+    /// The group as the library holds it right now. `existingGroup` is only what the sheet was opened with.
+    private var currentGroup: XDialLineGroup? {
+        guard let existingGroup else { return nil }
+        return store.library.groups.first { $0.id == existingGroup.id }
     }
 
-    private func memberInfo(_ memberID: String, catalog: IOSTargetCatalog) -> MemberInfo {
-        if memberID == XDialConstants.lineDirect {
-            return MemberInfo(
-                title: "直连",
-                subtitle: "内置出口",
-                problem: isURLTest ? "自动测速组不能包含直连" : nil
-            )
-        }
-        if memberID == XDialConstants.lineBlock {
-            return MemberInfo(title: "阻断", subtitle: "内置出口", problem: "线路组不能包含阻断")
-        }
-        if let line = catalog.lineByID[memberID] {
-            let subtitle = "线路 · \(line.type)\(line.isEnabled ? "" : " · 已停用")"
-            let problem = isURLTest && Self.isInteractiveEndpoint(line)
-                ? "自动测速组不能包含 OpenConnect / Tailscale 线路"
-                : nil
-            return MemberInfo(title: line.name, subtitle: subtitle, problem: problem)
-        }
-        if let group = catalog.groupByID[memberID] {
-            var problem: String?
-            if let ownID = existingGroup?.id {
-                if memberID == ownID {
-                    problem = "线路组不能包含自己"
-                } else if catalog.canReach(from: memberID, target: ownID) {
-                    problem = "会形成循环引用"
-                }
-            }
-            return MemberInfo(title: group.name, subtitle: "线路组 · \(group.mode)", problem: problem)
-        }
-        return MemberInfo(title: memberID, subtitle: "", problem: "已失效（库里已不存在）")
+    private static func uniqued(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        return ids.filter { seen.insert($0).inserted }
     }
 
-    /// Explicit members followed by the lines auto-collected from the followed source (same rule as the compiler).
-    private func effectiveMembers(catalog: IOSTargetCatalog) -> [String] {
-        var out = members
-        var seen = Set(out)
-        if !followSourceID.isEmpty {
-            for line in store.library.lines where line.sourceID == followSourceID && line.isEnabled {
-                if isURLTest && Self.isInteractiveEndpoint(line) {
-                    continue
-                }
-                if seen.insert(line.id).inserted {
-                    out.append(line.id)
-                }
-            }
+    /// The group changed in the library while this sheet is open (a subscription update added or dropped lines,
+    /// or moved the selection off a line it removed). The member list and the default selection follow, unless
+    /// they were edited here: then what is on screen is what "保存" writes.
+    private func libraryCopyChanged(from previous: XDialLineGroup?, to current: XDialLineGroup?) {
+        guard let previous, let current else { return }
+        if members == Self.uniqued(previous.members ?? []) {
+            members = Self.uniqued(current.members ?? [])
         }
-        return out
+        if selectedDefault == (previous.selected ?? "") {
+            selectedDefault = current.selected ?? ""
+        }
+    }
+
+    /// The ID this group has (or, new, will get).
+    private var groupID: String {
+        if let existingGroup {
+            return existingGroup.id
+        }
+        let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .group) : typedID
+    }
+
+    /// What the shared group rules say about `memberID` as a member of this group, on its own: a url-test group
+    /// takes no direct / OpenConnect / Tailscale, no group takes block, itself or a group leading back to it, and
+    /// the member has to exist. One rule set for the member list, the candidates and the default selection.
+    private func memberProblem(_ memberID: String) -> String? {
+        let probe = XDialLineGroup(id: groupID, name: "-", mode: mode, members: [memberID])
+        return XDialEditorValidation.problems(for: probe, in: store.library)
+            .first { $0.field == .members }?
+            .message
+    }
+
+    /// Why `memberID` cannot be the group's default selection: not fit for the group at all, or (the shared exit
+    /// judgement) a stopped line or a group without a usable member.
+    private func defaultSelectionProblem(_ memberID: String) -> String? {
+        memberProblem(memberID) ?? store.library.exitAvailability(forTargetID: memberID).reason
+    }
+
+    /// Explicit members followed by the lines auto-collected from the followed source (the shared rule).
+    private var effectiveMembers: [String] {
+        store.library.effectiveGroupMembers(XDialLineGroup(
+            id: groupID,
+            name: name,
+            mode: mode,
+            members: members,
+            followSourceID: followSourceID.nilIfEmpty
+        ))
     }
 
     var body: some View {
         let catalog = IOSTargetCatalog(library: store.library)
+        // Worked out on every change (one shared check of the whole group); shown next to the inputs only once a
+        // save was refused.
+        let allProblems = checkedDraft().problems
+        let problems = showsProblems ? allProblems : []
         return NavigationStack {
             Form {
-                infoSection
-                if isURLTest {
-                    urlTestSection
-                } else {
-                    defaultSelectionSection(catalog: catalog)
+                if existingGroup != nil, currentGroup == nil {
+                    IOSDeletedElsewhereNotice(kindName: "线路组")
                 }
-                membersSection(catalog: catalog)
+                infoSection(problems)
+                if isURLTest {
+                    urlTestSection(problems)
+                } else {
+                    defaultSelectionSection(catalog: catalog, problems: problems)
+                }
+                membersSection(
+                    catalog: catalog,
+                    problems: problems,
+                    hasMemberProblem: allProblems.contains { $0.field == .members }
+                )
                 candidatesSection(catalog: catalog)
             }
             .modifier(IOSEditorErrorBanner(message: $errorMessage))
@@ -2566,87 +3259,140 @@ private struct IOSGroupEditorSheet: View {
                     Button("保存") { save() }
                 }
             }
+            .onChange(of: currentGroup) { previous, current in
+                libraryCopyChanged(from: previous, to: current)
+            }
+            .onChange(of: problems) { _, current in
+                guard showsProblems else { return }
+                if current.isEmpty {
+                    // Everything the refused save complained about has been fixed.
+                    showsProblems = false
+                    errorMessage = nil
+                } else {
+                    // The banner follows what is still wrong.
+                    errorMessage = editorProblemsBannerText(current)
+                }
+            }
         }
     }
 
-    private var infoSection: some View {
+    private func infoSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("线路组信息") {
             TextField(existingGroup == nil ? "组 ID（留空自动生成）" : "组 ID", text: $id)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .disabled(existingGroup != nil)
+            IOSFieldProblemRows(problems: problems, fields: [.objectID])
             TextField("名称", text: $name)
+            IOSFieldProblemRows(problems: problems, fields: [.name])
             Picker("模式", selection: $mode) {
-                Text("手动选择 (selector)").tag(XDialConstants.groupModeSelector)
-                Text("自动测速 (urltest)").tag(XDialConstants.groupModeURLTest)
+                if mode != XDialConstants.groupModeSelector && mode != XDialConstants.groupModeURLTest {
+                    Text("\(XDialConstants.groupModeDisplayName(mode))（原值）").tag(mode)
+                }
+                Text(XDialConstants.groupModeDisplayName(XDialConstants.groupModeSelector)).tag(XDialConstants.groupModeSelector)
+                Text(XDialConstants.groupModeDisplayName(XDialConstants.groupModeURLTest)).tag(XDialConstants.groupModeURLTest)
             }
+            IOSFieldProblemRows(problems: problems, fields: [.mode])
             Picker("自动收录来源", selection: $followSourceID) {
                 if !followSourceID.isEmpty, !store.library.sources.contains(where: { $0.id == followSourceID }) {
-                    Text("已失效：\(followSourceID)").tag(followSourceID)
+                    Text("已失效：来源已删除").tag(followSourceID)
                 }
                 Text("不自动收录").tag("")
                 ForEach(store.library.sources) { source in
                     Text(source.name).tag(source.id)
                 }
             }
+            IOSFieldProblemRows(problems: problems, fields: [.followSource])
         }
     }
 
-    private var urlTestSection: some View {
+    private func urlTestSection(_ problems: [XDialEditorProblem]) -> some View {
         Section {
-            TextField("Test URL（留空用默认）", text: $testURL)
+            TextField("测速地址（留空用默认）", text: $testURL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
-            TextField("间隔（例如 5m，留空用默认）", text: $interval)
+            IOSFieldProblemRows(problems: problems, fields: [.testURL])
+            TextField("测速间隔（如 5m，最长 30m，留空用默认）", text: $interval)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.interval])
             TextField("容差 ms（留空用默认）", text: $toleranceText)
                 .keyboardType(.numberPad)
+            IOSFieldProblemRows(problems: problems, fields: [.tolerance])
         } header: {
             Text("测速参数")
+        } footer: {
+            Text("间隔要带单位：30s、5m、1h30m。")
         }
     }
 
-    private func defaultSelectionSection(catalog: IOSTargetCatalog) -> some View {
-        let candidates = effectiveMembers(catalog: catalog).filter { memberInfo($0, catalog: catalog).problem == nil }
-        return Section("默认选中") {
+    private func defaultSelectionSection(catalog: IOSTargetCatalog, problems: [XDialEditorProblem]) -> some View {
+        let resolvedMembers = effectiveMembers
+        // Every member is listed; one that cannot carry traffic (a stopped line, a group without a usable member)
+        // is shown with the reason and cannot be picked. The current value stays visible as "已失效".
+        let staleReason: String? = {
+            guard !selectedDefault.isEmpty else { return nil }
+            if !resolvedMembers.contains(selectedDefault) {
+                return "已不在成员里"
+            }
+            return defaultSelectionProblem(selectedDefault)
+        }()
+        return Section {
             Picker("默认选中项", selection: $selectedDefault) {
-                if !selectedDefault.isEmpty, !candidates.contains(selectedDefault) {
-                    Text("已失效：\(catalog.displayName(selectedDefault))").tag(selectedDefault)
+                if let staleReason, !resolvedMembers.contains(selectedDefault) {
+                    Text("已失效：\(catalog.displayName(selectedDefault))（\(staleReason)）").tag(selectedDefault)
                 }
                 Text("自动（首个成员）").tag("")
-                ForEach(candidates, id: \.self) { memberID in
-                    Text(catalog.displayName(memberID)).tag(memberID)
+                ForEach(resolvedMembers, id: \.self) { memberID in
+                    if let reason = defaultSelectionProblem(memberID) {
+                        Text(memberID == selectedDefault
+                            ? "已失效：\(catalog.displayName(memberID))（\(reason)）"
+                            : "\(catalog.displayName(memberID))（\(reason)）")
+                            .tag(memberID)
+                            .selectionDisabled(true)
+                    } else {
+                        Text(catalog.displayName(memberID)).tag(memberID)
+                    }
                 }
             }
-            if !selectedDefault.isEmpty, !candidates.contains(selectedDefault) {
-                Label("默认选中项已不在成员里，请重新选择。", systemImage: "exclamationmark.triangle.fill")
+            if let staleReason {
+                Label("默认选中项已失效（\(staleReason)），请重新选择。", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(XDialTheme.failed)
             }
+            IOSFieldProblemRows(problems: problems, fields: [.selected])
+        } header: {
+            Text("默认选中")
+        } footer: {
+            Text("已停用的线路和没有可用成员的线路组会标出原因，不能选。")
         }
     }
 
-    private func membersSection(catalog: IOSTargetCatalog) -> some View {
-        let autoCollected = effectiveMembers(catalog: catalog).count - members.count
-        let hasProblem = members.contains { memberInfo($0, catalog: catalog).problem != nil }
+    private func membersSection(
+        catalog: IOSTargetCatalog,
+        problems: [XDialEditorProblem],
+        hasMemberProblem: Bool
+    ) -> some View {
+        let autoCollected = effectiveMembers.count - members.count
         return Section {
+            IOSFieldProblemRows(problems: problems, fields: [.members])
             if members.isEmpty {
                 Text(followSourceID.isEmpty ? "还没有成员，从下面的「可添加」里点选。" : "没有手动添加的成员。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(Array(members.enumerated()), id: \.element) { index, memberID in
-                    memberRow(memberID, index: index, info: memberInfo(memberID, catalog: catalog))
+                    // Rows are built as they scroll in, so the shared check only runs for those.
+                    memberRow(memberID, index: index, catalog: catalog, problem: memberProblem(memberID))
                 }
                 .onDelete { offsets in
                     members.remove(atOffsets: offsets)
                 }
             }
-            if hasProblem {
+            if hasMemberProblem && !members.isEmpty {
                 Button("移除全部不可用成员", role: .destructive) {
-                    members.removeAll { memberInfo($0, catalog: catalog).problem != nil }
+                    members.removeAll { memberProblem($0) != nil }
                 }
             }
         } header: {
@@ -2660,17 +3406,33 @@ private struct IOSGroupEditorSheet: View {
         }
     }
 
-    private func memberRow(_ memberID: String, index: Int, info: MemberInfo) -> some View {
-        HStack(spacing: 10) {
+    /// Title and kind of a member or candidate, in words.
+    private static func describe(_ targetID: String, catalog: IOSTargetCatalog) -> (title: String, subtitle: String) {
+        if targetID == XDialConstants.lineDirect || targetID == XDialConstants.lineBlock {
+            return (catalog.displayName(targetID), "内置出口")
+        }
+        if let line = catalog.lineByID[targetID] {
+            return (line.name, "线路 · \(line.typeDisplayName)")
+        }
+        if let group = catalog.groupByID[targetID] {
+            return (group.name, "线路组 · \(group.modeDisplayName)")
+        }
+        return (targetID, "")
+    }
+
+    private func memberRow(_ memberID: String, index: Int, catalog: IOSTargetCatalog, problem: String?) -> some View {
+        let info = Self.describe(memberID, catalog: catalog)
+        let unavailableReason = store.library.exitAvailability(forTargetID: memberID).reason
+        return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(info.title)
                     .lineLimit(1)
-                if let problem = info.problem {
+                if let problem {
                     Text(problem)
                         .font(.caption)
                         .foregroundStyle(XDialTheme.failed)
-                } else if !info.subtitle.isEmpty {
-                    Text(info.subtitle)
+                } else {
+                    Text([info.subtitle, unavailableReason ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -2706,27 +3468,19 @@ private struct IOSGroupEditorSheet: View {
         let memberSet = Set(members)
         let ownID = existingGroup?.id
         let query = candidateSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Nested groups are offered too, except the group itself and any group that already leads back to it.
         let groupCandidates = store.library.groups.filter { group in
             guard !memberSet.contains(group.id), group.id != ownID else { return false }
-            if let ownID, catalog.canReach(from: group.id, target: ownID) {
-                return false
-            }
-            return query.isEmpty || group.name.localizedCaseInsensitiveContains(query)
+            return query.isEmpty
+                || group.name.localizedCaseInsensitiveContains(query)
+                || group.modeDisplayName.localizedCaseInsensitiveContains(query)
         }
         let lineCandidates = store.library.lines.filter { line in
             guard !memberSet.contains(line.id) else { return false }
-            if isURLTest && Self.isInteractiveEndpoint(line) {
-                return false
-            }
-            if let ownID, line.detourTargetID != nil, catalog.canReach(from: line.id, target: ownID) {
-                return false
-            }
             return query.isEmpty
                 || line.name.localizedCaseInsensitiveContains(query)
-                || line.type.localizedCaseInsensitiveContains(query)
+                || line.typeDisplayName.localizedCaseInsensitiveContains(query)
         }
-        let showsDirect = !isURLTest && !memberSet.contains(XDialConstants.lineDirect)
+        let showsDirect = !memberSet.contains(XDialConstants.lineDirect)
             && (query.isEmpty || "直连 direct".localizedCaseInsensitiveContains(query))
 
         Section {
@@ -2736,16 +3490,16 @@ private struct IOSGroupEditorSheet: View {
                     .autocorrectionDisabled()
             }
             if showsDirect {
-                candidateRow(id: XDialConstants.lineDirect, title: "直连", subtitle: "内置出口")
+                candidateRow(id: XDialConstants.lineDirect, catalog: catalog)
             }
             ForEach(groupCandidates) { group in
-                candidateRow(id: group.id, title: group.name, subtitle: "线路组 · \(group.mode)")
+                candidateRow(id: group.id, catalog: catalog)
             }
             ForEach(lineCandidates) { line in
                 candidateRow(
                     id: line.id,
-                    title: line.name,
-                    subtitle: "线路 · \(line.type)\(line.isEnabled ? "" : " · 已停用")\(line.sourceID == followSourceID && !followSourceID.isEmpty ? " · 已自动收录" : "")"
+                    catalog: catalog,
+                    note: line.sourceID == followSourceID && !followSourceID.isEmpty ? "已自动收录" : nil
                 )
             }
             if !showsDirect && groupCandidates.isEmpty && lineCandidates.isEmpty {
@@ -2756,32 +3510,40 @@ private struct IOSGroupEditorSheet: View {
         } header: {
             Text("可添加")
         } footer: {
-            Text("点一下加到成员末尾。线路组可以嵌套别的线路组（不能包含自己，也不能绕回自己）。")
+            Text("点一下加到成员末尾。不能加入的会标出原因（比如已停用，或会让线路组绕回自己）。")
         }
     }
 
-    private func candidateRow(id: String, title: String, subtitle: String) -> some View {
-        Button {
+    /// One addable entry. Whether it can be added is the shared verdict: the group rules for this member, then the
+    /// exit judgement (`exitAvailability`); an entry that cannot is greyed out with the reason.
+    private func candidateRow(id: String, catalog: IOSTargetCatalog, note: String? = nil) -> some View {
+        let info = Self.describe(id, catalog: catalog)
+        let reason = memberProblem(id) ?? store.library.exitAvailability(forTargetID: id).reason
+        return Button {
             if !members.contains(id) {
                 members.append(id)
             }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .foregroundStyle(.primary)
+                    Text(info.title)
+                        .foregroundStyle(reason == nil ? Color.primary : Color.secondary)
                         .lineLimit(1)
-                    Text(subtitle)
+                    Text([info.subtitle, note ?? "", reason.map { "不可加入：\($0)" } ?? ""]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
                 Spacer()
-                Image(systemName: "plus.circle")
-                    .foregroundStyle(XDialTheme.accent)
+                Image(systemName: reason == nil ? "plus.circle" : "nosign")
+                    .foregroundStyle(reason == nil ? XDialTheme.accent : Color.secondary)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(reason != nil)
     }
 
     private func moveMember(_ memberID: String, direction: Int) {
@@ -2791,63 +3553,37 @@ private struct IOSGroupEditorSheet: View {
         members.swapAt(index, destination)
     }
 
-    private func save() {
-        errorMessage = nil
+    /// The group as a save would write it, and what is wrong with it: the tolerance field's text has to be a
+    /// number of milliseconds; everything else is the shared group rules' verdict
+    /// (`XDialEditorValidation.problems(for:in:isNew:)`). `nil` group when the group is gone from the library.
+    private func checkedDraft() -> (group: XDialLineGroup?, problems: [XDialEditorProblem]) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
-            errorMessage = "请填写线路组名称"
-            return
-        }
-
-        let catalog = IOSTargetCatalog(library: store.library)
-        for memberID in members {
-            let info = memberInfo(memberID, catalog: catalog)
-            if let problem = info.problem {
-                errorMessage = "成员「\(info.title)」不可用：\(problem)。请先把它移除。"
-                return
-            }
-        }
-        if !followSourceID.isEmpty, !store.library.sources.contains(where: { $0.id == followSourceID }) {
-            errorMessage = "自动收录的来源已不存在，请重新选择或改为「不自动收录」。"
-            return
-        }
-
-        let resolvedMembers = effectiveMembers(catalog: catalog)
-        if !isURLTest, !selectedDefault.isEmpty, !resolvedMembers.contains(selectedDefault) {
-            errorMessage = "默认选中项「\(catalog.displayName(selectedDefault))」已不在成员里，请重新选择。"
-            return
-        }
+        var problems: [XDialEditorProblem] = []
 
         var parsedTolerance: UInt16?
-        let cleanTestURL = testURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isURLTest {
-            let cleanTolerance = toleranceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanTolerance.isEmpty {
-                guard let value = UInt16(cleanTolerance), value > 0 else {
-                    errorMessage = "容差必须为大于 0 的整数 (1-65535 ms)"
-                    return
-                }
+        let cleanTolerance = toleranceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isURLTest, !cleanTolerance.isEmpty {
+            if let value = XDialEditorValidation.parsePort(cleanTolerance) {
                 parsedTolerance = value
-            }
-            if !cleanTestURL.isEmpty, cleanTestURL != (existingGroup?.testURL ?? ""),
-               let problem = httpURLProblem(cleanTestURL, label: "Test URL") {
-                errorMessage = problem
-                return
+            } else {
+                problems.append(XDialEditorProblem(.tolerance, "容差格式不正确：应为 1–65535 之间的整数（毫秒）"))
             }
         }
 
+        // Built on the copy this sheet was opened with; only the differences go over the group as the library
+        // holds it NOW (see `IOSEditorMerge`): a node picked on the home screen moves `selected`, a refresh or a
+        // delete changes members, and none of that is undone by a save that did not touch it.
         var group: XDialLineGroup
-        if let existingGroup {
-            group = existingGroup
+        if let opened = existingGroup {
+            guard currentGroup != nil else {
+                return (nil, [])
+            }
+            group = opened
         } else {
-            // New group: a typed ID is used as is (`createGroup` rejects a clash); empty derives a free one.
-            let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
-            group = XDialLineGroup(
-                id: typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .group) : typedID,
-                name: cleanName
-            )
+            group = XDialLineGroup(id: groupID, name: cleanName)
         }
         let modeChanged = group.mode != mode
+        let resolvedMembers = effectiveMembers
         group.name = cleanName
         group.mode = mode
         if (group.members ?? []) != members {
@@ -2860,21 +3596,46 @@ private struct IOSGroupEditorSheet: View {
             if let selected = group.selected, modeChanged || !resolvedMembers.contains(selected) {
                 group.selected = nil
             }
-            updateText(&group.testURL, to: cleanTestURL)
+            updateText(&group.testURL, to: testURL.trimmingCharacters(in: .whitespacesAndNewlines))
             updateText(&group.interval, to: interval.trimmingCharacters(in: .whitespacesAndNewlines))
-            if group.toleranceMS != parsedTolerance {
+            if problems.isEmpty, group.toleranceMS != parsedTolerance {
                 group.toleranceMS = parsedTolerance
             }
         } else {
             // Test parameters are ignored for selector groups and left as they were.
+            // The picker follows the library until something is picked here (`libraryCopyChanged`), so this is
+            // the user's choice or what the library holds anyway.
             updateText(&group.selected, to: selectedDefault)
         }
 
+        if let opened = existingGroup, let current = currentGroup {
+            group = IOSEditorMerge.merging(original: opened, edited: group, current: current)
+            // A `selected` the library set meanwhile would dangle on a group that is (now) url-test.
+            if isURLTest, let selected = group.selected, modeChanged || !resolvedMembers.contains(selected) {
+                group.selected = nil
+            }
+        }
+        problems += XDialEditorValidation.problems(for: group, in: store.library, isNew: existingGroup == nil)
+        return (group, problems)
+    }
+
+    private func save() {
+        errorMessage = nil
+        let checked = checkedDraft()
+        guard let group = checked.group else {
+            errorMessage = "这个线路组已经不在配置库里了（在别处被删除），无法保存。"
+            return
+        }
+        guard checked.problems.isEmpty else {
+            showsProblems = true
+            errorMessage = editorProblemsBannerText(checked.problems)
+            return
+        }
         do {
-            if existingGroup == nil {
-                try store.createGroup(group)
-            } else {
+            if existingGroup != nil {
                 try store.upsertGroup(group)
+            } else {
+                try store.createGroup(group)
             }
             dismiss()
         } catch {
@@ -2907,6 +3668,9 @@ private struct IOSRuleSetEditorSheet: View {
     @State private var updateInterval: String
     @State private var showDetourPicker = false
     @State private var errorMessage: String?
+    /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
+    /// inputs, until there are none left.
+    @State private var showsProblems = false
 
     init(store: AppStore, existingRuleSet: XDialRuleSet?) {
         self.store = store
@@ -2929,25 +3693,43 @@ private struct IOSRuleSetEditorSheet: View {
 
     var body: some View {
         let catalog = IOSTargetCatalog(library: store.library)
+        let problems = showsProblems ? checkedDraft().problems : []
         return NavigationStack {
             Form {
+                if existingRuleSet != nil, currentRuleSet == nil {
+                    IOSDeletedElsewhereNotice(kindName: "规则集")
+                }
                 Section("规则集基本信息") {
                     TextField(existingRuleSet == nil ? "规则集 ID（留空自动生成）" : "规则集 ID", text: $id)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .disabled(existingRuleSet != nil)
+                    IOSFieldProblemRows(problems: problems, fields: [.objectID])
                     TextField("名称", text: $name)
+                    IOSFieldProblemRows(problems: problems, fields: [.name])
                     Picker("类型", selection: $kind) {
-                        Text("内联规则 (inline)").tag(XDialConstants.ruleSetInline)
-                        Text("远程规则集 (remote)").tag(XDialConstants.ruleSetRemote)
+                        Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetInline)).tag(XDialConstants.ruleSetInline)
+                        Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetRemote)).tag(XDialConstants.ruleSetRemote)
                     }
                     .pickerStyle(.segmented)
+                    IOSFieldProblemRows(problems: problems, fields: [.kind])
                 }
 
                 if kind == XDialConstants.ruleSetInline {
-                    inlineSection
+                    inlineSection(problems)
                 } else {
-                    remoteSection(catalog: catalog)
+                    remoteSection(catalog: catalog, problems: problems)
+                }
+            }
+            .onChange(of: problems) { _, current in
+                guard showsProblems else { return }
+                if current.isEmpty {
+                    // Everything the refused save complained about has been fixed.
+                    showsProblems = false
+                    errorMessage = nil
+                } else {
+                    // The banner follows what is still wrong.
+                    errorMessage = editorProblemsBannerText(current)
                 }
             }
             .sheet(isPresented: $showDetourPicker) {
@@ -2972,7 +3754,13 @@ private struct IOSRuleSetEditorSheet: View {
         }
     }
 
-    private var inlineSection: some View {
+    /// The rule set as the library holds it right now. `existingRuleSet` is only what the sheet was opened with.
+    private var currentRuleSet: XDialRuleSet? {
+        guard let existingRuleSet else { return nil }
+        return store.library.ruleSets.first { $0.id == existingRuleSet.id }
+    }
+
+    private func inlineSection(_ problems: [XDialEditorProblem]) -> some View {
         Section {
             multilineField("精确域名 (domains)", text: $domainsText)
             multilineField("域名后缀 (domain_suffixes)", text: $suffixesText)
@@ -2985,6 +3773,7 @@ private struct IOSRuleSetEditorSheet: View {
             TextField("端口范围（逗号分隔，例如 1000:2000）", text: $portRangesText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.conditions])
         } header: {
             Text("匹配条件")
         } footer: {
@@ -2992,12 +3781,13 @@ private struct IOSRuleSetEditorSheet: View {
         }
     }
 
-    private func remoteSection(catalog: IOSTargetCatalog) -> some View {
+    private func remoteSection(catalog: IOSTargetCatalog, problems: [XDialEditorProblem]) -> some View {
         Section {
             TextField("规则集 URL（.srs / .json）", text: $remoteURL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
+            IOSFieldProblemRows(problems: problems, fields: [.url])
             Picker("格式", selection: $remoteFormat) {
                 if !["", "binary", "source"].contains(remoteFormat) {
                     Text("\(remoteFormat)（原值）").tag(remoteFormat)
@@ -3006,17 +3796,20 @@ private struct IOSRuleSetEditorSheet: View {
                 Text("二进制 (.srs)").tag("binary")
                 Text("源码 (.json)").tag("source")
             }
+            IOSFieldProblemRows(problems: problems, fields: [.format])
             IOSExitPickerRow(title: "下载出口", valueLabel: catalog.downloadDetourLabel(downloadDetour)) {
                 showDetourPicker = true
             }
-            if catalog.staleDownloadDetourLabel(downloadDetour) != nil {
-                Label("下载出口已失效，请改选一个可用出口。", systemImage: "exclamationmark.triangle.fill")
+            if let reason = catalog.downloadDetourProblem(downloadDetour) {
+                Label("下载出口已失效（\(reason)），请改选一个可用出口。", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(XDialTheme.failed)
             }
+            IOSFieldProblemRows(problems: problems, fields: [.downloadDetour])
             TextField("更新周期（例如 1d，留空用默认）", text: $updateInterval)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            IOSFieldProblemRows(problems: problems, fields: [.updateInterval])
         } header: {
             Text("远程规则集")
         } footer: {
@@ -3037,19 +3830,23 @@ private struct IOSRuleSetEditorSheet: View {
         }
     }
 
-    private func save() {
-        errorMessage = nil
+    /// The rule set as a save would write it, and what is wrong with it: port numbers typed into the ports field
+    /// have to be numbers; everything else is the shared rule-set rules' verdict
+    /// (`XDialEditorValidation.problems(for:in:isNew:)`). `nil` rule set when it is gone from the library.
+    private func checkedDraft() -> (ruleSet: XDialRuleSet?, problems: [XDialEditorProblem]) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
-            errorMessage = "请填写规则集名称"
-            return
-        }
+        var problems: [XDialEditorProblem] = []
 
+        // Built on the copy this sheet was opened with; only the differences go over the rule set as the library
+        // holds it NOW (see `IOSEditorMerge`), so a refresh that changed its content meanwhile is not undone.
         var rs: XDialRuleSet
-        if let existingRuleSet {
-            rs = existingRuleSet
+        if let opened = existingRuleSet {
+            guard currentRuleSet != nil else {
+                return (nil, [])
+            }
+            rs = opened
         } else {
-            // New rule set: a typed ID is used as is (`createRuleSet` rejects a clash); empty derives a free one.
+            // New rule set: a typed ID is used as is (the shared rules check it); empty derives a free one.
             let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
             rs = XDialRuleSet(
                 id: typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .ruleSet) : typedID,
@@ -3062,11 +3859,11 @@ private struct IOSRuleSetEditorSheet: View {
         if kind == XDialConstants.ruleSetInline {
             var parsedPorts: [UInt16] = []
             for token in parseMultiList(portsText) ?? [] {
-                guard let port = UInt16(token), port > 0 else {
-                    errorMessage = "无效端口号：\(token)"
-                    return
+                if let port = XDialEditorValidation.parsePort(token) {
+                    parsedPorts.append(port)
+                } else if let message = XDialEditorValidation.portProblem(token, label: "端口「\(token)」") {
+                    problems.append(XDialEditorProblem(.conditions, message))
                 }
-                parsedPorts.append(port)
             }
             updateList(&rs.domains, to: parseMultiList(domainsText))
             updateList(&rs.domainSuffixes, to: parseMultiList(suffixesText))
@@ -3083,17 +3880,7 @@ private struct IOSRuleSetEditorSheet: View {
             rs.downloadDetour = nil
             rs.updateInterval = nil
         } else {
-            let cleanURL = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let problem = httpURLProblem(cleanURL, label: "规则集 URL") {
-                errorMessage = problem
-                return
-            }
-            let catalog = IOSTargetCatalog(library: store.library)
-            if catalog.staleDownloadDetourLabel(downloadDetour) != nil {
-                errorMessage = "下载出口已失效，请改选一个可用出口。"
-                return
-            }
-            rs.url = cleanURL
+            rs.url = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             updateText(&rs.format, to: remoteFormat)
             updateText(&rs.downloadDetour, to: downloadDetour)
             updateText(&rs.updateInterval, to: updateInterval.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -3106,11 +3893,30 @@ private struct IOSRuleSetEditorSheet: View {
             rs.portRanges = nil
         }
 
+        if let opened = existingRuleSet, let current = currentRuleSet {
+            rs = IOSEditorMerge.merging(original: opened, edited: rs, current: current)
+        }
+        problems += XDialEditorValidation.problems(for: rs, in: store.library, isNew: existingRuleSet == nil)
+        return (rs, problems)
+    }
+
+    private func save() {
+        errorMessage = nil
+        let checked = checkedDraft()
+        guard let rs = checked.ruleSet else {
+            errorMessage = "这个规则集已经不在配置库里了（被订阅刷新移除，或在别处删掉了），无法保存。"
+            return
+        }
+        guard checked.problems.isEmpty else {
+            showsProblems = true
+            errorMessage = editorProblemsBannerText(checked.problems)
+            return
+        }
         do {
-            if existingRuleSet == nil {
-                try store.createRuleSet(rs)
-            } else {
+            if existingRuleSet != nil {
                 try store.upsertRuleSet(rs)
+            } else {
+                try store.createRuleSet(rs)
             }
             dismiss()
         } catch {
@@ -3157,8 +3963,10 @@ private enum IOSExitPickerPurpose {
     case downloadDetour
 }
 
-/// Searchable list of exits, opened on demand: built-ins, usable groups and enabled lines. A current value that
-/// can no longer be used is listed on top as "已失效" so the user sees it and picks a replacement.
+/// Searchable list of exits, opened on demand: built-ins, then every group and every line. Whether an entry can be
+/// picked is the shared judgement (`XDialLibrary.exitAvailability`): one that cannot is listed greyed out with the
+/// reason. A current value that can no longer be used is listed on top as "已失效" so the user sees it and picks a
+/// replacement.
 private struct IOSExitPickerSheet: View {
     let title: String
     let catalog: IOSTargetCatalog
@@ -3193,8 +4001,10 @@ private struct IOSExitPickerSheet: View {
 
     private var staleLabel: String? {
         switch purpose {
-        case .routeExit: return catalog.staleRouteTargetLabel(currentID)
-        case .downloadDetour: return catalog.staleDownloadDetourLabel(currentID)
+        case .routeExit:
+            return catalog.unavailableReason(currentID) == nil ? nil : catalog.exitLabel(currentID)
+        case .downloadDetour:
+            return catalog.downloadDetourProblem(currentID) == nil ? nil : catalog.downloadDetourLabel(currentID)
         }
     }
 
@@ -3205,8 +4015,10 @@ private struct IOSExitPickerSheet: View {
     var body: some View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let shownBuiltIns = builtIns.filter { Self.matches(query, $0.title, $0.keywords) }
-        let shownGroups = catalog.usableGroups.filter { Self.matches(query, $0.name, $0.mode) }
-        let shownLines = catalog.enabledLines.filter { Self.matches(query, $0.name, $0.type, $0.server ?? "") }
+        let shownGroups = catalog.library.groups.filter { Self.matches(query, $0.name, $0.modeDisplayName) }
+        let shownLines = catalog.library.lines.filter {
+            Self.matches(query, $0.name, $0.typeDisplayName, $0.server ?? "")
+        }
         return NavigationStack {
             List {
                 if query.isEmpty, let staleLabel {
@@ -3224,7 +4036,13 @@ private struct IOSExitPickerSheet: View {
                 if !shownGroups.isEmpty {
                     Section("线路组 (\(shownGroups.count))") {
                         ForEach(shownGroups) { group in
-                            optionRow(id: group.id, title: group.name, subtitle: group.mode)
+                            // Rows are built as they scroll in, so the availability is only worked out for those.
+                            optionRow(
+                                id: group.id,
+                                title: group.name,
+                                subtitle: group.modeDisplayName,
+                                unavailableReason: catalog.unavailableReason(group.id)
+                            )
                         }
                     }
                 }
@@ -3234,13 +4052,14 @@ private struct IOSExitPickerSheet: View {
                             optionRow(
                                 id: line.id,
                                 title: line.name,
-                                subtitle: line.server.map { "\(line.type) · \($0)" } ?? line.type
+                                subtitle: line.server.map { "\(line.typeDisplayName) · \($0)" } ?? line.typeDisplayName,
+                                unavailableReason: catalog.unavailableReason(line.id)
                             )
                         }
                     }
                 }
                 if shownBuiltIns.isEmpty && shownGroups.isEmpty && shownLines.isEmpty {
-                    Text("没有匹配的出口。停用的线路和没有可用成员的线路组不会出现在这里。")
+                    Text("没有匹配的出口。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -3258,9 +4077,16 @@ private struct IOSExitPickerSheet: View {
         }
     }
 
-    private func optionRow(id: String, title: String, subtitle: String, isStale: Bool = false) -> some View {
-        Button {
-            if !isStale {
+    private func optionRow(
+        id: String,
+        title: String,
+        subtitle: String,
+        unavailableReason: String? = nil,
+        isStale: Bool = false
+    ) -> some View {
+        let isUnavailable = unavailableReason != nil
+        return Button {
+            if !isStale && !isUnavailable {
                 onSelect(id)
             }
             dismiss()
@@ -3268,9 +4094,9 @@ private struct IOSExitPickerSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .foregroundStyle(isStale ? XDialTheme.failed : Color.primary)
+                        .foregroundStyle(isStale ? XDialTheme.failed : (isUnavailable ? Color.secondary : Color.primary))
                         .lineLimit(1)
-                    Text(subtitle)
+                    Text(unavailableReason.map { "\(subtitle) · 不可选：\($0)" } ?? subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -3284,120 +4110,23 @@ private struct IOSExitPickerSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isUnavailable)
     }
 }
 
 // MARK: - Routing Target Catalog
 
-/// Which lines and groups can currently be used as an exit, mirroring `core/model` validation: enabled lines, and
-/// groups that resolve to at least one enabled member without running into a reference cycle.
+/// Exit names and availability for the editors. Whether a target can be used as an exit is never decided here: it
+/// is `XDialLibrary.exitAvailability(forTargetID:)`, the one judgement all three apps' pickers share.
 private struct IOSTargetCatalog {
+    let library: XDialLibrary
     let lineByID: [String: XDialLine]
     let groupByID: [String: XDialLineGroup]
-    let enabledLines: [XDialLine]
-    let usableGroups: [XDialLineGroup]
-
-    private let membersByGroup: [String: [String]]
-    private let cyclicIDs: Set<String>
-    private let usableGroupIDs: Set<String>
 
     init(library: XDialLibrary) {
-        var lines: [String: XDialLine] = [:]
-        var enabledBySource: [String: [XDialLine]] = [:]
-        for line in library.lines {
-            lines[line.id] = line
-            if line.isEnabled, let sourceID = line.sourceID, !sourceID.isEmpty {
-                enabledBySource[sourceID, default: []].append(line)
-            }
-        }
-        var groups: [String: XDialLineGroup] = [:]
-        var members: [String: [String]] = [:]
-        for group in library.groups {
-            groups[group.id] = group
-            var resolved: [String] = []
-            var seen = Set<String>()
-            for member in group.members ?? [] where seen.insert(member).inserted {
-                resolved.append(member)
-            }
-            if let followSourceID = group.followSourceID, !followSourceID.isEmpty {
-                for line in enabledBySource[followSourceID] ?? [] where !seen.contains(line.id) {
-                    if group.mode == XDialConstants.groupModeURLTest,
-                       line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale {
-                        continue
-                    }
-                    seen.insert(line.id)
-                    resolved.append(line.id)
-                }
-            }
-            members[group.id] = resolved
-        }
-
-        // Cycle detection across group membership and line detour chains (0 = new, 1 = on stack, 2 = clean, 3 = cyclic).
-        var visitState: [String: Int] = [:]
-        func reachesCycle(_ targetID: String) -> Bool {
-            if targetID.isEmpty || targetID == XDialConstants.lineDirect || targetID == XDialConstants.lineBlock {
-                return false
-            }
-            switch visitState[targetID] ?? 0 {
-            case 1, 3: return true
-            case 2: return false
-            default: break
-            }
-            visitState[targetID] = 1
-            var cyclic = false
-            if let groupMembers = members[targetID] {
-                for member in groupMembers where reachesCycle(member) {
-                    cyclic = true
-                }
-            } else if let detour = lines[targetID]?.detourTargetID {
-                cyclic = reachesCycle(detour)
-            }
-            visitState[targetID] = cyclic ? 3 : 2
-            return cyclic
-        }
-        var cyclic = Set<String>()
-        for group in library.groups where reachesCycle(group.id) {
-            cyclic.insert(group.id)
-        }
-
-        var usableCache: [String: Bool] = [:]
-        var usableStack = Set<String>()
-        func hasEnabledMember(_ groupID: String) -> Bool {
-            if let cached = usableCache[groupID] {
-                return cached
-            }
-            guard let groupMembers = members[groupID], usableStack.insert(groupID).inserted else {
-                return false
-            }
-            var result = false
-            for member in groupMembers {
-                if member == XDialConstants.lineDirect {
-                    result = true
-                } else if let line = lines[member] {
-                    result = line.isEnabled
-                } else if members[member] != nil {
-                    result = hasEnabledMember(member)
-                }
-                if result {
-                    break
-                }
-            }
-            usableStack.remove(groupID)
-            usableCache[groupID] = result
-            return result
-        }
-        var usable = Set<String>()
-        for group in library.groups where !cyclic.contains(group.id) && hasEnabledMember(group.id) {
-            usable.insert(group.id)
-        }
-
-        self.lineByID = lines
-        self.groupByID = groups
-        self.membersByGroup = members
-        self.cyclicIDs = cyclic
-        self.usableGroupIDs = usable
-        self.enabledLines = library.lines.filter(\.isEnabled)
-        self.usableGroups = library.groups.filter { usable.contains($0.id) }
+        self.library = library
+        self.lineByID = Dictionary(library.lines.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        self.groupByID = Dictionary(library.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     func displayName(_ targetID: String) -> String {
@@ -3409,41 +4138,27 @@ private struct IOSTargetCatalog {
     }
 
     func isMissingTarget(_ targetID: String) -> Bool {
-        if targetID.isEmpty || targetID == XDialConstants.lineDirect || targetID == XDialConstants.lineBlock {
+        if targetID == XDialConstants.lineDirect || targetID == XDialConstants.lineBlock {
             return false
         }
         return lineByID[targetID] == nil && groupByID[targetID] == nil
     }
 
-    /// Why `targetID` cannot be used as a rule / fallback exit right now; nil when it is fine.
-    func routeTargetProblem(_ targetID: String) -> String? {
-        if targetID == XDialConstants.lineDirect || targetID == XDialConstants.lineBlock {
-            return nil
-        }
+    /// Why `targetID` cannot be picked as an exit right now ("已停用", "没有可用成员", "已不存在"); nil when it can.
+    func unavailableReason(_ targetID: String) -> String? {
         if targetID.isEmpty {
             return "尚未选择"
         }
-        if let line = lineByID[targetID] {
-            return line.isEnabled ? nil : "线路已停用"
-        }
-        if groupByID[targetID] != nil {
-            if cyclicIDs.contains(targetID) {
-                return "线路组存在循环引用"
-            }
-            return usableGroupIDs.contains(targetID) ? nil : "线路组里没有可用成员"
-        }
-        return "已不存在"
-    }
-
-    func staleRouteTargetLabel(_ targetID: String) -> String? {
-        guard let problem = routeTargetProblem(targetID) else { return nil }
-        return targetID.isEmpty ? "未选择" : "已失效：\(displayName(targetID))（\(problem)）"
+        return library.exitAvailability(forTargetID: targetID).reason
     }
 
     /// Text for the button that opens the exit picker: the chosen exit, or "已失效：…" when it can no longer be used.
     func exitLabel(_ targetID: String) -> String {
-        if let stale = staleRouteTargetLabel(targetID) {
-            return stale
+        if targetID.isEmpty {
+            return "未选择"
+        }
+        if let reason = unavailableReason(targetID) {
+            return "已失效：\(displayName(targetID))（\(reason)）"
         }
         switch targetID {
         case XDialConstants.lineDirect:
@@ -3458,41 +4173,132 @@ private struct IOSTargetCatalog {
         }
     }
 
+    /// Why `targetID` cannot be a rule set's download exit; "" means the engine's default and is always fine.
+    func downloadDetourProblem(_ targetID: String) -> String? {
+        if targetID.isEmpty {
+            return nil
+        }
+        if targetID == XDialConstants.lineBlock {
+            return "不能用作下载出口"
+        }
+        return unavailableReason(targetID)
+    }
+
     /// Like `exitLabel` for a rule set's download exit, where "" means "默认".
     func downloadDetourLabel(_ targetID: String) -> String {
         if targetID.isEmpty {
             return "默认"
         }
-        return staleDownloadDetourLabel(targetID) ?? exitLabel(targetID)
+        if let problem = downloadDetourProblem(targetID) {
+            return "已失效：\(displayName(targetID))（\(problem)）"
+        }
+        return exitLabel(targetID)
+    }
+}
+
+// MARK: - Editor Problems
+
+/// Problems the shared editor rules (`XDialEditorValidation`) found in what is about to be saved, shown right under
+/// the inputs they are about.
+private struct IOSFieldProblemRows: View {
+    let problems: [XDialEditorProblem]
+    let fields: Set<XDialEditorProblem.Field>
+
+    var body: some View {
+        let shown = problems.filter { fields.contains($0.field) }
+        ForEach(Array(shown.enumerated()), id: \.offset) { _, problem in
+            Label(problem.message, systemImage: "exclamationmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(XDialTheme.failed)
+        }
+    }
+}
+
+/// The banner text for a save the shared rules refused.
+private func editorProblemsBannerText(_ problems: [XDialEditorProblem]) -> String? {
+    guard let first = problems.first else { return nil }
+    if problems.count == 1 {
+        return first.message
+    }
+    return "有 \(problems.count) 处需要修改，说明标在对应的输入框下面。第一处：\(first.message)"
+}
+
+// MARK: - Saving Over a Changed Library
+
+/// An editor sheet works on the copy of an object it was opened with, while the library can change underneath it
+/// (a subscription update, the CLI, a node picked on the home screen). Writing that copy back whole would undo
+/// those changes, and so would laying every form value over the library's current object. A save therefore
+/// carries over only what was changed in the sheet: every part still equal to the opening copy takes the value the
+/// library holds now. Same rule as the macOS editors (`EditorMerge` there).
+private enum IOSEditorMerge {
+    /// `edited`, with everything the sheet left as it was in `original` replaced by `current`. Objects are compared
+    /// field by field (nested ones too); lists count as one value.
+    static func merging<Value: Codable>(original: Value, edited: Value, current: Value) -> Value {
+        guard let originalTree = jsonTree(of: original),
+              let editedTree = jsonTree(of: edited),
+              let currentTree = jsonTree(of: current),
+              let mergedTree = merge(original: originalTree, edited: editedTree, current: currentTree),
+              JSONSerialization.isValidJSONObject(mergedTree),
+              let mergedData = try? JSONSerialization.data(withJSONObject: mergedTree),
+              let merged = try? JSONDecoder().decode(Value.self, from: mergedData) else {
+            return edited
+        }
+        return merged
     }
 
-    /// Same as `staleRouteTargetLabel` for a rule set's download exit, where "" means default and block is not allowed.
-    func staleDownloadDetourLabel(_ targetID: String) -> String? {
-        if targetID.isEmpty {
+    private static func jsonTree<Value: Encodable>(of value: Value) -> Any? {
+        guard let data = try? JSONEncoder().encode(value) else {
             return nil
         }
-        if targetID == XDialConstants.lineBlock {
-            return "已失效：阻断（不能用作下载出口）"
-        }
-        return staleRouteTargetLabel(targetID)
+        return try? JSONSerialization.jsonObject(with: data)
     }
 
-    /// Whether following group members / line detours from `start` leads to `target`.
-    func canReach(from start: String, target: String) -> Bool {
-        var visited = Set<String>()
-        var stack = [start]
-        while let current = stack.popLast() {
-            if current == target {
-                return true
-            }
-            guard visited.insert(current).inserted else { continue }
-            if let groupMembers = membersByGroup[current] {
-                stack.append(contentsOf: groupMembers)
-            } else if let detour = lineByID[current]?.detourTargetID {
-                stack.append(detour)
-            }
+    private static func merge(original: Any?, edited: Any?, current: Any?) -> Any? {
+        if isEqual(edited, original) {
+            return current
         }
-        return false
+        if let originalFields = original as? [String: Any],
+           let editedFields = edited as? [String: Any],
+           let currentFields = current as? [String: Any] {
+            var merged: [String: Any] = [:]
+            for key in Set(originalFields.keys).union(editedFields.keys).union(currentFields.keys) {
+                if let value = merge(original: originalFields[key], edited: editedFields[key], current: currentFields[key]) {
+                    merged[key] = value
+                }
+            }
+            return merged
+        }
+        return edited
+    }
+
+    private static func isEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return (lhs as AnyObject).isEqual(rhs)
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - Deleted Elsewhere Notice
+
+/// First row of an editor sheet whose object is no longer in the library (removed by a subscription refresh or
+/// deleted somewhere else while the sheet was open). What was typed stays readable; saving is refused.
+private struct IOSDeletedElsewhereNotice: View {
+    let kindName: String
+
+    var body: some View {
+        Section {
+            Label(
+                "这个\(kindName)已经不在配置库里了（被订阅刷新移除，或在别处删掉了），这里的修改无法保存。需要的话先记下内容，取消后重新新建。",
+                systemImage: "trash.slash"
+            )
+            .font(.callout)
+            .foregroundStyle(XDialTheme.failed)
+        }
     }
 }
 
@@ -3535,28 +4341,24 @@ private struct IOSEditorErrorBanner: ViewModifier {
 
 // MARK: - Helpers
 
-private struct IOSEditorValidationError: LocalizedError {
-    let message: String
-
-    init(_ message: String) {
-        self.message = message
-    }
-
-    var errorDescription: String? { message }
-}
-
 private extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
     }
 }
 
-/// Editors show a failed save in their own banner. For an ID clash the store also records the message in
-/// `lastError`; drop that copy so the status bar does not repeat it once the sheet is closed.
+/// Editors show a failed save in their own banner. For an ID clash or a secret no field points at, the store
+/// also records the message in `lastError`; drop that copy so the status bar does not repeat it once the sheet
+/// is closed.
 @MainActor
 private func editorSaveFailureMessage(_ error: Error, store: AppStore) -> String {
-    if let storeError = error as? AppStoreError, case .objectIDConflict = storeError {
-        store.clearError()
+    if let storeError = error as? AppStoreError {
+        switch storeError {
+        case .objectIDConflict, .lineCredentialNotReferenced:
+            store.clearError()
+        default:
+            break
+        }
     }
     return error.localizedDescription
 }
@@ -3566,24 +4368,6 @@ private func formattedSourceUpdateTime(_ source: XDialSource) -> String? {
         return nil
     }
     return Date(timeIntervalSince1970: TimeInterval(updatedAt)).formatted(date: .abbreviated, time: .shortened)
-}
-
-/// A pasted SSH private key ready for the keychain: line endings unified and surrounding blank space dropped,
-/// while the line breaks inside stay (the PEM body has to remain multi-line). Throws when the armor lines are missing.
-private func normalizedSSHPrivateKey(_ raw: String) throws -> String {
-    let unified = raw
-        .replacingOccurrences(of: "\r\n", with: "\n")
-        .replacingOccurrences(of: "\r", with: "\n")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !unified.isEmpty else {
-        throw IOSEditorValidationError("请粘贴 SSH 私钥")
-    }
-    guard let begin = unified.range(of: "-----BEGIN"),
-          let end = unified.range(of: "-----END"),
-          begin.lowerBound < end.lowerBound else {
-        throw IOSEditorValidationError("私钥格式不对：要包含 -----BEGIN … 和 -----END … 两行，请粘贴完整的私钥内容")
-    }
-    return unified + "\n"
 }
 
 /// The editors below only rewrite a stored optional when its effective value changed, so opening and saving an
@@ -3604,46 +4388,6 @@ private func updateList(_ stored: inout [String]?, to value: [String]?) {
     if (stored ?? []) != (value ?? []) {
         stored = value
     }
-}
-
-private func sourceKindLabel(_ kind: String, hasURL: Bool) -> String {
-    switch kind {
-    case XDialConstants.sourceSubscription:
-        return hasURL ? "订阅链接" : "订阅（未填链接）"
-    case XDialConstants.sourceImported:
-        return "文本 / 文件导入"
-    case XDialConstants.sourceManual:
-        return "手动添加"
-    case XDialConstants.sourceSeed:
-        return "内置"
-    default:
-        return kind.isEmpty ? "未指定" : kind
-    }
-}
-
-/// Describes what is wrong with `raw` as an http(s) URL (empty, wrong scheme, no host); nil when it is usable.
-private func httpURLProblem(_ raw: String, label: String) -> String? {
-    guard !raw.isEmpty else {
-        return "请填写\(label)"
-    }
-    if raw.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-        return "\(label)不能包含空格或换行"
-    }
-    guard let components = URLComponents(string: raw), let scheme = components.scheme?.lowercased() else {
-        return "\(label)不是有效的网址，应以 http:// 或 https:// 开头"
-    }
-    guard scheme == "http" || scheme == "https" else {
-        return "\(label)必须以 http:// 或 https:// 开头"
-    }
-    guard let host = components.host, !host.isEmpty else {
-        return "\(label)缺少主机名"
-    }
-    return nil
-}
-
-/// WireGuard keys are 32 raw bytes in standard Base64.
-private func isWireGuardKey(_ raw: String) -> Bool {
-    Data(base64Encoded: raw)?.count == 32
 }
 
 private func parseCommaList(_ raw: String) -> [String]? {

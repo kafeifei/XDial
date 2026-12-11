@@ -12,6 +12,8 @@ struct SubscriptionImportSheet: View {
     @State private var rawContent = ""
     @State private var linesOnly = false
     @State private var errorMessage: String?
+    /// Set by the first press of "导入": from then on the problems follow what is typed.
+    @State private var hasAttemptedImport = false
 
     enum ImportMode: String, CaseIterable, Identifiable {
         case url = "订阅链接"
@@ -21,7 +23,8 @@ struct SubscriptionImportSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let problems = hasAttemptedImport ? currentProblems : []
+        return NavigationStack {
             Form {
                 Picker("导入方式", selection: $mode) {
                     ForEach(ImportMode.allCases) { item in
@@ -31,19 +34,25 @@ struct SubscriptionImportSheet: View {
                 .pickerStyle(.segmented)
 
                 LabeledContent("来源名称") {
-                    TextField("", text: $sourceName, prompt: Text("例如 公司节点 / 机场 A"))
-                        .labelsHidden()
-                        .multilineTextAlignment(.leading)
-                        .textFieldStyle(.roundedBorder)
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("", text: $sourceName, prompt: Text("例如 公司节点 / 机场 A"))
+                            .labelsHidden()
+                            .multilineTextAlignment(.leading)
+                            .textFieldStyle(.roundedBorder)
+                        EditorProblemCaption(problems, .name)
+                    }
                 }
 
                 if mode == .url {
                     LabeledContent("订阅 URL") {
-                        TextField("", text: $urlString, prompt: Text("https://..."))
-                            .labelsHidden()
-                            .multilineTextAlignment(.leading)
-                            .textFieldStyle(.roundedBorder)
-                            .autocorrectionDisabled()
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField("", text: $urlString, prompt: Text("https://..."))
+                                .labelsHidden()
+                                .multilineTextAlignment(.leading)
+                                .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled()
+                            EditorProblemCaption(problems, .url)
+                        }
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
@@ -53,6 +62,7 @@ struct SubscriptionImportSheet: View {
                         TextEditor(text: $rawContent)
                             .font(.system(.callout, design: .monospaced))
                             .frame(minHeight: 160)
+                        EditorProblemCaption(problems, .extra)
                     }
                 }
 
@@ -69,6 +79,7 @@ struct SubscriptionImportSheet: View {
                     Text(errorMessage)
                         .foregroundStyle(XDialTheme.failed)
                         .font(.callout)
+                        .textSelection(.enabled)
                 }
             }
             .formStyle(.grouped)
@@ -84,7 +95,7 @@ struct SubscriptionImportSheet: View {
                     Button(store.isBusy ? "导入中..." : "导入") {
                         Task { await performImport() }
                     }
-                    .disabled(store.isBusy || !canSubmit)
+                    .disabled(store.isBusy)
                 }
             }
         }
@@ -92,16 +103,32 @@ struct SubscriptionImportSheet: View {
         .xdialOpaqueSheetSurface()
     }
 
-    private var canSubmit: Bool {
-        let hasName = !sourceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if mode == .url {
-            return hasName && !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// The source this import creates, checked with the same rules as the source editor; an import by
+    /// link needs the link, an import of text needs the text.
+    private var currentProblems: [XDialEditorProblem] {
+        let cleanName = sourceName.trimmed
+        let cleanURL = urlString.trimmed
+        var problems: [XDialEditorProblem] = []
+        if mode == .url, let problem = XDialEditorValidation.httpURLProblem(cleanURL, label: "订阅地址") {
+            problems.append(XDialEditorProblem(.url, problem))
         }
-        return hasName && !rawContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if mode == .text, rawContent.trimmed.isEmpty {
+            problems.append(XDialEditorProblem(.extra, "请粘贴要导入的内容"))
+        }
+        let source = XDialSource(
+            id: "import",
+            name: cleanName,
+            kind: mode == .url ? XDialConstants.sourceSubscription : XDialConstants.sourceImported,
+            url: mode == .url ? cleanURL.nilIfEmpty : nil
+        )
+        let shared = XDialEditorValidation.problems(for: source, in: store.library)
+        return mergingInputProblems(problems, with: shared, supersededFields: [.url])
     }
 
     private func performImport() async {
         errorMessage = nil
+        hasAttemptedImport = true
+        guard currentProblems.isEmpty else { return }
         let cleanName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             // `activateAfterImport` only takes effect while the library still holds nothing but the untouched
@@ -115,11 +142,12 @@ struct SubscriptionImportSheet: View {
                     activateAfterImport: true
                 )
             } else {
-                let data = Data(rawContent.utf8)
-                _ = try store.importSubscription(
-                    content: data,
-                    sourceName: cleanName,
-                    sourceURL: "",
+                // Same path as a download: parsed off the main thread against the latest library, and
+                // `store.isBusy` (the "导入中..." button) covers the whole import.
+                _ = try await store.importSubscriptionAsync(
+                    content: Data(rawContent.utf8),
+                    name: cleanName,
+                    sourceURL: nil,
                     linesOnly: linesOnly,
                     activateAfterImport: true
                 )
@@ -136,9 +164,16 @@ struct SubscriptionImportSheet: View {
 struct LineEditorSheet: View {
     @Bindable var store: AppStore
     let existingLine: XDialLine?
+    /// The line's secrets as they were when the sheet opened, keyed by credential reference. A value
+    /// still equal to this was not edited, and saving leaves the stored one alone.
+    private let openedSecrets: [String: String]
+    /// What `secretInput` was pre-filled with; put back when the protocol returns to the stored one.
+    private let openedSecretInput: String
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
+    /// A new line's ID is derived from its name until the user types one of their own.
+    @State private var idFollowsName: Bool
     @State private var name: String
     @State private var type: String
     @State private var enabled: Bool
@@ -146,18 +181,51 @@ struct LineEditorSheet: View {
     @State private var serverPortText: String
     @State private var username: String
     @State private var secretInput: String
+    /// Set when a protocol change emptied `secretInput` because the field now stands for something else.
+    @State private var secretClearedNotice: String?
     @State private var uuid: String
     @State private var method: String
     @State private var flow: String
+
+    // Protocol options
+    @State private var ssPlugin: String
+    @State private var ssPluginOpts: String
+    @State private var vmessSecurity: String
+    @State private var vmessAlterIDText: String
+    @State private var obfsType: String
+    @State private var obfsPasswordInput: String
+    @State private var upMbpsText: String
+    @State private var downMbpsText: String
+    @State private var tuicCongestionControl: String
+    @State private var tuicUDPRelayMode: String
+    @State private var tuicZeroRTT: Bool
+
+    // Advanced
+    @State private var network: String
+    @State private var udpOverTCP: Bool
+    @State private var muxEnabled: Bool
+    @State private var muxProtocol: String
+    @State private var muxMaxConnectionsText: String
+    @State private var muxPadding: Bool
+    @State private var detourID: String
 
     // TLS & Transport
     @State private var tlsEnabled: Bool
     @State private var tlsServerName: String
     @State private var tlsInsecure: Bool
     @State private var utlsFingerprint: String
+    @State private var alpnText: String
+    @State private var certificatePEMText: String
+    @State private var realityEnabled: Bool
+    @State private var realityPublicKey: String
+    @State private var realityShortID: String
     @State private var transportType: String
     @State private var transportPath: String
+    @State private var transportHostText: String
+    @State private var transportHeadersText: String
     @State private var transportServiceName: String
+    @State private var wsMaxEarlyDataText: String
+    @State private var wsEarlyDataHeaderName: String
 
     // OpenConnect
     @State private var ocFlavor: String
@@ -165,6 +233,9 @@ struct LineEditorSheet: View {
     @State private var ocTokenMode: String
     @State private var ocNoUDP: Bool
     @State private var ocDomainsText: String
+    @State private var ocReportedOS: String
+    @State private var ocUserAgent: String
+    @State private var ocDPDInterval: String
     @State private var totpSecretInput: String
     @State private var ocCookieInput: String
 
@@ -180,9 +251,14 @@ struct LineEditorSheet: View {
     // WireGuard
     @State private var wgLocalAddressText: String
     @State private var wgPrivateKeyInput: String
+    @State private var wgMTUText: String
     @State private var wgPeerServer: String
     @State private var wgPeerPortText: String
     @State private var wgPeerPublicKey: String
+    @State private var wgPeerAllowedIPsText: String
+    @State private var wgPeerKeepaliveText: String
+    @State private var wgPeerReservedText: String
+    @State private var wgPeerPSKInput: String
 
     // SSH: the single credential is either a password or a PEM private key (the compiler tells them apart
     // by the `-----BEGIN` marker). A stored key is never echoed back; it can only be replaced.
@@ -190,22 +266,47 @@ struct LineEditorSheet: View {
     @State private var sshPrivateKeyDraft = ""
     @State private var sshReplacingStoredKey = false
 
+    /// Store errors of the last save (the shared validation's problems are computed, not stored).
     @State private var errorMessage: String?
+    /// Set by the first press of "保存": from then on the problems follow what is typed.
+    @State private var hasAttemptedSave = false
+    /// The line was deleted from the library while this sheet was open; asks what to do with the edit.
+    @State private var showDeletedPrompt = false
+    /// What the front-proxy picker may offer; rebuilt when the library changes.
+    @State private var exits: ExitAvailabilityTable
 
-    private static let supportedLineTypes: [(id: String, title: String)] = [
-        (XDialConstants.lineTypeShadowsocks, "Shadowsocks"),
-        (XDialConstants.lineTypeTrojan, "Trojan"),
-        (XDialConstants.lineTypeVMess, "VMess"),
-        (XDialConstants.lineTypeVLESS, "VLESS"),
-        (XDialConstants.lineTypeHysteria2, "Hysteria2"),
-        (XDialConstants.lineTypeTUIC, "TUIC"),
-        (XDialConstants.lineTypeAnyTLS, "AnyTLS"),
-        (XDialConstants.lineTypeSOCKS, "SOCKS5"),
-        (XDialConstants.lineTypeHTTP, "HTTP"),
-        (XDialConstants.lineTypeSSH, "SSH"),
-        (XDialConstants.lineTypeOpenConnect, "OpenConnect / AnyConnect"),
-        (XDialConstants.lineTypeTailscale, "Tailscale"),
-        (XDialConstants.lineTypeWireGuard, "WireGuard")
+    /// The order of the protocol picker; the names are the shared ones.
+    private static let supportedLineTypes: [String] = [
+        XDialConstants.lineTypeShadowsocks,
+        XDialConstants.lineTypeTrojan,
+        XDialConstants.lineTypeVMess,
+        XDialConstants.lineTypeVLESS,
+        XDialConstants.lineTypeHysteria2,
+        XDialConstants.lineTypeTUIC,
+        XDialConstants.lineTypeAnyTLS,
+        XDialConstants.lineTypeSOCKS,
+        XDialConstants.lineTypeHTTP,
+        XDialConstants.lineTypeSSH,
+        XDialConstants.lineTypeOpenConnect,
+        XDialConstants.lineTypeTailscale,
+        XDialConstants.lineTypeWireGuard
+    ]
+
+    /// No shared table: the engine takes these two and the compiler passes any value through.
+    private static let tuicUDPRelayChoices = ["native", "quic"]
+    private static let networkChoices: [(id: String, title: String)] = [("tcp", "仅 TCP"), ("udp", "仅 UDP")]
+
+    private static func title(for lineType: String) -> String {
+        XDialConstants.lineTypeDisplayName(lineType)
+    }
+
+    private static let openConnectFlavorTitles: [String: String] = [
+        "anyconnect": "Cisco AnyConnect (anyconnect)",
+        "gp": "GlobalProtect (gp)",
+        "fortinet": "Fortinet (fortinet)",
+        "f5": "F5 (f5)",
+        "pulse": "Pulse Secure (pulse)",
+        "nc": "Juniper Network Connect (nc)"
     ]
 
     /// How `core/compiler` treats TLS for each proxy protocol; drives the TLS section's visibility.
@@ -234,6 +335,20 @@ struct LineEditorSheet: View {
         }
     }
 
+    /// uTLS fingerprints (and Reality, which depends on uTLS) only apply to TCP-based TLS, not to the
+    /// QUIC protocols. Same rule as the iOS editor.
+    private static func supportsUTLS(_ lineType: String) -> Bool {
+        lineType != XDialConstants.lineTypeHysteria2 && lineType != XDialConstants.lineTypeTUIC
+    }
+
+    /// Protocols Reality is offered for. A line of another TCP-TLS protocol that already has it
+    /// enabled still shows the fields, so it can be reviewed and switched off.
+    private static func offersReality(_ lineType: String) -> Bool {
+        lineType == XDialConstants.lineTypeVLESS
+            || lineType == XDialConstants.lineTypeTrojan
+            || lineType == XDialConstants.lineTypeVMess
+    }
+
     /// Only trojan / vmess / vless outbounds read `transport` in `core/compiler`.
     private static func supportsTransport(_ lineType: String) -> Bool {
         lineType == XDialConstants.lineTypeTrojan
@@ -241,8 +356,36 @@ struct LineEditorSheet: View {
             || lineType == XDialConstants.lineTypeVLESS
     }
 
+    /// ws / http / httpupgrade share path, Host and request headers.
+    private static func transportUsesHTTPFields(_ transportType: String) -> Bool {
+        transportType == "ws" || transportType == "http" || transportType == "httpupgrade"
+    }
+
     private static func readsMultiplex(_ lineType: String) -> Bool {
         lineType == XDialConstants.lineTypeShadowsocks || supportsTransport(lineType)
+    }
+
+    /// Outbounds whose `network` (tcp / udp restriction) the compiler passes on.
+    private static func readsNetwork(_ lineType: String) -> Bool {
+        switch lineType {
+        case XDialConstants.lineTypeShadowsocks,
+             XDialConstants.lineTypeTrojan,
+             XDialConstants.lineTypeVMess,
+             XDialConstants.lineTypeVLESS,
+             XDialConstants.lineTypeHysteria2,
+             XDialConstants.lineTypeTUIC,
+             XDialConstants.lineTypeSOCKS:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// `udp_over_tcp` for shadowsocks / socks; the compiler writes it as `udp_over_stream` for tuic.
+    private static func readsUDPOverTCP(_ lineType: String) -> Bool {
+        lineType == XDialConstants.lineTypeShadowsocks
+            || lineType == XDialConstants.lineTypeSOCKS
+            || lineType == XDialConstants.lineTypeTUIC
     }
 
     private static func isEndpointType(_ lineType: String) -> Bool {
@@ -257,10 +400,79 @@ struct LineEditorSheet: View {
         return (tls.enabled ?? false) || (tls.reality?.enabled ?? false)
     }
 
+    /// What the one `secretInput` field stands for under each protocol. Text typed for one meaning
+    /// must not be saved under another (a proxy password as a VPN login, say), so a protocol change
+    /// that crosses these empties the field.
+    private enum SecretKind: Equatable {
+        case proxyPassword
+        case accountPassword
+        case openConnectPassword
+        case tailscaleAuthKey
+        /// vmess / vless / wireguard have no use for the field.
+        case unused
+
+        var label: String? {
+            switch self {
+            case .proxyPassword:
+                return "代理密码"
+            case .accountPassword:
+                return "账号密码"
+            case .openConnectPassword:
+                return "OpenConnect 登录密码"
+            case .tailscaleAuthKey:
+                return "Tailscale Auth Key"
+            case .unused:
+                return nil
+            }
+        }
+    }
+
+    private static func secretKind(for lineType: String) -> SecretKind {
+        switch lineType {
+        case XDialConstants.lineTypeShadowsocks,
+             XDialConstants.lineTypeTrojan,
+             XDialConstants.lineTypeHysteria2,
+             XDialConstants.lineTypeTUIC,
+             XDialConstants.lineTypeAnyTLS:
+            return .proxyPassword
+        case XDialConstants.lineTypeSOCKS,
+             XDialConstants.lineTypeHTTP,
+             XDialConstants.lineTypeSSH:
+            return .accountPassword
+        case XDialConstants.lineTypeOpenConnect:
+            return .openConnectPassword
+        case XDialConstants.lineTypeTailscale:
+            return .tailscaleAuthKey
+        default:
+            return .unused
+        }
+    }
+
+    /// Reads one credential reference of a line: the main one, the Hysteria2 obfuscation password,
+    /// the OpenConnect TOTP secret and cookie, the Tailscale auth key, the WireGuard private key and
+    /// the first peer's pre-shared key. These are the secrets this editor shows.
+    private static let credentialSlots: [@Sendable (XDialLine) -> String?] = [
+        { $0.credentialRef },
+        { $0.obfsPasswordRef },
+        { $0.openconnect?.totpCredentialRef },
+        { $0.openconnect?.cookieRef },
+        { $0.tailscale?.authKeyRef },
+        { $0.wireguard?.privateKeyRef },
+        { $0.wireguard?.peers.first?.preSharedKeyRef }
+    ]
+
     init(store: AppStore, existingLine: XDialLine?) {
         self.store = store
         self.existingLine = existingLine
         let line = existingLine
+
+        var opened: [String: String] = [:]
+        for ref in line?.credentialRefs ?? [] {
+            if let value = store.credentials[ref] {
+                opened[ref] = value
+            }
+        }
+        self.openedSecrets = opened
 
         let lineType = line?.type ?? XDialConstants.lineTypeVLESS
         let storedSecret = line?.credentialRef.flatMap { store.credentials[$0] } ?? ""
@@ -291,30 +503,58 @@ struct LineEditorSheet: View {
         case XDialConstants.lineTypeSSH:
             initialUUID = ""
             // A stored private key stays out of every text field.
-            initialSecret = SSHPrivateKeyPEM.looksLikePrivateKey(storedSecret) ? "" : storedSecret
+            initialSecret = XDialEditorValidation.looksLikeSSHPrivateKey(storedSecret) ? "" : storedSecret
         default:
             initialUUID = ""
             initialSecret = storedSecret
         }
+        self.openedSecretInput = initialSecret
+        _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
 
         _sshUsesPrivateKey = State(
-            initialValue: lineType == XDialConstants.lineTypeSSH && SSHPrivateKeyPEM.looksLikePrivateKey(storedSecret)
+            initialValue: lineType == XDialConstants.lineTypeSSH && XDialEditorValidation.looksLikeSSHPrivateKey(storedSecret)
         )
 
-        // A random, collision-free `line-xxxxxx`; the store rejects a taken ID again when the line is created.
-        let initialID = line?.id ?? store.suggestedObjectID(basedOn: "", kind: .line)
-        _id = State(initialValue: initialID)
+        // A new line starts without an ID: it follows the name as that is typed, and one left empty is
+        // generated when saving. The store rejects a taken ID again when the line is created.
+        _id = State(initialValue: line?.id ?? "")
+        _idFollowsName = State(initialValue: line == nil)
         _name = State(initialValue: line?.name ?? "")
         _type = State(initialValue: lineType)
         _enabled = State(initialValue: line?.enabled ?? true)
         _server = State(initialValue: line?.server ?? "")
-        // Existing lines show what is stored (OpenConnect may legitimately have no port); only new lines get 443.
-        _serverPortText = State(initialValue: line.map { $0.serverPort.map(String.init) ?? "" } ?? "443")
+        // Existing lines show what is stored (OpenConnect may legitimately have no port); a new line is
+        // pre-filled with its protocol's well-known port, where it has one. Only a pre-fill: an empty port
+        // is reported when saving, never filled in silently.
+        _serverPortText = State(
+            initialValue: line.map { $0.serverPort.map(String.init) ?? "" }
+                ?? XDialEditorValidation.defaultPortText(forLineType: lineType)
+        )
         _username = State(initialValue: line?.username ?? "")
         _secretInput = State(initialValue: initialSecret)
         _uuid = State(initialValue: initialUUID)
         _method = State(initialValue: line?.method ?? "aes-256-gcm")
         _flow = State(initialValue: line?.flow ?? "")
+
+        _ssPlugin = State(initialValue: line?.plugin ?? "")
+        _ssPluginOpts = State(initialValue: line?.pluginOpts ?? "")
+        _vmessSecurity = State(initialValue: line?.security ?? "")
+        _vmessAlterIDText = State(initialValue: line?.alterID.map(String.init) ?? "")
+        _obfsType = State(initialValue: line?.obfsType ?? "")
+        _obfsPasswordInput = State(initialValue: line?.obfsPasswordRef.flatMap { store.credentials[$0] } ?? "")
+        _upMbpsText = State(initialValue: line?.upMbps.map(String.init) ?? "")
+        _downMbpsText = State(initialValue: line?.downMbps.map(String.init) ?? "")
+        _tuicCongestionControl = State(initialValue: line?.congestionControl ?? "")
+        _tuicUDPRelayMode = State(initialValue: line?.udpRelayMode ?? "")
+        _tuicZeroRTT = State(initialValue: line?.zeroRTTHandshake ?? false)
+
+        _network = State(initialValue: line?.network ?? "")
+        _udpOverTCP = State(initialValue: line?.udpOverTCP ?? false)
+        _muxEnabled = State(initialValue: line?.multiplex?.enabled ?? false)
+        _muxProtocol = State(initialValue: line?.multiplex?.protocolName ?? "")
+        _muxMaxConnectionsText = State(initialValue: line?.multiplex?.maxConnections.map(String.init) ?? "")
+        _muxPadding = State(initialValue: line?.multiplex?.padding ?? false)
+        _detourID = State(initialValue: line?.detourTargetID ?? "")
 
         let initialTLSEnabled: Bool
         if let line {
@@ -326,15 +566,27 @@ struct LineEditorSheet: View {
         _tlsServerName = State(initialValue: line?.tls?.serverName ?? "")
         _tlsInsecure = State(initialValue: line?.tls?.insecure ?? false)
         _utlsFingerprint = State(initialValue: line?.tls?.utlsFingerprint ?? "")
+        _alpnText = State(initialValue: (line?.tls?.alpn ?? []).joined(separator: ", "))
+        _certificatePEMText = State(initialValue: line?.tls?.certificatePEM ?? "")
+        _realityEnabled = State(initialValue: line?.tls?.reality?.enabled ?? false)
+        _realityPublicKey = State(initialValue: line?.tls?.reality?.publicKey ?? "")
+        _realityShortID = State(initialValue: line?.tls?.reality?.shortID ?? "")
         _transportType = State(initialValue: line?.transport?.type ?? "")
         _transportPath = State(initialValue: line?.transport?.path ?? "")
+        _transportHostText = State(initialValue: (line?.transport?.host ?? []).joined(separator: ", "))
+        _transportHeadersText = State(initialValue: Self.headersText(line?.transport?.headers))
         _transportServiceName = State(initialValue: line?.transport?.serviceName ?? "")
+        _wsMaxEarlyDataText = State(initialValue: line?.transport?.maxEarlyData.map(String.init) ?? "")
+        _wsEarlyDataHeaderName = State(initialValue: line?.transport?.earlyDataHeaderName ?? "")
 
         _ocFlavor = State(initialValue: line?.openconnect?.flavor ?? "")
         _ocAuthGroup = State(initialValue: line?.openconnect?.authGroup ?? "")
         _ocTokenMode = State(initialValue: line?.openconnect?.tokenMode ?? "")
         _ocNoUDP = State(initialValue: line?.openconnect?.noUDP ?? false)
         _ocDomainsText = State(initialValue: (line?.openconnect?.domains ?? []).joined(separator: ", "))
+        _ocReportedOS = State(initialValue: line?.openconnect?.reportedOS ?? "")
+        _ocUserAgent = State(initialValue: line?.openconnect?.userAgent ?? "")
+        _ocDPDInterval = State(initialValue: line?.openconnect?.dpdInterval ?? "")
         _totpSecretInput = State(initialValue: line?.openconnect?.totpCredentialRef.flatMap { store.credentials[$0] } ?? "")
         _ocCookieInput = State(initialValue: line?.openconnect?.cookieRef.flatMap { store.credentials[$0] } ?? "")
 
@@ -349,42 +601,48 @@ struct LineEditorSheet: View {
         _tsEphemeral = State(initialValue: line?.tailscale?.ephemeral ?? false)
         _tsDomainsText = State(initialValue: (line?.tailscale?.domains ?? []).joined(separator: ", "))
 
-        _wgLocalAddressText = State(initialValue: (line?.wireguard?.localAddress ?? ["10.0.0.2/32"]).joined(separator: ", "))
+        // The tunnel address comes from the server's configuration; a made-up default would save a line
+        // that cannot work, so a new one starts empty (the field's prompt shows the format).
+        _wgLocalAddressText = State(initialValue: (line?.wireguard?.localAddress ?? []).joined(separator: ", "))
         _wgPrivateKeyInput = State(initialValue: line?.wireguard.flatMap { store.credentials[$0.privateKeyRef] } ?? "")
+        _wgMTUText = State(initialValue: line?.wireguard?.mtu.map(String.init) ?? "")
         let firstPeer = line?.wireguard?.peers.first
         _wgPeerServer = State(initialValue: firstPeer?.server ?? "")
         _wgPeerPortText = State(initialValue: firstPeer.map { String($0.serverPort) } ?? "51820")
         _wgPeerPublicKey = State(initialValue: firstPeer?.publicKey ?? "")
+        // A new peer routes everything through the tunnel unless told otherwise.
+        let initialAllowedIPs = firstPeer.map { $0.allowedIPs ?? [] } ?? ["0.0.0.0/0", "::/0"]
+        _wgPeerAllowedIPsText = State(initialValue: initialAllowedIPs.joined(separator: ", "))
+        _wgPeerKeepaliveText = State(initialValue: firstPeer?.persistentKeepalive.map(String.init) ?? "")
+        _wgPeerReservedText = State(initialValue: (firstPeer?.reserved ?? []).map(String.init).joined(separator: ", "))
+        _wgPeerPSKInput = State(initialValue: firstPeer?.preSharedKeyRef.flatMap { store.credentials[$0] } ?? "")
     }
 
     var body: some View {
-        NavigationStack {
+        // Until the first press of "保存" nothing is flagged; from then on the marks follow the form.
+        let problems = hasAttemptedSave ? prepareSave(recreatingDeletedLine: false).problems : []
+        return NavigationStack {
             Form {
-                Section("基本信息") {
-                    TextField("线路 ID", text: $id)
-                        .disabled(existingLine != nil)
-                    TextField("显示名称", text: $name)
-                    Picker("协议类型", selection: $type) {
-                        ForEach(Self.supportedLineTypes, id: \.id) { item in
-                            Text(item.title).tag(item.id)
-                        }
-                    }
-                    .onChange(of: type) { _, nextType in
-                        if existingLine == nil {
-                            tlsEnabled = Self.defaultTLSEnabled(for: nextType)
-                        }
-                    }
-                    Toggle("启用该线路", isOn: $enabled)
-                }
+                basicSection(problems)
 
                 if type == XDialConstants.lineTypeOpenConnect {
-                    openConnectSection
+                    openConnectSection(problems)
                 } else if type == XDialConstants.lineTypeTailscale {
-                    tailscaleSection
+                    tailscaleSection(problems)
                 } else if type == XDialConstants.lineTypeWireGuard {
-                    wireGuardSection
+                    wireGuardSection(problems)
                 } else {
-                    proxySection
+                    proxySection(problems)
+                }
+
+                advancedSection(problems)
+
+                if let note = preservedSettingsNote {
+                    Section {
+                        Text(note)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if let note = droppedSettingsNote {
@@ -394,17 +652,16 @@ struct LineEditorSheet: View {
                             .foregroundStyle(XDialTheme.connecting)
                     }
                 }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(XDialTheme.failed)
-                    }
-                }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                EditorSaveProblemsBar(problems: problems, errorMessage: errorMessage)
+            }
+            .onChange(of: store.library) { _, library in
+                exits = ExitAvailabilityTable(library: library)
+            }
             .navigationTitle(existingLine == nil ? "新建线路" : "编辑线路")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -417,8 +674,97 @@ struct LineEditorSheet: View {
                 }
             }
         }
-        .frame(width: 560, height: 580)
+        .frame(width: 580, height: 640)
         .xdialOpaqueSheetSurface()
+        .deletedWhileEditingPrompt(
+            isPresented: $showDeletedPrompt,
+            kind: .line,
+            objectName: existingLine?.name ?? "",
+            onSaveAsNew: { save(recreatingDeletedLine: true) },
+            onDiscard: { dismiss() }
+        )
+    }
+
+    @ViewBuilder
+    private func basicSection(_ problems: [XDialEditorProblem]) -> some View {
+        Section("基本信息") {
+            if existingLine == nil {
+                TextField(
+                    "线路 ID",
+                    text: EditorNewObjectID.typedBinding(id: $id, followsName: $idFollowsName),
+                    prompt: Text(EditorNewObjectID.prompt)
+                )
+                .autocorrectionDisabled()
+            } else {
+                TextField("线路 ID", text: $id)
+                    .disabled(true)
+            }
+            EditorProblemCaption(problems, .objectID)
+            TextField("显示名称", text: $name)
+                .onChange(of: name) { _, nextName in
+                    if existingLine == nil, idFollowsName {
+                        id = EditorNewObjectID.followingName(nextName, kind: .line, store: store)
+                    }
+                }
+            EditorProblemCaption(problems, .name)
+            Picker("协议类型", selection: $type) {
+                ForEach(Self.supportedLineTypes, id: \.self) { lineType in
+                    Text(Self.title(for: lineType)).tag(lineType)
+                }
+                if !Self.supportedLineTypes.contains(type) {
+                    Text(Self.title(for: type)).tag(type)
+                }
+            }
+            .onChange(of: type) { previousType, nextType in
+                protocolDidChange(from: previousType, to: nextType)
+            }
+            EditorProblemCaption(problems, .type)
+            Toggle("启用该线路", isOn: $enabled)
+            if existingLine == nil {
+                Text(EditorNewObjectID.footnote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func protocolDidChange(from previousType: String, to nextType: String) {
+        if existingLine == nil {
+            tlsEnabled = Self.defaultTLSEnabled(for: nextType)
+            // A port that is still the old protocol's pre-fill follows the protocol; a typed one stays.
+            serverPortText = XDialEditorValidation.portTextAfterTypeChange(serverPortText, from: previousType, to: nextType)
+        }
+
+        let previousKind = Self.secretKind(for: previousType)
+        let nextKind = Self.secretKind(for: nextType)
+        guard previousKind != nextKind else { return }
+        if nextType == existingLine?.type {
+            // Back on the stored protocol: its own secret belongs in the field again.
+            secretInput = openedSecretInput
+            secretClearedNotice = nil
+            return
+        }
+        guard !secretInput.isEmpty else {
+            secretClearedNotice = nil
+            return
+        }
+        secretInput = ""
+        let clearedLabel = previousKind.label ?? "密码"
+        let nextTitle = Self.title(for: nextType)
+        if let nextLabel = nextKind.label {
+            secretClearedNotice = "已清空刚才填写的\(clearedLabel)：切换到 \(nextTitle) 后，这一栏要填的是\(nextLabel)，请重新填写。"
+        } else {
+            secretClearedNotice = "已清空刚才填写的\(clearedLabel)：\(nextTitle) 不使用它。"
+        }
+    }
+
+    @ViewBuilder
+    private var secretClearedNoticeText: some View {
+        if let secretClearedNotice {
+            Text(secretClearedNotice)
+                .font(.caption)
+                .foregroundStyle(XDialTheme.connecting)
+        }
     }
 
     private var usesUUIDField: Bool {
@@ -445,26 +791,39 @@ struct LineEditorSheet: View {
         guard let existingLine,
               existingLine.type == XDialConstants.lineTypeSSH,
               let stored = existingLine.credentialRef.flatMap({ store.credentials[$0] }),
-              SSHPrivateKeyPEM.looksLikePrivateKey(stored) else {
+              XDialEditorValidation.looksLikeSSHPrivateKey(stored) else {
             return nil
         }
         return stored
     }
 
     @ViewBuilder
-    private var proxySection: some View {
+    private func proxySection(_ problems: [XDialEditorProblem]) -> some View {
         Section("服务器与凭据") {
             TextField("服务器地址", text: $server)
+            EditorProblemCaption(problems, .server)
             TextField("端口", text: $serverPortText)
+            EditorProblemCaption(problems, .port)
             if usesUUIDField {
                 TextField("UUID", text: $uuid)
                     .autocorrectionDisabled()
+                EditorProblemCaption(problems, .uuid)
             }
             if type == XDialConstants.lineTypeVLESS {
-                TextField("Flow（可选，如 xtls-rprx-vision）", text: $flow)
+                Picker("Flow", selection: $flow) {
+                    Text("不使用").tag("")
+                    choiceOptions(XDialEditorValidation.vlessFlows, current: flow)
+                }
+                EditorProblemCaption(problems, .flow)
             }
             if type == XDialConstants.lineTypeShadowsocks {
-                TextField("加密方式 (method)", text: $method)
+                Picker("加密方式 (method)", selection: $method) {
+                    if method.isEmpty {
+                        Text("请选择").tag("")
+                    }
+                    choiceOptions(XDialEditorValidation.shadowsocksMethods, current: method)
+                }
+                EditorProblemCaption(problems, .method)
             }
             if type == XDialConstants.lineTypeSOCKS || type == XDialConstants.lineTypeHTTP || type == XDialConstants.lineTypeSSH {
                 TextField("用户名（可选）", text: $username)
@@ -473,7 +832,14 @@ struct LineEditorSheet: View {
                 sshCredentialFields
             } else if type != XDialConstants.lineTypeVMess && type != XDialConstants.lineTypeVLESS {
                 SecureField(secretFieldTitle, text: $secretInput)
+                    .onChange(of: secretInput) { _, typed in
+                        if !typed.isEmpty {
+                            secretClearedNotice = nil
+                        }
+                    }
             }
+            EditorProblemCaption(problems, .secret)
+            secretClearedNoticeText
             if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
                 Text("UUID 保存在钥匙串，不写入配置库明文。")
                     .font(.caption)
@@ -485,8 +851,21 @@ struct LineEditorSheet: View {
             }
         }
 
-        tlsSection
-        transportSection
+        protocolOptionsSection(problems)
+        tlsSection(problems)
+        transportSection(problems)
+    }
+
+    /// The entries of a picker over one of the shared value tables. A stored value the table does not
+    /// hold is listed as well, so the line shows what it has; the shared rules say whether it can stay.
+    @ViewBuilder
+    private func choiceOptions(_ choices: [String], current: String, titles: [String: String] = [:]) -> some View {
+        ForEach(choices, id: \.self) { choice in
+            Text(titles[choice] ?? choice).tag(choice)
+        }
+        if !current.isEmpty, !choices.contains(current) {
+            Text(current).tag(current)
+        }
     }
 
     @ViewBuilder
@@ -499,6 +878,11 @@ struct LineEditorSheet: View {
 
         if !sshUsesPrivateKey {
             SecureField(secretFieldTitle, text: $secretInput)
+                .onChange(of: secretInput) { _, typed in
+                    if !typed.isEmpty {
+                        secretClearedNotice = nil
+                    }
+                }
             if storedSSHPrivateKey != nil {
                 Text("保存后，钥匙串里现有的私钥会被这里的密码取代。")
                     .font(.caption)
@@ -513,7 +897,7 @@ struct LineEditorSheet: View {
                     sshReplacingStoredKey = true
                 }
             }
-            if SSHPrivateKeyPEM.normalized(stored).pem == nil {
+            if XDialEditorValidation.normalizedSSHPrivateKey(stored).pem == nil {
                 Text("已保存的私钥不完整（旧版的单行输入框会丢掉换行），用它无法连接。请点“替换…”重新粘贴。")
                     .font(.caption)
                     .foregroundStyle(XDialTheme.failed)
@@ -532,7 +916,9 @@ struct LineEditorSheet: View {
                     .autocorrectionDisabled()
                     .frame(minHeight: 130)
                 HStack {
-                    Text("存于钥匙串。需要不带口令保护的私钥（这里没有填写私钥口令的地方）。")
+                    Text(storedSSHPrivateKey == nil
+                        ? "存于钥匙串。需要不带口令保护的私钥（这里没有填写私钥口令的地方）。"
+                        : "存于钥匙串。需要不带口令保护的私钥；留空则保留已保存的私钥。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
@@ -547,8 +933,64 @@ struct LineEditorSheet: View {
         }
     }
 
+    /// The options only one protocol has. Every field here is one `core/compiler` reads for that protocol.
     @ViewBuilder
-    private var tlsSection: some View {
+    private func protocolOptionsSection(_ problems: [XDialEditorProblem]) -> some View {
+        if type == XDialConstants.lineTypeShadowsocks {
+            Section("Shadowsocks 选项") {
+                Picker("插件 (plugin)", selection: $ssPlugin) {
+                    Text("不使用").tag("")
+                    choiceOptions(XDialEditorValidation.shadowsocksPlugins, current: ssPlugin)
+                }
+                if !ssPlugin.isEmpty || !ssPluginOpts.trimmed.isEmpty {
+                    TextField("插件参数 (plugin_opts)", text: $ssPluginOpts, prompt: Text("可选，如 obfs=http;obfs-host=example.com"))
+                        .autocorrectionDisabled()
+                }
+                EditorProblemCaption(problems, .plugin)
+            }
+        } else if type == XDialConstants.lineTypeVMess {
+            Section("VMess 选项") {
+                Picker("加密方式 (security)", selection: $vmessSecurity) {
+                    Text("默认 (auto)").tag("")
+                    choiceOptions(XDialEditorValidation.vmessSecurities, current: vmessSecurity)
+                }
+                TextField("Alter ID", text: $vmessAlterIDText, prompt: Text("留空为 0（AEAD）"))
+                EditorProblemCaption(problems, .security)
+            }
+        } else if type == XDialConstants.lineTypeHysteria2 {
+            Section("Hysteria2 选项") {
+                Picker("混淆 (obfs)", selection: $obfsType) {
+                    Text("不使用").tag("")
+                    choiceOptions(XDialEditorValidation.hysteria2ObfsTypes, current: obfsType)
+                }
+                if !obfsType.isEmpty {
+                    SecureField("混淆密码（存于钥匙串）", text: $obfsPasswordInput)
+                }
+                EditorProblemCaption(problems, .obfs)
+                TextField("上行带宽 (Mbps)", text: $upMbpsText, prompt: Text("留空则不限定（使用 BBR）"))
+                TextField("下行带宽 (Mbps)", text: $downMbpsText, prompt: Text("留空则不限定（使用 BBR）"))
+                EditorProblemCaption(problems, .extra)
+            }
+        } else if type == XDialConstants.lineTypeTUIC {
+            Section("TUIC 选项") {
+                Picker("拥塞控制 (congestion_control)", selection: $tuicCongestionControl) {
+                    Text("默认 (cubic)").tag("")
+                    choiceOptions(XDialEditorValidation.tuicCongestionControls, current: tuicCongestionControl)
+                }
+                EditorProblemCaption(problems, .congestionControl)
+                Picker("UDP 中继模式 (udp_relay_mode)", selection: $tuicUDPRelayMode) {
+                    Text("默认 (native)").tag("")
+                    choiceOptions(Self.tuicUDPRelayChoices, current: tuicUDPRelayMode)
+                }
+                Toggle("0-RTT 握手 (zero_rtt_handshake)", isOn: $tuicZeroRTT)
+                Toggle("UDP over Stream (udp_over_stream)", isOn: $udpOverTCP)
+                EditorProblemCaption(problems, .udpRelay)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tlsSection(_ problems: [XDialEditorProblem]) -> some View {
         let mode = Self.tlsMode(for: type)
         if mode != .unused {
             Section(mode == .forced ? "TLS（该协议始终启用）" : "TLS") {
@@ -557,73 +999,302 @@ struct LineEditorSheet: View {
                 }
                 if mode == .forced || tlsEnabled {
                     TextField("SNI (server_name)", text: $tlsServerName)
-                    TextField("uTLS 指纹（可选，如 chrome）", text: $utlsFingerprint)
-                    Toggle("跳过证书校验 (insecure)", isOn: $tlsInsecure)
-                    if existingLine?.tls?.reality?.enabled == true {
-                        Text("此线路启用了 Reality，公钥等参数保留不变。")
+                    TextField("ALPN", text: $alpnText, prompt: Text("可选，逗号分隔，如 h2, http/1.1"))
+                        .autocorrectionDisabled()
+                    if Self.supportsUTLS(type) {
+                        Picker("uTLS 指纹", selection: $utlsFingerprint) {
+                            Text("不使用").tag("")
+                            choiceOptions(XDialEditorValidation.utlsFingerprints, current: utlsFingerprint)
+                        }
+                        EditorProblemCaption(problems, .tls)
+                    } else if let note = quicTLSCleanupNote {
+                        Text(note)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XDialTheme.connecting)
                     }
+                    Toggle("跳过证书校验 (insecure)", isOn: $tlsInsecure)
+                    if Self.supportsUTLS(type), Self.offersReality(type) || realityEnabled {
+                        realityFields
+                        EditorProblemCaption(problems, .reality)
+                    }
+                    certificateField(title: "自定义证书 (certificate，PEM，可选)")
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var transportSection: some View {
+    private var realityFields: some View {
+        Toggle("Reality", isOn: $realityEnabled)
+            .onChange(of: realityEnabled) { _, isOn in
+                // The engine refuses a Reality client without uTLS.
+                if isOn, utlsFingerprint.trimmed.isEmpty {
+                    utlsFingerprint = "chrome"
+                }
+            }
+        if realityEnabled {
+            TextField("Reality 公钥 (public_key)", text: $realityPublicKey, prompt: Text("必填"))
+                .autocorrectionDisabled()
+            TextField("Short ID (short_id)", text: $realityShortID, prompt: Text("可选"))
+                .autocorrectionDisabled()
+            Text("Reality 依赖 uTLS：请保留上面的 uTLS 指纹（常用 chrome），留空时引擎会拒绝该线路。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func certificateField(title: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextEditor(text: $certificatePEMText)
+                .font(.system(.caption, design: .monospaced))
+                .autocorrectionDisabled()
+                .frame(minHeight: 44)
+        }
+    }
+
+    /// uTLS and Reality belong to TCP-based TLS. A QUIC line that still carries them (an import, or a
+    /// protocol change made here) has them removed on save; this says so beforehand.
+    private var quicTLSCleanupNote: String? {
+        guard !Self.supportsUTLS(type) else { return nil }
+        var leftovers: [String] = []
+        let fingerprint = utlsFingerprint.trimmed
+        if !fingerprint.isEmpty {
+            leftovers.append("uTLS 指纹（\(fingerprint)）")
+        }
+        if realityEnabled || !realityPublicKey.trimmed.isEmpty || !realityShortID.trimmed.isEmpty {
+            leftovers.append("Reality 参数")
+        }
+        guard !leftovers.isEmpty else { return nil }
+        return "\(Self.title(for: type)) 基于 QUIC，此线路原有的\(leftovers.joined(separator: "和"))对它不起作用，保存后会清除。"
+    }
+
+    private static let transportTitles: [String: String] = [
+        "ws": "WebSocket (ws)",
+        "grpc": "gRPC (grpc)",
+        "http": "HTTP/2 (http)",
+        "httpupgrade": "HTTPUpgrade",
+        "quic": "QUIC"
+    ]
+
+    @ViewBuilder
+    private func transportSection(_ problems: [XDialEditorProblem]) -> some View {
         if Self.supportsTransport(type) {
             Section("传输层") {
                 Picker("传输协议", selection: $transportType) {
                     Text("直连 TCP").tag("")
-                    Text("WebSocket (ws)").tag("ws")
-                    Text("gRPC (grpc)").tag("grpc")
-                    Text("HTTP/2 (http)").tag("http")
-                    Text("HTTPUpgrade").tag("httpupgrade")
-                    Text("QUIC").tag("quic")
+                    choiceOptions(XDialEditorValidation.transportTypes, current: transportType, titles: Self.transportTitles)
                 }
-                if transportType == "ws" || transportType == "http" || transportType == "httpupgrade" {
+                EditorProblemCaption(problems, .transport)
+                if Self.transportUsesHTTPFields(transportType) {
                     TextField("路径 (path)", text: $transportPath)
+                        .autocorrectionDisabled()
+                    TextField(
+                        "Host",
+                        text: $transportHostText,
+                        prompt: Text(transportType == "http" ? "可选，多个用逗号分隔" : "可选，如 cdn.example.com")
+                    )
+                    .autocorrectionDisabled()
+                    if let note = transportHostNote {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(XDialTheme.connecting)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("请求头 (headers) · 可选，每行一条，格式 Name: Value")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: $transportHeadersText)
+                            .font(.system(.caption, design: .monospaced))
+                            .autocorrectionDisabled()
+                            .frame(minHeight: 44)
+                    }
+                    if transportType == "ws" {
+                        TextField("Early Data 上限 (max_early_data)", text: $wsMaxEarlyDataText, prompt: Text("可选，字节数，如 2048"))
+                        TextField(
+                            "Early Data 请求头 (early_data_header_name)",
+                            text: $wsEarlyDataHeaderName,
+                            prompt: Text("可选，如 Sec-WebSocket-Protocol")
+                        )
+                        .autocorrectionDisabled()
+                    }
                 } else if transportType == "grpc" {
                     TextField("Service Name", text: $transportServiceName)
+                        .autocorrectionDisabled()
                 }
             }
         }
     }
 
-    @ViewBuilder
-    private var openConnectSection: some View {
-        Section("OpenConnect / AnyConnect") {
-            TextField("网关地址 (server)", text: $server)
-            TextField("端口（留空默认 443）", text: $serverPortText)
-            TextField("用户名（可选）", text: $username)
-            SecureField("密码（可选，存于钥匙串）", text: $secretInput)
-            SecureField("TOTP 密钥（可选，存于钥匙串）", text: $totpSecretInput)
-            SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
-            TextField("Flavor（留空默认 anyconnect）", text: $ocFlavor)
-            TextField("认证组 (auth_group)", text: $ocAuthGroup)
-            TextField("Token 模式（totp / oidc 等）", text: $ocTokenMode)
-            Toggle("禁用 UDP (no_udp)", isOn: $ocNoUDP)
-            TextField("内网域名后缀（逗号分隔）", text: $ocDomainsText)
+    /// Where what is typed for Host differs from what the compiler will send.
+    private var transportHostNote: String? {
+        let hosts = parseCommaList(transportHostText) ?? []
+        guard !hosts.isEmpty else { return nil }
+        if transportType == "ws",
+           case .success(let headers) = Self.parseHeaders(transportHeadersText),
+           headers?["Host"] != nil {
+            return "请求头里已经有 Host，这里填的 Host 不会生效。"
         }
+        if transportType != "http", hosts.count > 1 {
+            return "该传输协议只使用第一个 Host（\(hosts[0])）。"
+        }
+        return nil
+    }
 
-        Section("网关证书") {
-            Toggle("跳过证书校验（自签证书网关）", isOn: $tlsInsecure)
-            TextField("SNI（可选，证书域名与网关地址不同时填写）", text: $tlsServerName)
-            if existingLine?.type == XDialConstants.lineTypeOpenConnect,
-               (existingLine?.tls?.certificatePEM ?? "").isEmpty == false {
-                Text("此线路配置了自定义 CA 证书，保存时保留不变。")
+    /// Options that are not tied to one protocol: all of them are read by `core/compiler`.
+    @ViewBuilder
+    private func advancedSection(_ problems: [XDialEditorProblem]) -> some View {
+        Section("高级") {
+            if Self.readsNetwork(type) {
+                Picker("网络 (network)", selection: $network) {
+                    Text("默认（TCP 和 UDP）").tag("")
+                    ForEach(Self.networkChoices, id: \.id) { choice in
+                        Text(choice.title).tag(choice.id)
+                    }
+                    if !network.isEmpty, !Self.networkChoices.contains(where: { $0.id == network }) {
+                        Text(network).tag(network)
+                    }
+                }
+                EditorProblemCaption(problems, .network)
+            }
+            if type == XDialConstants.lineTypeShadowsocks || type == XDialConstants.lineTypeSOCKS {
+                Toggle("UDP over TCP (udp_over_tcp)", isOn: $udpOverTCP)
+            }
+            if Self.readsMultiplex(type) {
+                Toggle("多路复用 (multiplex)", isOn: $muxEnabled)
+                if muxEnabled {
+                    Picker("复用协议 (protocol)", selection: $muxProtocol) {
+                        Text("默认 (h2mux)").tag("")
+                        choiceOptions(XDialEditorValidation.multiplexProtocols, current: muxProtocol)
+                    }
+                    TextField("最大连接数 (max_connections)", text: $muxMaxConnectionsText, prompt: Text("可选"))
+                    Toggle("填充 (padding)", isOn: $muxPadding)
+                }
+                EditorProblemCaption(problems, .multiplex)
+            }
+            if type == XDialConstants.lineTypeAnyTLS {
+                EditorProblemCaption(problems, .extra)
+            }
+            Picker("前置代理 (detour)", selection: $detourID) {
+                Text("不使用").tag("")
+                if detourID == XDialConstants.lineDirect {
+                    Text(XDialConstants.lineTypeDisplayName(XDialConstants.lineDirect)).tag(detourID)
+                }
+                ForEach(detourCandidates, id: \.id) { candidate in
+                    Text(exits.optionTitle(candidate.title, id: candidate.id, selectedID: detourID))
+                        .tag(candidate.id)
+                        // Shown with the reason, not offered as a new choice; the current value stays.
+                        .selectionDisabled(exits.reason(for: candidate.id) != nil && candidate.id != detourID)
+                }
+                if let staleTitle = staleDetourTitle {
+                    Text(staleTitle).tag(detourID)
+                }
+            }
+            EditorProblemCaption(problems, .detour)
+            if !detourID.isEmpty {
+                Text("此线路的连接先经过所选线路或线路组，再到达它自己的服务器。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
     }
 
+    /// Every group and every other line. Whether a choice would close a loop is the store's call when saving.
+    private var detourCandidates: [(id: String, title: String)] {
+        let ownID = existingLine?.id
+        var out: [(id: String, title: String)] = []
+        for group in store.library.groups {
+            out.append((group.id, "线路组 · \(group.name)"))
+        }
+        for line in store.library.lines where line.id != ownID {
+            out.append((line.id, line.name))
+        }
+        return out
+    }
+
+    /// The picker entry for a front proxy that is none of the choices: one that is gone, the line
+    /// itself or `block` (all refused by the shared rules when saving). `nil` when there is none.
+    private var staleDetourTitle: String? {
+        guard !detourID.isEmpty, detourID != XDialConstants.lineDirect,
+              !detourCandidates.contains(where: { $0.id == detourID }) else {
+            return nil
+        }
+        if detourID == existingLine?.id {
+            return "这条线路自己（已失效：不能作为前置代理）"
+        }
+        if detourID == XDialConstants.lineBlock {
+            return "阻断（已失效：不能作为前置代理）"
+        }
+        return "已失效的出口（已不存在）"
+    }
+
     @ViewBuilder
-    private var tailscaleSection: some View {
+    private func openConnectSection(_ problems: [XDialEditorProblem]) -> some View {
+        Section("OpenConnect / AnyConnect") {
+            TextField("网关地址 (server)", text: $server)
+            EditorProblemCaption(problems, .server)
+            TextField("端口（留空默认 443）", text: $serverPortText)
+            EditorProblemCaption(problems, .port)
+            TextField("用户名（可选）", text: $username)
+            SecureField("密码（可选，存于钥匙串）", text: $secretInput)
+                .onChange(of: secretInput) { _, typed in
+                    if !typed.isEmpty {
+                        secretClearedNotice = nil
+                    }
+                }
+            EditorProblemCaption(problems, .secret)
+            secretClearedNoticeText
+            Picker("网关类型 (flavor)", selection: $ocFlavor) {
+                Text("默认 (anyconnect)").tag("")
+                choiceOptions(XDialEditorValidation.openConnectFlavors, current: ocFlavor, titles: Self.openConnectFlavorTitles)
+            }
+            EditorProblemCaption(problems, .openConnectFlavor)
+            TextField("认证组 (auth_group)", text: $ocAuthGroup)
+            Picker("令牌模式 (token_mode)", selection: $ocTokenMode) {
+                Text("不使用软件令牌").tag("")
+                choiceOptions(XDialEditorValidation.openConnectTokenModes, current: ocTokenMode)
+            }
+            SecureField("令牌密钥（TOTP 等，可选，存于钥匙串）", text: $totpSecretInput)
+            EditorProblemCaption(problems, .openConnectToken)
+            SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
+            EditorProblemCaption(problems, .openConnectCookie)
+            Toggle("禁用 UDP (no_udp)", isOn: $ocNoUDP)
+            TextField("内网域名后缀（逗号分隔）", text: $ocDomainsText)
+        }
+
+        Section("客户端标识与保活") {
+            TextField("上报的系统 (reported_os)", text: $ocReportedOS, prompt: Text("可选，如 mac-intel / win / linux-64"))
+                .autocorrectionDisabled()
+            TextField("User-Agent", text: $ocUserAgent, prompt: Text("可选，留空使用引擎默认值"))
+                .autocorrectionDisabled()
+            TextField("DPD 间隔 (dpd_interval)", text: $ocDPDInterval, prompt: Text("可选，如 30s"))
+                .autocorrectionDisabled()
+            EditorProblemCaption(problems, .openConnectDPD)
+        }
+
+        Section("网关证书") {
+            Toggle("跳过证书校验（自签证书网关）", isOn: $tlsInsecure)
+            TextField("SNI（可选，证书域名与网关地址不同时填写）", text: $tlsServerName)
+            certificateField(title: "自定义 CA 证书 (PEM，可选)")
+        }
+    }
+
+    @ViewBuilder
+    private func tailscaleSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("Tailscale 端点") {
             TextField("设备主机名（可选）", text: $tsHostname)
             TextField("Control URL（留空使用官方）", text: $tsControlURL)
+            EditorProblemCaption(problems, .tailscaleControlURL)
             SecureField("Auth Key（留空则走浏览器扫码登录）", text: $secretInput)
+                .onChange(of: secretInput) { _, typed in
+                    if !typed.isEmpty {
+                        secretClearedNotice = nil
+                    }
+                }
+            EditorProblemCaption(problems, .tailscaleAuthKey)
+            secretClearedNoticeText
             TextField("Exit Node（可选，填节点的 Tailscale IP 或主机名）", text: $tsExitNode)
             if let hint = tailscaleExitNodeHint {
                 Text(hint.text)
@@ -658,24 +1329,54 @@ struct LineEditorSheet: View {
     }
 
     @ViewBuilder
-    private var wireGuardSection: some View {
+    private func wireGuardSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("WireGuard 端点") {
-            TextField("本机地址 CIDR（逗号分隔）", text: $wgLocalAddressText)
+            TextField("本机地址 CIDR（逗号分隔）", text: $wgLocalAddressText, prompt: Text("服务端分配的地址，如 10.0.0.2/32"))
+                .autocorrectionDisabled()
+            EditorProblemCaption(problems, .wireGuardLocalAddress)
             SecureField("私钥（存于钥匙串）", text: $wgPrivateKeyInput)
+            EditorProblemCaption(problems, .wireGuardPrivateKey)
+            TextField("MTU", text: $wgMTUText, prompt: Text("可选，留空使用引擎默认值"))
+            EditorProblemCaption(problems, .extra)
+            secretClearedNoticeText
+        }
+
+        Section("Peer") {
             TextField("Peer 服务器地址", text: $wgPeerServer)
             TextField("Peer 端口", text: $wgPeerPortText)
             TextField("Peer 公钥", text: $wgPeerPublicKey)
+                .autocorrectionDisabled()
+            SecureField("预共享密钥（可选，存于钥匙串）", text: $wgPeerPSKInput)
+            TextField("Allowed IPs", text: $wgPeerAllowedIPsText, prompt: Text("逗号分隔；全部流量走隧道填 0.0.0.0/0, ::/0"))
+                .autocorrectionDisabled()
+            TextField("Keepalive（秒）", text: $wgPeerKeepaliveText, prompt: Text("可选，如 25"))
+            TextField("Reserved", text: $wgPeerReservedText, prompt: Text("可选，0–255 的数字，逗号分隔，如 1, 2, 3"))
+            EditorProblemCaption(problems, .wireGuardPeer)
             if let peerCount = existingLine?.wireguard?.peers.count, peerCount > 1 {
-                Text("此线路共有 \(peerCount) 个 Peer，这里只编辑第一个，其余保留不变。")
+                Text("此线路共有 \(peerCount) 个 Peer，这里只编辑第一个；其余 Peer 保存时原样保留，要改动它们需通过分享链接/订阅导入。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    /// Settings the selected protocol never reads and that `save()` therefore drops; surfaced so the cleanup is not silent.
+    /// Keys of `extra` other than the front proxy, which has its own picker.
+    private static func passthroughExtraKeys(of line: XDialLine) -> [String] {
+        (line.extra ?? [:]).keys.filter { $0 != "detour" }.sorted()
+    }
+
+    /// `extra` is merged verbatim into the engine configuration and has no form of its own here.
+    private var preservedSettingsNote: String? {
+        guard let existingLine, existingLine.type == type else { return nil }
+        let keys = Self.passthroughExtraKeys(of: existingLine)
+        guard !keys.isEmpty else { return nil }
+        return "此线路还带有编辑器没有提供入口的附加参数（\(keys.joined(separator: "、"))），保存时原样保留；这类参数需通过分享链接/订阅导入。"
+    }
+
+    /// Settings the selected protocol never reads and that saving therefore drops; surfaced so the cleanup is not silent.
     private var droppedSettingsNote: String? {
         guard let existingLine else { return nil }
+        var notes: [String] = []
         var dropped: [String] = []
         let readsTLS = Self.tlsMode(for: type) != .unused || type == XDialConstants.lineTypeOpenConnect
         if existingLine.tls != nil && !readsTLS {
@@ -684,8 +1385,19 @@ struct LineEditorSheet: View {
         if existingLine.transport != nil && !Self.supportsTransport(type) {
             dropped.append("传输层")
         }
-        guard !dropped.isEmpty else { return nil }
-        return "当前协议不使用\(dropped.joined(separator: "和"))设置，此线路原有的相关设置会在保存后清除。"
+        if existingLine.multiplex != nil && !Self.readsMultiplex(type) {
+            dropped.append("多路复用")
+        }
+        if !dropped.isEmpty {
+            notes.append("当前协议不使用\(dropped.joined(separator: "、"))设置，此线路原有的相关设置会在保存后清除。")
+        }
+        if existingLine.type != type {
+            let keys = Self.passthroughExtraKeys(of: existingLine)
+            if !keys.isEmpty {
+                notes.append("原协议的附加参数（\(keys.joined(separator: "、"))）不适用于新协议，保存后会清除。")
+            }
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: "\n")
     }
 
     private static func defaultTLSEnabled(for lineType: String) -> Bool {
@@ -701,72 +1413,227 @@ struct LineEditorSheet: View {
         }
     }
 
-    private func save() {
+    // MARK: Request headers
+
+    private static func headersText(_ headers: [String: String]?) -> String {
+        (headers ?? [:])
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key): \($0.value)" }
+            .joined(separator: "\n")
+    }
+
+    /// One `Name: Value` per line. `.success(nil)` when nothing is entered. Turning the text into a
+    /// map is input conversion: the shared rules see the map, not the text.
+    private static func parseHeaders(_ text: String) -> Result<[String: String]?, XDialEditorProblem> {
+        var headers: [String: String] = [:]
+        for rawLine in text.components(separatedBy: .newlines) {
+            let entry = rawLine.trimmed
+            if entry.isEmpty {
+                continue
+            }
+            guard let colon = entry.firstIndex(of: ":") else {
+                return .failure(XDialEditorProblem(.transport, "请求头「\(entry)」格式不正确：每行一条，写成 Name: Value"))
+            }
+            let headerName = String(entry[..<colon]).trimmed
+            let headerValue = String(entry[entry.index(after: colon)...]).trimmed
+            guard !headerName.isEmpty else {
+                return .failure(XDialEditorProblem(.transport, "请求头「\(entry)」格式不正确：缺少名称，每行一条，写成 Name: Value"))
+            }
+            guard headers[headerName] == nil else {
+                return .failure(XDialEditorProblem(.transport, "请求头 \(headerName) 重复了，请只保留一条"))
+            }
+            headers[headerName] = headerValue
+        }
+        return .success(headers.isEmpty ? nil : headers)
+    }
+
+    /// An optional whole number typed into a text field: `nil` when the field is left empty. Text that
+    /// is not a number is reported under `field` (where the editor shows it) and read as empty.
+    private static func optionalNumber<Value: FixedWidthInteger>(
+        _ text: String,
+        label: String,
+        field: XDialEditorProblem.Field,
+        problems: inout [XDialEditorProblem]
+    ) -> Value? {
+        let clean = text.trimmed
+        if clean.isEmpty {
+            return nil
+        }
+        guard let value = Value(clean), value >= 0 else {
+            problems.append(XDialEditorProblem(field, "\(label)格式不正确：应为不小于 0 的整数，或留空"))
+            return nil
+        }
+        return value
+    }
+
+    // MARK: Saving
+
+    /// What saving writes: the line, and the secrets typed for it keyed by credential reference.
+    private struct Draft {
+        var line: XDialLine
+        var credentials: [String: String]
+    }
+
+    /// The form turned into a line. `inputProblems` are fields whose text could not be turned into a
+    /// value at all (a port that is not a number, a malformed request header...); `redundant` are the
+    /// shared problems such a failure makes pointless (the same port reported as missing as well).
+    private struct DraftResult {
+        var draft: Draft
+        var inputProblems: [XDialEditorProblem]
+        var redundant: Set<XDialEditorProblem>
+    }
+
+    /// The write a save performs.
+    private enum SaveWrite {
+        case create(XDialLine, credentials: [String: String])
+        case update(XDialLine, credentialChanges: [String: String])
+    }
+
+    private struct PreparedSave {
+        var write: SaveWrite
+        /// Everything that stops the save: input conversion first, then the shared rules applied to
+        /// exactly what would be written.
+        var problems: [XDialEditorProblem]
+        /// The line was deleted from the library while this sheet was open (checked as recreated).
+        var lineWasDeleted: Bool
+    }
+
+    /// Builds what saving would write and checks it with the shared editor validation
+    /// (`XDialEditorValidation.problems(for:credentials:in:isNew:)`); the form adds no rules of its own.
+    private func prepareSave(recreatingDeletedLine: Bool) -> PreparedSave {
+        var built = makeDraft()
+        let write: SaveWrite
+        let checkedLine: XDialLine
+        let credentialChanges: [String: String]
+        let isNew: Bool
+        var lineWasDeleted = false
+        if let existingLine,
+           let current = store.library.lines.first(where: { $0.id == existingLine.id }) {
+            // Only what was changed here goes over the line as the library holds it now.
+            let merged = EditorMerge.merging(original: existingLine, edited: built.draft.line, current: current)
+            credentialChanges = self.credentialChanges(draft: built.draft, merged: merged, current: current, original: existingLine)
+            write = .update(merged, credentialChanges: credentialChanges)
+            checkedLine = merged
+            isNew = false
+        } else {
+            if existingLine != nil {
+                // Deleted while open: saving it means creating it again, so it is checked as new.
+                lineWasDeleted = !recreatingDeletedLine
+                if let sourceID = built.draft.line.sourceID,
+                   !store.library.sources.contains(where: { $0.id == sourceID }) {
+                    built.draft.line.sourceID = nil
+                }
+            }
+            credentialChanges = built.draft.credentials
+            write = .create(built.draft.line, credentials: built.draft.credentials)
+            checkedLine = built.draft.line
+            isNew = true
+        }
+        let credentials = XDialEditorValidation.effectiveCredentials(stored: store.credentials, changes: credentialChanges)
+        let shared = XDialEditorValidation.problems(for: checkedLine, credentials: credentials, in: store.library, isNew: isNew)
+        return PreparedSave(
+            write: write,
+            problems: mergingInputProblems(built.inputProblems, with: shared, redundant: built.redundant),
+            lineWasDeleted: lineWasDeleted
+        )
+    }
+
+    private func save(recreatingDeletedLine: Bool = false) {
         errorMessage = nil
-        let cleanID = id.trimmed
+        hasAttemptedSave = true
+        let prepared = prepareSave(recreatingDeletedLine: recreatingDeletedLine)
+        if prepared.lineWasDeleted {
+            showDeletedPrompt = true
+            return
+        }
+        // Every problem is marked next to its field and listed at the bottom of the sheet.
+        guard prepared.problems.isEmpty else { return }
+        do {
+            switch prepared.write {
+            case .create(let line, let credentials):
+                // Refuses an ID that a line, a group or the engine already uses instead of replacing it.
+                try store.createLine(line, credentials: credentials)
+            case .update(let line, let credentialChanges):
+                try store.upsertLine(line, credentials: credentialChanges)
+            }
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// The secrets to write when saving over the line the library holds now. A secret that was not
+    /// retyped stays as stored (under whatever reference the library uses for it today); a reference
+    /// the saved line no longer has is deleted (the store keeps one that another line still shares).
+    private func credentialChanges(
+        draft: Draft,
+        merged: XDialLine,
+        current: XDialLine,
+        original: XDialLine
+    ) -> [String: String] {
+        var changes: [String: String] = [:]
+        for slot in Self.credentialSlots {
+            guard let mergedRef = slot(merged)?.trimmed.nilIfEmpty,
+                  let draftRef = slot(draft.line)?.trimmed.nilIfEmpty,
+                  let value = draft.credentials[draftRef] else {
+                continue
+            }
+            let sameReference = draftRef == slot(original)?.trimmed.nilIfEmpty
+            if sameReference, value == openedSecrets[draftRef] {
+                continue
+            }
+            changes[mergedRef] = value
+        }
+        for staleRef in current.credentialRefs.subtracting(merged.credentialRefs) {
+            changes[staleRef] = ""
+        }
+        return changes
+    }
+
+    /// Builds the line from the form. Only converts text into values: whether the line can be saved is
+    /// the shared validation's call (`prepareSave`). Empty fields stay empty, nothing is defaulted.
+    private func makeDraft() -> DraftResult {
+        var inputProblems: [XDialEditorProblem] = []
+        var redundant: Set<XDialEditorProblem> = []
+        let typedID = id.trimmed
         let cleanName = name.trimmed
         let cleanServer = server.trimmed
-
-        // Checked first: the keychain entries of a line are named after its ID, so the user should hear about
-        // a malformed or taken ID before anything else. `createLine` refuses a taken ID again when saving.
-        if existingLine == nil,
-           let problem = EditorIDRules.newIDProblem(cleanID, kind: .line, store: store) {
-            errorMessage = problem
-            return
-        }
-        guard !cleanName.isEmpty else {
-            errorMessage = "显示名称不能为空"
-            return
-        }
 
         let isOpenConnect = type == XDialConstants.lineTypeOpenConnect
         let isTailscale = type == XDialConstants.lineTypeTailscale
         let isWireGuard = type == XDialConstants.lineTypeWireGuard
         let isProxy = !Self.isEndpointType(type)
+        let isShadowsocks = type == XDialConstants.lineTypeShadowsocks
+        let isVMess = type == XDialConstants.lineTypeVMess
+        let isHysteria2 = type == XDialConstants.lineTypeHysteria2
+        let isTUIC = type == XDialConstants.lineTypeTUIC
 
         var resolvedServerPort: UInt16?
         if isProxy || isOpenConnect {
-            guard !cleanServer.isEmpty else {
-                errorMessage = isOpenConnect ? "网关地址不能为空" : "服务器地址不能为空"
-                return
-            }
-            let portText = serverPortText.trimmed
-            if portText.isEmpty {
-                if isProxy {
-                    errorMessage = "端口不能为空：请输入 1–65535 之间的整数"
-                    return
-                }
-            } else if let parsed = UInt16(portText), parsed >= 1 {
-                resolvedServerPort = parsed
-            } else {
-                errorMessage = "端口无效：请输入 1–65535 之间的整数"
-                return
-            }
+            resolvedServerPort = convertedPort(serverPortText, field: .port, problems: &inputProblems, redundant: &redundant)
         }
 
-        // Start from the stored line so fields this editor does not expose (multiplex, extra, obfs, ...) survive.
-        // When the protocol itself changes those leftovers belong to the old protocol — `extra` is merged verbatim
-        // into the sing-box outbound and would be rejected there — so only the protocol-agnostic parts carry over.
+        // Start from the line the sheet was opened with, so anything without a field here survives.
+        // When the protocol itself changes, what is left belongs to the old protocol — `extra` is merged
+        // verbatim into the sing-box outbound and would be rejected there — so the line is rebuilt and
+        // only what the form shows carries over.
         var line: XDialLine
         if let existingLine, existingLine.type == type {
             line = existingLine
         } else if let existingLine {
             line = XDialLine(id: existingLine.id, name: cleanName, sourceID: existingLine.sourceID, type: type)
             line.enabled = existingLine.enabled
-            if let detour = existingLine.extra?["detour"] {
-                line.extra = ["detour": detour]
-            }
-            if Self.readsMultiplex(type) && Self.readsMultiplex(existingLine.type) {
-                line.multiplex = existingLine.multiplex
-            }
         } else {
-            line = XDialLine(id: cleanID, name: cleanName, type: type)
+            // A taken or malformed typed ID is reported by the shared rules (`isNew`), and refused again
+            // by `createLine`.
+            let newID = EditorNewObjectID.resolved(typed: typedID, name: cleanName, kind: .line, store: store)
+            line = XDialLine(id: newID, name: cleanName, type: type)
         }
         line.name = cleanName
         line.type = type
         line.enabled = mergedFlag(enabled, original: line.enabled, defaultValue: true)
         if isProxy || isOpenConnect {
-            line.server = cleanServer
+            line.server = cleanServer.nilIfEmpty
             line.serverPort = resolvedServerPort
         } else {
             line.server = nil
@@ -777,10 +1644,47 @@ struct LineEditorSheet: View {
             || type == XDialConstants.lineTypeSSH
             || isOpenConnect
         line.username = usesUsername ? username.trimmed.nilIfEmpty : nil
-        line.method = type == XDialConstants.lineTypeShadowsocks ? method.trimmed.nilIfEmpty : nil
+        line.method = isShadowsocks ? method.trimmed.nilIfEmpty : nil
         line.flow = type == XDialConstants.lineTypeVLESS ? flow.trimmed.nilIfEmpty : nil
-        if type != XDialConstants.lineTypeHysteria2 {
-            line.obfsPasswordRef = nil
+
+        // Protocol options: written for the protocol that reads them, cleared for every other one.
+        line.plugin = isShadowsocks ? ssPlugin.trimmed.nilIfEmpty : nil
+        line.pluginOpts = isShadowsocks ? ssPluginOpts.trimmed.nilIfEmpty : nil
+        line.security = isVMess ? vmessSecurity.nilIfEmpty : nil
+        line.alterID = isVMess
+            ? Self.optionalNumber(vmessAlterIDText, label: "Alter ID ", field: .security, problems: &inputProblems)
+            : nil
+        line.network = Self.readsNetwork(type) ? network.nilIfEmpty : nil
+        line.udpOverTCP = Self.readsUDPOverTCP(type)
+            ? mergedFlag(udpOverTCP, original: line.udpOverTCP, defaultValue: false)
+            : nil
+        line.upMbps = isHysteria2
+            ? Self.optionalNumber(upMbpsText, label: "上行带宽", field: .extra, problems: &inputProblems)
+            : nil
+        line.downMbps = isHysteria2
+            ? Self.optionalNumber(downMbpsText, label: "下行带宽", field: .extra, problems: &inputProblems)
+            : nil
+        line.congestionControl = isTUIC ? tuicCongestionControl.nilIfEmpty : nil
+        line.udpRelayMode = isTUIC ? tuicUDPRelayMode.nilIfEmpty : nil
+        line.zeroRTTHandshake = isTUIC
+            ? mergedFlag(tuicZeroRTT, original: line.zeroRTTHandshake, defaultValue: false)
+            : nil
+
+        if Self.readsMultiplex(type) {
+            let baseMultiplex = line.multiplex
+            var multiplex = baseMultiplex ?? XDialMultiplexOptions()
+            multiplex.enabled = mergedFlag(muxEnabled, original: multiplex.enabled, defaultValue: false)
+            multiplex.protocolName = muxProtocol.nilIfEmpty
+            multiplex.maxConnections = Self.optionalNumber(
+                muxMaxConnectionsText,
+                label: "多路复用最大连接数",
+                field: .multiplex,
+                problems: &inputProblems
+            )
+            multiplex.padding = mergedFlag(muxPadding, original: multiplex.padding, defaultValue: false)
+            line.multiplex = (baseMultiplex == nil && multiplex == XDialMultiplexOptions()) ? nil : multiplex
+        } else {
+            line.multiplex = nil
         }
 
         // Main credential (`credential_ref`) and the plaintext `uuid` field.
@@ -789,20 +1693,18 @@ struct LineEditorSheet: View {
         var mainSecret: String?
         switch type {
         case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
-            guard !cleanUUID.isEmpty else {
-                errorMessage = "UUID 不能为空"
-                return
-            }
             // Same shape as subscription imports: the UUID lives in the keychain only, and the compiler
-            // reads the credential whenever the plaintext `uuid` field is empty.
+            // reads the credential whenever the plaintext `uuid` field is empty. Any text is a valid
+            // UUID here (upstream maps it to a UUIDv5); an empty one is reported by the shared rules.
             line.uuid = nil
-            mainSecret = cleanUUID
+            mainSecret = cleanUUID.nilIfEmpty
         case XDialConstants.lineTypeTUIC:
-            guard !cleanUUID.isEmpty else {
-                errorMessage = "UUID 不能为空"
-                return
-            }
-            if cleanSecret.isEmpty {
+            if cleanUUID.isEmpty {
+                // Nothing to read as the UUID: the shared rules ask for it (a password alone would be
+                // taken for the UUID and reported as a malformed one).
+                line.uuid = nil
+                mainSecret = nil
+            } else if cleanSecret.isEmpty {
                 line.uuid = nil
                 mainSecret = cleanUUID
             } else {
@@ -811,37 +1713,30 @@ struct LineEditorSheet: View {
                 line.uuid = cleanUUID
                 mainSecret = cleanSecret
             }
-        case XDialConstants.lineTypeShadowsocks:
-            guard let cleanMethod = line.method else {
-                errorMessage = "加密方式不能为空"
-                return
-            }
-            if cleanSecret.isEmpty && cleanMethod.lowercased() != "none" {
-                errorMessage = "Shadowsocks 密码不能为空"
-                return
-            }
-            line.uuid = nil
-            mainSecret = cleanSecret.nilIfEmpty
         case XDialConstants.lineTypeSSH:
             line.uuid = nil
             if sshUsesPrivateKey {
-                if let stored = storedSSHPrivateKey, !sshReplacingStoredKey {
-                    // Untouched: the stored key goes back exactly as it is, never through a text field.
-                    mainSecret = stored
-                } else {
-                    let checked = SSHPrivateKeyPEM.normalized(sshPrivateKeyDraft)
-                    guard let pem = checked.pem else {
-                        errorMessage = checked.problem ?? "私钥格式无效"
-                        return
+                if sshPrivateKeyDraft.trimmed.isEmpty {
+                    // Nothing pasted (also after "替换…"): the stored key goes back exactly as it is,
+                    // never through a text field. Pressing "替换…" alone must not delete it.
+                    mainSecret = storedSSHPrivateKey
+                    if mainSecret == nil {
+                        // The form says "private key" but holds none. A line without any credential is
+                        // fine (the shared rules allow it), but it is made with the password option,
+                        // not by leaving this box empty, which would drop a stored password unnoticed.
+                        inputProblems.append(XDialEditorProblem(.secret, "请粘贴 SSH 私钥；不用私钥或密码登录请把认证方式切回“密码”并留空"))
                     }
-                    mainSecret = pem
+                } else {
+                    let checked = XDialEditorValidation.normalizedSSHPrivateKey(sshPrivateKeyDraft)
+                    if let pem = checked.pem {
+                        mainSecret = pem
+                    } else {
+                        inputProblems.append(XDialEditorProblem(.secret, "SSH 私钥格式不正确：\(checked.problem ?? "无法识别")"))
+                        mainSecret = nil
+                    }
                 }
             } else {
-                if SSHPrivateKeyPEM.looksLikePrivateKey(cleanSecret) {
-                    // The compiler would treat it as a key, but a single-line field has already lost its line breaks.
-                    errorMessage = "密码里出现了 -----BEGIN，看起来是私钥：请把认证方式切到“私钥”再粘贴"
-                    return
-                }
+                // A key pasted here has lost its line breaks; the shared rules say so.
                 mainSecret = cleanSecret.nilIfEmpty
             }
         case XDialConstants.lineTypeTailscale, XDialConstants.lineTypeWireGuard:
@@ -863,13 +1758,33 @@ struct LineEditorSheet: View {
             line.credentialRef = nil
         }
 
-        // TLS: written only where the compiler reads it; hidden sub-fields (ALPN, certificate, Reality) are kept.
+        // Hysteria2 obfuscation: the compiler reads the password only while a type is set.
+        if isHysteria2, let obfs = obfsType.nilIfEmpty {
+            line.obfsType = obfs
+            if let obfsPassword = obfsPasswordInput.trimmed.nilIfEmpty {
+                let ref = line.obfsPasswordRef?.trimmed.nilIfEmpty ?? "line:\(line.id):obfs"
+                line.obfsPasswordRef = ref
+                lineCredentials[ref] = obfsPassword
+            } else {
+                // The shared rules ask for it.
+                line.obfsPasswordRef = nil
+            }
+        } else {
+            line.obfsType = nil
+            line.obfsPasswordRef = nil
+        }
+
+        // TLS: written only where the compiler reads it.
         let tlsMode = Self.tlsMode(for: type)
+        let cleanCertificate = certificatePEMText.trimmed
         if isOpenConnect {
             let baseTLS = existingLine?.type == type ? existingLine?.tls : nil
             var tls = baseTLS ?? XDialTLSOptions()
             tls.insecure = mergedFlag(tlsInsecure, original: tls.insecure, defaultValue: false)
             tls.serverName = tlsServerName.trimmed.nilIfEmpty
+            if cleanCertificate != (tls.certificatePEM ?? "").trimmed {
+                tls.certificatePEM = cleanCertificate.nilIfEmpty
+            }
             line.tls = (baseTLS == nil && tls == XDialTLSOptions()) ? nil : tls
         } else if tlsMode == .unused {
             line.tls = nil
@@ -880,7 +1795,28 @@ struct LineEditorSheet: View {
                 var tls = baseTLS ?? XDialTLSOptions()
                 tls.serverName = tlsServerName.trimmed.nilIfEmpty
                 tls.insecure = mergedFlag(tlsInsecure, original: tls.insecure, defaultValue: false)
-                tls.utlsFingerprint = utlsFingerprint.trimmed.nilIfEmpty
+                tls.alpn = parseCommaList(alpnText)
+                if cleanCertificate != (tls.certificatePEM ?? "").trimmed {
+                    tls.certificatePEM = cleanCertificate.nilIfEmpty
+                }
+                if Self.supportsUTLS(type) {
+                    tls.utlsFingerprint = utlsFingerprint.trimmed.nilIfEmpty
+                    if realityEnabled {
+                        var reality = tls.reality ?? XDialRealityOptions()
+                        reality.enabled = true
+                        // An empty key is reported by the shared rules.
+                        reality.publicKey = realityPublicKey.trimmed.nilIfEmpty
+                        reality.shortID = realityShortID.trimmed.nilIfEmpty
+                        tls.reality = reality
+                    } else if tls.reality?.enabled == true {
+                        // Switched off: the key and short ID stay for later.
+                        tls.reality?.enabled = false
+                    }
+                } else {
+                    // QUIC: neither a uTLS fingerprint nor Reality applies.
+                    tls.utlsFingerprint = nil
+                    tls.reality = nil
+                }
                 if tlsMode == .optional {
                     tls.enabled = true
                     line.tls = tls
@@ -895,7 +1831,7 @@ struct LineEditorSheet: View {
                     line.tls = tls
                 }
             } else if var tls = baseTLS {
-                // Switched off: keep SNI / certificate for later, but Reality must go off too,
+                // Switched off: keep SNI / ALPN / certificate for later, but Reality must go off too,
                 // otherwise the compiler would still enable TLS.
                 if tls.enabled == true {
                     tls.enabled = false
@@ -911,20 +1847,44 @@ struct LineEditorSheet: View {
 
         if Self.supportsTransport(type), !transportType.isEmpty {
             let baseTransport = existingLine?.transport
-            var tr = (baseTransport?.type == transportType ? baseTransport : nil)
+            var transport = (baseTransport?.type == transportType ? baseTransport : nil)
                 ?? XDialTransportOptions(type: transportType)
-            tr.type = transportType
-            if transportType == "ws" || transportType == "http" || transportType == "httpupgrade" {
-                tr.path = transportPath.trimmed.nilIfEmpty
-                tr.serviceName = nil
+            transport.type = transportType
+            if Self.transportUsesHTTPFields(transportType) {
+                transport.path = transportPath.trimmed.nilIfEmpty
+                transport.host = parseCommaList(transportHostText)
+                switch Self.parseHeaders(transportHeadersText) {
+                case .success(let headers):
+                    transport.headers = headers
+                case .failure(let problem):
+                    inputProblems.append(problem)
+                    transport.headers = nil
+                }
+                transport.serviceName = nil
             } else if transportType == "grpc" {
-                tr.serviceName = transportServiceName.trimmed.nilIfEmpty
-                tr.path = nil
+                transport.serviceName = transportServiceName.trimmed.nilIfEmpty
+                transport.path = nil
+                transport.host = nil
+                transport.headers = nil
             } else {
-                tr.path = nil
-                tr.serviceName = nil
+                transport.path = nil
+                transport.host = nil
+                transport.headers = nil
+                transport.serviceName = nil
             }
-            line.transport = tr
+            if transportType == "ws" {
+                transport.maxEarlyData = Self.optionalNumber(
+                    wsMaxEarlyDataText,
+                    label: "Early Data 上限",
+                    field: .transport,
+                    problems: &inputProblems
+                )
+                transport.earlyDataHeaderName = wsEarlyDataHeaderName.trimmed.nilIfEmpty
+            } else {
+                transport.maxEarlyData = nil
+                transport.earlyDataHeaderName = nil
+            }
+            line.transport = transport
         } else {
             line.transport = nil
         }
@@ -933,7 +1893,10 @@ struct LineEditorSheet: View {
             var oc = line.openconnect ?? XDialOpenConnectOptions()
             oc.flavor = ocFlavor.trimmed.nilIfEmpty
             oc.authGroup = ocAuthGroup.trimmed.nilIfEmpty
+            oc.reportedOS = ocReportedOS.trimmed.nilIfEmpty
+            oc.userAgent = ocUserAgent.trimmed.nilIfEmpty
             oc.noUDP = mergedFlag(ocNoUDP, original: oc.noUDP, defaultValue: false)
+            oc.dpdInterval = ocDPDInterval.trimmed.nilIfEmpty
             oc.tokenMode = ocTokenMode.trimmed.nilIfEmpty
             oc.domains = parseCommaList(ocDomainsText)
             if let totp = totpSecretInput.trimmed.nilIfEmpty {
@@ -977,79 +1940,89 @@ struct LineEditorSheet: View {
         }
 
         if isWireGuard {
-            guard let localAddress = parseCommaList(wgLocalAddressText) else {
-                errorMessage = "WireGuard 本机地址不能为空（CIDR，例如 10.0.0.2/32）"
-                return
-            }
+            let localAddress = parseCommaList(wgLocalAddressText) ?? []
             let privateKey = wgPrivateKeyInput.trimmed
-            guard !privateKey.isEmpty else {
-                errorMessage = "WireGuard 私钥不能为空"
-                return
-            }
             let peerServer = wgPeerServer.trimmed
-            guard !peerServer.isEmpty else {
-                errorMessage = "WireGuard Peer 服务器地址不能为空"
-                return
-            }
-            guard let peerPort = UInt16(wgPeerPortText.trimmed), peerPort >= 1 else {
-                errorMessage = "WireGuard Peer 端口无效：请输入 1–65535 之间的整数"
-                return
-            }
             let peerPublicKey = wgPeerPublicKey.trimmed
-            guard !peerPublicKey.isEmpty else {
-                errorMessage = "WireGuard Peer 公钥不能为空"
-                return
+
+            var wg = line.wireguard ?? XDialWireGuardOptions(localAddress: localAddress, privateKeyRef: "", peers: [])
+            wg.localAddress = localAddress
+            if privateKey.isEmpty {
+                // No reference without a key: the shared rules then ask for the key instead of saying a
+                // stored one went missing.
+                wg.privateKeyRef = ""
+            } else {
+                // The store matches secrets to the line by the trimmed reference name.
+                wg.privateKeyRef = wg.privateKeyRef.trimmed.nilIfEmpty ?? "line:\(line.id):wg-priv"
+                lineCredentials[wg.privateKeyRef] = privateKey
+            }
+            wg.mtu = Self.optionalNumber(wgMTUText, label: "MTU ", field: .extra, problems: &inputProblems)
+
+            // The shared rules name the peer the way they count them: "Peer " alone, "第 1 个 Peer 的" among several.
+            let peerLabel = wg.peers.count > 1 ? "第 1 个 Peer 的" : "Peer "
+            let peerPort = convertedPort(
+                wgPeerPortText,
+                label: "\(peerLabel)端口",
+                field: .wireGuardPeer,
+                problems: &inputProblems,
+                redundant: &redundant
+            ) ?? 0
+            var reserved: [UInt8]? = []
+            for token in parseCommaList(wgPeerReservedText) ?? [] {
+                guard let byte = UInt8(token) else {
+                    inputProblems.append(XDialEditorProblem(.wireGuardPeer, "Reserved 格式不正确：「\(token)」不是 0–255 之间的整数"))
+                    reserved = nil
+                    break
+                }
+                reserved?.append(byte)
             }
 
-            var wg = line.wireguard ?? XDialWireGuardOptions(
-                localAddress: localAddress,
-                privateKeyRef: "line:\(line.id):wg-priv",
-                peers: []
+            var peer = wg.peers.first
+                ?? XDialWireGuardPeer(server: peerServer, serverPort: peerPort, publicKey: peerPublicKey)
+            peer.server = peerServer
+            peer.serverPort = peerPort
+            peer.publicKey = peerPublicKey
+            peer.allowedIPs = parseCommaList(wgPeerAllowedIPsText)
+            peer.persistentKeepalive = Self.optionalNumber(
+                wgPeerKeepaliveText,
+                label: "Keepalive ",
+                field: .wireGuardPeer,
+                problems: &inputProblems
             )
-            wg.localAddress = localAddress
-            // The store matches secrets to the line by the trimmed reference name.
-            wg.privateKeyRef = wg.privateKeyRef.trimmed.nilIfEmpty ?? "line:\(line.id):wg-priv"
-            lineCredentials[wg.privateKeyRef] = privateKey
-            if wg.peers.isEmpty {
-                wg.peers = [
-                    XDialWireGuardPeer(
-                        server: peerServer,
-                        serverPort: peerPort,
-                        publicKey: peerPublicKey,
-                        allowedIPs: ["0.0.0.0/0", "::/0"]
-                    )
-                ]
+            peer.reserved = (reserved?.isEmpty ?? true) ? nil : reserved
+            if let preSharedKey = wgPeerPSKInput.trimmed.nilIfEmpty {
+                let ref = peer.preSharedKeyRef?.trimmed.nilIfEmpty ?? "line:\(line.id):wg-psk"
+                peer.preSharedKeyRef = ref
+                lineCredentials[ref] = preSharedKey
             } else {
-                wg.peers[0].server = peerServer
-                wg.peers[0].serverPort = peerPort
-                wg.peers[0].publicKey = peerPublicKey
+                peer.preSharedKeyRef = nil
+            }
+            if wg.peers.isEmpty {
+                wg.peers = [peer]
+            } else {
+                wg.peers[0] = peer
             }
             line.wireguard = wg
         } else {
             line.wireguard = nil
         }
 
-        // A secret whose field was emptied, or that belonged to the previous protocol: an empty value asks
-        // the store to delete it (it keeps one that another line still shares). Compared against the line
-        // as the library holds it right now, which is what the store accepts deletions for.
-        if existingLine != nil {
-            let storedRefs = store.library.lines.first { $0.id == line.id }?.credentialRefs ?? []
-            for oldRef in storedRefs.subtracting(line.credentialRefs) {
-                lineCredentials[oldRef] = ""
+        // Front proxy: lives in `extra`, next to whatever else is passed through there.
+        if detourID != (line.detourTargetID ?? "") {
+            var extra = line.extra ?? [:]
+            if detourID.isEmpty {
+                extra.removeValue(forKey: "detour")
+            } else {
+                extra["detour"] = .string(detourID)
             }
+            line.extra = extra.isEmpty ? nil : extra
         }
 
-        do {
-            if existingLine == nil {
-                // Refuses an ID that a line, a group or the engine already uses instead of replacing it.
-                try store.createLine(line, credentials: lineCredentials)
-            } else {
-                try store.upsertLine(line, credentials: lineCredentials)
-            }
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        return DraftResult(
+            draft: Draft(line: line, credentials: lineCredentials),
+            inputProblems: inputProblems,
+            redundant: redundant
+        )
     }
 }
 
@@ -1061,6 +2034,8 @@ struct GroupEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
+    /// A new group's ID is derived from its name until the user types one of their own.
+    @State private var idFollowsName: Bool
     @State private var name: String
     @State private var mode: String
     /// Explicit members in the order they are saved; a selector falls back to the first one.
@@ -1071,63 +2046,47 @@ struct GroupEditorSheet: View {
     @State private var testURL: String
     @State private var interval: String
     @State private var toleranceText: String
+    /// Store errors of the last save (the shared validation's problems are computed, not stored).
     @State private var errorMessage: String?
-
-    private enum MemberStatus {
-        case usable
-        /// No line or group with this ID exists in the library any more.
-        case missing
-        /// Exists, but cannot be a member of this group right now.
-        case unsupported(String)
-    }
+    /// Set by the first press of "保存": from then on the problems follow what is typed.
+    @State private var hasAttemptedSave = false
+    /// The group was deleted from the library while this sheet was open; asks what to do with the edit.
+    @State private var showDeletedPrompt = false
+    /// Why a line or group cannot be a member of this group in its current mode, as the shared group
+    /// rules say it (see `memberRuleProblems`). Recomputed when the mode or the library changes.
+    @State private var memberRuleProblems: [String: String]
+    /// Whether each line and group can carry traffic right now; rebuilt when the library changes.
+    @State private var exits: ExitAvailabilityTable
 
     private struct MemberInfo {
         let title: String
         let badge: String
-        let status: MemberStatus
-
-        var isUsable: Bool {
-            if case .usable = status {
-                return true
-            }
-            return false
-        }
-
-        var problemText: String? {
-            switch status {
-            case .usable:
-                return nil
-            case .missing:
-                return "已失效：库里已没有这条线路或线路组，请移除"
-            case .unsupported(let reason):
-                return "\(reason)，请移除"
-            }
-        }
-    }
-
-    private struct MemberContext {
-        let lineByID: [String: XDialLine]
-        let groupByID: [String: XDialLineGroup]
-        /// Targets that lead back to the group being edited (through nested members or line detours).
-        let cyclicIDs: Set<String>
+        /// Breaks the shared group rules: the group cannot be saved with this member.
+        let ruleProblem: String?
+        /// Allowed, but cannot carry traffic right now ("已停用", "没有可用成员", ...).
+        let unavailableReason: String?
     }
 
     private struct MemberCandidate: Identifiable {
         let id: String
-        let title: String
-        let badge: String
+        let info: MemberInfo
+
+        /// Why it cannot be added; such a candidate is listed greyed out with this text.
+        var reason: String? { info.ruleProblem ?? info.unavailableReason }
     }
 
     init(store: AppStore, existingGroup: XDialLineGroup?) {
         self.store = store
         self.existingGroup = existingGroup
-        let initialID = existingGroup?.id ?? store.suggestedObjectID(basedOn: "", kind: .group)
         var seenMembers: Set<String> = []
         let orderedMembers = (existingGroup?.members ?? []).filter { seenMembers.insert($0).inserted }
+        let initialMode = existingGroup?.mode ?? XDialConstants.groupModeSelector
 
-        _id = State(initialValue: initialID)
+        // A new group starts without an ID: it follows the name, and one left empty is generated on save.
+        _id = State(initialValue: existingGroup?.id ?? "")
+        _idFollowsName = State(initialValue: existingGroup == nil)
         _name = State(initialValue: existingGroup?.name ?? "")
-        _mode = State(initialValue: existingGroup?.mode ?? XDialConstants.groupModeSelector)
+        _mode = State(initialValue: initialMode)
         _memberOrder = State(initialValue: orderedMembers)
         _followSourceID = State(initialValue: existingGroup?.followSourceID ?? "")
         _defaultSelected = State(initialValue: existingGroup?.selected ?? "")
@@ -1136,125 +2095,135 @@ struct GroupEditorSheet: View {
         _testURL = State(initialValue: existingGroup?.testURL ?? (isNew ? "https://www.gstatic.com/generate_204" : ""))
         _interval = State(initialValue: existingGroup?.interval ?? (isNew ? "5m" : ""))
         _toleranceText = State(initialValue: existingGroup?.toleranceMS.map(String.init) ?? (isNew ? "50" : ""))
+        _memberRuleProblems = State(initialValue: Self.memberRuleProblems(
+            groupID: existingGroup?.id,
+            mode: initialMode,
+            members: orderedMembers,
+            library: store.library
+        ))
+        _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
     }
 
     // MARK: Member model
 
-    private func makeMemberContext() -> MemberContext {
-        let library = store.library
-        let lineByID = Dictionary(library.lines.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let groupByID = Dictionary(library.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-
-        // A group nobody has saved yet cannot be referenced, so only existing groups can end up in a cycle.
-        var cyclic: Set<String> = []
-        if let selfID = existingGroup?.id {
-            func leadsBack(from startID: String) -> Bool {
-                var visited: Set<String> = []
-                var stack = [startID]
-                while let current = stack.popLast() {
-                    if current == selfID {
-                        return true
-                    }
-                    guard visited.insert(current).inserted else { continue }
-                    if let group = groupByID[current] {
-                        stack.append(contentsOf: library.effectiveGroupMembers(group))
-                    } else if let detour = lineByID[current]?.detourTargetID {
-                        stack.append(detour)
-                    }
-                }
-                return false
-            }
-            for group in library.groups where leadsBack(from: group.id) {
-                cyclic.insert(group.id)
-            }
-            for line in library.lines where line.detourTargetID != nil && leadsBack(from: line.id) {
-                cyclic.insert(line.id)
-            }
-        }
-        return MemberContext(lineByID: lineByID, groupByID: groupByID, cyclicIDs: cyclic)
-    }
-
-    private func memberInfo(_ memberID: String, _ context: MemberContext) -> MemberInfo {
-        let isURLTest = mode == XDialConstants.groupModeURLTest
-        if memberID == XDialConstants.lineDirect {
-            return MemberInfo(
-                title: "直连",
-                badge: "direct",
-                status: isURLTest ? .unsupported("自动选优组不能包含直连") : .usable
-            )
-        }
-        if memberID == XDialConstants.lineBlock {
-            return MemberInfo(title: "阻断", badge: "block", status: .unsupported("线路组不能包含阻断"))
-        }
-        if let line = context.lineByID[memberID] {
-            let badge = line.isEnabled ? line.type : "\(line.type) · 已停用"
-            if isURLTest,
-               line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale {
-                return MemberInfo(title: line.name, badge: badge, status: .unsupported("自动选优组不能包含 OpenConnect / Tailscale 线路"))
-            }
-            if context.cyclicIDs.contains(memberID) {
-                return MemberInfo(title: line.name, badge: badge, status: .unsupported("它的前置代理指回本组，会形成循环"))
-            }
-            return MemberInfo(title: line.name, badge: badge, status: .usable)
-        }
-        if let group = context.groupByID[memberID] {
-            let badge = "线路组 · \(group.mode)"
-            if memberID == existingGroup?.id {
-                return MemberInfo(title: group.name, badge: badge, status: .unsupported("线路组不能包含自己"))
-            }
-            if context.cyclicIDs.contains(memberID) {
-                return MemberInfo(title: group.name, badge: badge, status: .unsupported("该组（间接）包含本组，会形成循环"))
-            }
-            return MemberInfo(title: group.name, badge: badge, status: .usable)
-        }
-        return MemberInfo(title: memberID, badge: "已失效", status: .missing)
-    }
-
-    /// Mirrors `effectiveGroupMembers`: usable explicit members first, then the followed source's enabled lines.
-    private func defaultCandidateIDs(_ context: MemberContext) -> [String] {
-        var out: [String] = []
+    /// For every line and group (plus `direct` and the given members), what the shared group rules say
+    /// about a group of this ID and mode holding just that one member: gone, `block`, the group itself,
+    /// a kind the mode cannot hold, a loop back to the group. The judgement is entirely the shared
+    /// `XDialEditorValidation.groupProblems`; only its messages about the members are kept.
+    private static func memberRuleProblems(
+        groupID: String?,
+        mode: String,
+        members: [String],
+        library: XDialLibrary
+    ) -> [String: String] {
+        // A group nobody has saved yet cannot be referenced; it is checked under an ID nothing uses.
+        let probeID = groupID ?? library.uniqueID(basedOn: "editor-probe", kind: .group)
+        var candidates = [XDialConstants.lineDirect]
+        candidates.append(contentsOf: library.groups.map(\.id))
+        candidates.append(contentsOf: library.lines.map(\.id))
+        candidates.append(contentsOf: members)
         var seen: Set<String> = []
-        for memberID in memberOrder where memberInfo(memberID, context).isUsable {
-            if seen.insert(memberID).inserted {
-                out.append(memberID)
+        var result: [String: String] = [:]
+        for memberID in candidates where seen.insert(memberID).inserted {
+            let probe = XDialLineGroup(id: probeID, name: "probe", mode: mode, members: [memberID])
+            let messages = XDialEditorValidation.problems(for: probe, in: library)
+                .filter { $0.field == .members }
+                .map(\.message)
+            if !messages.isEmpty {
+                result[memberID] = messages.joined(separator: "；")
             }
         }
-        if !followSourceID.isEmpty {
-            for line in store.library.lines where line.sourceID == followSourceID && line.isEnabled {
-                if mode == XDialConstants.groupModeURLTest,
-                   line.type == XDialConstants.lineTypeOpenConnect || line.type == XDialConstants.lineTypeTailscale {
-                    continue
-                }
-                if seen.insert(line.id).inserted {
-                    out.append(line.id)
-                }
-            }
-        }
-        return out
+        return result
     }
 
-    private func addableCandidates(_ context: MemberContext) -> [MemberCandidate] {
+    private func refreshMemberRuleProblems() {
+        memberRuleProblems = Self.memberRuleProblems(
+            groupID: existingGroup?.id,
+            mode: mode,
+            members: memberOrder,
+            library: store.library
+        )
+    }
+
+    private func memberInfo(_ memberID: String) -> MemberInfo {
+        let library = store.library
+        let title: String
+        let badge: String
+        if memberID == XDialConstants.lineDirect || memberID == XDialConstants.lineBlock {
+            title = library.displayName(forTargetID: memberID)
+            badge = "内置"
+        } else if let line = library.lines.first(where: { $0.id == memberID }) {
+            title = line.name
+            badge = line.typeDisplayName
+        } else if let group = library.groups.first(where: { $0.id == memberID }) {
+            title = group.name
+            badge = "线路组 · \(group.modeDisplayName)"
+        } else {
+            title = "已失效的成员"
+            badge = "已不存在"
+        }
+        return MemberInfo(
+            title: title,
+            badge: badge,
+            ruleProblem: memberRuleProblems[memberID],
+            unavailableReason: exits.reason(for: memberID)
+        )
+    }
+
+    /// The group as the form describes it, before any check: what is saved and what is validated.
+    private func draftGroup(id groupID: String, name cleanName: String, tolerance: UInt16?) -> XDialLineGroup {
+        var group = existingGroup ?? XDialLineGroup(id: groupID, name: cleanName, mode: mode)
+        group.name = cleanName
+        group.mode = mode
+        group.members = memberOrder.isEmpty ? nil : memberOrder
+        group.followSourceID = followSourceID.nilIfEmpty
+        if mode == XDialConstants.groupModeURLTest {
+            group.selected = nil
+            group.testURL = testURL.trimmed.nilIfEmpty
+            group.interval = interval.trimmed.nilIfEmpty
+            group.toleranceMS = tolerance
+        } else {
+            // Test parameters mean nothing to a selector; whatever is stored stays untouched.
+            group.selected = defaultSelected.nilIfEmpty
+        }
+        return group
+    }
+
+    /// The members a selector would offer, from the shared `effectiveGroupMembers`: the explicit ones,
+    /// then the followed source's lines.
+    private var defaultCandidateIDs: [String] {
+        let probe = XDialLineGroup(
+            id: existingGroup?.id ?? "",
+            name: "",
+            mode: mode,
+            members: memberOrder,
+            followSourceID: followSourceID.nilIfEmpty
+        )
+        return store.library.effectiveGroupMembers(probe)
+    }
+
+    private var addableCandidates: [MemberCandidate] {
         let query = memberSearchText.trimmed
         let selected = Set(memberOrder)
         var out: [MemberCandidate] = []
 
         func consider(_ memberID: String, searchable: [String]) {
-            guard !selected.contains(memberID) else { return }
-            let info = memberInfo(memberID, context)
-            guard info.isUsable else { return }
+            // The group itself is never a choice.
+            guard !selected.contains(memberID), memberID != existingGroup?.id else { return }
+            let info = memberInfo(memberID)
             if !query.isEmpty {
-                let haystack = searchable + [info.title, info.badge, memberID]
+                let haystack = searchable + [info.title, info.badge]
                 guard haystack.contains(where: { $0.localizedCaseInsensitiveContains(query) }) else { return }
             }
-            out.append(MemberCandidate(id: memberID, title: info.title, badge: info.badge))
+            out.append(MemberCandidate(id: memberID, info: info))
         }
 
-        consider(XDialConstants.lineDirect, searchable: ["直连"])
+        consider(XDialConstants.lineDirect, searchable: [])
         for group in store.library.groups {
             consider(group.id, searchable: ["线路组"])
         }
         for line in store.library.lines {
-            consider(line.id, searchable: [line.server ?? ""])
+            consider(line.id, searchable: [line.server ?? "", line.type])
         }
         return out
     }
@@ -1262,32 +2231,29 @@ struct GroupEditorSheet: View {
     // MARK: Body
 
     var body: some View {
-        let context = makeMemberContext()
+        let problems = hasAttemptedSave ? prepareSave(recreatingDeletedGroup: false).problems : []
         return NavigationStack {
             Form {
-                infoSection(context)
+                infoSection(problems)
                 if mode == XDialConstants.groupModeURLTest {
-                    testSection
+                    testSection(problems)
                 }
-                selectedMembersSection(context)
-                addMembersSection(context)
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(XDialTheme.failed)
-                    }
-                }
+                selectedMembersSection(problems)
+                addMembersSection
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
-            .navigationTitle(existingGroup == nil ? "新建线路组" : "编辑线路组")
-            .onChange(of: memberOrder) { _, _ in
-                reconcileDefaultSelected()
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                EditorSaveProblemsBar(problems: problems, errorMessage: errorMessage)
             }
-            .onChange(of: followSourceID) { _, _ in
-                reconcileDefaultSelected()
+            .navigationTitle(existingGroup == nil ? "新建线路组" : "编辑线路组")
+            .onChange(of: mode) { _, _ in
+                refreshMemberRuleProblems()
+            }
+            .onChange(of: store.library) { _, library in
+                exits = ExitAvailabilityTable(library: library)
+                refreshMemberRuleProblems()
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1302,54 +2268,117 @@ struct GroupEditorSheet: View {
         }
         .frame(width: 540, height: 600)
         .xdialOpaqueSheetSurface()
+        .deletedWhileEditingPrompt(
+            isPresented: $showDeletedPrompt,
+            kind: .group,
+            objectName: existingGroup?.name ?? "",
+            onSaveAsNew: { save(recreatingDeletedGroup: true) },
+            onDiscard: { dismiss() }
+        )
     }
 
     @ViewBuilder
-    private func infoSection(_ context: MemberContext) -> some View {
+    private func infoSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("线路组信息") {
-            TextField("组 ID", text: $id)
-                .disabled(existingGroup != nil)
-            TextField("名称", text: $name)
-            Picker("模式", selection: $mode) {
-                Text("手动选择 (selector)").tag(XDialConstants.groupModeSelector)
-                Text("自动选优 (urltest)").tag(XDialConstants.groupModeURLTest)
+            if existingGroup == nil {
+                TextField(
+                    "组 ID",
+                    text: EditorNewObjectID.typedBinding(id: $id, followsName: $idFollowsName),
+                    prompt: Text(EditorNewObjectID.prompt)
+                )
+                .autocorrectionDisabled()
+            } else {
+                TextField("组 ID", text: $id)
+                    .disabled(true)
             }
+            EditorProblemCaption(problems, .objectID)
+            TextField("名称", text: $name)
+                .onChange(of: name) { _, nextName in
+                    if existingGroup == nil, idFollowsName {
+                        id = EditorNewObjectID.followingName(nextName, kind: .group, store: store)
+                    }
+                }
+            EditorProblemCaption(problems, .name)
+            Picker("模式", selection: $mode) {
+                Text(XDialConstants.groupModeDisplayName(XDialConstants.groupModeSelector))
+                    .tag(XDialConstants.groupModeSelector)
+                Text(XDialConstants.groupModeDisplayName(XDialConstants.groupModeURLTest))
+                    .tag(XDialConstants.groupModeURLTest)
+                if mode != XDialConstants.groupModeSelector, mode != XDialConstants.groupModeURLTest {
+                    Text(XDialConstants.groupModeDisplayName(mode)).tag(mode)
+                }
+            }
+            EditorProblemCaption(problems, .mode)
             Picker("自动收录来源", selection: $followSourceID) {
                 Text("不自动收录").tag("")
                 ForEach(store.library.sources) { source in
                     Text(source.name).tag(source.id)
                 }
                 if !followSourceID.isEmpty, !store.library.sources.contains(where: { $0.id == followSourceID }) {
-                    Text("已失效的来源（\(followSourceID)）").tag(followSourceID)
+                    Text("已失效的来源（已不存在）").tag(followSourceID)
                 }
             }
+            EditorProblemCaption(problems, .followSource)
             if mode == XDialConstants.groupModeSelector {
-                let candidates = defaultCandidateIDs(context)
-                Picker("默认选中项", selection: $defaultSelected) {
-                    Text("自动 / 第一个成员").tag("")
-                    ForEach(candidates, id: \.self) { memberID in
-                        Text(store.library.displayName(forTargetID: memberID)).tag(memberID)
-                    }
-                    if !defaultSelected.isEmpty, !candidates.contains(defaultSelected) {
-                        Text("\(store.library.displayName(forTargetID: defaultSelected))（当前不可用，保存后改为自动）")
-                            .tag(defaultSelected)
-                    }
-                }
+                defaultSelectedPicker
+                EditorProblemCaption(problems, .selected)
+            }
+            if existingGroup == nil {
+                Text(EditorNewObjectID.footnote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
-    private var testSection: some View {
+    /// The selector's default: one of its members. Members that cannot carry traffic (or break the group
+    /// rules) are shown with the reason and not offered; a default that left the members stays visible,
+    /// marked, until another one is chosen (saving with it is refused by the shared rules).
+    @ViewBuilder
+    private var defaultSelectedPicker: some View {
+        let candidates = defaultCandidateIDs
+        Picker("默认选中项", selection: $defaultSelected) {
+            Text("自动 / 第一个成员").tag("")
+            ForEach(candidates, id: \.self) { memberID in
+                let info = memberInfo(memberID)
+                let reason = info.ruleProblem.map { _ in "不能放进本组" } ?? info.unavailableReason
+                Text(Self.optionTitle(info.title, reason: reason, isCurrent: memberID == defaultSelected))
+                    .tag(memberID)
+                    .selectionDisabled(reason != nil && memberID != defaultSelected)
+            }
+            if !defaultSelected.isEmpty, !candidates.contains(defaultSelected) {
+                Text(Self.optionTitle(
+                    memberInfo(defaultSelected).title,
+                    reason: "已不在成员里",
+                    isCurrent: true
+                ))
+                .tag(defaultSelected)
+            }
+        }
+    }
+
+    private static func optionTitle(_ title: String, reason: String?, isCurrent: Bool) -> String {
+        guard let reason else { return title }
+        return isCurrent ? "\(title)（已失效：\(reason)）" : "\(title)（\(reason)）"
+    }
+
+    @ViewBuilder
+    private func testSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("测速参数（留空使用引擎默认值）") {
             TextField("Test URL", text: $testURL, prompt: Text("https://www.gstatic.com/generate_204"))
-            TextField("间隔", text: $interval, prompt: Text("例如 5m"))
+                .autocorrectionDisabled()
+            EditorProblemCaption(problems, .testURL)
+            TextField("间隔", text: $interval, prompt: Text("例如 5m，最长 30m"))
+                .autocorrectionDisabled()
+            EditorProblemCaption(problems, .interval)
             TextField("容差 (ms)", text: $toleranceText, prompt: Text("例如 50"))
+            EditorProblemCaption(problems, .tolerance)
         }
     }
 
     @ViewBuilder
-    private func selectedMembersSection(_ context: MemberContext) -> some View {
-        let unusableCount = memberOrder.filter { !memberInfo($0, context).isUsable }.count
+    private func selectedMembersSection(_ problems: [XDialEditorProblem]) -> some View {
+        let breakingRules = memberOrder.filter { memberRuleProblems[$0] != nil }
         Section {
             if memberOrder.isEmpty {
                 Text(followSourceID.isEmpty ? "还没有成员，从下方添加。" : "没有固定成员，仅使用自动收录来源的线路。")
@@ -1357,14 +2386,16 @@ struct GroupEditorSheet: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(Array(memberOrder.enumerated()), id: \.element) { index, memberID in
-                    selectedMemberRow(index: index, memberID: memberID, info: memberInfo(memberID, context))
+                    selectedMemberRow(index: index, memberID: memberID, info: memberInfo(memberID))
                 }
             }
-            if unusableCount > 0 {
-                Button("移除全部无法使用的成员（\(unusableCount)）", role: .destructive) {
-                    memberOrder.removeAll { !memberInfo($0, context).isUsable }
+            if !breakingRules.isEmpty {
+                Button("移除全部不能留在本组的成员（\(breakingRules.count)）", role: .destructive) {
+                    let removed = Set(breakingRules)
+                    memberOrder.removeAll { removed.contains($0) }
                 }
             }
+            EditorProblemCaption(problems, .members)
         } header: {
             Text("已选成员（\(memberOrder.count)）")
         } footer: {
@@ -1382,10 +2413,14 @@ struct GroupEditorSheet: View {
                 .frame(width: 22, alignment: .trailing)
             VStack(alignment: .leading, spacing: 2) {
                 memberTitle(title: info.title, badge: info.badge)
-                if let problem = info.problemText {
+                if let problem = info.ruleProblem {
                     Text(problem)
                         .font(.caption)
                         .foregroundStyle(XDialTheme.failed)
+                } else if let reason = info.unavailableReason {
+                    Text("\(reason)：暂时不能承载流量，可以保留在组里")
+                        .font(.caption)
+                        .foregroundStyle(XDialTheme.connecting)
                 }
             }
             Spacer(minLength: 8)
@@ -1416,8 +2451,8 @@ struct GroupEditorSheet: View {
     }
 
     @ViewBuilder
-    private func addMembersSection(_ context: MemberContext) -> some View {
-        let candidates = addableCandidates(context)
+    private var addMembersSection: some View {
+        let candidates = addableCandidates
         Section("添加成员") {
             TextField("搜索线路或线路组（名称、协议、服务器）", text: $memberSearchText)
             if candidates.isEmpty {
@@ -1433,13 +2468,21 @@ struct GroupEditorSheet: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "plus.circle")
-                                .foregroundStyle(XDialTheme.accent)
-                            memberTitle(title: candidate.title, badge: candidate.badge)
+                                .foregroundStyle(candidate.reason == nil ? XDialTheme.accent : Color.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                memberTitle(title: candidate.info.title, badge: candidate.info.badge)
+                                if let reason = candidate.reason {
+                                    Text(reason)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                             Spacer(minLength: 8)
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(candidate.reason != nil)
                 }
             }
         }
@@ -1466,80 +2509,88 @@ struct GroupEditorSheet: View {
         memberOrder.swapAt(index, destination)
     }
 
-    /// Clears the default only when it really left the member list; a mode switch alone never touches the draft.
-    private func reconcileDefaultSelected() {
-        guard mode == XDialConstants.groupModeSelector, !defaultSelected.isEmpty else { return }
-        if !defaultCandidateIDs(makeMemberContext()).contains(defaultSelected) {
-            defaultSelected = ""
-        }
+    /// The write a save performs.
+    private enum SaveWrite {
+        case create(XDialLineGroup)
+        case update(XDialLineGroup)
     }
 
-    private func save() {
-        errorMessage = nil
-        let cleanID = id.trimmed
-        let cleanName = name.trimmed
+    private struct PreparedSave {
+        var write: SaveWrite
+        /// Input conversion first, then the shared rules applied to exactly what would be written.
+        var problems: [XDialEditorProblem]
+        /// The group was deleted from the library while this sheet was open (checked as recreated).
+        var groupWasDeleted: Bool
+    }
 
-        if existingGroup == nil,
-           let problem = EditorIDRules.newIDProblem(cleanID, kind: .group, store: store) {
-            errorMessage = problem
-            return
-        }
-        guard !cleanName.isEmpty else {
-            errorMessage = "名称不能为空"
-            return
-        }
-
-        let context = makeMemberContext()
-        let unusable = memberOrder.filter { !memberInfo($0, context).isUsable }
-        if let first = unusable.first {
-            errorMessage = "有 \(unusable.count) 个成员无法使用（如「\(memberInfo(first, context).title)」），请先在“已选成员”里移除"
-            return
-        }
-        if !followSourceID.isEmpty, !store.library.sources.contains(where: { $0.id == followSourceID }) {
-            errorMessage = "自动收录来源已失效，请重新选择或改为“不自动收录”"
-            return
-        }
-        if memberOrder.isEmpty && followSourceID.isEmpty {
-            errorMessage = "请至少添加一个成员，或选择一个自动收录来源"
-            return
-        }
-
-        var group = existingGroup ?? XDialLineGroup(id: cleanID, name: cleanName, mode: mode)
-        group.name = cleanName
-        group.mode = mode
-        group.members = memberOrder.isEmpty ? nil : memberOrder
-        group.followSourceID = followSourceID.nilIfEmpty
-
-        if mode == XDialConstants.groupModeURLTest {
-            let cleanInterval = interval.trimmed
-            if !cleanInterval.isEmpty && !isPlausibleDuration(cleanInterval) {
-                errorMessage = "测速间隔格式无效（例如 30s、5m、1h）"
-                return
-            }
-            let trimmedTolerance = toleranceText.trimmed
-            let parsedTolerance: UInt16?
-            if trimmedTolerance.isEmpty {
-                parsedTolerance = nil
-            } else if let tol = UInt16(trimmedTolerance), tol > 0 {
-                parsedTolerance = tol
+    /// Builds what saving would write and checks it with the shared group rules
+    /// (`XDialEditorValidation.problems(for:in:isNew:)`); the form adds no rules of its own.
+    private func prepareSave(recreatingDeletedGroup: Bool) -> PreparedSave {
+        var inputProblems: [XDialEditorProblem] = []
+        // Only turning the text into a number; 0 is allowed (the compiler then leaves the engine default).
+        var tolerance: UInt16?
+        let toleranceInput = toleranceText.trimmed
+        if mode == XDialConstants.groupModeURLTest, !toleranceInput.isEmpty {
+            if let parsed = UInt16(toleranceInput) {
+                tolerance = parsed
             } else {
-                errorMessage = "容差 (ms) 必须为 1–65535 之间的正整数"
-                return
+                inputProblems.append(XDialEditorProblem(.tolerance, "容差格式不正确：应为 0–65535 之间的整数（毫秒），或留空"))
             }
-            group.selected = nil
-            group.testURL = testURL.trimmed.nilIfEmpty
-            group.interval = cleanInterval.nilIfEmpty
-            group.toleranceMS = parsedTolerance
-        } else {
-            // Test parameters mean nothing to a selector; whatever is stored stays untouched.
-            group.selected = defaultCandidateIDs(context).contains(defaultSelected) ? defaultSelected.nilIfEmpty : nil
         }
 
+        let cleanName = name.trimmed
+        let newID = existingGroup == nil
+            ? EditorNewObjectID.resolved(typed: id.trimmed, name: cleanName, kind: .group, store: store)
+            : ""
+        let group = draftGroup(id: newID, name: cleanName, tolerance: tolerance)
+
+        let write: SaveWrite
+        let checked: XDialLineGroup
+        let isNew: Bool
+        var groupWasDeleted = false
+        if let existingGroup,
+           let current = store.library.groups.first(where: { $0.id == existingGroup.id }) {
+            // Only what was changed here goes over the group as the library holds it now, so a member
+            // picked from the menu bar or the CLI in the meantime is not undone.
+            var merged = EditorMerge.merging(original: existingGroup, edited: group, current: current)
+            if let selected = merged.selected, selected != group.selected,
+               !store.library.effectiveGroupMembers(merged).contains(selected) {
+                // A pick made elsewhere meanwhile, of a member this edit removed.
+                merged.selected = nil
+            }
+            write = .update(merged)
+            checked = merged
+            isNew = false
+        } else {
+            // Deleted while open: saving it means creating it again, so it is checked as new.
+            groupWasDeleted = existingGroup != nil && !recreatingDeletedGroup
+            write = .create(group)
+            checked = group
+            isNew = true
+        }
+        let shared = XDialEditorValidation.problems(for: checked, in: store.library, isNew: isNew)
+        return PreparedSave(
+            write: write,
+            problems: mergingInputProblems(inputProblems, with: shared),
+            groupWasDeleted: groupWasDeleted
+        )
+    }
+
+    private func save(recreatingDeletedGroup: Bool = false) {
+        errorMessage = nil
+        hasAttemptedSave = true
+        let prepared = prepareSave(recreatingDeletedGroup: recreatingDeletedGroup)
+        if prepared.groupWasDeleted {
+            showDeletedPrompt = true
+            return
+        }
+        guard prepared.problems.isEmpty else { return }
         do {
-            if existingGroup == nil {
+            switch prepared.write {
+            case .create(let group):
                 // Refuses an ID that a line, a group or the engine already uses instead of replacing it.
                 try store.createGroup(group)
-            } else {
+            case .update(let group):
                 try store.upsertGroup(group)
             }
             dismiss()
@@ -1557,6 +2608,8 @@ struct RuleSetEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
+    /// A new rule set's ID is derived from its name until the user types one of their own.
+    @State private var idFollowsName: Bool
     @State private var name: String
     @State private var kind: String
     @State private var domainsText: String
@@ -1570,13 +2623,21 @@ struct RuleSetEditorSheet: View {
     @State private var remoteFormat: String
     @State private var downloadDetour: String
     @State private var updateInterval: String
+    /// Store errors of the last save (the shared validation's problems are computed, not stored).
     @State private var errorMessage: String?
+    /// Set by the first press of "保存": from then on the problems follow what is typed.
+    @State private var hasAttemptedSave = false
+    /// The rule set was deleted from the library while this sheet was open; asks what to do with the edit.
+    @State private var showDeletedPrompt = false
+    /// What the download-exit picker may offer; rebuilt when the library changes.
+    @State private var exits: ExitAvailabilityTable
 
     init(store: AppStore, existingRuleSet: XDialRuleSet?) {
         self.store = store
         self.existingRuleSet = existingRuleSet
-        let initialID = existingRuleSet?.id ?? store.suggestedObjectID(basedOn: "", kind: .ruleSet)
-        _id = State(initialValue: initialID)
+        // A new rule set starts without an ID: it follows the name, and one left empty is generated on save.
+        _id = State(initialValue: existingRuleSet?.id ?? "")
+        _idFollowsName = State(initialValue: existingRuleSet == nil)
         _name = State(initialValue: existingRuleSet?.name ?? "")
         _kind = State(initialValue: existingRuleSet?.kind ?? XDialConstants.ruleSetInline)
         _domainsText = State(initialValue: (existingRuleSet?.domains ?? []).joined(separator: "\n"))
@@ -1591,38 +2652,66 @@ struct RuleSetEditorSheet: View {
         _remoteFormat = State(initialValue: existingRuleSet?.format ?? "")
         _downloadDetour = State(initialValue: existingRuleSet?.downloadDetour ?? "")
         _updateInterval = State(initialValue: existingRuleSet?.updateInterval ?? (existingRuleSet == nil ? "1d" : ""))
+        _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
     }
 
     var body: some View {
-        NavigationStack {
+        let problems = hasAttemptedSave ? prepareSave(recreatingDeletedRuleSet: false).problems : []
+        return NavigationStack {
             Form {
                 Section("规则集基本信息") {
-                    TextField("规则集 ID", text: $id)
-                        .disabled(existingRuleSet != nil)
+                    if existingRuleSet == nil {
+                        TextField(
+                            "规则集 ID",
+                            text: EditorNewObjectID.typedBinding(id: $id, followsName: $idFollowsName),
+                            prompt: Text(EditorNewObjectID.prompt)
+                        )
+                        .autocorrectionDisabled()
+                    } else {
+                        TextField("规则集 ID", text: $id)
+                            .disabled(true)
+                    }
+                    EditorProblemCaption(problems, .objectID)
                     TextField("名称", text: $name)
+                        .onChange(of: name) { _, nextName in
+                            if existingRuleSet == nil, idFollowsName {
+                                id = EditorNewObjectID.followingName(nextName, kind: .ruleSet, store: store)
+                            }
+                        }
+                    EditorProblemCaption(problems, .name)
                     Picker("类型", selection: $kind) {
-                        Text("内联规则 (inline)").tag(XDialConstants.ruleSetInline)
-                        Text("远程规则集 (remote)").tag(XDialConstants.ruleSetRemote)
+                        Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetInline))
+                            .tag(XDialConstants.ruleSetInline)
+                        Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetRemote))
+                            .tag(XDialConstants.ruleSetRemote)
+                        if kind != XDialConstants.ruleSetInline, kind != XDialConstants.ruleSetRemote {
+                            Text(XDialConstants.ruleSetKindDisplayName(kind)).tag(kind)
+                        }
                     }
                     .pickerStyle(.segmented)
-                }
-
-                if kind == XDialConstants.ruleSetInline {
-                    inlineSection
-                } else {
-                    remoteSection
-                }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(XDialTheme.failed)
+                    EditorProblemCaption(problems, .kind)
+                    if existingRuleSet == nil {
+                        Text(EditorNewObjectID.footnote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                }
+
+                if kind == XDialConstants.ruleSetRemote {
+                    remoteSection(problems)
+                } else {
+                    inlineSection(problems)
                 }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                EditorSaveProblemsBar(problems: problems, errorMessage: errorMessage)
+            }
+            .onChange(of: store.library) { _, library in
+                exits = ExitAvailabilityTable(library: library)
+            }
             .navigationTitle(existingRuleSet == nil ? "新建规则集" : "编辑规则集")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1637,9 +2726,16 @@ struct RuleSetEditorSheet: View {
         }
         .frame(width: 540, height: 560)
         .xdialOpaqueSheetSurface()
+        .deletedWhileEditingPrompt(
+            isPresented: $showDeletedPrompt,
+            kind: .ruleSet,
+            objectName: existingRuleSet?.name ?? "",
+            onSaveAsNew: { save(recreatingDeletedRuleSet: true) },
+            onDiscard: { dismiss() }
+        )
     }
 
-    private var inlineSection: some View {
+    private func inlineSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("匹配条件（每行一条，也可用逗号分隔；正则只能每行一条）") {
             multilineField("精确域名 (domains)", text: $domainsText)
             multilineField("域名后缀 (domain_suffixes)", text: $suffixesText)
@@ -1648,18 +2744,24 @@ struct RuleSetEditorSheet: View {
             multilineField("IP / CIDR (ip_cidrs)", text: $ipCIDRsText)
             TextField("端口（逗号分隔，例如 80, 443）", text: $portsText)
             TextField("端口范围（逗号分隔，例如 1000:2000）", text: $portRangesText)
+            EditorProblemCaption(problems, .conditions)
         }
     }
 
-    private var remoteSection: some View {
+    private func remoteSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("远程规则集") {
             TextField("规则集 URL（.srs / .json）", text: $remoteURL)
                 .autocorrectionDisabled()
+            EditorProblemCaption(problems, .url)
             Picker("格式", selection: $remoteFormat) {
                 Text("自动（按扩展名）").tag("")
                 Text("二进制 (.srs)").tag("binary")
                 Text("源码 (.json)").tag("source")
+                if !remoteFormat.isEmpty, remoteFormat != "binary", remoteFormat != "source" {
+                    Text(remoteFormat).tag(remoteFormat)
+                }
             }
+            EditorProblemCaption(problems, .format)
             if remoteFormat.isEmpty {
                 Text("按 URL 的 .srs / .json 扩展名识别；扩展名无法识别时按二进制处理。")
                     .font(.caption)
@@ -1667,25 +2769,39 @@ struct RuleSetEditorSheet: View {
             }
             Picker("下载出口", selection: $downloadDetour) {
                 Text("默认").tag("")
-                Text("直连").tag(XDialConstants.lineDirect)
-                ForEach(store.library.lines) { line in
-                    Text(line.name).tag(line.id)
-                }
+                Text(XDialConstants.lineTypeDisplayName(XDialConstants.lineDirect)).tag(XDialConstants.lineDirect)
                 ForEach(store.library.groups) { group in
-                    Text(group.name).tag(group.id)
+                    downloadExitOption("线路组 · \(group.name)", id: group.id)
                 }
-                if isDownloadDetourStale {
-                    Text("已失效的出口（\(downloadDetour)）").tag(downloadDetour)
+                ForEach(store.library.lines) { line in
+                    downloadExitOption(line.name, id: line.id)
+                }
+                if let staleTitle = staleDownloadDetourTitle {
+                    Text(staleTitle).tag(downloadDetour)
                 }
             }
+            EditorProblemCaption(problems, .downloadDetour)
             TextField("更新周期", text: $updateInterval, prompt: Text("留空默认 1d"))
+                .autocorrectionDisabled()
+            EditorProblemCaption(problems, .updateInterval)
         }
     }
 
-    private var isDownloadDetourStale: Bool {
-        guard !downloadDetour.isEmpty, downloadDetour != XDialConstants.lineDirect else { return false }
-        return !store.library.lines.contains(where: { $0.id == downloadDetour })
-            && !store.library.groups.contains(where: { $0.id == downloadDetour })
+    /// One download exit: unusable ones carry the reason and are not offered; the current one stays.
+    private func downloadExitOption(_ title: String, id targetID: String) -> some View {
+        Text(exits.optionTitle(title, id: targetID, selectedID: downloadDetour))
+            .tag(targetID)
+            .selectionDisabled(exits.reason(for: targetID) != nil && targetID != downloadDetour)
+    }
+
+    /// The entry for a download exit that is none of the choices (gone, or `block`); `nil` otherwise.
+    private var staleDownloadDetourTitle: String? {
+        guard !downloadDetour.isEmpty, downloadDetour != XDialConstants.lineDirect else { return nil }
+        if downloadDetour == XDialConstants.lineBlock {
+            return "阻断（已失效：不能作为下载出口）"
+        }
+        guard !exits.exists(downloadDetour) else { return nil }
+        return "已失效的出口（已不存在）"
     }
 
     private func multilineField(_ title: String, text: Binding<String>) -> some View {
@@ -1699,33 +2815,56 @@ struct RuleSetEditorSheet: View {
         }
     }
 
-    private func save() {
-        errorMessage = nil
-        let cleanID = id.trimmed
+    /// The write a save performs.
+    private enum SaveWrite {
+        case create(XDialRuleSet)
+        case update(XDialRuleSet)
+    }
+
+    private struct PreparedSave {
+        var write: SaveWrite
+        /// Input conversion first, then the shared rules applied to exactly what would be written.
+        var problems: [XDialEditorProblem]
+        /// The rule set was deleted from the library while this sheet was open (checked as recreated).
+        var ruleSetWasDeleted: Bool
+    }
+
+    /// Builds what saving would write and checks it with the shared rule-set rules
+    /// (`XDialEditorValidation.problems(for:in:isNew:)`); the form adds no rules of its own.
+    private func prepareSave(recreatingDeletedRuleSet: Bool) -> PreparedSave {
+        var inputProblems: [XDialEditorProblem] = []
         let cleanName = name.trimmed
 
-        if existingRuleSet == nil,
-           let problem = EditorIDRules.newIDProblem(cleanID, kind: .ruleSet, store: store) {
-            errorMessage = problem
-            return
-        }
-        guard !cleanName.isEmpty else {
-            errorMessage = "名称不能为空"
-            return
-        }
-
-        var rs = existingRuleSet ?? XDialRuleSet(id: cleanID, name: cleanName, kind: kind)
+        var rs = existingRuleSet ?? XDialRuleSet(
+            id: EditorNewObjectID.resolved(typed: id.trimmed, name: cleanName, kind: .ruleSet, store: store),
+            name: cleanName,
+            kind: kind
+        )
         rs.name = cleanName
         rs.kind = kind
 
-        if kind == XDialConstants.ruleSetInline {
+        if kind == XDialConstants.ruleSetRemote {
+            rs.url = remoteURL.trimmed.nilIfEmpty
+            rs.format = remoteFormat.nilIfEmpty
+            rs.downloadDetour = downloadDetour.nilIfEmpty
+            rs.updateInterval = updateInterval.trimmed.nilIfEmpty
+
+            rs.domains = nil
+            rs.domainSuffixes = nil
+            rs.domainKeywords = nil
+            rs.domainRegexes = nil
+            rs.ipCIDRs = nil
+            rs.ports = nil
+            rs.portRanges = nil
+        } else {
+            // Only turning the text into numbers; which port numbers are allowed is the shared rules' call.
             var parsedPorts: [UInt16] = []
             for token in parseMultiList(portsText) ?? [] {
-                guard let port = UInt16(token), port > 0 else {
-                    errorMessage = "无效端口号：\(token)"
-                    return
+                if let port = UInt16(token) {
+                    parsedPorts.append(port)
+                } else {
+                    inputProblems.append(XDialEditorProblem(.conditions, "端口格式不正确：「\(token)」不是 1–65535 之间的整数"))
                 }
-                parsedPorts.append(port)
             }
             rs.domains = parseMultiList(domainsText)
             rs.domainSuffixes = parseMultiList(suffixesText)
@@ -1736,54 +2875,59 @@ struct RuleSetEditorSheet: View {
             rs.ports = parsedPorts.isEmpty ? nil : parsedPorts
             rs.portRanges = parseMultiList(portRangesText)
 
-            let hasCondition = rs.domains != nil || rs.domainSuffixes != nil || rs.domainKeywords != nil
-                || rs.domainRegexes != nil || rs.ipCIDRs != nil || rs.ports != nil || rs.portRanges != nil
-            guard hasCondition else {
-                errorMessage = "内联规则集至少需要一项匹配条件"
-                return
-            }
-
             rs.url = nil
             rs.format = nil
             rs.downloadDetour = nil
             rs.updateInterval = nil
-        } else {
-            let cleanURL = remoteURL.trimmed
-            guard let components = URLComponents(string: cleanURL),
-                  components.scheme == "http" || components.scheme == "https",
-                  !(components.host ?? "").isEmpty else {
-                errorMessage = "规则集 URL 无效：需要以 http:// 或 https:// 开头的完整地址"
-                return
-            }
-            guard !isDownloadDetourStale else {
-                errorMessage = "下载出口已失效，请重新选择"
-                return
-            }
-            let cleanInterval = updateInterval.trimmed
-            if !cleanInterval.isEmpty && !isPlausibleDuration(cleanInterval) {
-                errorMessage = "更新周期格式无效（例如 12h、1d）"
-                return
-            }
-            rs.url = cleanURL
-            rs.format = remoteFormat.nilIfEmpty
-            rs.downloadDetour = downloadDetour.nilIfEmpty
-            rs.updateInterval = cleanInterval.nilIfEmpty
-
-            rs.domains = nil
-            rs.domainSuffixes = nil
-            rs.domainKeywords = nil
-            rs.domainRegexes = nil
-            rs.ipCIDRs = nil
-            rs.ports = nil
-            rs.portRanges = nil
         }
 
+        let write: SaveWrite
+        let checked: XDialRuleSet
+        let isNew: Bool
+        var ruleSetWasDeleted = false
+        if let existingRuleSet,
+           let current = store.library.ruleSets.first(where: { $0.id == existingRuleSet.id }) {
+            // Only what was changed here goes over the rule set as the library holds it now.
+            let merged = EditorMerge.merging(original: existingRuleSet, edited: rs, current: current)
+            write = .update(merged)
+            checked = merged
+            isNew = false
+        } else {
+            // Deleted while open: saving it means creating it again, so it is checked as new.
+            ruleSetWasDeleted = existingRuleSet != nil && !recreatingDeletedRuleSet
+            write = .create(rs)
+            checked = rs
+            isNew = true
+        }
+        // A port that is not a number also leaves the inline set without that condition; the shared
+        // "no condition at all" message would then only repeat it.
+        let redundant: Set<XDialEditorProblem> = inputProblems.isEmpty
+            ? []
+            : [XDialEditorProblem(.conditions, "请至少填写一项匹配条件（域名、IP 段或端口）")]
+        let shared = XDialEditorValidation.problems(for: checked, in: store.library, isNew: isNew)
+        return PreparedSave(
+            write: write,
+            problems: mergingInputProblems(inputProblems, with: shared, redundant: redundant),
+            ruleSetWasDeleted: ruleSetWasDeleted
+        )
+    }
+
+    private func save(recreatingDeletedRuleSet: Bool = false) {
+        errorMessage = nil
+        hasAttemptedSave = true
+        let prepared = prepareSave(recreatingDeletedRuleSet: recreatingDeletedRuleSet)
+        if prepared.ruleSetWasDeleted {
+            showDeletedPrompt = true
+            return
+        }
+        guard prepared.problems.isEmpty else { return }
         do {
-            if existingRuleSet == nil {
+            switch prepared.write {
+            case .create(let ruleSet):
                 // Refuses an ID that is already taken instead of replacing the rule set that owns it.
-                try store.createRuleSet(rs)
-            } else {
-                try store.upsertRuleSet(rs)
+                try store.createRuleSet(ruleSet)
+            case .update(let ruleSet):
+                try store.upsertRuleSet(ruleSet)
             }
             dismiss()
         } catch {
@@ -1802,7 +2946,12 @@ struct SourceEditorSheet: View {
     @State private var name: String
     @State private var urlString: String
     @State private var autoUpdateMinutesText: String
+    /// Store errors of the last save (the shared validation's problems are computed, not stored).
     @State private var errorMessage: String?
+    /// Set by the first press of "保存": from then on the problems follow what is typed.
+    @State private var hasAttemptedSave = false
+    /// The source was deleted from the library while this sheet was open; asks what to do with the edit.
+    @State private var showDeletedPrompt = false
 
     init(store: AppStore, existingSource: XDialSource) {
         self.store = store
@@ -1815,35 +2964,35 @@ struct SourceEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let problems = hasAttemptedSave ? prepareSave(recreatingDeletedSource: false).problems : []
+        return NavigationStack {
             Form {
                 Section("来源配置") {
                     LabeledContent("来源 ID", value: existingSource.id)
                     TextField("显示名称", text: $name)
+                    EditorProblemCaption(problems, .name)
                     TextField("订阅 URL（可选，https://...）", text: $urlString)
                         .autocorrectionDisabled()
+                    EditorProblemCaption(problems, .url, .kind)
                 }
 
                 Section {
                     TextField("自动更新间隔（分钟）", text: $autoUpdateMinutesText, prompt: Text("不自动更新"))
+                    EditorProblemCaption(problems, .autoUpdateInterval)
                 } header: {
                     Text("自动更新")
                 } footer: {
-                    Text("分钟，App 运行期间检查，最小 \(SourceAutoUpdateStatus.minimumIntervalMinutes)；留空或 0 表示不自动更新。")
+                    Text("分钟，App 运行期间检查，\(XDialEditorValidation.autoUpdateMinimumMinutes)–\(XDialEditorValidation.autoUpdateMaximumMinutes)；留空或 0 表示不自动更新。")
                 }
 
                 updateStatusSection
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(XDialTheme.failed)
-                    }
-                }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                EditorSaveProblemsBar(problems: problems, errorMessage: errorMessage)
+            }
             .navigationTitle("编辑订阅来源")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1858,6 +3007,14 @@ struct SourceEditorSheet: View {
         }
         .frame(width: 500, height: 440)
         .xdialOpaqueSheetSurface()
+        .deletedWhileEditingPrompt(
+            isPresented: $showDeletedPrompt,
+            kind: .source,
+            objectName: existingSource.name,
+            note: "它的线路已随来源一起删除；另存的来源不含线路，保存后可以手动更新重新拉取。",
+            onSaveAsNew: { save(recreatingDeletedSource: true) },
+            onDiscard: { dismiss() }
+        )
     }
 
     /// What the store currently knows about this source: last update, the automatic-update schedule and
@@ -1893,47 +3050,34 @@ struct SourceEditorSheet: View {
         }
     }
 
-    private func save() {
-        errorMessage = nil
-        let cleanName = name.trimmed
-        guard !cleanName.isEmpty else {
-            errorMessage = "来源名称不能为空"
-            return
-        }
+    /// The write a save performs.
+    private enum SaveWrite {
+        case create(XDialSource)
+        case update(XDialSource)
+    }
 
+    private struct PreparedSave {
+        var write: SaveWrite
+        /// Input conversion first, then the shared rules applied to exactly what would be written.
+        var problems: [XDialEditorProblem]
+        /// The source was deleted from the library while this sheet was open (checked as recreated).
+        var sourceWasDeleted: Bool
+    }
+
+    /// Builds what saving would write and checks it with the shared source rules
+    /// (`XDialEditorValidation.problems(for:in:isNew:)`); the form adds no rules of its own.
+    private func prepareSave(recreatingDeletedSource: Bool) -> PreparedSave {
+        var inputProblems: [XDialEditorProblem] = []
         let cleanURL = urlString.trimmed
-        if !cleanURL.isEmpty {
-            guard let components = URLComponents(string: cleanURL),
-                  components.scheme == "http" || components.scheme == "https",
-                  !(components.host ?? "").isEmpty else {
-                errorMessage = "订阅 URL 无效：需要以 http:// 或 https:// 开头的完整地址"
-                return
-            }
-        }
 
-        let trimmedInterval = autoUpdateMinutesText.trimmed
-        let intervalMinutes: Int?
-        if trimmedInterval.isEmpty {
+        // Text to minutes (empty or 0 = off) with the shared bounds.
+        var intervalMinutes: Int?
+        switch XDialEditorValidation.normalizedAutoUpdateMinutes(autoUpdateMinutesText) {
+        case .success(let minutes):
+            intervalMinutes = minutes
+        case .failure(let problem):
+            inputProblems.append(problem)
             intervalMinutes = nil
-        } else if let parsed = Int(trimmedInterval), parsed >= 0 {
-            if parsed == 0 {
-                intervalMinutes = nil
-            } else if parsed < SourceAutoUpdateStatus.minimumIntervalMinutes {
-                errorMessage = "自动更新间隔最小 \(SourceAutoUpdateStatus.minimumIntervalMinutes) 分钟；留空或填 0 表示不自动更新"
-                return
-            } else if parsed > SourceAutoUpdateStatus.maximumIntervalMinutes {
-                errorMessage = "自动更新间隔最大 \(SourceAutoUpdateStatus.maximumIntervalMinutes) 分钟（30 天）"
-                return
-            } else {
-                intervalMinutes = parsed
-            }
-        } else {
-            errorMessage = "自动更新间隔需为整数分钟（\(SourceAutoUpdateStatus.minimumIntervalMinutes)–\(SourceAutoUpdateStatus.maximumIntervalMinutes)），留空或填 0 表示不自动更新"
-            return
-        }
-        if intervalMinutes != nil && cleanURL.isEmpty {
-            errorMessage = "自动更新需要订阅 URL：请填写订阅地址，或把自动更新间隔留空"
-            return
         }
 
         var nextKind = existingSource.kind
@@ -1944,13 +3088,55 @@ struct SourceEditorSheet: View {
         }
 
         var updated = existingSource
-        updated.name = cleanName
+        updated.name = name.trimmed
         updated.kind = nextKind
         updated.url = cleanURL.nilIfEmpty
         updated.autoUpdateIntervalMinutes = intervalMinutes
 
+        let write: SaveWrite
+        let checked: XDialSource
+        let isNew: Bool
+        var sourceWasDeleted = false
+        if let current = store.library.sources.first(where: { $0.id == existingSource.id }) {
+            // Only what was changed here goes over the source as the library holds it now, so an
+            // update that ran in the meantime keeps its timestamp and warnings.
+            let merged = EditorMerge.merging(original: existingSource, edited: updated, current: current)
+            write = .update(merged)
+            checked = merged
+            isNew = false
+        } else {
+            sourceWasDeleted = !recreatingDeletedSource
+            // The lines went with the source; what was imported back then no longer describes it.
+            updated.updatedAt = nil
+            updated.importWarnings = nil
+            write = .create(updated)
+            checked = updated
+            isNew = true
+        }
+        let shared = XDialEditorValidation.problems(for: checked, in: store.library, isNew: isNew)
+        return PreparedSave(
+            write: write,
+            problems: mergingInputProblems(inputProblems, with: shared),
+            sourceWasDeleted: sourceWasDeleted
+        )
+    }
+
+    private func save(recreatingDeletedSource: Bool = false) {
+        errorMessage = nil
+        hasAttemptedSave = true
+        let prepared = prepareSave(recreatingDeletedSource: recreatingDeletedSource)
+        if prepared.sourceWasDeleted {
+            showDeletedPrompt = true
+            return
+        }
+        guard prepared.problems.isEmpty else { return }
         do {
-            try store.upsertSource(updated)
+            switch prepared.write {
+            case .create(let source):
+                try store.createSource(source)
+            case .update(let source):
+                try store.upsertSource(source)
+            }
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -1958,91 +3144,296 @@ struct SourceEditorSheet: View {
     }
 }
 
-// MARK: - New Object ID Rules
+// MARK: - New Object IDs
 
-/// Shape check for the ID typed for a brand-new object. Whether the ID is free is the store's call
-/// (`AppStore.create*` and `XDialLibrary.conflictDescription`), so nothing here knows what already exists.
-enum EditorIDRules {
-    /// The ID alphabet of `core/model` validation.
-    static func isWellFormed(_ id: String) -> Bool {
-        id.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil
+/// The ID field of a new object: it follows the name until the user types one of their own. Whether an
+/// ID can be used (shape, reserved, taken) is the shared rule `XDialEditorValidation.newObjectIDProblem`,
+/// checked with everything else when saving (`isNew: true`).
+enum EditorNewObjectID {
+    /// Placeholder of a new object's ID field.
+    static let prompt = "留空则按名称自动生成"
+    /// Shown under the fields of a new object.
+    static let footnote = "ID 默认随名称生成，也可以自己填写，保存后不能再改；日志和命令行输出都用它来指代这个对象。"
+
+    /// The ID a new object takes from its name while the user has not typed one: the same derivation
+    /// iOS and tvOS use (`line-hk-01` for "HK 01"). Empty when the name has no ID-safe characters (all
+    /// CJK, or still blank): the field then stays empty and the ID is generated on save, instead of a
+    /// different random one appearing with every keystroke.
+    @MainActor
+    static func followingName(_ name: String, kind: XDialObjectKind, store: AppStore) -> String {
+        guard !XDialLibrary.slugifiedID(from: name).isEmpty else {
+            return ""
+        }
+        return store.suggestedObjectID(basedOn: name, kind: kind)
     }
 
-    /// Explains why `id` cannot be used for a new object of `kind`, or returns nil when it can.
-    /// A taken ID is reported with the same wording `AppStore.create*` fails with.
+    /// The ID to create a new object with: the one typed, or one derived from the name.
     @MainActor
-    static func newIDProblem(_ id: String, kind: XDialObjectKind, store: AppStore) -> String? {
-        if id.isEmpty {
-            return "\(kind.displayName) ID 不能为空"
-        }
-        if !isWellFormed(id) {
-            return "\(kind.displayName) ID 只能用字母、数字和 . _ : -，以字母或数字开头，最长 128 个字符"
-        }
-        if !store.isObjectIDAvailable(id, kind: kind),
-           let existing = store.library.conflictDescription(forID: id, kind: kind) {
-            return AppStoreError.objectIDConflict(kind: kind, id: id, existing: existing).localizedDescription
-        }
-        return nil
+    static func resolved(typed: String, name: String, kind: XDialObjectKind, store: AppStore) -> String {
+        typed.isEmpty ? store.suggestedObjectID(basedOn: name, kind: kind) : typed
+    }
+
+    /// Binding for the ID field of a new object. Typing an ID ends its link to the name; emptying the
+    /// field hands it back to the name.
+    @MainActor
+    static func typedBinding(id: Binding<String>, followsName: Binding<Bool>) -> Binding<String> {
+        Binding(
+            get: { id.wrappedValue },
+            set: { typed in
+                guard typed != id.wrappedValue else { return }
+                id.wrappedValue = typed
+                followsName.wrappedValue = typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        )
     }
 }
 
-// MARK: - SSH Private Key
+// MARK: - Exit Availability
 
-/// Framing checks for a PEM private key pasted into the SSH line editor. The engine receives the stored
-/// text verbatim, so every line break has to survive and an incomplete block is rejected up front.
-enum SSHPrivateKeyPEM {
-    /// The same test `core/compiler` uses to tell a private key from a password.
-    static func looksLikePrivateKey(_ secret: String) -> Bool {
-        secret.contains("-----BEGIN")
+/// `XDialLibrary.exitAvailability(forTargetID:)` answered once per line and group, so a picker that lists
+/// every exit (and is built for every rule row) looks each one up instead of searching the library again.
+/// The judgement itself is the shared one; nothing here decides what is usable.
+struct ExitAvailabilityTable {
+    let library: XDialLibrary
+    private let table: [String: XDialExitAvailability]
+
+    init(library: XDialLibrary) {
+        self.library = library
+        var table: [String: XDialExitAvailability] = [:]
+        table.reserveCapacity(library.lines.count + library.groups.count)
+        for line in library.lines {
+            table[line.id] = library.exitAvailability(forTargetID: line.id)
+        }
+        for group in library.groups {
+            table[group.id] = library.exitAvailability(forTargetID: group.id)
+        }
+        self.table = table
     }
 
-    /// Normalises line endings, indentation and surrounding blank lines, then checks that the text is one
-    /// complete `-----BEGIN … PRIVATE KEY-----` / `-----END … PRIVATE KEY-----` block.
-    /// Returns the text to store, or the reason it cannot be used.
-    static func normalized(_ raw: String) -> (pem: String?, problem: String?) {
-        var lines = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        while let first = lines.first, first.isEmpty {
-            lines.removeFirst()
-        }
-        while let last = lines.last, last.isEmpty {
-            lines.removeLast()
-        }
-        guard let firstLine = lines.first else {
-            return (nil, "私钥不能为空：请粘贴私钥文件的全文")
-        }
+    func availability(of targetID: String) -> XDialExitAvailability {
+        table[targetID] ?? library.exitAvailability(forTargetID: targetID)
+    }
 
-        let beginPrefix = "-----BEGIN "
-        let dashes = "-----"
-        guard firstLine.hasPrefix(beginPrefix) else {
-            return (nil, "私钥要以 -----BEGIN … PRIVATE KEY----- 这一行开头，请粘贴私钥文件的全文")
+    /// Why `targetID` cannot be picked, `nil` when it can. An empty ID is "not chosen", not a problem.
+    func reason(for targetID: String) -> String? {
+        guard !targetID.isEmpty else { return nil }
+        return availability(of: targetID).reason
+    }
+
+    /// `direct`, `block`, or a line or group the library holds.
+    func exists(_ targetID: String) -> Bool {
+        targetID == XDialConstants.lineDirect || targetID == XDialConstants.lineBlock || table[targetID] != nil
+    }
+
+    /// The text of one picker entry: unusable entries say why, and the one that is selected right now
+    /// is marked "已失效" on top of that.
+    func optionTitle(_ title: String, id targetID: String, selectedID: String) -> String {
+        guard let reason = reason(for: targetID) else { return title }
+        return targetID == selectedID ? "\(title)（已失效：\(reason)）" : "\(title)（\(reason)）"
+    }
+}
+
+// MARK: - Showing Validation Problems
+
+/// The messages of the shared editor validation that belong to `fields`, shown right below their input.
+struct EditorProblemCaption: View {
+    let problems: [XDialEditorProblem]
+    let fields: Set<XDialEditorProblem.Field>
+
+    init(_ problems: [XDialEditorProblem], _ fields: XDialEditorProblem.Field...) {
+        self.problems = problems
+        self.fields = Set(fields)
+    }
+
+    var body: some View {
+        let matching = problems.filter { fields.contains($0.field) }
+        if !matching.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(matching.enumerated()), id: \.offset) { _, problem in
+                    Label(problem.message, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(XDialTheme.failed)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
-        if lines.count == 1 {
-            return (nil, firstLine.contains("-----END")
-                ? "私钥的换行丢了（全部挤在一行）：请直接从密钥文件复制全文，保留每一行"
-                : "私钥没有复制完整：只有开头一行，缺少内容和 -----END … 结尾行")
+    }
+}
+
+/// Pinned to the bottom of an editor sheet while something stops it from saving: every problem the
+/// shared validation found (each is also marked next to its input) and any error the store reported.
+struct EditorSaveProblemsBar: View {
+    let problems: [XDialEditorProblem]
+    let errorMessage: String?
+
+    var body: some View {
+        if !problems.isEmpty || errorMessage != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                if !problems.isEmpty {
+                    Text(problems.count == 1 ? "还不能保存：" : "还不能保存，有 \(problems.count) 处需要修改：")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(XDialTheme.failed)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(problems.enumerated()), id: \.offset) { _, problem in
+                                Text("• \(problem.message)")
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 96)
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.callout)
+                        .foregroundStyle(XDialTheme.failed)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                ZStack {
+                    XDialTheme.elevatedSurface
+                    XDialTheme.failed.opacity(0.08)
+                }
+            }
+            .overlay(alignment: .top) {
+                Divider()
+            }
         }
-        guard firstLine.hasSuffix(dashes), firstLine.count > beginPrefix.count + dashes.count else {
-            return (nil, "私钥的第一行不完整：应为 -----BEGIN … PRIVATE KEY-----")
+    }
+}
+
+/// Input conversion problems followed by the shared validation's, without the shared ones a failed
+/// conversion already explains: a port that is not a number is reported as such, not a second time as
+/// "missing". `supersededFields` drops every shared problem of a field that has an input problem;
+/// `redundant` drops exactly those problems.
+private func mergingInputProblems(
+    _ inputProblems: [XDialEditorProblem],
+    with sharedProblems: [XDialEditorProblem],
+    supersededFields: Set<XDialEditorProblem.Field> = [],
+    redundant: Set<XDialEditorProblem> = []
+) -> [XDialEditorProblem] {
+    let superseded = Set(inputProblems.map(\.field)).intersection(supersededFields)
+    let alreadyListed = Set(inputProblems)
+    return inputProblems + sharedProblems.filter { problem in
+        !superseded.contains(problem.field) && !redundant.contains(problem) && !alreadyListed.contains(problem)
+    }
+}
+
+/// The text of a port field as a port, for an editor that then checks the object with the shared
+/// rules. Empty text is `nil` (the shared rules decide whether a port is needed); text that is not a
+/// port is reported here, with the shared "missing" message it makes redundant.
+private func convertedPort(
+    _ text: String,
+    label: String = "端口",
+    field: XDialEditorProblem.Field,
+    problems: inout [XDialEditorProblem],
+    redundant: inout Set<XDialEditorProblem>
+) -> UInt16? {
+    guard !text.trimmed.isEmpty else { return nil }
+    if let port = XDialEditorValidation.parsePort(text) {
+        return port
+    }
+    if let message = XDialEditorValidation.portProblem(text, label: label) {
+        problems.append(XDialEditorProblem(field, message))
+    }
+    if let missing = XDialEditorValidation.portProblem("", label: label) {
+        redundant.insert(XDialEditorProblem(field, missing))
+    }
+    return nil
+}
+
+// MARK: - Saving Over a Changed Library
+
+/// An editor works on the copy of an object it was opened with, while the library can change underneath
+/// it: a subscription update, the CLI, a member picked from the menu bar. Writing that copy back whole
+/// would undo those changes. So a save carries over only what the editor changed: every part that is
+/// still equal to the opening copy takes the value the library holds now.
+enum EditorMerge {
+    /// `edited`, with everything the editor left as it was in `original` replaced by `current`.
+    /// Objects are compared field by field (nested ones too); lists count as one value.
+    static func merging<Value: Codable>(original: Value, edited: Value, current: Value) -> Value {
+        guard let originalTree = jsonTree(of: original),
+              let editedTree = jsonTree(of: edited),
+              let currentTree = jsonTree(of: current),
+              let mergedTree = merge(original: originalTree, edited: editedTree, current: currentTree),
+              JSONSerialization.isValidJSONObject(mergedTree),
+              let mergedData = try? JSONSerialization.data(withJSONObject: mergedTree),
+              let merged = try? JSONDecoder().decode(Value.self, from: mergedData) else {
+            return edited
         }
-        let label = String(firstLine.dropFirst(beginPrefix.count).dropLast(dashes.count))
-        guard label.hasSuffix("PRIVATE KEY") else {
-            return (nil, "这不是私钥（开头是 BEGIN \(label)）：请粘贴私钥文件，而不是公钥或证书")
+        return merged
+    }
+
+    private static func jsonTree<Value: Encodable>(of value: Value) -> Any? {
+        guard let data = try? JSONEncoder().encode(value) else {
+            return nil
         }
-        guard lines.last == "-----END \(label)-----" else {
-            return (nil, "缺少与开头对应的结尾行 -----END \(label)-----，私钥可能没有复制完整")
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private static func merge(original: Any?, edited: Any?, current: Any?) -> Any? {
+        if isEqual(edited, original) {
+            return current
         }
-        let body = lines.dropFirst().dropLast()
-        guard body.contains(where: { !$0.isEmpty }) else {
-            return (nil, "私钥内容是空的：BEGIN 和 END 之间没有数据")
+        if let originalFields = original as? [String: Any],
+           let editedFields = edited as? [String: Any],
+           let currentFields = current as? [String: Any] {
+            var merged: [String: Any] = [:]
+            for key in Set(originalFields.keys).union(editedFields.keys).union(currentFields.keys) {
+                if let value = merge(
+                    original: originalFields[key],
+                    edited: editedFields[key],
+                    current: currentFields[key]
+                ) {
+                    merged[key] = value
+                }
+            }
+            return merged
         }
-        guard !body.contains(where: { $0.hasPrefix("-----") }) else {
-            return (nil, "只能粘贴一把私钥：内容里出现了多个 BEGIN / END 标记")
+        return edited
+    }
+
+    private static func isEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return (lhs as AnyObject).isEqual(rhs)
+        default:
+            return false
         }
-        return (lines.joined(separator: "\n") + "\n", nil)
+    }
+}
+
+private extension View {
+    /// Asked when saving finds that the object being edited is no longer in the library.
+    func deletedWhileEditingPrompt(
+        isPresented: Binding<Bool>,
+        kind: XDialObjectKind,
+        objectName: String,
+        note: String? = nil,
+        onSaveAsNew: @escaping () -> Void,
+        onDiscard: @escaping () -> Void
+    ) -> some View {
+        alert("「\(objectName)」已被删除", isPresented: isPresented) {
+            Button("另存为新\(kind.displayName)") { onSaveAsNew() }
+            Button("放弃修改", role: .destructive) { onDiscard() }
+            Button("继续编辑", role: .cancel) {}
+        } message: {
+            Text(
+                "在你编辑期间，这个\(kind.displayName)已经从配置库中删除（订阅更新、命令行或别处的操作）。"
+                    + "可以把现在填写的内容另存为一个新的\(kind.displayName)，也可以放弃这次修改。"
+                    + (note.map { "\n\n\($0)" } ?? "")
+            )
+        }
     }
 }
 
@@ -2052,10 +3443,6 @@ enum SSHPrivateKeyPEM {
 /// Scheduling lives in `AppStore`; this only words what the store says (interval floor, next due date
 /// including the back-off after a failure, last failure).
 struct SourceAutoUpdateStatus {
-    /// Bounds enforced by the source editor. The lower one is the store's own floor.
-    static let minimumIntervalMinutes = Int(AppStore.subscriptionAutoUpdateMinimumInterval / 60)
-    static let maximumIntervalMinutes = 43_200
-
     /// Schedule line, `nil` when automatic update is off.
     let scheduleText: String?
     /// The schedule is configured but cannot run as it stands.
@@ -2075,7 +3462,8 @@ struct SourceAutoUpdateStatus {
         }
         // A library written by an older build or by hand may hold less than the floor; the store then
         // runs at the floor, so that is what gets described.
-        let every = Self.intervalDescription(minutes: max(minutes, Self.minimumIntervalMinutes))
+        let floorMinutes = Int(AppStore.subscriptionAutoUpdateMinimumInterval / 60)
+        let every = Self.intervalDescription(minutes: max(minutes, floorMinutes))
         guard let next = store.nextSubscriptionAutoUpdateDate(forSourceID: source.id) else {
             // With an interval set, the store has no due date only when there is no http(s) URL to download.
             scheduleText = "设置了\(every)自动更新，但没有可下载的订阅地址，不会执行。"
@@ -2120,11 +3508,6 @@ private extension String {
 /// so merely opening and saving an object never turns an unset flag into an explicit one.
 private func mergedFlag(_ newValue: Bool, original: Bool?, defaultValue: Bool) -> Bool? {
     newValue == (original ?? defaultValue) ? original : newValue
-}
-
-/// Loose check for sing-box duration strings such as `30s`, `5m`, `1h30m` or `1d`.
-private func isPlausibleDuration(_ raw: String) -> Bool {
-    raw.range(of: "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h|d))+$", options: .regularExpression) != nil
 }
 
 private func parseCommaList(_ raw: String) -> [String]? {

@@ -6,6 +6,25 @@ public struct IOSRootView: View {
     @State private var selectedTab: IOSTab = .home
     @State private var showOpenConnectSheet = false
     @State private var openConnectSheetEndpointTag: String?
+    /// A sheet that was just taken down is still animating out; the next one waits until it is gone.
+    @State private var isOpenConnectSheetLeaving = false
+    /// The step last shown in the sheet. It stays on screen while the sheet animates out (the live challenge is
+    /// usually gone by then) and while a "取消" is on its way to the gateway.
+    @State private var lastShownOpenConnectChallenge: ShownOpenConnectChallenge?
+    /// The step last submitted from the sheet. Closing the sheet while the gateway is still answering it is
+    /// "I don't want to watch", not "not now".
+    @State private var submittedOpenConnectChallengeKey: String?
+    /// From the sheet's "取消" until the sheet is gone. The store records that postponement itself.
+    @State private var isCancellingOpenConnectAuth = false
+    /// Endpoints the user asked to authenticate while their gateway had no challenge pending: the next challenge
+    /// presents itself, and the status card says so until it arrives.
+    @State private var openConnectAwaitingChallengeTags: Set<String> = []
+    /// How many copies of the form are on screen right now (onAppear +1, onDisappear -1). A count rather than a
+    /// flag: when the form is rebuilt for another endpoint, "new one appeared" and "old one went" may come in
+    /// either order.
+    @State private var openConnectFormAppearCount = 0
+    /// Checks that a requested sheet really came up, see `verifyOpenConnectSheetAppears()`.
+    @State private var openConnectPresentationCheck: Task<Void, Never>?
     @State private var inspectingTailscale: TailscaleRuntimeSnapshot?
     @State private var actionError: String?
     /// Outcome of a library recovery action, shown once the tabs are back.
@@ -18,17 +37,26 @@ public struct IOSRootView: View {
         case settings
     }
 
+    private struct ShownOpenConnectChallenge {
+        let endpointTag: String
+        let challenge: OpenConnectAuthChallengeSnapshot
+
+        var key: String {
+            "\(endpointTag)\u{1F}\(challenge.id)"
+        }
+    }
+
     public init(store: AppStore) {
         self.store = store
     }
 
-    /// Challenge shown by the auth sheet: always the one of the endpoint the sheet was opened for.
-    private var sheetChallenge: (endpointTag: String, challenge: OpenConnectAuthChallengeSnapshot)? {
+    /// Live challenge of the endpoint the auth sheet was opened for.
+    private var sheetChallenge: ShownOpenConnectChallenge? {
         guard let tag = openConnectSheetEndpointTag,
               let challenge = store.openConnectEndpoints.first(where: { $0.endpointTag == tag })?.authChallenge else {
             return nil
         }
-        return (tag, challenge)
+        return ShownOpenConnectChallenge(endpointTag: tag, challenge: challenge)
     }
 
     /// One entry per pending challenge; changes whenever a challenge appears, advances a step or goes away.
@@ -58,8 +86,24 @@ public struct IOSRootView: View {
         .onChange(of: pendingOpenConnectChallengeKeys) { _, _ in
             syncOpenConnectAuthPresentation()
         }
-        .sheet(isPresented: $showOpenConnectSheet, onDismiss: openConnectSheetDismissed) {
+        .onChange(of: store.deferredOpenConnectAuthEndpointTags) { _, _ in
+            // The store ends a postponement on its own too (a new connect / apply): the waiting challenge is due.
+            syncOpenConnectAuthPresentation()
+        }
+        .onChange(of: store.openConnectEndpoints) { _, _ in
+            pruneOpenConnectAwaitingChallenge()
+        }
+        .sheet(isPresented: openConnectSheetBinding, onDismiss: openConnectSheetDismissed) {
             openConnectSheetContent
+        }
+        .task(id: isOpenConnectSheetLeaving) {
+            // Safety net: `onDismiss` is not called for a sheet that was closed before it ever got on screen,
+            // and a stuck "leaving" mark would keep every later challenge from presenting.
+            guard isOpenConnectSheetLeaving else { return }
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled, isOpenConnectSheetLeaving {
+                openConnectSheetDismissed()
+            }
         }
         .sheet(item: $inspectingTailscale) { snapshot in
             TailscaleStatusSheet(
@@ -67,6 +111,7 @@ public struct IOSRootView: View {
                 liveSnapshot: {
                     store.tailscaleEndpoints.first(where: { $0.endpointTag == snapshot.endpointTag })
                 },
+                lineName: store.library.lines.first(where: { $0.id == snapshot.endpointTag })?.name ?? snapshot.lineName,
                 onSelectExitNode: { stableID in
                     try await store.setTailscaleExitNode(endpointTag: snapshot.endpointTag, stableID: stableID)
                 },
@@ -99,6 +144,7 @@ public struct IOSRootView: View {
                 store: store,
                 inspectingTailscale: $inspectingTailscale,
                 actionError: $actionError,
+                openConnectAwaitingChallengeTags: openConnectAwaitingChallengeTags,
                 onOpenConnectAuth: { endpointTag in
                     openOpenConnectAuthManually(endpointTag: endpointTag)
                 }
@@ -134,37 +180,78 @@ public struct IOSRootView: View {
 
     // MARK: OpenConnect authentication sheet
 
+    /// For `.sheet(isPresented:)`. SwiftUI only writes `false` through it when the sheet is closed from the
+    /// inside: swiped down, or the sheet's own `dismiss()` after "取消". Taking the sheet down from here
+    /// (`syncOpenConnectAuthPresentation`, `verifyOpenConnectSheetAppears`) sets the state directly and never
+    /// passes through this setter. That is what tells "the user closed it" apart from "its challenge went away",
+    /// however late `onDismiss` arrives.
+    private var openConnectSheetBinding: Binding<Bool> {
+        Binding(
+            get: { showOpenConnectSheet },
+            set: { isPresented in
+                guard !isPresented, showOpenConnectSheet else { return }
+                openConnectSheetClosedByUser()
+                showOpenConnectSheet = false
+                isOpenConnectSheetLeaving = true
+            }
+        )
+    }
+
     @ViewBuilder
     private var openConnectSheetContent: some View {
-        if let challenge = sheetChallenge {
+        if let shown = sheetChallenge ?? lastShownOpenConnectChallenge {
             OpenConnectAuthSheet(
-                endpointTag: challenge.endpointTag,
-                challenge: challenge.challenge,
+                endpointTag: shown.endpointTag,
+                challenge: shown.challenge,
                 onSubmitForm: { values in
                     try await store.submitOpenConnectForm(
-                        endpointTag: challenge.endpointTag,
-                        challengeID: challenge.challenge.id,
+                        endpointTag: shown.endpointTag,
+                        challengeID: shown.challenge.id,
                         values: values
                     )
+                    submittedOpenConnectChallengeKey = shown.key
                 },
                 onSubmitBrowserAuth: { finalURL, cookies, headers in
                     try await store.submitOpenConnectBrowserResult(
-                        endpointTag: challenge.endpointTag,
-                        challengeID: challenge.challenge.id,
+                        endpointTag: shown.endpointTag,
+                        challengeID: shown.challenge.id,
                         finalURL: finalURL,
                         cookies: cookies,
                         headers: headers
                     )
+                    submittedOpenConnectChallengeKey = shown.key
                 },
                 onCancel: {
-                    // The store also remembers this as "not now" for the endpoint: whatever the gateway asks
-                    // next is not thrown back at the user.
+                    // The store records this as "not now" for the endpoint (whatever its gateway asks next is
+                    // not thrown back at the user); the sheet then dismisses itself.
+                    isCancellingOpenConnectAuth = true
                     try await store.cancelOpenConnectAuth(
-                        endpointTag: challenge.endpointTag,
-                        challengeID: challenge.challenge.id
+                        endpointTag: shown.endpointTag,
+                        challengeID: shown.challenge.id
                     )
                 }
             )
+            // The sheet keeps its input per endpoint, not per presentation.
+            .id(shown.endpointTag)
+            // "Already shown" is recorded only here, once the form is really on screen (`.task` runs when the
+            // view appears): asking for the sheet is not enough, the request can be dropped (another sheet of
+            // the app is up). Every step that shows up in the open form is recorded, or closing the form right
+            // after a submit or a step change would bring that very step straight back. Nothing is recorded
+            // while the sheet animates out: a step that arrives then was not seen and presents itself next.
+            .task(id: shown.key) {
+                guard showOpenConnectSheet, !isOpenConnectSheetLeaving, sheetChallenge?.key == shown.key else {
+                    return
+                }
+                store.markOpenConnectAuthPresented(endpointTag: shown.endpointTag, challengeID: shown.challenge.id)
+            }
+            .onAppear {
+                openConnectFormAppearCount += 1
+                openConnectPresentationCheck?.cancel()
+                openConnectPresentationCheck = nil
+            }
+            .onDisappear {
+                openConnectFormAppearCount = max(0, openConnectFormAppearCount - 1)
+            }
         }
     }
 
@@ -174,57 +261,136 @@ public struct IOSRootView: View {
     /// here when its challenge is really gone: a challenge the store keeps across a trip to the background
     /// (authenticator app) leaves the keys, and with them the sheet, untouched.
     private func syncOpenConnectAuthPresentation() {
+        pruneOpenConnectAwaitingChallenge()
         if showOpenConnectSheet {
             if let shown = sheetChallenge {
-                // Still on screen, possibly advanced to the next step: that step has been shown as well.
-                store.markOpenConnectAuthPresented(endpointTag: shown.endpointTag, challengeID: shown.challenge.id)
+                // Still up, possibly advanced to the next step (the form records that step as shown itself).
+                lastShownOpenConnectChallenge = shown
                 return
             }
+            // "取消" was pressed and the sheet is about to dismiss itself: do not hand it another endpoint's
+            // challenge for those few hundred milliseconds (it would be closed unseen and never offered again).
+            guard !isCancellingOpenConnectAuth else { return }
             if let next = nextAutoPresentableChallenge() {
-                presentOpenConnectAuth(endpointTag: next.endpointTag, challengeID: next.challengeID)
+                presentOpenConnectAuth(endpointTag: next.endpointTag, challenge: next.challenge)
             } else {
+                // Answered or gone with the tunnel: nothing left to show.
                 showOpenConnectSheet = false
+                isOpenConnectSheetLeaving = true
             }
             return
         }
+        // A sheet on its way out is not replaced mid-animation, and a challenge that arrives meanwhile (the
+        // next step of a multi-step login) is not marked as shown: `openConnectSheetDismissed` comes back here.
+        guard !isOpenConnectSheetLeaving else { return }
         if let next = nextAutoPresentableChallenge() {
-            presentOpenConnectAuth(endpointTag: next.endpointTag, challengeID: next.challengeID)
+            presentOpenConnectAuth(endpointTag: next.endpointTag, challenge: next.challenge)
         }
     }
 
-    private func nextAutoPresentableChallenge() -> (endpointTag: String, challengeID: String)? {
+    private func nextAutoPresentableChallenge() -> ShownOpenConnectChallenge? {
         for endpoint in store.openConnectEndpoints {
             guard let challenge = endpoint.authChallenge,
                   store.shouldAutoPresentOpenConnectAuth(endpointTag: endpoint.endpointTag, challengeID: challenge.id) else {
                 continue
             }
-            return (endpoint.endpointTag, challenge.id)
+            return ShownOpenConnectChallenge(endpointTag: endpoint.endpointTag, challenge: challenge)
         }
         return nil
     }
 
-    private func presentOpenConnectAuth(endpointTag: String, challengeID: String) {
+    /// Asks for the sheet. The challenge counts as shown once the form is on screen (see `openConnectSheetContent`).
+    private func presentOpenConnectAuth(endpointTag: String, challenge: OpenConnectAuthChallengeSnapshot) {
         openConnectSheetEndpointTag = endpointTag
-        showOpenConnectSheet = true
-        store.markOpenConnectAuthPresented(endpointTag: endpointTag, challengeID: challengeID)
+        lastShownOpenConnectChallenge = ShownOpenConnectChallenge(endpointTag: endpointTag, challenge: challenge)
+        openConnectAwaitingChallengeTags.remove(endpointTag)
+        if !showOpenConnectSheet {
+            showOpenConnectSheet = true
+            verifyOpenConnectSheetAppears()
+        }
     }
 
-    /// The sheet went away while its challenge is still waiting: the user closed it by hand (swiped it down, or
-    /// pressed "取消", which the store has recorded already). That is a "not now" for the endpoint, so its later
-    /// challenges wait for "去认证" too. A sheet closed because its challenge went away records nothing.
-    private func openConnectSheetDismissed() {
-        guard let shown = sheetChallenge else { return }
+    /// Setting `showOpenConnectSheet` does not guarantee a sheet: while another sheet of the app is up (an editor
+    /// under "配置", the Tailscale status) the request is dropped, and the flag would then block every later
+    /// challenge. So check a little later: with no form on screen and the step still not recorded as shown,
+    /// withdraw the request and try again shortly. A form that is on screen is never touched.
+    private func verifyOpenConnectSheetAppears() {
+        openConnectPresentationCheck?.cancel()
+        openConnectPresentationCheck = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled,
+                  openConnectFormAppearCount == 0,
+                  showOpenConnectSheet,
+                  !isOpenConnectSheetLeaving,
+                  let target = sheetChallenge,
+                  store.shouldAutoPresentOpenConnectAuth(
+                      endpointTag: target.endpointTag,
+                      challengeID: target.challenge.id
+                  ) else {
+                return
+            }
+            // Set directly, not through `openConnectSheetBinding`: this is not the user closing the sheet.
+            showOpenConnectSheet = false
+            lastShownOpenConnectChallenge = nil
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            openConnectPresentationCheck = nil
+            syncOpenConnectAuthPresentation()
+        }
+    }
+
+    /// The user closed the sheet. Only an unanswered step that was neither submitted nor cancelled counts as
+    /// "not now": then the endpoint is put off and its later challenges wait for "去认证" too.
+    private func openConnectSheetClosedByUser() {
+        // "取消": the store put the endpoint off when it cancelled.
+        guard !isCancellingOpenConnectAuth, let shown = sheetChallenge else { return }
+        // Submitted and still waiting for the gateway: the user just does not want to watch, the next step
+        // presents itself as usual. A step the gateway handed back with an error is an open question again.
+        let isAwaitingAnswer = shown.key == submittedOpenConnectChallengeKey && (shown.challenge.error ?? "").isEmpty
+        guard !isAwaitingAnswer else { return }
         store.deferOpenConnectAuth(endpointTag: shown.endpointTag)
+    }
+
+    /// The sheet is really gone, whoever closed it: whatever arrived meanwhile gets its turn now.
+    private func openConnectSheetDismissed() {
+        isOpenConnectSheetLeaving = false
+        isCancellingOpenConnectAuth = false
+        if !showOpenConnectSheet {
+            lastShownOpenConnectChallenge = nil
+        }
+        syncOpenConnectAuthPresentation()
     }
 
     /// "去认证" on the status card: the user asked for it, so the store drops its "already shown" / "put off" marks.
     private func openOpenConnectAuthManually(endpointTag: String) {
+        actionError = nil
         store.clearOpenConnectAuthPresentation(endpointTag: endpointTag)
         guard let challenge = store.openConnectEndpoints
             .first(where: { $0.endpointTag == endpointTag })?.authChallenge else {
+            // Nothing to fill in right now: after a cancel the gateway asks again a little later, and with the
+            // postponement lifted that challenge presents itself. The status card says so until it arrives.
+            openConnectAwaitingChallengeTags.insert(endpointTag)
             return
         }
-        presentOpenConnectAuth(endpointTag: endpointTag, challengeID: challenge.id)
+        // With a sheet still on its way out the challenge comes up by itself once that one is gone.
+        guard !isOpenConnectSheetLeaving else { return }
+        presentOpenConnectAuth(endpointTag: endpointTag, challenge: challenge)
+    }
+
+    private func pruneOpenConnectAwaitingChallenge() {
+        guard !openConnectAwaitingChallengeTags.isEmpty else { return }
+        let endpoints = store.openConnectEndpoints
+        let stillWaiting = openConnectAwaitingChallengeTags.filter { tag in
+            guard let endpoint = endpoints.first(where: { $0.endpointTag == tag }) else {
+                return false
+            }
+            return endpoint.authChallenge == nil
+                && endpoint.state.lowercased() != "connected"
+                && !store.isOpenConnectAuthDeferred(endpointTag: tag)
+        }
+        if stillWaiting != openConnectAwaitingChallengeTags {
+            openConnectAwaitingChallengeTags = stillWaiting
+        }
     }
 }
 
@@ -244,6 +410,7 @@ private struct IOSLibraryRecoveryView: View {
     @State private var actionError: String?
     @State private var confirmSkipMigration = false
     @State private var confirmBackupAndReset = false
+    @State private var confirmResetCredentials = false
 
     var body: some View {
         let failure = store.bootstrapFailure ?? shownFailure
@@ -285,6 +452,14 @@ private struct IOSLibraryRecoveryView: View {
             }
         } message: {
             Text("无法读取的配置库文件会改名保留为备份，然后创建一个全新的空白配置库。原来的线路、订阅和场景不会出现在新库里，需要重新导入。备份留在 App 的数据目录中，供日后排查或恢复。")
+        }
+        .alert("清除已保存的密码并继续？", isPresented: $confirmResetCredentials) {
+            Button("取消", role: .cancel) {}
+            Button("清除并继续", role: .destructive) {
+                Task { await resetCredentials() }
+            }
+        } message: {
+            Text("钥匙串里保存的密码和密钥数据已损坏，重试也读不出来。清除后：线路、订阅、场景和规则都会保留；用到密码或密钥的线路需要重新填写；损坏的原始数据会先另存为钥匙串里的一个备份条目，不会直接丢掉。")
         }
     }
 
@@ -366,11 +541,12 @@ private struct IOSLibraryRecoveryView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
-            Button("断开") {
+            Button(store.isDisconnecting ? "正在断开…" : "断开") {
                 Task { await store.disconnect() }
             }
             .buttonStyle(.bordered)
             .tint(XDialTheme.failed)
+            .disabled(store.isDisconnecting)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -412,6 +588,17 @@ private struct IOSLibraryRecoveryView: View {
                     confirmBackupAndReset = true
                 } label: {
                     Text("备份损坏的配置库并重置")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            if failure.canResetCredentials {
+                Button(role: .destructive) {
+                    confirmResetCredentials = true
+                } label: {
+                    Text("清除已保存的密码并继续")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                 }
@@ -463,6 +650,29 @@ private struct IOSLibraryRecoveryView: View {
             } else {
                 onRecovered("这次配置库读取成功了，没有备份也没有重置，原来的配置都还在。")
             }
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func resetCredentials() async {
+        actionError = nil
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            let backupAccount = try await store.resetUnreadableCredentials()
+            guard store.isBootstrapped else {
+                if !backupAccount.isEmpty {
+                    actionError = "损坏的凭据已另存为钥匙串条目「\(backupAccount)」并清除，但配置库仍然没有加载成功，原因见上。"
+                }
+                return
+            }
+            // The store's notice names the lines that need their secrets again: shown once, in the alert.
+            let outcome = store.lastNotice
+            store.clearNotice()
+            onRecovered(outcome ?? (backupAccount.isEmpty
+                ? "这次凭据读取成功了，没有清除任何内容，原来的密码都还在。"
+                : "损坏的凭据已清除，原数据另存为钥匙串条目「\(backupAccount)」。用到密码的线路需要重新填写。"))
         } catch {
             actionError = error.localizedDescription
         }
@@ -693,6 +903,8 @@ private struct IOSHomeTabView: View {
     let store: AppStore
     @Binding var inspectingTailscale: TailscaleRuntimeSnapshot?
     @Binding var actionError: String?
+    /// Endpoints whose "去认证" was pressed while the gateway had nothing to ask (see `IOSRootView`).
+    let openConnectAwaitingChallengeTags: Set<String>
     let onOpenConnectAuth: (String) -> Void
 
     @State private var migrationReport: IOSMigrationReportPresentation?
@@ -722,10 +934,7 @@ private struct IOSHomeTabView: View {
 
                     if !store.openConnectEndpoints.isEmpty {
                         ForEach(store.openConnectEndpoints) { endpoint in
-                            openConnectCard(
-                                endpoint,
-                                displayName: targetNames[endpoint.endpointTag] ?? endpoint.endpointTag
-                            )
+                            openConnectCard(endpoint, displayName: Self.endpointLineName(endpoint.lineName))
                         }
                     }
 
@@ -736,11 +945,11 @@ private struct IOSHomeTabView: View {
                             } label: {
                                 HStack {
                                     Image(systemName: "network.badge.shield.half.filled")
-                                        .foregroundStyle(ts.authURL != nil ? XDialTheme.connecting : XDialTheme.connected)
+                                        .foregroundStyle(Self.tailscaleTint(ts))
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("Tailscale · \(targetNames[ts.endpointTag] ?? ts.endpointTag)")
+                                        Text("Tailscale · \(Self.endpointLineName(ts.lineName))")
                                             .font(.subheadline.weight(.semibold))
-                                        Text(ts.authURL != nil ? "需要登录授权（点击查看链接或二维码）" : (ts.stateText.isEmpty ? ts.backendState : ts.stateText))
+                                        Text(ts.authURL != nil ? "需要登录授权（点击查看链接或二维码）" : ts.statusDescription)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -765,7 +974,9 @@ private struct IOSHomeTabView: View {
                                 let isSelected = scenario.id == store.activeScenarioID
                                 ScenarioOrbCard(
                                     scenario: scenario,
-                                    finalLineName: targetNames[scenario.finalLineID] ?? scenario.finalLineID,
+                                    // An empty fallback is "direct"; one that left the library has no name to show.
+                                    finalLineName: targetNames[scenario.finalLineID.isEmpty ? XDialConstants.lineDirect : scenario.finalLineID]
+                                        ?? "已不存在的出口",
                                     isSelected: isSelected,
                                     appliedScenarioID: store.appliedScenarioID,
                                     phase: store.connectionPhase
@@ -804,12 +1015,15 @@ private struct IOSHomeTabView: View {
         case connect
         case cancel
         case disconnect
+        /// A disconnect is on its way down; nothing to press until it has landed.
+        case disconnecting
 
         var title: String {
             switch self {
             case .connect: return "连接"
             case .cancel: return "取消"
             case .disconnect: return "断开"
+            case .disconnecting: return "正在断开…"
             }
         }
 
@@ -820,7 +1034,12 @@ private struct IOSHomeTabView: View {
 
     /// `store.isConnectInFlight` covers every connect in progress (this button, a scenario card, an automatic
     /// reconnect, a queued request), including the pre-flight where the tunnel phase still reads "disconnected".
+    /// `store.isDisconnecting` is the store's own, bounded "a disconnect is under way" (it falls back to
+    /// disconnected when the system hangs), so the button can never be stuck on "正在断开…".
     private var primaryAction: PrimaryAction {
+        if store.isDisconnecting {
+            return .disconnecting
+        }
         switch store.connectionPhase {
         case .connected, .reasserting:
             return .disconnect
@@ -909,7 +1128,7 @@ private struct IOSHomeTabView: View {
                 .tint(action.stopsTunnel ? XDialTheme.failed : XDialTheme.accent)
                 // Stopping (disconnect / cancel a connect in flight) must always be reachable; only a fresh
                 // connect is held back while another operation (import, refresh, …) is running.
-                .disabled(!action.stopsTunnel && store.isBusy)
+                .disabled(action == .disconnecting || (!action.stopsTunnel && store.isBusy))
             }
 
             if store.isAutomaticReconnectScheduled, action == .connect {
@@ -993,9 +1212,9 @@ private struct IOSHomeTabView: View {
                 Image(systemName: "shippingbox.fill")
                     .foregroundStyle(summary.warnings.isEmpty ? XDialTheme.connected : XDialTheme.connecting)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已从旧版配置库迁移")
+                    Text(MigrationSummary.migrationNoticePrefix)
                         .font(.subheadline.weight(.semibold))
-                    Text("\(summary.importedProfiles) 个配置、\(summary.importedLines) 条线路 · \(warningText)\(dateText)")
+                    Text("\(summary.countsDescription) · \(warningText)\(dateText)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("点开查看完整迁移报告")
@@ -1012,6 +1231,22 @@ private struct IOSHomeTabView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: Endpoint cards
+
+    /// The line an OpenConnect / Tailscale endpoint belongs to, by name (the store fills `lineName` in). The
+    /// endpoint tag is the line's internal ID and is never shown; a line that left the library has no name.
+    private static func endpointLineName(_ lineName: String?) -> String {
+        let name = (lineName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "已不在配置库中的线路" : name
+    }
+
+    private static func tailscaleTint(_ snapshot: TailscaleRuntimeSnapshot) -> Color {
+        if snapshot.authURL != nil || XDialConstants.tailscaleBackendNeedsUser(snapshot.backendState) {
+            return XDialTheme.connecting
+        }
+        return XDialConstants.isTailscaleBackendRunning(snapshot.backendState) ? XDialTheme.connected : Color.secondary
+    }
+
     // MARK: OpenConnect status card
 
     private struct OpenConnectPresentation {
@@ -1020,26 +1255,33 @@ private struct IOSHomeTabView: View {
         let tint: Color
     }
 
-    private static func openConnectPresentation(for endpoint: OpenConnectRuntimeSnapshot) -> OpenConnectPresentation {
-        if endpoint.authChallenge != nil {
-            return OpenConnectPresentation(label: "等待认证", symbol: "key.fill", tint: XDialTheme.connecting)
+    private static func openConnectPresentation(
+        for endpoint: OpenConnectRuntimeSnapshot,
+        isDeferred: Bool
+    ) -> OpenConnectPresentation {
+        if isDeferred {
+            return OpenConnectPresentation(label: "已暂缓认证", symbol: "pause.circle.fill", tint: XDialTheme.connecting)
         }
-        // State strings mirror sing-box `adapter.OpenConnectState*`.
+        if endpoint.authChallenge != nil {
+            return OpenConnectPresentation(
+                label: XDialConstants.openConnectStateDisplayName("auth-pending"),
+                symbol: "key.fill",
+                tint: XDialTheme.connecting
+            )
+        }
+        // The words are the shared ones (`statusDescription`); only the icon and colour are decided here.
+        let label = endpoint.statusDescription
         switch endpoint.state {
         case "connected":
-            return OpenConnectPresentation(label: "已连接", symbol: "lock.shield.fill", tint: XDialTheme.connected)
+            return OpenConnectPresentation(label: label, symbol: "lock.shield.fill", tint: XDialTheme.connected)
         case "connecting":
-            return OpenConnectPresentation(label: "正在连接", symbol: "lock.shield", tint: XDialTheme.connecting)
+            return OpenConnectPresentation(label: label, symbol: "lock.shield", tint: XDialTheme.connecting)
         case "auth-pending":
-            return OpenConnectPresentation(label: "等待认证", symbol: "key.fill", tint: XDialTheme.connecting)
+            return OpenConnectPresentation(label: label, symbol: "key.fill", tint: XDialTheme.connecting)
         case "error":
-            return OpenConnectPresentation(label: "连接出错", symbol: "exclamationmark.shield.fill", tint: XDialTheme.failed)
+            return OpenConnectPresentation(label: label, symbol: "exclamationmark.shield.fill", tint: XDialTheme.failed)
         default:
-            return OpenConnectPresentation(
-                label: endpoint.state.isEmpty ? "状态未知" : endpoint.state,
-                symbol: "lock.shield",
-                tint: Color.secondary
-            )
+            return OpenConnectPresentation(label: label, symbol: "lock.shield", tint: Color.secondary)
         }
     }
 
@@ -1068,21 +1310,35 @@ private struct IOSHomeTabView: View {
     }
 
     private func openConnectCard(_ endpoint: OpenConnectRuntimeSnapshot, displayName: String) -> some View {
-        let presentation = Self.openConnectPresentation(for: endpoint)
-        let currentError = Self.currentOpenConnectError(endpoint)
-        let previousError = currentError == nil ? openConnectLastErrors[endpoint.endpointTag] : nil
+        // Put off by the user ("取消", or the sheet closed unanswered). That holds between the gateway's repeated
+        // challenges as well, so the way back in has to be here the whole time, challenge pending or not.
+        let isDeferred = store.isOpenConnectAuthDeferred(endpointTag: endpoint.endpointTag)
+        let hasChallenge = endpoint.authChallenge != nil
+        let wantsAuth = isDeferred || hasChallenge
+        let isAwaitingChallenge = !wantsAuth && openConnectAwaitingChallengeTags.contains(endpoint.endpointTag)
+        let presentation = Self.openConnectPresentation(for: endpoint, isDeferred: isDeferred)
+        // While put off, the "error" on record is the cancelled login itself: nothing the user has to read.
+        let currentError = isDeferred ? nil : Self.currentOpenConnectError(endpoint)
+        let previousError = (isDeferred || currentError != nil) ? nil : openConnectLastErrors[endpoint.endpointTag]
 
+        // The engine's own `stateText` is in the extension's language (often English): the shared Chinese state
+        // above says the same, so it is not repeated here.
         var statusParts = [presentation.label]
-        let detail = endpoint.stateText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !detail.isEmpty, detail.caseInsensitiveCompare(endpoint.state) != .orderedSame {
-            statusParts.append(detail)
+        if !isDeferred {
+            if endpoint.state == "connected", let address = endpoint.ipv4.first ?? endpoint.ipv6.first {
+                statusParts.append("内网地址 \(address)")
+            }
         }
-        if endpoint.state == "connected", let address = endpoint.ipv4.first ?? endpoint.ipv6.first {
-            statusParts.append("内网地址 \(address)")
-        }
-        let challengeHint: String? = endpoint.authChallenge.flatMap { challenge in
+        let hint: String?
+        if isDeferred {
+            hint = "认证弹窗被关掉了。点「去认证」之前不会再自动弹出，这条线路在认证完成前也连不上。"
+        } else if let challenge = endpoint.authChallenge {
             let message = challenge.message.trimmingCharacters(in: .whitespacesAndNewlines)
-            return message.isEmpty ? "网关在等你完成登录，点「去认证」继续" : message
+            hint = message.isEmpty ? "网关在等你完成登录，点「去认证」继续" : message
+        } else if isAwaitingChallenge {
+            hint = "已恢复认证：网关下次发起认证时会自动弹出（通常一分钟内）。"
+        } else {
+            hint = nil
         }
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -1095,15 +1351,15 @@ private struct IOSHomeTabView: View {
                     Text(statusParts.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if let challengeHint {
-                        Text(challengeHint)
+                    if let hint {
+                        Text(hint)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(3)
                     }
                 }
                 Spacer(minLength: 8)
-                if endpoint.authChallenge != nil {
+                if wantsAuth {
                     Button("去认证") {
                         onOpenConnectAuth(endpoint.endpointTag)
                     }
@@ -1129,7 +1385,7 @@ private struct IOSHomeTabView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            endpoint.authChallenge != nil ? XDialTheme.connecting.opacity(0.12) : XDialTheme.cardSurface,
+            wantsAuth ? XDialTheme.connecting.opacity(0.12) : XDialTheme.cardSurface,
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
         )
     }
@@ -1225,6 +1481,10 @@ private struct IOSHomeTabView: View {
                                 let offlineList = LazyVStack(spacing: 0) {
                                     ForEach(members, id: \.self) { memberID in
                                         let isPicked = (group.selected ?? members.first) == memberID
+                                        // A stopped line or a group without a usable member cannot carry
+                                        // traffic: shown, greyed, with the reason; the current pick stays
+                                        // visible and is marked as no longer valid.
+                                        let unavailableReason = store.library.exitAvailability(forTargetID: memberID).reason
                                         Button {
                                             Task { await selectOutbound(groupTag: group.id, outboundTag: memberID) }
                                         } label: {
@@ -1232,10 +1492,14 @@ private struct IOSHomeTabView: View {
                                                 Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
                                                     .foregroundStyle(isPicked ? XDialTheme.accent : .secondary)
                                                 Text(targetNames[memberID] ?? memberID)
-                                                    .foregroundStyle(.primary)
+                                                    .foregroundStyle(unavailableReason == nil ? Color.primary : Color.secondary)
                                                     .lineLimit(1)
                                                 Spacer()
-                                                if group.selected == nil && memberID == members.first {
+                                                if let unavailableReason {
+                                                    Text(isPicked ? "已失效（\(unavailableReason)）" : unavailableReason)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(isPicked ? XDialTheme.failed : Color.secondary)
+                                                } else if group.selected == nil && memberID == members.first {
                                                     Text("默认")
                                                         .font(.caption2)
                                                         .foregroundStyle(.secondary)
@@ -1244,6 +1508,7 @@ private struct IOSHomeTabView: View {
                                             .padding(.vertical, 6)
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(unavailableReason != nil)
                                     }
                                 }
                                 if members.count > 8 {
@@ -1256,7 +1521,7 @@ private struct IOSHomeTabView: View {
                                 }
                             }
                         } else {
-                            Text("\(group.mode) · \(members.count) 个成员")
+                            Text("\(group.modeDisplayName) · \(members.count) 个成员")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -1277,6 +1542,8 @@ private struct IOSHomeTabView: View {
             await store.disconnect()
         case .connect:
             await connect()
+        case .disconnecting:
+            break
         }
     }
 
@@ -1335,18 +1602,24 @@ private struct IOSHomeTabView: View {
 /// Value snapshot of `store.migrationSummary`, so the sheet keeps its content while "知道了" clears the store's copy.
 private struct IOSMigrationReportPresentation: Identifiable {
     let id = UUID()
-    let importedProfiles: Int
+    /// A legacy "profile" becomes a source in this library.
+    let importedSources: Int
     let importedLines: Int
+    let importedGroups: Int
     let importedRuleSets: Int
     let importedScenarios: Int
+    /// Passwords, keys and tokens moved into the keychain.
+    let importedSecrets: Int
     let warnings: [String]
     let date: Date?
 
     init(summary: MigrationSummary, date: Date?) {
-        self.importedProfiles = summary.importedProfiles
+        self.importedSources = summary.importedSources
         self.importedLines = summary.importedLines
+        self.importedGroups = summary.importedGroups
         self.importedRuleSets = summary.importedRuleSets
         self.importedScenarios = summary.importedScenarios
+        self.importedSecrets = summary.importedSecrets
         self.warnings = summary.warnings
         self.date = date
     }
@@ -1363,10 +1636,12 @@ private struct IOSMigrationReportSheet: View {
         NavigationStack {
             List {
                 Section("迁移结果") {
-                    LabeledContent("配置", value: "\(report.importedProfiles) 个")
+                    LabeledContent("来源", value: "\(report.importedSources) 个")
                     LabeledContent("线路", value: "\(report.importedLines) 条")
+                    LabeledContent("线路组", value: "\(report.importedGroups) 个")
                     LabeledContent("规则集", value: "\(report.importedRuleSets) 个")
                     LabeledContent("场景", value: "\(report.importedScenarios) 个")
+                    LabeledContent("密码与密钥", value: "\(report.importedSecrets) 个（已存入钥匙串）")
                     if let date = report.date {
                         LabeledContent("迁移时间", value: date.formatted(date: .abbreviated, time: .shortened))
                     }
@@ -1599,9 +1874,9 @@ private struct IOSSettingsTabView: View {
                             .font(.callout)
                     }
                 } header: {
-                    Text("远端 DNS（DoH）")
+                    Text("远端加密 DNS（DoH）")
                 } footer: {
-                    Text("留空使用默认 \(Self.defaultDNSServer) 与 \(Self.defaultDNSPath)。输入完按回车、离开输入框或点「保存」才会写入；格式不对不会保存。")
+                    Text("留空使用默认 \(Self.defaultDNSServer) 与 \(Self.defaultDNSPath)。输入完按回车、离开输入框或点「保存 DNS 设置」才会写入；格式不对不会保存。")
                 }
 
                 Section("应用与扩展信息") {
@@ -1649,119 +1924,55 @@ private struct IOSSettingsTabView: View {
         remoteDNSPathDraft = storedDNSPath
     }
 
+    /// Writes the drafts through the shared rule (`XDialEditorValidation.normalizedRemoteDNS`), the same one
+    /// the macOS and tvOS settings use: empty = default, a host name / IP / `host:port` / `https://` URL
+    /// otherwise, the path gets its leading "/". What is stored is the normalised form, shown back afterwards.
     private func commitDNSSettings() {
-        let server = remoteDNSServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        var path = remoteDNSPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard server != storedDNSServer || path != storedDNSPath else {
+        let draftServer = remoteDNSServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftPath = remoteDNSPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard draftServer != storedDNSServer || draftPath != storedDNSPath else {
             settingsError = nil
             return
         }
 
-        if let problem = Self.dohServerProblem(server) ?? Self.dohPathProblem(path) {
-            settingsError = problem
+        let setting: XDialRemoteDNSSetting
+        switch XDialEditorValidation.normalizedRemoteDNS(server: remoteDNSServerDraft, path: remoteDNSPathDraft) {
+        case .failure(let problem):
+            settingsError = problem.message
             settingsNotice = nil
             return
+        case .success(let normalized):
+            setting = normalized
         }
-        if !path.isEmpty, !path.hasPrefix("/") {
-            path = "/" + path
+
+        let current = store.library.settings
+        guard setting.server != Self.storedValue(current.remoteDNSServer, isPath: false)
+            || setting.path != Self.storedValue(current.remoteDNSPath, isPath: true) else {
+            // Only spelled differently from what is stored (e.g. "dns.google:443" for "dns.google").
+            syncDNSDrafts()
+            settingsError = nil
+            return
         }
 
         do {
             try store.updateSettings { settings in
-                settings.remoteDNSServer = server.isEmpty ? nil : server
-                settings.remoteDNSPath = path.isEmpty ? nil : path
+                settings.remoteDNSServer = setting.server
+                settings.remoteDNSPath = setting.path
             }
-            remoteDNSServerDraft = server
-            remoteDNSPathDraft = path
+            syncDNSDrafts()
             settingsError = nil
-            settingsNotice = "DNS 设置已保存"
+            settingsNotice = store.connectionPhase.isConnected
+                ? "远端加密 DNS 设置已保存；当前连接仍在用原来的设置，点底部「立即应用」后生效。"
+                : "远端加密 DNS 设置已保存"
         } catch {
             settingsError = error.localizedDescription
             settingsNotice = nil
         }
     }
 
-    /// Accepts what `core/compiler` `normalizeRemoteDoHEndpoint` understands: an IP / hostname, `host:port`,
-    /// `[v6]:port`, or a full `https://host[:port][/path]` URL. Returns a user-facing problem, or nil when valid.
-    private static func dohServerProblem(_ raw: String) -> String? {
-        guard !raw.isEmpty else { return nil }
-        if raw.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-            return "DoH 服务器不能包含空格"
-        }
-
-        if raw.contains("://") {
-            guard let components = URLComponents(string: raw),
-                  components.scheme?.lowercased() == "https",
-                  let host = components.host,
-                  !host.isEmpty else {
-                return "DoH 服务器写成网址时必须是 https://主机名 的形式"
-            }
-            if let port = components.port, !(1...65535).contains(port) {
-                return "DoH 服务器端口必须在 1–65535 之间"
-            }
-            return nil
-        }
-
-        var host = raw
-        var portText: String?
-        if raw.hasPrefix("[") {
-            guard let closing = raw.firstIndex(of: "]") else {
-                return "DoH 服务器的 IPv6 地址缺少右括号"
-            }
-            host = String(raw[raw.index(after: raw.startIndex)..<closing])
-            let rest = raw[raw.index(after: closing)...]
-            if !rest.isEmpty {
-                guard rest.hasPrefix(":") else {
-                    return "DoH 服务器格式应为 [IPv6]:端口"
-                }
-                portText = String(rest.dropFirst())
-            }
-        } else if raw.filter({ $0 == ":" }).count == 1, let colon = raw.firstIndex(of: ":") {
-            host = String(raw[..<colon])
-            portText = String(raw[raw.index(after: colon)...])
-        }
-
-        if let portText {
-            guard let port = Int(portText), (1...65535).contains(port) else {
-                return "DoH 服务器端口必须在 1–65535 之间"
-            }
-        }
-        guard isIPAddressLiteral(host) || isHostname(host) else {
-            return "DoH 服务器应为 IP、域名或 https:// 网址"
-        }
-        return nil
-    }
-
-    private static func dohPathProblem(_ raw: String) -> String? {
-        guard !raw.isEmpty else { return nil }
-        if raw.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-            return "DoH 路径不能包含空格"
-        }
-        if raw.contains("://") {
-            return "DoH 路径只填路径部分（如 /dns-query），不要带主机名"
-        }
-        return nil
-    }
-
-    private static func isIPAddressLiteral(_ host: String) -> Bool {
-        var v4 = in_addr()
-        var v6 = in6_addr()
-        return host.withCString { cString in
-            inet_pton(AF_INET, cString, &v4) == 1 || inet_pton(AF_INET6, cString, &v6) == 1
-        }
-    }
-
-    private static func isHostname(_ host: String) -> Bool {
-        let trimmed = host.hasSuffix(".") ? String(host.dropLast()) : host
-        guard !trimmed.isEmpty, trimmed.count <= 253 else { return false }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
-        for label in trimmed.split(separator: ".", omittingEmptySubsequences: false) {
-            guard !label.isEmpty, label.count <= 63,
-                  !label.hasPrefix("-"), !label.hasSuffix("-"),
-                  label.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
-                return false
-            }
-        }
-        return true
+    /// A stored setting as the shared rule would write it: blank and the standard path mean "default" (`nil`).
+    private static func storedValue(_ value: String?, isPath: Bool) -> String? {
+        let clean = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty || (isPath && clean == defaultDNSPath) ? nil : clean
     }
 }
