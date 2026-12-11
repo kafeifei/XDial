@@ -54,6 +54,26 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
         return error
     }
 
+    /// Same, for a save whose failure made the backend look at the system preferences again:
+    /// `configurationStillExists == false` means the configuration the app had cached was removed
+    /// meanwhile (System Settings, a profile, another device management action), so the save that
+    /// failed was in fact a creation (it is what shows the "add VPN configuration" dialog) and is
+    /// judged as one: a refusal is terminal. `nil` (not checked, or the check failed) and `true`
+    /// change nothing.
+    public static func mappingPreferencesSaveError(
+        _ error: Error,
+        creatingConfiguration: Bool,
+        configurationStillExists: Bool?
+    ) -> Error {
+        mappingPreferencesSaveError(error, creatingConfiguration: creatingConfiguration || configurationStillExists == false)
+    }
+
+    /// Whether `error` came from the system's VPN preferences (worth checking whether the
+    /// configuration still exists before judging it).
+    static func isPreferencesError(_ error: Error) -> Bool {
+        (error as NSError).domain.hasPrefix("NE")
+    }
+
     /// Same as `mappingPreferencesSaveError(_:creatingConfiguration:)` for the creation of the
     /// configuration (the old behaviour of this signature).
     public static func mappingPreferencesSaveError(_ error: Error) -> Error {
@@ -416,11 +436,19 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     /// How long `stopTunnel()` waits for the session to report `.disconnected` (ticks of 100 ms: 5 s).
     static let stopPollTicks = 50
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var configurationObserver: NSObjectProtocol?
+    /// Set when the system reports a change of VPN configurations (`NEVPNConfigurationChange`):
+    /// the cached `manager` may stand for a configuration that was removed in System Settings. The
+    /// next connect then checks it before saving it as an "update" (see `ensureManager`).
+    private var cachedManagerNeedsCheck = false
 
     public init() {}
 
     deinit {
         if let observer = statusObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = configurationObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -472,8 +500,23 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             }
         } catch {
             // The user refusing the "add VPN configuration" dialog ends up here, and so does an
-            // ordinary preferences failure while updating the existing configuration.
-            throw TunnelControllerError.mappingPreferencesSaveError(error, creatingConfiguration: isCreatingConfiguration)
+            // ordinary preferences failure while updating the existing configuration. An "update"
+            // of a configuration that was removed meanwhile (System Settings) re-creates it, shows
+            // the dialog and fails the same way when refused: check whether it is still there, and
+            // judge the failure as a creation (and forget the cached manager) when it is not.
+            var stillExists: Bool?
+            if !isCreatingConfiguration, TunnelControllerError.isPreferencesError(error) {
+                stillExists = await cachedConfigurationStillExists()
+                if stillExists == false {
+                    self.manager = nil
+                    self.cachedManagerNeedsCheck = false
+                }
+            }
+            throw TunnelControllerError.mappingPreferencesSaveError(
+                error,
+                creatingConfiguration: isCreatingConfiguration,
+                configurationStillExists: stillExists
+            )
         }
         guard self.ledger.isCurrent(attemptID) else { return }
         persistStartEnvelopeIfSupported(
@@ -754,7 +797,18 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         creating: inout Bool
     ) async throws -> (manager: NETunnelProviderManager, freshlySaved: Bool) {
         if let manager {
-            return (manager, false)
+            guard cachedManagerNeedsCheck else {
+                return (manager, false)
+            }
+            // The configurations changed since it was cached: saving a removed configuration would
+            // be a creation (the system dialog) taken for an update. The cached instance is kept
+            // while its configuration exists (a session it runs keeps being observed).
+            cachedManagerNeedsCheck = false
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            if managers.contains(where: { managerMatchesIdentity($0) }) {
+                return (manager, false)
+            }
+            self.manager = nil
         }
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         if let existing = managers.first(where: { managerMatchesIdentity($0) }) {
@@ -846,7 +900,55 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         return proto.providerBundleIdentifier == BuildIdentity.tunnelBundleID
     }
 
+    /// Whether the system preferences still hold this app's VPN configuration. `nil` when they could
+    /// not be read.
+    private func cachedConfigurationStillExists() async -> Bool? {
+        guard let managers = try? await NETunnelProviderManager.loadAllFromPreferences() else {
+            return nil
+        }
+        return managers.contains(where: { managerMatchesIdentity($0) })
+    }
+
+    /// `NEVPNConfigurationChange`: VPN configurations were added, changed or removed (by this app's
+    /// own saves too). Marks the cached manager for a check at the next connect and, while nothing
+    /// is running or being started / stopped, forgets it right away when its configuration is gone
+    /// (`hasConfiguredProfile` then says so).
+    private func registerConfigurationObserverIfNeeded() {
+        guard configurationObserver == nil else { return }
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.manager != nil else { return }
+                self.cachedManagerNeedsCheck = true
+                guard self.isIdleForConfigurationCheck,
+                      let stillExists = await self.cachedConfigurationStillExists(),
+                      !stillExists,
+                      self.isIdleForConfigurationCheck else {
+                    return
+                }
+                self.manager = nil
+                self.cachedManagerNeedsCheck = false
+            }
+        }
+    }
+
+    private var isIdleForConfigurationCheck: Bool {
+        guard !isStartingInternally, !isStoppingInternally, !isInternalStopPending else {
+            return false
+        }
+        switch phase {
+        case .disconnected, .failed:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func registerStatusObserverIfNeeded() {
+        registerConfigurationObserverIfNeeded()
         guard statusObserver == nil else { return }
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,

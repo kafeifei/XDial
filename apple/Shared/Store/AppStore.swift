@@ -43,7 +43,16 @@ public final class AppStore {
     /// Warnings of the most recent successful compile of the scenario being connected / prepared.
     public private(set) var lastCompileWarnings: [String] = []
     /// Complete warning list of the most recent subscription import / refresh that produced any.
+    /// Warnings only: what the import / refresh merely reports (`notes`) is in
+    /// `lastSubscriptionNotes`.
     public private(set) var lastSubscriptionWarningReport: SubscriptionWarningReport?
+    /// What the most recent subscription import / refresh that reported anything did, for
+    /// information only (the source already existed and the user's changes were kept, new nodes
+    /// joined a group, migrated nodes were matched...). Kept apart from the warnings, cleared and
+    /// replaced like them: an import or a manual refresh without notes clears it, an automatic
+    /// update without notes leaves it. Show it as "提示" (e.g. behind "另有 M 条提示"), never as
+    /// warnings. `clearSubscriptionNotes()` once shown.
+    public private(set) var lastSubscriptionNotes: SubscriptionNotesReport?
     /// Last automatic-update failure per source ID. Cleared when that source updates successfully.
     public private(set) var subscriptionAutoUpdateErrors: [String: String] = [:]
     /// True while the tunnel is up but the command stream (traffic, groups, endpoint status) has
@@ -1296,22 +1305,29 @@ public final class AppStore {
         obfsPassword: String? = nil,
         openConnectCookie: String? = nil
     ) throws {
-        try ensureObjectIDAvailable(line.id, kind: .line)
-        try upsertLine(
+        let prepared = Self.lineWithSecrets(
             line,
             secret: secret,
             totpSecret: totpSecret,
             obfsPassword: obfsPassword,
             openConnectCookie: openConnectCookie
         )
+        try createLine(prepared.line, credentials: prepared.credentials)
     }
 
     /// Adds a NEW line together with its secrets in one atomic save; rejects an ID already used by a
     /// line, a group or the engine before anything is written. See `upsertLine(_:credentials:)` for
     /// how `lineCredentials` is keyed.
+    ///
+    /// A secret the new line writes under a reference another line already holds (an old or
+    /// hand-edited library may hold `line:<id>:secret` for another line) never overwrites that
+    /// line's secret: the new line gets the reference with a counter (`line:<id>:secret:2`) instead.
+    /// Pointing at another line's reference without writing a value shares it, as before.
     public func createLine(_ line: XDialLine, credentials lineCredentials: [String: String]) throws {
         try ensureObjectIDAvailable(line.id, kind: .line)
-        try upsertLine(line, credentials: lineCredentials)
+        let taken = library.lines.reduce(into: Set<String>()) { $0.formUnion($1.credentialRefs) }
+        let separated = XDialEditorMerge.separatingWrittenSecrets(of: line, credentials: lineCredentials, from: taken)
+        try upsertLine(separated.line, credentials: separated.credentials)
     }
 
     /// Adds a NEW group; rejects an ID already used by a line, a group or the engine.
@@ -1396,6 +1412,25 @@ public final class AppStore {
         obfsPassword: String? = nil,
         openConnectCookie: String? = nil
     ) throws {
+        let prepared = Self.lineWithSecrets(
+            line,
+            secret: secret,
+            totpSecret: totpSecret,
+            obfsPassword: obfsPassword,
+            openConnectCookie: openConnectCookie
+        )
+        try upsertLine(prepared.line, credentials: prepared.credentials)
+    }
+
+    /// `line` pointing at a reference for each secret given (its own, or `line:<id>:<kind>`), and
+    /// the secrets keyed by those references.
+    private static func lineWithSecrets(
+        _ line: XDialLine,
+        secret: String?,
+        totpSecret: String?,
+        obfsPassword: String?,
+        openConnectCookie: String?
+    ) -> (line: XDialLine, credentials: [String: String]) {
         var workingLine = line
         var lineCredentials: [String: String] = [:]
 
@@ -1431,8 +1466,7 @@ public final class AppStore {
             workingLine.obfsPasswordRef = ref
             lineCredentials[ref] = obfsPassword
         }
-
-        try upsertLine(workingLine, credentials: lineCredentials)
+        return (workingLine, lineCredentials)
     }
 
     /// Adds or replaces a line together with any number of its secrets in ONE save: the library and
@@ -1740,6 +1774,7 @@ public final class AppStore {
 
         recordSubscriptionWarnings(
             applied.warnings,
+            notes: applied.notes,
             sourceID: sourceID,
             sourceName: applied.source.name,
             operation: .imported,
@@ -1758,6 +1793,7 @@ public final class AppStore {
         if let summary = WarningListFormatter.summary(applied.warnings) {
             notice += "（\(summary)）"
         }
+        notice += WarningListFormatter.notesSuffix(applied.notes)
         lastNotice = notice
 
         let importedLines = targetLibrary.lines.filter { $0.sourceID == sourceID }
@@ -1773,7 +1809,8 @@ public final class AppStore {
             ruleSets: importedRuleSets,
             scenario: importedScenario,
             credentials: applied.credentials,
-            warnings: applied.warnings
+            warnings: applied.warnings,
+            notes: applied.notes
         )
     }
 
@@ -1805,29 +1842,44 @@ public final class AppStore {
         return scenarioID
     }
 
+    /// Warnings and notes are kept apart: each goes to its own report, and empty only clears one
+    /// when `clearsWhenEmpty` (an automatic update leaves what the user has not seen yet).
     private func recordSubscriptionWarnings(
         _ warnings: [String],
+        notes: [String],
         sourceID: String,
         sourceName: String,
         operation: SubscriptionWarningReport.Operation,
         clearsWhenEmpty: Bool
     ) {
-        if warnings.isEmpty {
-            if clearsWhenEmpty {
-                lastSubscriptionWarningReport = nil
-            }
-            return
+        if !warnings.isEmpty {
+            lastSubscriptionWarningReport = SubscriptionWarningReport(
+                sourceID: sourceID,
+                sourceName: sourceName,
+                operation: operation,
+                warnings: warnings
+            )
+        } else if clearsWhenEmpty {
+            lastSubscriptionWarningReport = nil
         }
-        lastSubscriptionWarningReport = SubscriptionWarningReport(
-            sourceID: sourceID,
-            sourceName: sourceName,
-            operation: operation,
-            warnings: warnings
-        )
+        if !notes.isEmpty {
+            lastSubscriptionNotes = SubscriptionNotesReport(
+                sourceID: sourceID,
+                sourceName: sourceName,
+                operation: operation,
+                notes: notes
+            )
+        } else if clearsWhenEmpty {
+            lastSubscriptionNotes = nil
+        }
     }
 
     public func clearSubscriptionWarningReport() {
         lastSubscriptionWarningReport = nil
+    }
+
+    public func clearSubscriptionNotes() {
+        lastSubscriptionNotes = nil
     }
 
     @discardableResult
@@ -1847,7 +1899,7 @@ public final class AppStore {
         isAutomatic: Bool
     ) async throws -> SubscriptionRefreshResult {
         guard let source = library.sources.first(where: { $0.id == sourceID }) else {
-            throw CoreBridgeError.coreFailure("找不到来源 \(sourceID)")
+            throw CoreBridgeError.coreFailure("找不到这个订阅来源（可能已被删除）")
         }
         if !isAutomatic {
             beginBusy()
@@ -1906,6 +1958,7 @@ public final class AppStore {
         let sourceName = library.sources.first(where: { $0.id == sourceID })?.name ?? source.name
         recordSubscriptionWarnings(
             refreshed.warnings,
+            notes: refreshed.notes,
             sourceID: sourceID,
             sourceName: sourceName,
             operation: isAutomatic ? .autoUpdated : .refreshed,
@@ -1915,6 +1968,7 @@ public final class AppStore {
         if let summary = WarningListFormatter.summary(refreshed.warnings) {
             notice += "（\(summary)）"
         }
+        notice += WarningListFormatter.notesSuffix(refreshed.notes)
         lastNotice = notice
         return refreshed
     }
@@ -2122,7 +2176,7 @@ public final class AppStore {
 
     public func selectScenario(_ scenarioID: String) throws {
         guard library.scenarios.contains(where: { $0.id == scenarioID }) else {
-            let message = "找不到场景 \(scenarioID)"
+            let message = "找不到场景（可能已被删除）"
             lastError = message
             throw CoreBridgeError.coreFailure(message)
         }
@@ -2168,7 +2222,7 @@ public final class AppStore {
 
     public func switchScenario(_ scenarioID: String) async throws {
         guard library.scenarios.contains(where: { $0.id == scenarioID }) else {
-            let message = "找不到场景 \(scenarioID)"
+            let message = "找不到场景（可能已被删除）"
             lastError = message
             throw CoreBridgeError.coreFailure(message)
         }
@@ -2234,7 +2288,7 @@ public final class AppStore {
     /// existing connections through other members keep running (no tunnel reload).
     public func selectOutbound(groupTag: String, outboundTag: String) async throws {
         guard let initialGroup = library.groups.first(where: { $0.id == groupTag }) else {
-            let message = "找不到线路组 \(groupTag)"
+            let message = "找不到线路组（可能已被删除）"
             lastError = message
             throw CoreBridgeError.coreFailure(message)
         }
@@ -2252,7 +2306,8 @@ public final class AppStore {
                 || groupIDs.contains(memberID)
         }
         guard effectiveEnabledMembers.contains(outboundTag) else {
-            let message = "「\(library.displayName(forTargetID: outboundTag))」不是线路组「\(initialGroup.name)」里可用的成员（已停用或已移除）"
+            let message = library.knownTargetName(outboundTag).map { "「\($0)」不是线路组「\(initialGroup.name)」里可用的成员（已停用或已移除）" }
+                ?? "所选线路已被删除，不是线路组「\(initialGroup.name)」里可用的成员"
             lastError = message
             throw CoreBridgeError.coreFailure(message)
         }
@@ -2273,7 +2328,7 @@ public final class AppStore {
         do {
             // The library may have changed while the engine call was in flight: resolve the group again.
             guard let index = library.groups.firstIndex(where: { $0.id == groupTag }) else {
-                let message = "找不到线路组 \(groupTag)"
+                let message = "找不到线路组（可能已被删除）"
                 lastError = message
                 throw CoreBridgeError.coreFailure(message)
             }
@@ -2598,7 +2653,7 @@ public final class AppStore {
         guard library.lines.contains(where: {
             $0.id == endpointTag && $0.type == XDialConstants.lineTypeTailscale
         }) else {
-            let error = AppStoreError.tailscaleExitNodeUnresolvable("找不到 Tailscale 线路 \(endpointTag)")
+            let error = AppStoreError.tailscaleExitNodeUnresolvable("找不到这条 Tailscale 线路（可能已被删除）")
             lastError = error.localizedDescription
             throw error
         }

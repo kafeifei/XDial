@@ -491,10 +491,25 @@ public enum CoreErrorHumanizer {
             let trimmed = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
+
+        /// Whether `id` is the ID of anything in the library, of any kind.
+        func isKnown(_ id: String) -> Bool {
+            targets[id] != nil || ruleSets[id] != nil || scenarios[id] != nil || sources[id] != nil
+        }
+    }
+
+    /// In a sentence about something that no longer exists ("出口 \"gone\" 不存在", "引用了不存在的成员
+    /// \"gone\"", "找不到场景 \"x\""), the deleted object's ID means nothing to the user and has no
+    /// name to replace it: it is left out ("出口不存在").
+    static func isAboutSomethingMissing(_ message: String) -> Bool {
+        message.contains("不存在") || message.contains("找不到")
     }
 
     /// Replaces `"id"` (Go's `%q`) by `「name」` wherever the ID names an object of the library.
+    /// Replaces `"id"` (Go's `%q`) by `「name」` wherever the ID names an object of the library. In a
+    /// sentence about something missing, a quoted ID the library does not know is left out.
     static func namingQuotedIDs(in message: String, names: NameIndex) -> String {
+        let dropsUnknownIDs = isAboutSomethingMissing(message)
         var output = ""
         var index = message.startIndex
         var lastNamedLineID: String?
@@ -525,12 +540,34 @@ public enum CoreErrorHumanizer {
                         index = afterSpace
                     }
                 }
+            } else if dropsUnknownIDs, !names.isKnown(content), looksLikeID(content) {
+                // "出口 "gone" 不存在" -> "出口不存在"; "不存在的成员 "gone"" -> "不存在的成员".
+                if output.hasSuffix(" ") {
+                    output.removeLast()
+                }
+                index = end
+                if index < message.endIndex, message[index] == " " {
+                    index = message.index(after: index)
+                }
             } else {
                 output += String(message[index..<end])
                 index = end
             }
         }
         return output
+    }
+
+    /// The shape of a library ID (`core/model` `validIDPattern`); user-typed values with spaces,
+    /// slashes and the like are not taken for one.
+    private static func looksLikeID(_ text: String) -> Bool {
+        guard let first = text.unicodeScalars.first, text.unicodeScalars.count <= 128 else {
+            return false
+        }
+        func isAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
+            (scalar.value >= 0x30 && scalar.value <= 0x39) || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+        }
+        return isAlphanumeric(first) && text.unicodeScalars.allSatisfy { isAlphanumeric($0) || ".:_-".unicodeScalars.contains($0) }
     }
 
     /// The unescaped content of the Go-quoted string starting at `start` (which holds the opening

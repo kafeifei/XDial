@@ -278,7 +278,8 @@ public enum XDialEditorValidation {
                 }
             } else if detour != XDialConstants.lineDirect,
                       !library.groups.contains(where: { $0.id == detour }) {
-                add(.detour, "前置出口「\(detour)」不存在，请重新选择")
+                // Deleted: there is no name to show, and its ID means nothing to the user.
+                add(.detour, "前置出口已被删除，请重新选择")
             }
         }
 
@@ -644,6 +645,7 @@ public enum XDialEditorValidation {
         let groupByID = Dictionary(nextLibrary.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         var seen: Set<String> = []
+        var deletedMembers = 0
         for member in members where seen.insert(member).inserted {
             let title = nextLibrary.displayName(forTargetID: member)
             if member == group.id {
@@ -660,8 +662,14 @@ public enum XDialEditorValidation {
                     add(.members, "自动测速组不能包含 OpenConnect / Tailscale 线路「\(title)」")
                 }
             } else if groupByID[member] == nil {
-                add(.members, "成员「\(member)」已不存在，请先把它移除")
+                deletedMembers += 1
             }
+        }
+        // Deleted members have no name to show, and their IDs mean nothing to the user.
+        if deletedMembers == 1 {
+            add(.members, "有 1 个成员已被删除，请先把它移除")
+        } else if deletedMembers > 1 {
+            add(.members, "有 \(deletedMembers) 个成员已被删除，请先把它们移除")
         }
         if !members.contains(group.id),
            let cycle = groupCycle(startingAt: group.id, library: nextLibrary, lineByID: lineByID, groupByID: groupByID) {
@@ -682,7 +690,11 @@ public enum XDialEditorValidation {
         } else if let selected = nonEmpty(group.selected) {
             let effective = nextLibrary.effectiveGroupMembers(group)
             if !effective.isEmpty, !effective.contains(selected) {
-                add(.selected, "默认选中项「\(nextLibrary.displayName(forTargetID: selected))」已不在成员里，请重新选择")
+                if let name = nextLibrary.knownTargetName(selected) {
+                    add(.selected, "默认选中项「\(name)」已不在成员里，请重新选择")
+                } else {
+                    add(.selected, "默认选中项已被删除，请重新选择")
+                }
             }
         }
         return problems

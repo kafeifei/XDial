@@ -158,8 +158,9 @@ public enum AppStoreError: Error, LocalizedError, Sendable, Hashable {
             return detail
         case .recoveryNotApplicable(let detail):
             return detail
-        case .lineCredentialNotReferenced(let lineID, let reference):
-            return "线路「\(lineID)」没有引用凭据「\(reference)」，已拒绝保存"
+        case .lineCredentialNotReferenced:
+            // The line ID and the reference name stay out of the sentence (the case carries them).
+            return "要保存的密码或密钥不属于这条线路，已拒绝保存"
         case .deletionBlocked(let impact):
             return impact.blockedMessage ?? "无法删除：仍被其它配置引用"
         case .credentialSaveFailedLibraryNotRolledBack(let credentialError, let rollbackError):
@@ -224,7 +225,29 @@ public struct SubscriptionWarningReport: Sendable, Hashable {
     }
 }
 
+/// What a subscription import / refresh did, for information only (`AppStore.lastSubscriptionNotes`).
+/// Not warnings: nothing here needs the user's attention.
+public struct SubscriptionNotesReport: Sendable, Hashable {
+    public var sourceID: String
+    public var sourceName: String
+    public var operation: SubscriptionWarningReport.Operation
+    public var notes: [String]
+
+    public init(sourceID: String, sourceName: String, operation: SubscriptionWarningReport.Operation, notes: [String]) {
+        self.sourceID = sourceID
+        self.sourceName = sourceName
+        self.operation = operation
+        self.notes = notes
+    }
+}
+
 public enum WarningListFormatter {
+    /// "；另有 M 条提示" for the notes of an import / refresh, appended to its notice after the
+    /// warnings (never counted with them). Empty when there are none.
+    public static func notesSuffix(_ notes: [String]) -> String {
+        notes.isEmpty ? "" : "；另有 \(notes.count) 条提示"
+    }
+
     /// First two warnings, plus "等共 N 条警告" when more were produced. `nil` when there are none.
     public static func summary(_ warnings: [String], previewCount: Int = 2) -> String? {
         guard !warnings.isEmpty else {

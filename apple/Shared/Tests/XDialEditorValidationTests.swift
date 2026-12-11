@@ -403,7 +403,7 @@ final class XDialEditorValidationTests: XCTestCase {
         XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("grp")] }), [])
         XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("a")] }), ["前置出口不能是这条线路自己"])
         XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("block")] }), ["前置出口不能是「阻断」"])
-        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("gone")] }), ["前置出口「gone」不存在，请重新选择"])
+        XCTAssertEqual(problems(socks("a") { $0.extra = ["detour": .string("gone")] }), ["前置出口已被删除，请重新选择"])
 
         XCTAssertEqual(problems(socks("a") { $0.server = "127.0.0.1"; $0.serverPort = 7890 }).count, 1)
         XCTAssertEqual(problems(socks("a") { $0.server = "localhost"; $0.serverPort = 7890 }).count, 1)
@@ -569,7 +569,7 @@ final class XDialEditorValidationTests: XCTestCase {
         XCTAssertEqual(problems(XDialLineGroup(id: "new", name: "坏", mode: "fallback", members: ["a"])).count, 1)
         XCTAssertEqual(
             problems(XDialLineGroup(id: "new", name: "坏", members: ["new", "block", "gone", "a"])),
-            ["线路组不能包含自己", "线路组不能包含「阻断」", "成员「gone」已不存在，请先把它移除"]
+            ["线路组不能包含自己", "线路组不能包含「阻断」", "有 1 个成员已被删除，请先把它移除"]
         )
         XCTAssertEqual(
             problems(XDialLineGroup(id: "new", name: "跟随", followSourceID: "gone")),
@@ -583,6 +583,15 @@ final class XDialEditorValidationTests: XCTestCase {
         XCTAssertEqual(
             problems(XDialLineGroup(id: "new", name: "选", members: ["a"], selected: "b")),
             ["默认选中项「日本 B」已不在成员里，请重新选择"]
+        )
+        // Deleted objects have no name: counted / described, never shown by their internal IDs.
+        XCTAssertEqual(
+            problems(XDialLineGroup(id: "new", name: "坏", members: ["a", "gone-1", "gone-2"])),
+            ["有 2 个成员已被删除，请先把它们移除"]
+        )
+        XCTAssertEqual(
+            problems(XDialLineGroup(id: "new", name: "选", members: ["a"], selected: "gone-1")),
+            ["默认选中项已被删除，请重新选择"]
         )
         XCTAssertEqual(
             problems(XDialLineGroup(id: "new", name: "测速", mode: XDialConstants.groupModeURLTest, members: ["direct", "oc", "ts", "a"])),

@@ -172,6 +172,21 @@ public struct XDialLibrary: Codable, Sendable, Hashable {
         return scenarios.first
     }
 
+    /// The name of an exit target this library knows (a line, a group, 直连, 阻断), or `nil` when it
+    /// is not there (deleted). Prefer it over `displayName(forTargetID:)` in sentences for people,
+    /// which falls back to the bare ID.
+    public func knownTargetName(_ targetID: String) -> String? {
+        switch targetID {
+        case XDialConstants.lineDirect, XDialConstants.lineBlock:
+            return displayName(forTargetID: targetID)
+        default:
+            if let line = lines.first(where: { $0.id == targetID }) {
+                return line.name
+            }
+            return groups.first(where: { $0.id == targetID })?.name
+        }
+    }
+
     public func displayName(forTargetID targetID: String) -> String {
         switch targetID {
         case XDialConstants.lineDirect:
@@ -1979,6 +1994,9 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
     public var scenario: XDialScenario?
     public var credentials: [String: String]
     public var warnings: [String]
+    /// What the import did, for information only (`AppStore.importSubscription` fills it from the
+    /// core's import; parsing alone has none). Never counted as warnings.
+    public var notes: [String]
 
     public enum CodingKeys: String, CodingKey {
         case source
@@ -1988,6 +2006,7 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         case scenario
         case credentials
         case warnings
+        case notes
     }
 
     public init(
@@ -1997,7 +2016,8 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         ruleSets: [XDialRuleSet] = [],
         scenario: XDialScenario? = nil,
         credentials: [String: String] = [:],
-        warnings: [String] = []
+        warnings: [String] = [],
+        notes: [String] = []
     ) {
         self.source = source
         self.lines = lines
@@ -2006,6 +2026,7 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         self.scenario = scenario
         self.credentials = credentials
         self.warnings = warnings
+        self.notes = notes
     }
 
     public init(from decoder: Decoder) throws {
@@ -2017,6 +2038,7 @@ public struct SubscriptionImportResult: Codable, Sendable, Hashable {
         self.scenario = try container.decodeIfPresent(XDialScenario.self, forKey: .scenario)
         self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
         self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
     }
 }
 
@@ -2028,7 +2050,13 @@ public struct SubscriptionImportApplyResult: Codable, Sendable, Hashable {
     public var importedGroups: Int
     public var importedRuleSets: Int
     public var scenarioID: String?
+    /// What needs the user's attention (a node refused, a scenario exit that had to change...).
+    /// `source.importWarnings` keeps these, and only these.
     public var warnings: [String]
+    /// What the import did, for information only (the source already existed and the user's
+    /// changes were kept, new nodes joined a group...). Never counted as warnings. Empty from a core
+    /// that does not report them.
+    public var notes: [String]
 
     public enum CodingKeys: String, CodingKey {
         case library
@@ -2039,6 +2067,7 @@ public struct SubscriptionImportApplyResult: Codable, Sendable, Hashable {
         case importedRuleSets = "imported_rule_sets"
         case scenarioID = "scenario_id"
         case warnings
+        case notes
     }
 
     public init(
@@ -2049,7 +2078,8 @@ public struct SubscriptionImportApplyResult: Codable, Sendable, Hashable {
         importedGroups: Int = 0,
         importedRuleSets: Int = 0,
         scenarioID: String? = nil,
-        warnings: [String] = []
+        warnings: [String] = [],
+        notes: [String] = []
     ) {
         self.library = library
         self.credentials = credentials
@@ -2059,6 +2089,7 @@ public struct SubscriptionImportApplyResult: Codable, Sendable, Hashable {
         self.importedRuleSets = importedRuleSets
         self.scenarioID = scenarioID
         self.warnings = warnings
+        self.notes = notes
     }
 
     public init(from decoder: Decoder) throws {
@@ -2072,6 +2103,7 @@ public struct SubscriptionImportApplyResult: Codable, Sendable, Hashable {
         let decodedScenarioID = try container.decodeIfPresent(String.self, forKey: .scenarioID)
         self.scenarioID = (decodedScenarioID?.isEmpty == false) ? decodedScenarioID : nil
         self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
     }
 }
 
@@ -2132,16 +2164,29 @@ public struct CachedRuleSetMeta: Codable, Sendable, Hashable {
 public struct SubscriptionRefreshResult: Codable, Sendable, Hashable {
     public var library: XDialLibrary
     public var credentials: [String: String]
+    /// What needs the user's attention (see `SubscriptionImportApplyResult.warnings`).
     public var warnings: [String]
+    /// What the refresh did, for information only (new nodes joined a group, migrated nodes were
+    /// matched...). Never counted as warnings. Empty from a core that does not report them.
+    public var notes: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case library
+        case credentials
+        case warnings
+        case notes
+    }
 
     public init(
         library: XDialLibrary,
         credentials: [String: String] = [:],
-        warnings: [String] = []
+        warnings: [String] = [],
+        notes: [String] = []
     ) {
         self.library = library
         self.credentials = credentials
         self.warnings = warnings
+        self.notes = notes
     }
 
     public init(from decoder: Decoder) throws {
@@ -2149,6 +2194,7 @@ public struct SubscriptionRefreshResult: Codable, Sendable, Hashable {
         self.library = try container.decode(XDialLibrary.self, forKey: .library)
         self.credentials = try container.decodeIfPresent([String: String].self, forKey: .credentials) ?? [:]
         self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
     }
 }
 

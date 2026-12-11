@@ -111,7 +111,8 @@ final class XDialSharedRound2Tests: XCTestCase {
         • 第 10 条线路的名称：名称不能为空
         """)
 
-        // Several lines are handled one by one; an unknown ID stays as it is.
+        // Several lines are handled one by one; the ID of something deleted is left out (round 4:
+        // it has no name, and the ID means nothing to the user).
         let multiline = CoreErrorHumanizer.humanize(
             "lines[0].server: 服务器不能为空\nscenarios[1].rules[0].rule_set_id: 规则集 \"rs-missing\" 不存在",
             library: library
@@ -119,8 +120,14 @@ final class XDialSharedRound2Tests: XCTestCase {
         XCTAssertEqual(multiline, """
         配置有 2 个问题：
         • 线路「香港 01」的服务器地址：服务器不能为空
-        • 场景「办公」的第 1 条规则的规则集：规则集 "rs-missing" 不存在
+        • 场景「办公」的第 1 条规则的规则集：规则集不存在
         """)
+        // Quoted values that are not about a missing object stay.
+        XCTAssertEqual(
+            CoreErrorHumanizer.humanize("rule_sets[0].ip_cidrs[0]: 无效的 CIDR 或 IP \"10.0.0.0/33\"", library: library)?
+                .contains("\"10.0.0.0/33\""),
+            true
+        )
 
         // Nothing to improve: left alone.
         XCTAssertNil(CoreErrorHumanizer.humanize("sing-box 启动失败：端口被占用", library: library))
@@ -573,7 +580,10 @@ final class XDialSharedRound2Tests: XCTestCase {
         )
         XCTAssertEqual(second.source.id, first.source.id)
         XCTAssertNil(second.scenario, "用户删掉的场景不应被重建")
-        XCTAssertTrue(second.warnings.contains { $0.contains("自带的场景已被删除") }, second.warnings.joined(separator: "\n"))
+        // Round 4: the core reports it as a note (what the import did), not as a warning.
+        XCTAssertTrue(second.notes.contains { $0.contains("自带的场景已被删除") }, second.notes.joined(separator: "\n"))
+        XCTAssertFalse(second.warnings.contains { $0.contains("自带的场景已被删除") })
+        XCTAssertEqual(store.lastSubscriptionNotes?.notes, second.notes)
         XCTAssertEqual(store.activeScenarioID, "default")
         XCTAssertEqual(store.library.activeScenario()?.finalLineID, XDialConstants.lineDirect, "不能替用户改默认场景的兜底出口")
     }

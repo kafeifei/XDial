@@ -50,7 +50,9 @@ public struct XDialLineEdit: Sendable, Hashable {
 /// - when the kind of the object changes (a line's protocol, a group's mode, a rule set's kind),
 ///   what `current` has that neither the opened nor the edited object had is NOT carried over:
 ///   it belongs to the old kind (an outbound field of the old protocol would be rejected by the
-///   engine). Fields the user emptied while switching are emptied as well.
+///   engine). Fields the user emptied while switching are emptied as well. The BOOKKEEPING fields,
+///   which mean the same under every kind (`bookkeepingKeys`: e.g. a line switched off from the
+///   list meanwhile, the source it belongs to), are merged as usual even then.
 ///
 /// Secrets are not part of the objects (they are stored by reference); `lineUpdate` handles them:
 /// only secrets the user retyped are written, under the reference the saved line uses.
@@ -67,26 +69,53 @@ public enum XDialEditorMerge {
         merging(original: original, edited: edited, current: current, dropsCurrentOnlyFields: false)
     }
 
-    /// A line. Switching the protocol drops what only `current` has (see the type comment).
+    /// A line. Switching the protocol drops what only `current` has (see the type comment), except
+    /// the bookkeeping fields in `lineBookkeepingKeys`.
     public static func mergingLine(original: XDialLine, edited: XDialLine, current: XDialLine) -> XDialLine {
-        merging(original: original, edited: edited, current: current, dropsCurrentOnlyFields: original.type != edited.type)
+        merging(original: original, edited: edited, current: current,
+                dropsCurrentOnlyFields: original.type != edited.type, bookkeepingKeys: lineBookkeepingKeys)
     }
 
-    /// A line group. Switching between manual selection and auto test drops what only `current` has.
+    /// A line group. Switching between manual selection and auto test drops what only `current` has,
+    /// except the fields in `groupBookkeepingKeys`.
     public static func mergingGroup(original: XDialLineGroup, edited: XDialLineGroup, current: XDialLineGroup) -> XDialLineGroup {
-        merging(original: original, edited: edited, current: current, dropsCurrentOnlyFields: original.mode != edited.mode)
+        merging(original: original, edited: edited, current: current,
+                dropsCurrentOnlyFields: original.mode != edited.mode, bookkeepingKeys: groupBookkeepingKeys)
     }
 
-    /// A rule set. Switching between inline and remote drops what only `current` has.
+    /// A rule set. Switching between inline and remote drops what only `current` has, except the
+    /// fields in `ruleSetBookkeepingKeys`.
     public static func mergingRuleSet(original: XDialRuleSet, edited: XDialRuleSet, current: XDialRuleSet) -> XDialRuleSet {
-        merging(original: original, edited: edited, current: current, dropsCurrentOnlyFields: original.kind != edited.kind)
+        merging(original: original, edited: edited, current: current,
+                dropsCurrentOnlyFields: original.kind != edited.kind, bookkeepingKeys: ruleSetBookkeepingKeys)
     }
 
     /// A source (name, URL, automatic update...). Its refresh bookkeeping, which no editor shows,
-    /// always follows `current`.
+    /// always follows `current`, also when the kind changes (`sourceBookkeepingKeys`).
     public static func mergingSource(original: XDialSource, edited: XDialSource, current: XDialSource) -> XDialSource {
-        merging(original: original, edited: edited, current: current, dropsCurrentOnlyFields: original.kind != edited.kind)
+        merging(original: original, edited: edited, current: current,
+                dropsCurrentOnlyFields: original.kind != edited.kind, bookkeepingKeys: sourceBookkeepingKeys)
     }
+
+    // MARK: Kind fields and bookkeeping fields
+
+    // When the kind changes, every top-level field is one of two sorts:
+    // - a KIND field belongs to the protocol / mode / kind (a line's `method`, `uuid`, `tls`,
+    //   `transport`, `wireguard`, `extra`…; a group's `selected`, `test_url`, `interval`,
+    //   `tolerance_ms`; a rule set's `url`, `format`, `download_detour`, `domains`…; a source's
+    //   `url`, `auto_update_interval_minutes`). What only `current` has of these is dropped;
+    // - a BOOKKEEPING field means the same under every kind and is merged as usual: what the user
+    //   left alone follows `current` (switched off from the list, moved to another source, renamed
+    //   meanwhile…). Listed here by their JSON keys. A field not listed is a kind field.
+
+    /// Line: identity, name, the source it belongs to, switched on or off.
+    static let lineBookkeepingKeys: Set<String> = ["id", "name", "source_id", "enabled"]
+    /// Group: identity, name, its members (the same list for both modes), the source it follows.
+    static let groupBookkeepingKeys: Set<String> = ["id", "name", "members", "follow_source_id"]
+    /// Rule set: identity, name, the source it belongs to.
+    static let ruleSetBookkeepingKeys: Set<String> = ["id", "name", "source_id"]
+    /// Source: identity, name, and the refresh bookkeeping no editor shows.
+    static let sourceBookkeepingKeys: Set<String> = ["id", "name", "updated_at", "import_warnings"]
 
     /// A scenario. Its rules are one list: an editor that changed any rule replaces them all, one
     /// that did not keeps the rules as they are now (switched on or off from a list meanwhile).
@@ -108,9 +137,28 @@ public enum XDialEditorMerge {
     ///     the form does not show may be missing.
     ///   - current: the line as the library holds it now; `nil` when it was deleted meanwhile, which
     ///     makes the save a creation (`isNew`) of `edited` with all of its secrets.
-    ///   - clearedReferences: references of `original` whose field the user explicitly cleared. Only
-    ///     needed for a field that showed EMPTY because its secret is no longer in the keychain
-    ///     (see "untouched" below): emptying a field that showed a value is recognised by itself.
+    ///   - clearedReferences: references of `original` whose field the user explicitly cleared
+    ///     ("不再使用"). Only needed for a field that showed EMPTY because its secret is no longer in
+    ///     the keychain (see "untouched" below): emptying a field that showed a value is recognised
+    ///     by itself. Matched BY REFERENCE NAME, wherever the reference sits (a WireGuard peer that
+    ///     moved up because the one before it was deleted keeps its own reference). A field for
+    ///     which the user typed a new value is never cleared: the new value wins (e.g. "不再使用",
+    ///     then a protocol switch and a password typed for the new protocol).
+    ///
+    /// WireGuard peers are matched by who they are, not by position: public key + server + port.
+    /// Deleting a peer does not hand its pre-shared key reference to the peer that moves into its
+    /// place. Peers without such an identity (empty public key, or two identical peers) are matched
+    /// by position, and only with a peer that has no identity either.
+    ///
+    /// TUIC: a line with its UUID on the line and its password in the keychain whose password the
+    /// keychain lost, saved from a form whose password field is still empty, stays a UUID + lost
+    /// password line, also when the form put the UUID into the password's place ("UUID only"): the
+    /// UUID goes back onto the line, the reference is kept, nothing is written, and the rules ask
+    /// for the password again. "UUID only" needs the password field cleared explicitly
+    /// (`clearedReferences`). See `tuicCredentialLayout` for building the form's line.
+    ///
+    /// VMess / VLESS: a plain UUID on the line that the form moved, unchanged, into a secret stays on
+    /// the line (and follows the library, so a UUID a refresh changed meanwhile is kept).
     ///
     /// A secret field counts as TOUCHED only when its value differs from what it showed when the
     /// editor opened (the stored secret, or empty when the keychain no longer has it), or when its
@@ -133,60 +181,84 @@ public enum XDialEditorMerge {
     public static func lineUpdate(
         original: XDialLine,
         openedSecrets: [String: String],
-        edited: XDialLine,
-        editedSecrets: [String: String],
+        edited formLine: XDialLine,
+        editedSecrets formSecrets: [String: String],
         current: XDialLine?,
         clearedReferences: Set<String> = []
     ) -> XDialLineEdit {
+        // A TUIC form that took the UUID for the lost password: back to UUID + lost password.
+        let (tuicLine, tuicSecrets) = keepingTUICLostPassword(
+            original: original,
+            openedSecrets: openedSecrets,
+            edited: formLine,
+            editedSecrets: formSecrets,
+            clearedReferences: clearedReferences
+        )
+        // A VMess / VLESS form that moved an unchanged plain UUID into a secret: back onto the line.
+        let (edited, editedSecrets) = keepingPlainUUID(original: original, edited: tuicLine, editedSecrets: tuicSecrets)
+
         guard let current else {
             // Deleted while open: created again, with every secret the form or the opened line had.
-            var edited = edited
-            for slot in SecretSlot.slots(for: [original, edited]) where slot.reference(in: edited) == nil {
-                if let kept = untouchedMissingReference(slot, original: original, openedSecrets: openedSecrets,
-                                                        edited: edited, editedSecrets: editedSecrets,
-                                                        clearedReferences: clearedReferences) {
-                    slot.setReference(kept, in: &edited)
+            var created = edited
+            let opened = alignedPeers(of: original, to: created)
+            for slot in SecretSlot.slots(for: [opened, created]) {
+                if let ref = slot.reference(in: created) {
+                    if clearedReferences.contains(ref), (editedSecrets[ref] ?? "").isEmpty {
+                        slot.setReference(nil, in: &created)
+                    }
+                } else if let kept = untouchedMissingReference(slot, original: opened, openedSecrets: openedSecrets,
+                                                               edited: created, editedSecrets: editedSecrets,
+                                                               clearedReferences: clearedReferences) {
+                    slot.setReference(kept, in: &created)
                 }
             }
-            var created: [String: String] = [:]
-            for ref in edited.credentialRefs {
+            var secrets: [String: String] = [:]
+            for ref in created.credentialRefs {
                 if let value = editedSecrets[ref], !value.isEmpty {
-                    created[ref] = value
+                    secrets[ref] = value
                 } else if let value = openedSecrets[ref], !value.isEmpty {
-                    created[ref] = value
+                    secrets[ref] = value
                 }
             }
-            return XDialLineEdit(line: edited, credentials: created, isNew: true)
+            return XDialLineEdit(line: created, credentials: secrets, isNew: true)
         }
 
         var merged = mergingLine(original: original, edited: edited, current: current)
+        // The three versions with their WireGuard peers lined up with the saved line's peers, so a
+        // pre-shared key slot means the same peer in all of them (see `alignedPeers`). Only read.
+        let opened = alignedPeers(of: original, to: merged)
+        let form = alignedPeers(of: edited, to: merged)
+        let now = alignedPeers(of: current, to: merged)
         var changes: [String: String] = [:]
-        for slot in SecretSlot.slots(for: [original, edited, current, merged]) {
-            let originalRef = slot.reference(in: original)
-            if let originalRef, clearedReferences.contains(originalRef) {
-                // Explicitly cleared: no reference; the stale pass below clears the secret.
+        for slot in SecretSlot.slots(for: [opened, form, now, merged]) {
+            let originalRef = slot.reference(in: opened)
+            let editedRef = slot.reference(in: form)
+            let editedValue = editedRef.flatMap { editedSecrets[$0] } ?? ""
+            // A value differing from what the field showed (a secret the form does not carry, or an
+            // empty field, was not retyped; the stored secret, possibly refreshed meanwhile, stays).
+            let isRetyped = !editedValue.isEmpty
+                && !(editedRef == originalRef && editedValue == (originalRef.flatMap { openedSecrets[$0] } ?? ""))
+
+            // Explicitly cleared, found by its name wherever it sits; a new value wins over it.
+            let isCleared = [originalRef, slot.reference(in: now), slot.reference(in: merged)]
+                .contains { $0.map(clearedReferences.contains) ?? false }
+            if isCleared, !isRetyped {
+                // No reference; the stale pass below clears the secret.
                 slot.setReference(nil, in: &merged)
                 continue
             }
-            if untouchedMissingReference(slot, original: original, openedSecrets: openedSecrets,
-                                         edited: edited, editedSecrets: editedSecrets,
+            if !isCleared,
+               untouchedMissingReference(slot, original: opened, openedSecrets: openedSecrets,
+                                         edited: form, editedSecrets: editedSecrets,
                                          clearedReferences: clearedReferences) != nil {
                 // Showed empty (no value in the keychain) and still empty: untouched. The line keeps
                 // whatever reference the library has for it now.
-                slot.setReference(slot.reference(in: current), in: &merged)
+                slot.setReference(slot.reference(in: now), in: &merged)
                 continue
             }
             // Emptied (or never set): the merge already took the reference away where the user
             // emptied the field; the stale pass below clears its secret.
-            guard let editedRef = slot.reference(in: edited) else {
-                continue
-            }
-            // A secret the form does not carry (or a field without a value) was not retyped.
-            guard let editedValue = editedSecrets[editedRef], !editedValue.isEmpty else {
-                continue
-            }
-            // Not retyped: the stored secret (possibly refreshed meanwhile) stays.
-            if editedRef == slot.reference(in: original), editedValue == (openedSecrets[editedRef] ?? "") {
+            guard isRetyped, let editedRef else {
                 continue
             }
             let target: String
@@ -204,6 +276,201 @@ public enum XDialEditorMerge {
         return XDialLineEdit(line: merged, credentials: changes, isNew: false)
     }
 
+    // MARK: TUIC
+
+    /// What a TUIC form's UUID and password fields become, for an editor building the line.
+    public struct TUICCredentialLayout: Sendable, Hashable {
+        /// Goes to `line.uuid` (`nil`: no UUID on the line).
+        public var uuid: String?
+        /// What to store under the line's main reference (`credential_ref`): the password, or the
+        /// UUID itself for a UUID-only line. `nil`: write nothing.
+        public var mainSecret: String?
+        /// The line keeps `original.credentialRef` although nothing is written: its password is no
+        /// longer in the keychain and has to be typed again (the rules say so).
+        public var keepsLostPassword: Bool
+
+        public init(uuid: String?, mainSecret: String?, keepsLostPassword: Bool) {
+            self.uuid = uuid
+            self.mainSecret = mainSecret
+            self.keepsLostPassword = keepsLostPassword
+        }
+    }
+
+    /// The reference of the password of a TUIC line laid out as UUID on the line + password in the
+    /// keychain, when the keychain no longer has that password (`openedSecrets` has no value for it).
+    /// `nil` otherwise. An editor uses it to label the main secret field "密码" instead of "UUID".
+    public static func tuicLostPasswordReference(original: XDialLine?, openedSecrets: [String: String]) -> String? {
+        guard let original, original.type == XDialConstants.lineTypeTUIC,
+              !(original.uuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let ref = SecretSlot(kind: .main).reference(in: original),
+              (openedSecrets[ref] ?? "").isEmpty else {
+            return nil
+        }
+        return ref
+    }
+
+    /// How a TUIC form's two fields map onto the line (the compiler reads a UUID on the line plus an
+    /// optional password, or, without a UUID on the line, the main secret as the UUID):
+    /// - UUID empty: nothing (the rules ask for a UUID);
+    /// - password typed: UUID on the line, password as the main secret;
+    /// - password empty and the opened line's password lost (`tuicLostPasswordReference`) and not
+    ///   cleared explicitly: UUID on the line, nothing written, the reference kept
+    ///   (`keepsLostPassword`): the line keeps its layout and the password is asked for again;
+    /// - password empty otherwise: a UUID-only line (the UUID as the main secret).
+    ///
+    /// Usage: `line.uuid = layout.uuid`; when `layout.mainSecret` is set, store it under the line's
+    /// main reference in the edited secrets; when `keepsLostPassword`, keep `original.credentialRef`
+    /// on the line (or drop it: `lineUpdate` keeps an untouched lost reference by itself).
+    public static func tuicCredentialLayout(
+        uuid: String,
+        password: String,
+        original: XDialLine?,
+        openedSecrets: [String: String],
+        clearedReferences: Set<String> = []
+    ) -> TUICCredentialLayout {
+        let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanUUID.isEmpty {
+            return TUICCredentialLayout(uuid: nil, mainSecret: nil, keepsLostPassword: false)
+        }
+        if !cleanPassword.isEmpty {
+            return TUICCredentialLayout(uuid: cleanUUID, mainSecret: cleanPassword, keepsLostPassword: false)
+        }
+        if let lost = tuicLostPasswordReference(original: original, openedSecrets: openedSecrets),
+           !clearedReferences.contains(lost) {
+            return TUICCredentialLayout(uuid: cleanUUID, mainSecret: nil, keepsLostPassword: true)
+        }
+        return TUICCredentialLayout(uuid: nil, mainSecret: cleanUUID, keepsLostPassword: false)
+    }
+
+    /// `lineUpdate`'s own guard for editors that do not use `tuicCredentialLayout`: a TUIC line with a
+    /// UUID on it and a lost password, saved from a form that put the UUID into the main secret
+    /// ("UUID only", because the password field was empty), gets the UUID back onto the line and
+    /// keeps the password's reference with nothing written.
+    static func keepingTUICLostPassword(
+        original: XDialLine,
+        openedSecrets: [String: String],
+        edited: XDialLine,
+        editedSecrets: [String: String],
+        clearedReferences: Set<String>
+    ) -> (XDialLine, [String: String]) {
+        let main = SecretSlot(kind: .main)
+        guard edited.type == XDialConstants.lineTypeTUIC,
+              let lost = tuicLostPasswordReference(original: original, openedSecrets: openedSecrets),
+              !clearedReferences.contains(lost),
+              (edited.uuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let editedRef = main.reference(in: edited),
+              let movedUUID = editedSecrets[editedRef]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !movedUUID.isEmpty else {
+            return (edited, editedSecrets)
+        }
+        var line = edited
+        line.uuid = movedUUID
+        line.credentialRef = lost
+        var secrets = editedSecrets
+        secrets[editedRef] = nil
+        return (line, secrets)
+    }
+
+    /// VMess / VLESS: a line with its UUID in plain text on the line (imports often have that), saved
+    /// from a form that always stores the UUID as a secret, would move the UUID into the keychain
+    /// although the user did not change it, and a UUID a refresh changed meanwhile would be
+    /// overwritten by the old one. When the form's secret is exactly the opened plain UUID, the
+    /// line keeps its layout: the UUID stays on the line (and follows the library), nothing is
+    /// written. A changed UUID is a change and goes where the form puts it.
+    static func keepingPlainUUID(
+        original: XDialLine,
+        edited: XDialLine,
+        editedSecrets: [String: String]
+    ) -> (XDialLine, [String: String]) {
+        let main = SecretSlot(kind: .main)
+        let uuidTypes: Set<String> = [XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS]
+        let plainUUID = (original.uuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard uuidTypes.contains(original.type), edited.type == original.type,
+              !plainUUID.isEmpty, main.reference(in: original) == nil,
+              (edited.uuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let editedRef = main.reference(in: edited),
+              let value = editedSecrets[editedRef]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              value.caseInsensitiveCompare(plainUUID) == .orderedSame else {
+            return (edited, editedSecrets)
+        }
+        var line = edited
+        line.uuid = original.uuid
+        line.credentialRef = original.credentialRef
+        var secrets = editedSecrets
+        secrets[editedRef] = nil
+        return (line, secrets)
+    }
+
+    // MARK: WireGuard peers
+
+    /// `line` with its WireGuard peers lined up with the peers of `target`: peer `i` of the result is
+    /// the counterpart of `target`'s peer `i` (a copy of that peer without a pre-shared key when
+    /// `line` has none). Used only to read the pre-shared key references slot by slot.
+    static func alignedPeers(of line: XDialLine, to target: XDialLine) -> XDialLine {
+        guard let targetPeers = target.wireguard?.peers, var options = line.wireguard else {
+            return line
+        }
+        let counterparts = peerCounterparts(of: targetPeers, in: options.peers)
+        let ownPeers = options.peers
+        options.peers = targetPeers.indices.map { index in
+            if let match = counterparts[index] {
+                return ownPeers[match]
+            }
+            var placeholder = targetPeers[index]
+            placeholder.preSharedKeyRef = nil
+            return placeholder
+        }
+        var aligned = line
+        aligned.wireguard = options
+        return aligned
+    }
+
+    /// For each of `targets`, the index of the same peer in `peers`, or `nil`. A peer is identified by
+    /// public key + server + port when that is non-empty and unique on both sides; the others are
+    /// paired by position, and only with a peer that has no identity either (never with a peer of
+    /// its own that went elsewhere or was deleted).
+    static func peerCounterparts(of targets: [XDialWireGuardPeer], in peers: [XDialWireGuardPeer]) -> [Int?] {
+        struct Identity: Hashable {
+            let publicKey: String
+            let server: String
+            let port: UInt16
+        }
+        func identity(_ peer: XDialWireGuardPeer) -> Identity? {
+            let key = peer.publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                return nil
+            }
+            return Identity(publicKey: key, server: peer.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), port: peer.serverPort)
+        }
+        func uniqueIdentities(_ list: [XDialWireGuardPeer]) -> [Identity?] {
+            let identities = list.map(identity)
+            var counts: [Identity: Int] = [:]
+            for case let id? in identities {
+                counts[id, default: 0] += 1
+            }
+            return identities.map { id in id.flatMap { counts[$0] == 1 ? $0 : nil } }
+        }
+        let targetIDs = uniqueIdentities(targets)
+        let ownIDs = uniqueIdentities(peers)
+        var indexByID: [Identity: Int] = [:]
+        for (index, id) in ownIDs.enumerated() {
+            if let id {
+                indexByID[id] = index
+            }
+        }
+        var result = [Int?](repeating: nil, count: targets.count)
+        for (index, id) in targetIDs.enumerated() {
+            if let id, let match = indexByID[id] {
+                result[index] = match
+            }
+        }
+        for (index, id) in targetIDs.enumerated() where id == nil && index < peers.count && ownIDs[index] == nil {
+            result[index] = index
+        }
+        return result
+    }
+
     /// Saving an edited line as a NEW line ("save as" / duplicate): the copy gets `newID`, leaves the
     /// source it came from (a refresh of that source would otherwise treat it as its own), and its
     /// own references (`line:<newID>:secret`, `…:obfs`, `…:totp`, `…:cookie`, `…:ts-auth`,
@@ -216,21 +483,90 @@ public enum XDialEditorMerge {
     ///   - fallbackSecrets: where to read secrets the form does not carry (usually the stored ones).
     ///   - newID: the ID of the copy (checked by the caller, e.g. with
     ///     `XDialEditorValidation.problems(for:credentials:in:isNew: true)`).
+    ///   - library: the library the copy goes into. A reference some line of it already holds is
+    ///     never handed to the copy (an old or hand-edited library may hold `line:<newID>:secret`
+    ///     for another line; creating the copy would overwrite that line's secret): the name gets
+    ///     a counter (`line:<newID>:secret:2`). Pass it whenever there is one.
+    ///   - original: the line as the editor opened it, when the copy is saved from an editor of an
+    ///     existing line (e.g. it was deleted while open). With it, a secret that was already lost
+    ///     when the editor opened (a reference without a value in `fallbackSecrets`) and that the
+    ///     form left alone stays a lost secret on the copy, as `lineUpdate` keeps it: the copy gets
+    ///     a reference of its own for it (named as above) WITHOUT a value, so the rules ask for it
+    ///     again, instead of silently losing the field. The forms drop such a reference from
+    ///     `edited`, which is why `original` is needed to find it. `fallbackSecrets` is then read as
+    ///     the secrets as opened. Also applies `lineUpdate`'s TUIC guard (UUID on the line + lost
+    ///     password).
+    ///   - clearedReferences: references of `original` the user gave up ("不再使用"): not carried
+    ///     over, unless a new value was typed for that field. Matched by name.
     public static func lineCopy(
         _ edited: XDialLine,
         editedSecrets: [String: String],
         fallbackSecrets: [String: String] = [:],
-        newID: String
+        newID: String,
+        in library: XDialLibrary,
+        original: XDialLine? = nil,
+        clearedReferences: Set<String> = []
     ) -> XDialLineEdit {
+        let taken = library.lines.reduce(into: Set<String>()) { $0.formUnion($1.credentialRefs) }
+        return lineCopy(edited, editedSecrets: editedSecrets, fallbackSecrets: fallbackSecrets, newID: newID,
+                        avoiding: taken, original: original, clearedReferences: clearedReferences)
+    }
+
+    /// Same as `lineCopy(_:editedSecrets:fallbackSecrets:newID:in:original:clearedReferences:)`
+    /// without a library: the reference names are only kept apart from `takenReferences`.
+    public static func lineCopy(
+        _ formLine: XDialLine,
+        editedSecrets formSecrets: [String: String],
+        fallbackSecrets: [String: String] = [:],
+        newID: String,
+        avoiding takenReferences: Set<String> = [],
+        original: XDialLine? = nil,
+        clearedReferences: Set<String> = []
+    ) -> XDialLineEdit {
+        var edited = formLine
+        var editedSecrets = formSecrets
+        var opened: XDialLine?
+        if let original {
+            (edited, editedSecrets) = keepingTUICLostPassword(
+                original: original,
+                openedSecrets: fallbackSecrets,
+                edited: formLine,
+                editedSecrets: formSecrets,
+                clearedReferences: clearedReferences
+            )
+            opened = alignedPeers(of: original, to: edited)
+        }
         var copy = edited
         copy.id = newID
         copy.sourceID = nil
+        var used = takenReferences
         var credentials: [String: String] = [:]
-        for slot in SecretSlot.slots(for: [edited]) {
-            guard let oldRef = slot.reference(in: edited) else {
+        for slot in SecretSlot.slots(for: [edited] + (opened.map { [$0] } ?? [])) {
+            let oldRef: String
+            if let ref = slot.reference(in: edited) {
+                if clearedReferences.contains(ref), (editedSecrets[ref] ?? "").isEmpty {
+                    // Given up and not typed again: the copy does without it.
+                    slot.setReference(nil, in: &copy)
+                    continue
+                }
+                oldRef = ref
+            } else if let opened,
+                      let lost = untouchedMissingReference(slot, original: opened, openedSecrets: fallbackSecrets,
+                                                           edited: edited, editedSecrets: editedSecrets,
+                                                           clearedReferences: clearedReferences) {
+                // Lost when opened and left alone: still missing on the copy (no value below).
+                oldRef = lost
+            } else {
                 continue
             }
-            let newRef = "line:\(newID):\(slot.referenceSuffix)"
+            let base = "line:\(newID):\(slot.referenceSuffix)"
+            var newRef = base
+            var counter = 2
+            while used.contains(newRef) {
+                newRef = "\(base):\(counter)"
+                counter += 1
+            }
+            used.insert(newRef)
             slot.setReference(newRef, in: &copy)
             let value = editedSecrets[oldRef] ?? fallbackSecrets[oldRef] ?? ""
             if !value.isEmpty {
@@ -238,6 +574,47 @@ public enum XDialEditorMerge {
             }
         }
         return XDialLineEdit(line: copy, credentials: credentials, isNew: true)
+    }
+
+    /// `AppStore.createLine(_:credentials:)`'s own guard: a NEW line writing a secret under a
+    /// reference other lines already hold (`takenReferences`; an old or hand-edited library may hold
+    /// `line:<id>:secret` for another line) would overwrite their secret. Such a reference is
+    /// renamed with a counter (`line:<id>:secret:2`) on the new line and its value moved along. A
+    /// reference the new line only points at, without writing a value, is sharing on purpose and
+    /// stays.
+    static func separatingWrittenSecrets(
+        of line: XDialLine,
+        credentials: [String: String],
+        from takenReferences: Set<String>
+    ) -> (line: XDialLine, credentials: [String: String]) {
+        var separated = line
+        var secrets = credentials
+        var used = takenReferences.union(line.credentialRefs)
+        var renamed: [String: String] = [:]
+        for slot in SecretSlot.slots(for: [line]) {
+            guard let ref = slot.reference(in: line), takenReferences.contains(ref) else {
+                continue
+            }
+            if let newRef = renamed[ref] {
+                slot.setReference(newRef, in: &separated)
+                continue
+            }
+            guard let value = credentials[ref], !value.isEmpty else {
+                continue
+            }
+            var counter = 2
+            var newRef = "\(ref):\(counter)"
+            while used.contains(newRef) {
+                counter += 1
+                newRef = "\(ref):\(counter)"
+            }
+            used.insert(newRef)
+            renamed[ref] = newRef
+            slot.setReference(newRef, in: &separated)
+            secrets[ref] = nil
+            secrets[newRef] = value
+        }
+        return (separated, secrets)
     }
 
     /// The reference of `original` to keep for `slot` when its field was not touched although the
@@ -403,18 +780,37 @@ public enum XDialEditorMerge {
         original: Value,
         edited: Value,
         current: Value,
-        dropsCurrentOnlyFields: Bool
+        dropsCurrentOnlyFields: Bool,
+        bookkeepingKeys: Set<String> = []
     ) -> Value {
         guard let originalTree = jsonTree(of: original),
               let editedTree = jsonTree(of: edited),
               let currentTree = jsonTree(of: current),
-              let mergedTree = merge(
+              var mergedTree = merge(
                   original: originalTree,
                   edited: editedTree,
                   current: currentTree,
                   dropsCurrentOnlyFields: dropsCurrentOnlyFields
-              ),
-              JSONSerialization.isValidJSONObject(mergedTree),
+              ) else {
+            return edited
+        }
+        if dropsCurrentOnlyFields,
+           var mergedFields = mergedTree as? [String: Any],
+           let originalFields = originalTree as? [String: Any],
+           let editedFields = editedTree as? [String: Any],
+           let currentFields = currentTree as? [String: Any] {
+            // Bookkeeping fields are merged as if the kind had not changed (nil removes the key).
+            for key in bookkeepingKeys {
+                mergedFields[key] = merge(
+                    original: originalFields[key],
+                    edited: editedFields[key],
+                    current: currentFields[key],
+                    dropsCurrentOnlyFields: false
+                )
+            }
+            mergedTree = mergedFields
+        }
+        guard JSONSerialization.isValidJSONObject(mergedTree),
               let mergedData = try? JSONSerialization.data(withJSONObject: mergedTree),
               let merged = try? JSONDecoder().decode(Value.self, from: mergedData) else {
             return edited
