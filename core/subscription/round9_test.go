@@ -65,7 +65,7 @@ func refreshTimes(t *testing.T, lib *model.Library, creds model.Credentials, n i
 // proxy before the refresh. Once it is gone, the refreshes that bring it back and drop it again stay
 // quiet.
 func TestDroppedFrontProxyIsReportedOnlyWhenItChanges(t *testing.T) {
-	imported, creds, _, _, err := ImportAndApply(nil, nil, []byte(chainSub), ParseOptions{SourceName: "机场", SourceID: "a"})
+	imported, creds, _, _, err := ImportAndApply(nil, nil, []byte(chainSub), ParseOptions{SourceName: "机场", SourceID: "a", SourceURL: "https://example.com/a"})
 	if err != nil {
 		t.Fatal(err)
 	}

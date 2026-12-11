@@ -164,8 +164,10 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 		newLineIDs:       lineIDSet(newLines),
 		engineDisabled:   map[string]bool{},
 		names:            newNameBook(lib),
-		detoursBefore:    frontProxiesBefore(outLib, src.ID, remap),
+		sourceName:       src.Name,
+		sourceLinked:     strings.TrimSpace(src.URL) != "",
 	}
+	state.detoursBefore, state.usableBefore = targetsBefore(outLib, src.ID, remap)
 	engineWarnings := disableEngineRejectedLines(src, newLines, res.Credentials, state.engineDisabled)
 	if sourceExisted {
 		inheritUserDisabledLines(lib, src, newLines, oldSourceLines, outCreds, remap)
@@ -473,8 +475,10 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 		newLineIDs:       lineIDSet(newLines),
 		engineDisabled:   map[string]bool{},
 		names:            newNameBook(lib),
-		detoursBefore:    frontProxiesBefore(outLib, sourceID, remap),
+		sourceName:       existingSrc.Name,
+		sourceLinked:     strings.TrimSpace(existingSrc.URL) != "",
 	}
+	state.detoursBefore, state.usableBefore = targetsBefore(outLib, sourceID, remap)
 	engineWarnings := disableEngineRejectedLines(res.Source, newLines, res.Credentials, state.engineDisabled)
 	inheritUserDisabledLines(lib, res.Source, newLines, oldSourceLines, outCreds, remap)
 
@@ -561,33 +565,71 @@ type mergeState struct {
 	names            nameBook          // names of the library before the merge, for warnings
 	selectedBefore   map[string]string // each group's selection before the cleanup, by group ID
 	// detoursBefore is the front proxy (extra.detour, "" for none) every line had before the merge,
-	// keyed by the line's ID after it (see frontProxiesBefore). A line missing from it is new.
+	// and usableBefore whether a line or group could be used then, both keyed by the ID after the
+	// merge (see targetsBefore). A line or group missing from them is new.
 	detoursBefore map[string]string
+	usableBefore  map[string]bool
+	// sourceName and sourceLinked (the source has a subscription link) say how the source's lines
+	// are merged again: by a refresh, or by importing the same content under the same name.
+	sourceName   string
+	sourceLinked bool
 
 	// scenariosFellBackToDirect counts the scenarios whose fallback exit the cleanup had to set to
 	// direct because nothing usable was left.
 	scenariosFellBackToDirect int
 }
 
-// frontProxiesBefore records the front proxy (extra.detour, "" for none) of every line of lib, the
-// library about to be merged into, by the ID the line has after the merge. It must run after
-// remapLegacySourceIDs, which has already pointed the front proxies at the new IDs: an old line of
-// the source is recorded under the ID it continues as (remap.mappedLineID), and one that left while
+// targetsBefore records, for lib, the library about to be merged into, the front proxy (extra.detour,
+// "" for none) of every line and whether every line and group could be used (an enabled line, a group
+// with a usable member), by the ID each has after the merge. It must run after remapLegacySourceIDs,
+// which has already pointed the references at the new IDs and renamed the groups: an old line of the
+// source is recorded under the ID it continues as (remap.mappedLineID), and one that left while
 // another node took its ID (remap.replaced) is not recorded, since the line with that ID is new.
-func frontProxiesBefore(lib *model.Library, sourceID string, remap legacyRemap) map[string]string {
-	out := make(map[string]string, len(lib.Lines))
+func targetsBefore(lib *model.Library, sourceID string, remap legacyRemap) (detours map[string]string, usable map[string]bool) {
+	detours = make(map[string]string, len(lib.Lines))
+	usable = map[string]bool{model.LineDirect: true, model.LineBlock: true}
+	enabledBySource := map[string][]model.Line{}
 	for _, ln := range lib.Lines {
-		id := ln.ID
 		if ln.SourceID == sourceID {
-			if remap.replaced[id] {
+			if remap.replaced[ln.ID] {
 				continue
 			}
-			id = remap.mappedLineID(id)
+			ln.ID = remap.mappedLineID(ln.ID)
 		}
 		detour, _ := ln.Extra["detour"].(string)
-		out[id] = strings.TrimSpace(detour)
+		detours[ln.ID] = strings.TrimSpace(detour)
+		usable[ln.ID] = ln.IsEnabled()
+		if ln.IsEnabled() && ln.SourceID != "" {
+			enabledBySource[ln.SourceID] = append(enabledBySource[ln.SourceID], ln)
+		}
 	}
-	return out
+	groupByID := make(map[string]model.LineGroup, len(lib.Groups))
+	for _, g := range lib.Groups {
+		groupByID[g.ID] = g
+	}
+	var groupUsable func(id string, visiting map[string]bool) bool
+	groupUsable = func(id string, visiting map[string]bool) bool {
+		if ok, known := usable[id]; known {
+			return ok
+		}
+		grp, isGroup := groupByID[id]
+		if !isGroup || visiting[id] {
+			return false
+		}
+		visiting[id] = true
+		defer delete(visiting, id)
+		for _, m := range effectiveGroupMembersFromIndex(grp, enabledBySource) {
+			if groupUsable(m, visiting) {
+				usable[id] = true
+				return true
+			}
+		}
+		return false
+	}
+	for _, g := range lib.Groups {
+		usable[g.ID] = groupUsable(g.ID, map[string]bool{})
+	}
+	return detours, usable
 }
 
 func lineIDSet(lines []model.Line) map[string]bool {
@@ -663,22 +705,47 @@ func frontProxyDroppedWarning(ln model.Line, targetName, reason, restore string)
 }
 
 // restoreFrontProxyHint says how the front proxy (called targetName) dropped from line lineID comes
-// back, or "" when it does not by itself. Only a line of the refreshed source gets it back: its
-// definition is the subscription's, which names the front proxy again on every refresh, and a later
-// refresh keeps it once the target, still in the library (exists), can be used again. A line of
+// back, or "" when it does not by itself. Only a line of the merged source gets it back: its
+// definition is the source's content, which names the front proxy again on every merge, and a later
+// merge keeps it once the target, still in the library (exists), can be used again. A line of
 // another source lost it for good.
+//
+// A source with a subscription link is merged again by refreshing it. One imported from text or a
+// file has no refresh: the same content imported again under the same source name (or with the name
+// left empty, for the unnamed import source) lands on it. A target the engine refused needs content
+// in which it is fixed, so for that one the import is not of "the same content".
 func restoreFrontProxyHint(st *mergeState, lineID, targetName string, exists, byEngine, isGroup bool) string {
 	if !exists || !st.newLineIDs[lineID] {
 		return ""
 	}
+	var condition string
 	switch {
+	case byEngine && st.sourceLinked:
+		condition = fmt.Sprintf("订阅里的「%s」能被引擎加载后", targetName)
 	case byEngine:
-		return fmt.Sprintf("订阅里的「%s」能被引擎加载后，下次刷新订阅会恢复前置代理", targetName)
+		condition = fmt.Sprintf("导入内容里的「%s」能被引擎加载后", targetName)
 	case isGroup:
-		return fmt.Sprintf("线路组「%s」里有可用节点后，下次刷新订阅会恢复前置代理", targetName)
+		condition = fmt.Sprintf("线路组「%s」里有可用节点后", targetName)
 	default:
-		return fmt.Sprintf("启用「%s」后，下次刷新订阅会恢复前置代理", targetName)
+		condition = fmt.Sprintf("启用「%s」后", targetName)
 	}
+	if st.sourceLinked {
+		return condition + "，下次刷新订阅会恢复前置代理"
+	}
+	content := "同一份内容"
+	if byEngine {
+		content = ""
+	}
+	var again string
+	switch name := strings.TrimSpace(st.sourceName); {
+	case st.sourceID == unnamedImportSourceID:
+		again = "来源名称留空再次导入" + content
+	case name != "":
+		again = fmt.Sprintf("用同一个来源名称「%s」再次导入%s", name, content)
+	default:
+		again = "再次导入" + content + "到这个来源"
+	}
+	return condition + "，" + again + "时会恢复前置代理"
 }
 
 // allLinesDisabledSummary is the headline warning for a source this merge left without a usable
@@ -1279,6 +1346,24 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) (warnings, reselec
 		warnings = append(warnings, frontProxyDroppedWarning(*ln, targetName, unusableReason(target), restore))
 	}
 
+	// mergeMadeUnusable reports whether this merge is what made target unusable: it was usable before
+	// the merge, or it is new. A line of another source keeps a front proxy that was already unusable
+	// before (the user disabled a subscription node for a while): validation accepts that for a line
+	// nothing uses, and the merge has nothing to repair there. Such kept front proxies (the indexes
+	// of their lines in keptUnusable) are checked again once the cleanup is done, see below.
+	mergeMadeUnusable := func(target string) bool {
+		usable, existed := st.usableBefore[target]
+		return !existed || usable
+	}
+	var keptUnusable []int
+	dropUnusableDetour := func(i int, target string) {
+		if lib.Lines[i].SourceID != sourceID && !mergeMadeUnusable(target) {
+			keptUnusable = append(keptUnusable, i)
+			return
+		}
+		dropDetour(i, target)
+	}
+
 	// Clean any line extra.detour pointing to direct, block, self, missing, or disabled targets
 	for i := range lib.Lines {
 		if lib.Lines[i].Extra == nil {
@@ -1303,7 +1388,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) (warnings, reselec
 			continue
 		}
 		if targetLine, isLine := lineByID[d]; isLine && !targetLine.IsEnabled() && affected[d] {
-			dropDetour(i, d)
+			dropUnusableDetour(i, d)
 			continue
 		}
 		if d != detour {
@@ -1481,7 +1566,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) (warnings, reselec
 		}
 		if d, ok := lib.Lines[i].Extra["detour"].(string); ok && d != "" {
 			if _, isGrp := groupByID[d]; isGrp && affected[d] && !checkUsable(d) {
-				dropDetour(i, d)
+				dropUnusableDetour(i, d)
 			}
 		}
 	}
@@ -1566,6 +1651,23 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) (warnings, reselec
 			cleanRules = append(cleanRules, r)
 		}
 		sc.Rules = cleanRules
+	}
+
+	// A front proxy kept on an unusable target is only valid on a line no scenario reaches. The
+	// cleanup above may have made one reachable (a fallback exit now going through a group that lists
+	// it); that one loses its front proxy after all, like any line whose front proxy the merge broke.
+	if len(keptUnusable) > 0 {
+		reachable := map[string]bool{}
+		for i := range lib.Scenarios {
+			for _, ln := range lib.ScenarioReachableLines(&lib.Scenarios[i]) {
+				reachable[ln.ID] = true
+			}
+		}
+		for _, i := range keptUnusable {
+			if target, _ := lib.Lines[i].Extra["detour"].(string); reachable[lib.Lines[i].ID] {
+				dropDetour(i, strings.TrimSpace(target))
+			}
+		}
 	}
 	return warnings, reselections
 }

@@ -805,14 +805,9 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		if pw == "" && len(positional) >= 2 {
 			pw = positional[1]
 		}
-		var tlsOpts *model.TLSOptions
-		if typ == "socks5-tls" || parseSurgeBool(kv["tls"]) {
-			tlsOpts = &model.TLSOptions{
-				Enabled:    true,
-				ServerName: sni,
-				Insecure:   insecure,
-			}
-		}
+		// The line is imported as plain SOCKS, as the warning below says: it carries no TLS settings
+		// the engine would not use anyway.
+		wantsTLS := typ == "socks5-tls" || parseSurgeBool(kv["tls"])
 		ln := model.Line{
 			ID:         lineID,
 			Name:       name,
@@ -821,7 +816,6 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			Server:     server,
 			ServerPort: port,
 			Username:   user,
-			TLS:        tlsOpts,
 		}
 		if pw != "" {
 			ref := "cred:" + lineID
@@ -829,7 +823,7 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			ln.CredentialRef = ref
 		}
 		var warn string
-		if tlsOpts != nil && tlsOpts.Enabled {
+		if wantsTLS {
 			warn = fmt.Sprintf("Surge 节点 %q (%s) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", name, typ)
 		}
 		return ln, true, warn

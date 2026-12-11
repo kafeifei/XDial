@@ -217,8 +217,11 @@ func normalizeSourceID(opts ParseOptions) string {
 		}
 		return slug + "-" + shortHash(n, 6)
 	}
-	return "sub-import"
+	return unnamedImportSourceID
 }
+
+// unnamedImportSourceID is the ID of the source content imported without a name or link goes to.
+const unnamedImportSourceID = "sub-import"
 
 var nonSlugChars = regexp.MustCompile(`[^a-z0-9]+`)
 

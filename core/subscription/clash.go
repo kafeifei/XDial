@@ -1123,15 +1123,16 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			Server:     server,
 			ServerPort: port,
 			Username:   mapStr(pm, "username"),
-			TLS:        extractClashTLS(pm, false),
 		}
 		if pw := mapStr(pm, "password"); pw != "" {
 			ref := "cred:" + lineID
 			creds[ref] = pw
 			ln.CredentialRef = ref
 		}
+		// The line is imported as plain SOCKS, as the warning says: it carries no TLS settings the
+		// engine would not use anyway.
 		var warn string
-		if ln.TLS != nil && ln.TLS.Enabled {
+		if tlsOpts := extractClashTLS(pm, false); tlsOpts != nil && tlsOpts.Enabled {
 			warn = fmt.Sprintf("Clash 节点 %q (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", name)
 		}
 		return ln, true, warn

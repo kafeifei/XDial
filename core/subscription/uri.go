@@ -88,8 +88,12 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 				addWarning("已过滤订阅提示项: " + ln.Name)
 				continue
 			}
-			if ln.Type == model.LineTypeSOCKS && ln.TLS != nil && ln.TLS.Enabled {
-				addWarning(fmt.Sprintf("节点 %q (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", ln.Name))
+			if ln.Type == model.LineTypeSOCKS && ln.TLS != nil {
+				if ln.TLS.Enabled {
+					addWarning(fmt.Sprintf("节点 %q (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", ln.Name))
+				}
+				// Imported as plain SOCKS, as said: no TLS settings the engine would not use anyway.
+				ln.TLS = nil
 			}
 			lines = append(lines, ln)
 		}
