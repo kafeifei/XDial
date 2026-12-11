@@ -279,12 +279,14 @@ struct IOSConfigView: View {
     /// The fallback exit by name ("" is direct), with what is wrong with it when it can no longer be used.
     private static func fallbackExitName(_ scenario: XDialScenario, in library: XDialLibrary) -> String {
         let targetID = scenario.finalLineID.isEmpty ? XDialConstants.lineDirect : scenario.finalLineID
-        guard let reason = library.exitAvailability(forTargetID: targetID).reason else {
-            return library.displayName(forTargetID: targetID)
-        }
-        let isGone = library.lines.allSatisfy { $0.id != targetID } && library.groups.allSatisfy { $0.id != targetID }
         // A target that left the library has no name; its internal ID is never shown.
-        return isGone ? IOSTargetCatalog.deletedExitName : "已失效：\(library.displayName(forTargetID: targetID))（\(reason)）"
+        guard let name = library.knownTargetName(targetID) else {
+            return IOSTargetCatalog.deletedExitName
+        }
+        guard let reason = library.exitAvailability(forTargetID: targetID).reason else {
+            return name
+        }
+        return "已失效：\(name)（\(reason)）"
     }
 
     private var scenariosSection: some View {
@@ -1615,12 +1617,29 @@ private struct IOSSourceEditorSheet: View {
                 }
 
                 if let warnings = shown.importWarnings, !warnings.isEmpty {
-                    Section("导入提示") {
+                    // Warnings only (what needs attention); the notes of the import are the section below.
+                    Section("导入警告（\(warnings.count) 条）") {
                         ForEach(warnings, id: \.self) { warning in
                             Text(warning)
                                 .font(.caption)
                                 .foregroundStyle(XDialTheme.connecting)
                         }
+                    }
+                }
+
+                // What this source's latest import / refresh did, while the store still has it unread: neutral, never
+                // counted with the warnings. Not kept on the source.
+                if let notes = store.lastSubscriptionNotes, notes.sourceID == source.id, !notes.notes.isEmpty {
+                    Section {
+                        ForEach(Array(notes.notes.enumerated()), id: \.offset) { _, note in
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("提示（\(notes.notes.count) 条）")
+                    } footer: {
+                        Text("只是说明这次导入或刷新做了什么，不需要处理。")
                     }
                 }
             }
@@ -1802,7 +1821,7 @@ private struct IOSSubscriptionImportSheet: View {
                     Toggle("仅导入线路", isOn: $linesOnly)
                 } footer: {
                     Text(linesOnly
-                        ? "只导入线路（订阅里的节点），并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。"
+                        ? "只导入线路，并生成两个默认线路组（手动选择 / 自动选优）；不导入订阅自带的线路组、规则集和场景。"
                         : "除了线路，还会导入订阅自带的线路组和分流规则（规则集），并创建一个可直接使用的同名场景。")
                 }
 
@@ -1994,6 +2013,10 @@ private struct IOSLineEditorSheet: View {
 
     /// Switching protocols emptied a password / UUID / key that had been filled in; said out loud in the form.
     @State private var clearedCredentialsOnTypeChange = false
+    /// References of optional secrets the keychain had lost when the sheet opened that the user gave up with
+    /// "不再使用" (`lostSecretNote`): saving drops them (`clearedReferences` of the shared merge, matched by name; a
+    /// value typed into the field again wins). Emptied when the protocol changes: it was said about that protocol.
+    @State private var clearedSecretRefs: Set<String> = []
     /// The kind of TLS block the SNI / insecure / fingerprint inputs currently describe. It stays put while a
     /// protocol without TLS is selected, so going there and back does not lose what was typed.
     @State private var tlsInputsFamily: TLSFamily
@@ -2248,13 +2271,17 @@ private struct IOSLineEditorSheet: View {
     }
 
     var body: some View {
-        let problems = showsProblems ? checkedDraft().problems : []
+        // Worked out on every change once a save was refused, or while the opened line misses secrets: a lost secret
+        // this form has no input for (a pre-shared key, a Hysteria2 obfuscation password) is listed from the start.
+        let checkedProblems = showsProblems || openedWithLostSecrets ? checkedDraft().problems : []
+        let problems = showsProblems ? checkedProblems : []
         return NavigationStack {
             Form {
                 if existingLine != nil, currentLine == nil {
                     IOSDeletedElsewhereNotice(
                         kindName: "线路",
                         message: "这条线路已经不在配置库里了（被订阅刷新移除，或在别处删掉了）。保存时将另存为一条新的手动线路：换一个新的 ID，不再属于原来的订阅，填写的内容和密码都会带过去。"
+                            + (openedWithLostSecrets ? "钥匙串里已经丢失的密码或密钥带不过去，仍要重新填写（可选的也可以点「不再使用」）。" : "")
                     )
                 }
                 Section("基本信息") {
@@ -2277,7 +2304,7 @@ private struct IOSLineEditorSheet: View {
                     Toggle("启用该线路", isOn: $enabled)
                 }
 
-                otherProblemsSection(problems)
+                otherProblemsSection(showsProblems ? problems : checkedProblems.filter(Self.isLostSecretProblem))
                 protocolChangeNotes
 
                 if type == XDialConstants.lineTypeOpenConnect {
@@ -2313,7 +2340,7 @@ private struct IOSLineEditorSheet: View {
                         if hasUnsavedChanges {
                             confirmDiscard = true
                         } else {
-                            dismiss()
+                            close()
                         }
                     }
                 }
@@ -2331,8 +2358,24 @@ private struct IOSLineEditorSheet: View {
             hasUnsavedChanges: hasUnsavedChanges,
             isConfirming: $confirmDiscard,
             message: existingLine == nil ? "这条新线路还没有保存，离开后填写的内容会丢失。" : "这条线路的改动还没有保存，离开后会丢失。",
-            onDiscard: { dismiss() }
+            onDiscard: { close() }
         ))
+    }
+
+    /// Closes the sheet with every secret input emptied first, so Password AutoFill has nothing to offer to save in
+    /// "保存密码？" (see `proxyCredentialInput`). The fields are emptied one run-loop turn before the sheet goes; the
+    /// inputs are not read any more by then (a save has already handed its values to the store). A swipe-down is only
+    /// possible without unsaved input, and secrets the sheet merely shows were never offered for saving (measured).
+    private func close() {
+        secretInput = ""
+        totpSecretInput = ""
+        ocCookieInput = ""
+        tsAuthKeyInput = ""
+        wgPrivateKeyInput = ""
+        Task { @MainActor in
+            await Task.yield()
+            dismiss()
+        }
     }
 
     /// Every input of the form, secrets included; compared with how the sheet opened.
@@ -2347,7 +2390,7 @@ private struct IOSLineEditorSheet: View {
             ocFlavor, ocAuthGroup, ocTokenMode, ocDomainsText, totpSecretInput, ocCookieInput,
             tsControlURL, tsHostname, tsExitNode, tsDomainsText, tsAuthKeyInput,
             wgLocalAddressText, wgPrivateKeyInput, wgPeerServer, wgPeerPortText, wgPeerPublicKey, wgAllowedIPsText,
-            sshPrivateKeyInput
+            sshPrivateKeyInput, clearedSecretRefs.sorted().joined(separator: "\n")
         ]
     }
 
@@ -2388,6 +2431,8 @@ private struct IOSLineEditorSheet: View {
         sshUsesPrivateKey = inputs.sshUsesPrivateKey
         sshPrivateKeyInput = ""
         isReplacingSSHKey = false
+        // "不再使用" was said about the old protocol's secrets; it must not drop a value typed for the new one.
+        clearedSecretRefs.removeAll()
         // Stays up across further switches: until the stored protocol is selected again, nothing typed or
         // stored before is in the inputs.
         clearedCredentialsOnTypeChange = !returnsToStoredType && (hadCredentialInput || clearedCredentialsOnTypeChange)
@@ -2473,6 +2518,160 @@ private struct IOSLineEditorSheet: View {
         }
     }
 
+    // MARK: Lost secrets
+
+    /// The line this sheet opened misses a secret its protocol reads (the keychain no longer had it).
+    private var openedWithLostSecrets: Bool {
+        guard let existingLine else { return false }
+        return existingLine.credentialRefsInUse.contains { (openedSecrets[$0] ?? "").isEmpty }
+    }
+
+    /// A reference of the opened line, while the form still shows that protocol, whose secret the keychain no
+    /// longer had when the sheet opened (a credential reset, a lost keychain item): its field showed empty. Left
+    /// empty, the saved line keeps the reference and the shared rules ask to type it again.
+    private func lostSecretRef(_ ref: String?) -> String? {
+        guard let existingLine, existingLine.type == type,
+              let ref = ref?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+              (openedSecrets[ref] ?? "").isEmpty else {
+            return nil
+        }
+        return ref
+    }
+
+    /// The main reference of a TUIC line laid out as UUID + password whose password the keychain lost (the shared
+    /// `XDialEditorMerge.tuicLostPasswordReference`), while the form shows TUIC.
+    private var tuicLostPasswordReference: String? {
+        guard type == XDialConstants.lineTypeTUIC else {
+            return nil
+        }
+        return XDialEditorMerge.tuicLostPasswordReference(original: existingLine, openedSecrets: openedSecrets)
+    }
+
+    /// What the input of the main secret (`credential_ref`) holds and calls it, under the current protocol.
+    private var mainSecretField: (text: String, label: String) {
+        switch type {
+        case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
+            return (uuid, "UUID")
+        case XDialConstants.lineTypeTUIC:
+            return tuicLostPasswordReference == nil ? (uuid, "UUID") : (secretInput, "密码")
+        case XDialConstants.lineTypeSSH:
+            return (sshUsesPrivateKey ? sshPrivateKeyInput : secretInput, "密码或私钥")
+        default:
+            return (secretInput, "密码")
+        }
+    }
+
+    /// Whether the line can do without its main secret under the current protocol (the shared rules ask for it
+    /// otherwise): only then is "不再使用" offered for it.
+    private var mainSecretIsOptional: Bool {
+        switch type {
+        case XDialConstants.lineTypeShadowsocks:
+            return method.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "none"
+        case XDialConstants.lineTypeTrojan, XDialConstants.lineTypeAnyTLS,
+             XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
+            return false
+        case XDialConstants.lineTypeTUIC:
+            // The password next to a UUID on the line; a UUID-only line's secret IS its UUID.
+            return tuicLostPasswordReference != nil
+        default:
+            // Hysteria2, SOCKS, HTTP, SSH, OpenConnect.
+            return true
+        }
+    }
+
+    /// The opened VMess / VLESS line keeps its UUID in plain text on the line (no keychain reference).
+    private var hasPlainUUIDOnLine: Bool {
+        guard let existingLine, existingLine.type == type,
+              type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS else {
+            return false
+        }
+        return existingLine.uuid?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty != nil
+            && existingLine.credentialRef?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty == nil
+    }
+
+    /// Whether `lostSecretNote` shows for this secret (then the shared "请重新填写…：之前保存的值已经不在钥匙串里" is
+    /// left out of the problem rows next to it: the note says the same and offers the way out).
+    private func showsLostSecretNote(_ ref: String?, fieldText: String) -> Bool {
+        lostSecretRef(ref) != nil && fieldText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// `problems` for an input whose lost secret `lostSecretNote` already speaks about, without the shared message
+    /// that says it again.
+    private static func withoutLostSecretMessage(_ problems: [XDialEditorProblem], when noteShown: Bool) -> [XDialEditorProblem] {
+        noteShown ? problems.filter { !isLostSecretProblem($0) } : problems
+    }
+
+    /// The shared rules' "请重新填写…：之前保存的值已经不在钥匙串里".
+    private static func isLostSecretProblem(_ problem: XDialEditorProblem) -> Bool {
+        problem.message.hasSuffix("之前保存的值已经不在钥匙串里")
+    }
+
+    /// A WireGuard pre-shared key problem: this form has no input for any pre-shared key, so these are listed with
+    /// the problems about settings without an input (`otherProblemsSection`), never in the peer section.
+    private static func isPreSharedKeyProblem(_ problem: XDialEditorProblem) -> Bool {
+        problem.field == .wireGuardPeer && problem.message.contains("预共享密钥")
+    }
+
+    /// Under a secret input whose stored value is gone: says so and, for a secret the line can do without
+    /// (`optional`), offers to give it up ("不再使用", undoable), which saving turns into dropping the reference. A
+    /// required one can only be typed again; `withoutIt` says how to do without the feature that needs it, where
+    /// there is such a way; `afterGivingUp` what happens instead once it is given up. Typing a value supersedes all
+    /// of this. Nothing while the input holds text or the secret is still stored.
+    @ViewBuilder
+    private func lostSecretNote(
+        _ ref: String?,
+        label: String,
+        fieldText: String,
+        optional: Bool = true,
+        withoutIt: String? = nil,
+        afterGivingUp: String? = nil
+    ) -> some View {
+        if let ref = lostSecretRef(ref), fieldText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Also when the secret became required after it was given up (a mode switched on since): the shared
+            // rules then say what is missing, and this undoes it.
+            if clearedSecretRefs.contains(ref) {
+                HStack(spacing: 8) {
+                    Label(
+                        "保存后不再使用之前的\(label)" + (afterGivingUp.map { "，\($0)" } ?? ""),
+                        systemImage: "minus.circle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("撤销") {
+                        clearedSecretRefs.remove(ref)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("撤销，继续使用之前的\(label)")
+                }
+            } else if optional {
+                HStack(spacing: 8) {
+                    Label("钥匙串里已没有之前保存的\(label)，请重新填写", systemImage: "key.slash")
+                        .font(.caption)
+                        .foregroundStyle(XDialTheme.connecting)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("不再使用") {
+                        clearedSecretRefs.insert(ref)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("不再使用之前的\(label)")
+                }
+            } else {
+                Label(
+                    "钥匙串里已没有之前保存的\(label)，请重新填写" + (withoutIt.map { "；\($0)" } ?? ""),
+                    systemImage: "key.slash"
+                )
+                .font(.caption)
+                .foregroundStyle(XDialTheme.connecting)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     /// Fields the form has an input for with the current protocol; problems about any other field are listed in
     /// `otherProblemsSection`.
     private var inlineProblemFields: Set<XDialEditorProblem.Field> {
@@ -2505,24 +2704,45 @@ private struct IOSLineEditorSheet: View {
         return fields
     }
 
-    /// Problems about settings this form has no input for (they came with a subscription or from the CLI).
+    /// Problems about settings this form has no input for (they came with a subscription or from the CLI), and
+    /// secrets the keychain lost that it has no input for either (a WireGuard pre-shared key, a Hysteria2
+    /// obfuscation password): those can only be typed again, or their peer deleted, on the Mac.
     @ViewBuilder
     private func otherProblemsSection(_ problems: [XDialEditorProblem]) -> some View {
         let inline = inlineProblemFields
-        let others = problems.filter { !inline.contains($0.field) }
+        let others = problems.filter { !inline.contains($0.field) || Self.isPreSharedKeyProblem($0) }
         if !others.isEmpty {
+            let lost = others.filter(Self.isLostSecretProblem)
+            let hasPreSharedKey = lost.contains(where: Self.isPreSharedKeyProblem)
+            let hasOther = others.count > lost.count
             Section {
                 IOSFieldProblemRows(problems: others, fields: Set(others.map(\.field)))
             } header: {
                 Text("还需要修改")
             } footer: {
-                Text("这几项在本页没有对应的输入框（来自订阅或命令行）：请在 Mac 版或命令行里改，或者更新订阅。")
+                VStack(alignment: .leading, spacing: 4) {
+                    if !lost.isEmpty {
+                        Text(hasPreSharedKey
+                            ? "本页没有输入框，请在 Mac 上编辑这条线路：重新填写预共享密钥，或删除该 Peer。订阅来的线路刷新来源即可取回。"
+                            : "本页没有输入框，请在 Mac 上编辑这条线路重新填写。订阅来的线路刷新来源即可取回。")
+                    }
+                    if hasOther {
+                        Text(lost.isEmpty
+                            ? "这几项在本页没有对应的输入框（来自订阅或命令行）：请在 Mac 版或命令行里改，或者更新订阅。"
+                            : "其余几项在本页没有对应的输入框（来自订阅或命令行）：请在 Mac 版或命令行里改，或者更新订阅。")
+                    }
+                }
             }
         }
     }
 
     @ViewBuilder
     private func proxySection(_ problems: [XDialEditorProblem]) -> some View {
+        let main = mainSecretField
+        // The main secret's lost note (under the password input, or under the UUID where that is the secret) and the
+        // problem rows next to it without the shared message saying the same.
+        let mainNoteShown = showsLostSecretNote(existingLine?.credentialRef, fieldText: main.text)
+        let mainProblems = Self.withoutLostSecretMessage(problems, when: mainNoteShown)
         Section("服务器与凭据") {
             TextField("服务器地址", text: $server)
                 .textInputAutocapitalization(.never)
@@ -2537,7 +2757,16 @@ private struct IOSLineEditorSheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 // VMess / VLESS keep the UUID in the credential slot and have no password field.
-                IOSFieldProblemRows(problems: problems, fields: Self.hasPasswordField(type) ? [.uuid] : [.uuid, .secret])
+                IOSFieldProblemRows(problems: mainProblems, fields: Self.hasPasswordField(type) ? [.uuid] : [.uuid, .secret])
+                if hasPlainUUIDOnLine {
+                    // `XDialEditorMerge.lineUpdate` leaves a plain UUID where it is unless it is changed.
+                    Text("这条线路的 UUID 原本明文记在配置库里：不改动就原样保留；改了之后存到钥匙串。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !Self.hasPasswordField(type) {
+                    lostSecretNote(existingLine?.credentialRef, label: main.label, fieldText: main.text, optional: false)
+                }
             }
             if type == XDialConstants.lineTypeVLESS {
                 TextField("Flow（可选，如 xtls-rprx-vision）", text: $flow)
@@ -2558,10 +2787,19 @@ private struct IOSLineEditorSheet: View {
             }
             if type == XDialConstants.lineTypeSSH {
                 sshCredentialFields(showsLiveKeyHint: !showsProblems)
-                IOSFieldProblemRows(problems: problems, fields: [.secret])
+                IOSFieldProblemRows(problems: mainProblems, fields: [.secret])
             } else if Self.hasPasswordField(type) {
                 SecureField(secretFieldTitle, text: $secretInput)
-                IOSFieldProblemRows(problems: problems, fields: [.secret])
+                    .proxyCredentialInput()
+                IOSFieldProblemRows(problems: mainProblems, fields: [.secret])
+            }
+            if Self.hasPasswordField(type) {
+                lostSecretNote(
+                    existingLine?.credentialRef,
+                    label: main.label,
+                    fieldText: main.text,
+                    optional: mainSecretIsOptional
+                )
             }
         }
     }
@@ -2592,6 +2830,7 @@ private struct IOSLineEditorSheet: View {
 
         if !sshUsesPrivateKey {
             SecureField("密码（存于钥匙串）", text: $secretInput)
+                .proxyCredentialInput()
             if hasStoredSSHPrivateKey {
                 // The line has one credential slot: saving with the password option replaces the key.
                 Label("这条线路已保存了私钥：用密码方式保存后，私钥会被删除。要继续用私钥请切回“私钥”。", systemImage: "exclamationmark.circle")
@@ -2714,6 +2953,11 @@ private struct IOSLineEditorSheet: View {
 
     @ViewBuilder
     private func openConnectSection(_ problems: [XDialEditorProblem]) -> some View {
+        let passwordRef = existingLine?.credentialRef
+        let tokenRef = existingLine?.openconnect?.totpCredentialRef
+        let cookieRef = existingLine?.openconnect?.cookieRef
+        // A software token needs its secret (the shared rules say so): "不再使用" only without a token mode.
+        let tokenIsOptional = ocTokenMode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         Section("OpenConnect / AnyConnect") {
             TextField("网关地址 (server)", text: $server)
                 .textInputAutocapitalization(.never)
@@ -2726,12 +2970,30 @@ private struct IOSLineEditorSheet: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             SecureField("密码（可选，存于钥匙串）", text: $secretInput)
-            IOSFieldProblemRows(problems: problems, fields: [.secret])
+                .proxyCredentialInput()
+            IOSFieldProblemRows(
+                problems: Self.withoutLostSecretMessage(problems, when: showsLostSecretNote(passwordRef, fieldText: secretInput)),
+                fields: [.secret]
+            )
+            lostSecretNote(passwordRef, label: "密码", fieldText: secretInput)
             SecureField("TOTP 密钥（可选，存于钥匙串）", text: $totpSecretInput)
+                .proxyCredentialInput()
+            lostSecretNote(
+                tokenRef,
+                label: "TOTP 密钥",
+                fieldText: totpSecretInput,
+                optional: tokenIsOptional,
+                withoutIt: "不用软件令牌就把下面的 Token 模式清空"
+            )
             SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
+                .proxyCredentialInput()
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            IOSFieldProblemRows(problems: problems, fields: [.openConnectCookie])
+            IOSFieldProblemRows(
+                problems: Self.withoutLostSecretMessage(problems, when: showsLostSecretNote(cookieRef, fieldText: ocCookieInput)),
+                fields: [.openConnectCookie]
+            )
+            lostSecretNote(cookieRef, label: "Cookie", fieldText: ocCookieInput)
             Picker("网关类型 (flavor)", selection: $ocFlavor) {
                 if !Self.openConnectFlavors.contains(where: { $0.id == ocFlavor }) {
                     Text("\(ocFlavor)（原值）").tag(ocFlavor)
@@ -2747,7 +3009,10 @@ private struct IOSLineEditorSheet: View {
             TextField("Token 模式（totp / oidc 等）", text: $ocTokenMode)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            IOSFieldProblemRows(problems: problems, fields: [.openConnectToken])
+            IOSFieldProblemRows(
+                problems: Self.withoutLostSecretMessage(problems, when: showsLostSecretNote(tokenRef, fieldText: totpSecretInput)),
+                fields: [.openConnectToken]
+            )
             Toggle("禁用 UDP (no_udp)", isOn: $ocNoUDP)
             TextField("内网域名后缀（逗号分隔）", text: $ocDomainsText)
                 .textInputAutocapitalization(.never)
@@ -2786,7 +3051,20 @@ private struct IOSLineEditorSheet: View {
                 .keyboardType(.URL)
             IOSFieldProblemRows(problems: problems, fields: [.tailscaleControlURL])
             SecureField("Auth Key（留空则走浏览器扫码登录）", text: $tsAuthKeyInput)
-            IOSFieldProblemRows(problems: problems, fields: [.tailscaleAuthKey])
+                .proxyCredentialInput()
+            IOSFieldProblemRows(
+                problems: Self.withoutLostSecretMessage(
+                    problems,
+                    when: showsLostSecretNote(existingLine?.tailscale?.authKeyRef, fieldText: tsAuthKeyInput)
+                ),
+                fields: [.tailscaleAuthKey]
+            )
+            lostSecretNote(
+                existingLine?.tailscale?.authKeyRef,
+                label: "Auth Key",
+                fieldText: tsAuthKeyInput,
+                afterGivingUp: "连接时走浏览器扫码登录"
+            )
             TextField("Exit Node（可选，出口节点的 Tailscale IP 或主机名）", text: $tsExitNode)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -2807,7 +3085,15 @@ private struct IOSLineEditorSheet: View {
                 .autocorrectionDisabled()
             IOSFieldProblemRows(problems: problems, fields: [.wireGuardLocalAddress])
             SecureField("私钥（必填，存于钥匙串）", text: $wgPrivateKeyInput)
-            IOSFieldProblemRows(problems: problems, fields: [.wireGuardPrivateKey])
+                .proxyCredentialInput()
+            IOSFieldProblemRows(
+                problems: Self.withoutLostSecretMessage(
+                    problems,
+                    when: showsLostSecretNote(existingLine?.wireguard?.privateKeyRef, fieldText: wgPrivateKeyInput)
+                ),
+                fields: [.wireGuardPrivateKey]
+            )
+            lostSecretNote(existingLine?.wireguard?.privateKeyRef, label: "私钥", fieldText: wgPrivateKeyInput, optional: false)
             TextField("Peer 服务器地址（必填）", text: $wgPeerServer)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -2819,7 +3105,8 @@ private struct IOSLineEditorSheet: View {
             TextField("Allowed IPs（逗号分隔）", text: $wgAllowedIPsText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            IOSFieldProblemRows(problems: problems, fields: [.wireGuardPeer])
+            // Pre-shared keys have no input here: their problems are listed with `otherProblemsSection`.
+            IOSFieldProblemRows(problems: problems.filter { !Self.isPreSharedKeyProblem($0) }, fields: [.wireGuardPeer])
         } header: {
             Text("WireGuard 端点")
         } footer: {
@@ -2864,19 +3151,26 @@ private struct IOSLineEditorSheet: View {
                     openedSecrets: openedSecrets,
                     edited: edited,
                     editedSecrets: typed,
-                    current: current
+                    current: current,
+                    // Lost secrets given up with "不再使用", matched by name; a value typed again wins over it.
+                    clearedReferences: clearedSecretRefs
                 )
             } else {
                 // Gone meanwhile (a refresh removed it, or it was deleted elsewhere): saved as a new manual line with
-                // its own ID and its own copies of the secrets. Re-creating it under the old ID and references could
-                // write old secrets over a line that shares them, and the next refresh of its source would remove it
-                // again.
+                // its own ID and its own copies of the secrets, under reference names no line of the library holds.
+                // Re-creating it under the old ID and references could write old secrets over a line that shares
+                // them, and the next refresh of its source would remove it again. With the opened line, a secret
+                // lost when the sheet opened and left alone stays "missing" on the copy (asked for again) instead of
+                // quietly disappearing, unless it was given up with "不再使用".
                 isCopyOfDeletedLine = true
                 edit = XDialEditorMerge.lineCopy(
                     edited,
                     editedSecrets: typed,
                     fallbackSecrets: openedSecrets,
-                    newID: store.suggestedObjectID(basedOn: edited.name, kind: .line)
+                    newID: store.suggestedObjectID(basedOn: edited.name, kind: .line),
+                    in: store.library,
+                    original: opened,
+                    clearedReferences: clearedSecretRefs
                 )
             }
         } else {
@@ -2915,7 +3209,7 @@ private struct IOSLineEditorSheet: View {
             if checked.isCopyOfDeletedLine {
                 store.postNotice("原线路已不在配置库里，已另存为一条新的手动线路「\(checked.edit.line.name)」。")
             }
-            dismiss()
+            close()
         } catch {
             errorMessage = editorSaveFailureMessage(error, store: store)
         }
@@ -3069,19 +3363,27 @@ private struct IOSLineEditorSheet: View {
                 nextCreds[secretRef] = secretValue(uuid, ref: secretRef)
             }
         case XDialConstants.lineTypeTUIC:
-            // One credential slot per line: with a password the UUID has to stay inline (as the importer does);
-            // without one the UUID itself goes to the keychain. Without a UUID there is nothing to store.
-            if cleanUUID.isEmpty {
-                line.uuid = nil
-                line.credentialRef = nil
-            } else if cleanSecret.isEmpty {
-                line.uuid = nil
+            // The shared mapping of the two inputs (one credential slot per line): UUID + password (the UUID stays
+            // on the line, as the importer does), UUID only (the UUID itself goes to the keychain), or, when the
+            // opened line's password was lost and not given up with "不再使用", UUID + the lost password's
+            // reference with nothing written, so the rules ask for the password again instead of the UUID moving
+            // into the password's place. Without a UUID there is nothing to store.
+            let layout = XDialEditorMerge.tuicCredentialLayout(
+                uuid: uuid,
+                password: secretInput,
+                original: existingLine,
+                openedSecrets: openedSecrets,
+                clearedReferences: clearedSecretRefs
+            )
+            line.uuid = layout.uuid
+            if layout.mainSecret != nil {
                 line.credentialRef = secretRef
-                nextCreds[secretRef] = secretValue(uuid, ref: secretRef)
+                // Exactly what the input holds when it still shows the stored secret (`secretValue`).
+                nextCreds[secretRef] = secretValue(layout.uuid == nil ? uuid : secretInput, ref: secretRef)
+            } else if layout.keepsLostPassword {
+                line.credentialRef = existingLine?.credentialRef
             } else {
-                line.uuid = cleanUUID
-                line.credentialRef = secretRef
-                nextCreds[secretRef] = secretValue(secretInput, ref: secretRef)
+                line.credentialRef = nil
             }
         case XDialConstants.lineTypeSSH where sshUsesPrivateKey:
             let pasted = sshPrivateKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3441,7 +3743,10 @@ private struct IOSGroupEditorSheet: View {
         return NavigationStack {
             Form {
                 if existingGroup != nil, currentGroup == nil {
-                    IOSDeletedElsewhereNotice(kindName: "线路组")
+                    IOSDeletedElsewhereNotice(
+                        kindName: "线路组",
+                        message: "这个线路组已经不在配置库里了（被订阅刷新移除，或在别处删掉了）。保存时将另存为一个新的线路组：按名称换一个未被占用的 ID，成员和设置都按现在填写的内容。"
+                    )
                 }
                 infoSection(problems)
                 if isURLTest {
@@ -3780,8 +4085,10 @@ private struct IOSGroupEditorSheet: View {
 
     /// The group as a save would write it, and what is wrong with it: the tolerance field's text has to be a
     /// number of milliseconds; everything else is the shared group rules' verdict
-    /// (`XDialEditorValidation.problems(for:in:isNew:)`). `nil` group when the group is gone from the library.
-    private func checkedDraft() -> (group: XDialLineGroup?, problems: [XDialEditorProblem]) {
+    /// (`XDialEditorValidation.problems(for:in:isNew:)`). A group gone from the library while the sheet was open is
+    /// saved as a NEW group (`isCopyOfDeletedGroup`): the form's content under an ID derived from its name, clear of
+    /// every taken one.
+    private func checkedDraft() -> (group: XDialLineGroup, problems: [XDialEditorProblem], isCopyOfDeletedGroup: Bool) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var problems: [XDialEditorProblem] = []
 
@@ -3799,11 +4106,15 @@ private struct IOSGroupEditorSheet: View {
         // holds it NOW (`XDialEditorMerge.mergingGroup`): a line picked on the home screen moves `selected`, a
         // refresh or a delete changes members, and none of that is undone by a save that did not touch it.
         var group: XDialLineGroup
+        var isCopyOfDeletedGroup = false
         if let opened = existingGroup {
-            guard currentGroup != nil else {
-                return (nil, [])
-            }
             group = opened
+            if currentGroup == nil {
+                // Deleted elsewhere meanwhile: a new group of what is in the form, under an ID derived from its name
+                // (clear of every ID in use), checked as new. Nothing of the library's version is left to merge with.
+                isCopyOfDeletedGroup = true
+                group.id = store.suggestedObjectID(basedOn: cleanName, kind: .group)
+            }
         } else {
             group = XDialLineGroup(id: groupID, name: cleanName)
         }
@@ -3846,29 +4157,30 @@ private struct IOSGroupEditorSheet: View {
         problems += XDialEditorValidation.problems(
             for: group,
             in: store.library,
-            isNew: existingGroup == nil,
+            isNew: existingGroup == nil || isCopyOfDeletedGroup,
             toleranceText: isURLTest ? toleranceText : nil
         )
-        return (group, problems)
+        return (group, problems, isCopyOfDeletedGroup)
     }
 
     private func save() {
         errorMessage = nil
         let checked = checkedDraft()
-        guard let group = checked.group else {
-            errorMessage = "这个线路组已经不在配置库里了（在别处被删除），无法保存。"
-            return
-        }
+        let group = checked.group
         guard checked.problems.isEmpty else {
             showsProblems = true
             errorMessage = editorProblemsBannerText(checked.problems)
             return
         }
         do {
-            if existingGroup != nil {
+            if existingGroup != nil, !checked.isCopyOfDeletedGroup {
                 try store.upsertGroup(group)
             } else {
+                // Refuses an ID that a line, a group or the engine already uses instead of replacing it.
                 try store.createGroup(group)
+            }
+            if checked.isCopyOfDeletedGroup {
+                store.postNotice("原线路组已不在配置库里，已另存为新线路组「\(group.name)」。")
             }
             dismiss()
         } catch {
@@ -4519,6 +4831,30 @@ private struct IOSDeletedElsewhereNotice: View {
             .font(.callout)
             .foregroundStyle(XDialTheme.failed)
         }
+    }
+}
+
+// MARK: - Credential Inputs
+
+private extension View {
+    /// For the secret inputs of a line (proxy / gateway passwords, keys, tokens, cookies). These are not a website
+    /// login, but an untagged `SecureField` next to a text field is taken by Password AutoFill's heuristics for one.
+    /// Apple documents only the lever, not an off switch: without an explicit content type the system "uses heuristics
+    /// to identify the view's type", and setting `textContentType` explicitly steers them ("Enabling Password AutoFill
+    /// on a text input view", "About the Password AutoFill workflow"). Measured on the iOS 26.5 and 27.0 simulators
+    /// (temporary UI test, untagged baseline vs. this):
+    /// - untagged: in the OpenConnect form (user name right above the password) the field is treated as a new
+    ///   password: no keyboard comes up and every typed character replaces the field (only 1 character arrived); and
+    ///   saving lines asked "保存密码？" (4 of 7 saves), which would copy the secret into the Passwords app.
+    /// - `.oneTimeCode`: the keyboard comes up and every character arrives in all forms, paste from the edit menu
+    ///   still works, but the save prompt still came (3 of 7 saves): saving is decided by secure entry alone, whatever
+    ///   the content type (developer forum reports say the same of `.none` on iOS 17.4).
+    /// - `.oneTimeCode` plus emptying the secret inputs before the sheet closes (`IOSLineEditorSheet.close()`): no
+    ///   prompt in any save, cancel, discard or swipe-down; typing and paste unaffected.
+    /// The user name fields stay untagged on purpose: `.username` would only invite AutoFill. The one side effect of
+    /// `.oneTimeCode` is that a security code just received by SMS may be offered above the keyboard.
+    func proxyCredentialInput() -> some View {
+        textContentType(.oneTimeCode)
     }
 }
 

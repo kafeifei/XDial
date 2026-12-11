@@ -183,8 +183,10 @@ struct LineEditorSheet: View {
     @State private var username: String
     @State private var secretInput: String
     /// References of the opened line whose secret the keychain no longer has and that the user gave up
-    /// with "不再使用": saving drops them (`clearedReferences` of `XDialEditorMerge.lineUpdate`).
+    /// with "不再使用" (offered for optional secrets only): saving drops them (`clearedReferences` of
+    /// `XDialEditorMerge.lineUpdate`, matched by name; a value typed into the field afterwards wins).
     /// Without this an untouched empty field keeps its reference and the shared rules ask for it again.
+    /// Emptied by a protocol change: the choices were made for the protocol the line had.
     @State private var clearedSecretRefs: Set<String> = []
     /// Set when a protocol change emptied `secretInput` because the field now stands for something else.
     @State private var secretClearedNotice: String?
@@ -741,6 +743,8 @@ struct LineEditorSheet: View {
     }
 
     private func protocolDidChange(from previousType: String, to nextType: String) {
+        // "不再使用" was said about the old protocol's secrets; it must not drop a value typed for the new one.
+        clearedSecretRefs.removeAll()
         if existingLine == nil {
             tlsEnabled = Self.defaultTLSEnabled(for: nextType)
             // A port that is still the old protocol's pre-fill follows the protocol; a typed one stays.
@@ -809,14 +813,13 @@ struct LineEditorSheet: View {
         return ref
     }
 
-    /// The stored password of a TUIC line that keeps its UUID on the line (UUID + password layout),
-    /// when the keychain lost it.
-    private var tuicLostPasswordRef: String? {
-        guard type == XDialConstants.lineTypeTUIC,
-              existingLine?.uuid?.trimmed.nilIfEmpty != nil else {
+    /// The main reference of a TUIC line laid out as UUID + password whose password the keychain lost
+    /// (the shared `XDialEditorMerge.tuicLostPasswordReference`), while the form shows TUIC.
+    private var tuicLostPasswordReference: String? {
+        guard type == XDialConstants.lineTypeTUIC else {
             return nil
         }
-        return lostSecretRef(existingLine?.credentialRef)
+        return XDialEditorMerge.tuicLostPasswordReference(original: existingLine, openedSecrets: openedSecrets)
     }
 
     /// What the field of the main secret (`credential_ref`) holds and calls it, under the current protocol.
@@ -825,7 +828,7 @@ struct LineEditorSheet: View {
         case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
             return (uuid, "UUID")
         case XDialConstants.lineTypeTUIC:
-            return tuicLostPasswordRef == nil ? (uuid, "UUID") : (secretInput, "密码")
+            return tuicLostPasswordReference == nil ? (uuid, "UUID") : (secretInput, "密码")
         case XDialConstants.lineTypeSSH:
             return (sshUsesPrivateKey ? sshPrivateKeyDraft : secretInput, "密码或私钥")
         default:
@@ -833,13 +836,23 @@ struct LineEditorSheet: View {
         }
     }
 
-    /// Under a secret field whose stored value is gone: says so and offers to give the secret up
-    /// ("不再使用"), which saving turns into dropping the reference. Typing a value instead
-    /// supersedes it. Nothing while the field holds text or the secret is still stored.
+    /// Under a secret field whose stored value is gone: says so and, for a secret the line can do
+    /// without (`optional`), offers to give it up ("不再使用", undoable), which saving turns into
+    /// dropping the reference. A required one can only be typed again; `withoutIt` says how to do
+    /// without the feature that needs it, where there is such a way. Typing a value supersedes all of
+    /// this. Nothing while the field holds text or the secret is still stored.
     @ViewBuilder
-    private func lostSecretNote(_ ref: String?, label: String, fieldText: String) -> some View {
+    private func lostSecretNote(
+        _ ref: String?,
+        label: String,
+        fieldText: String,
+        optional: Bool = true,
+        withoutIt: String? = nil
+    ) -> some View {
         if let ref = lostSecretRef(ref), fieldText.trimmed.isEmpty {
             HStack(spacing: 8) {
+                // Also when the secret became required after it was given up (a mode switched on
+                // since): the shared rules then say what is missing, and this undoes it.
                 if clearedSecretRefs.contains(ref) {
                     Text("保存后不再使用之前的\(label)")
                         .font(.caption)
@@ -849,7 +862,7 @@ struct LineEditorSheet: View {
                         clearedSecretRefs.remove(ref)
                     }
                     .buttonStyle(.borderless)
-                } else {
+                } else if optional {
                     Label("钥匙串里已没有之前保存的\(label)，请重新填写", systemImage: "key.slash")
                         .font(.caption)
                         .foregroundStyle(XDialTheme.connecting)
@@ -859,16 +872,54 @@ struct LineEditorSheet: View {
                     }
                     .buttonStyle(.borderless)
                     .help("不再需要它就点这里：保存后这条线路不再引用它")
+                } else {
+                    Label(
+                        "钥匙串里已没有之前保存的\(label)，请重新填写" + (withoutIt.map { "；\($0)" } ?? ""),
+                        systemImage: "key.slash"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(XDialTheme.connecting)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
     }
 
-    /// The private key already in the keychain for this SSH line, if any. Never shown in the UI.
+    /// The opened VMess / VLESS line keeps its UUID in plain text on the line (no keychain reference).
+    private var hasPlainUUIDOnLine: Bool {
+        guard let existingLine, existingLine.type == type else {
+            return false
+        }
+        return existingLine.uuid?.trimmed.nilIfEmpty != nil && existingLine.credentialRef?.trimmed.nilIfEmpty == nil
+    }
+
+    /// Whether the line can do without its main secret under the current protocol (the shared rules
+    /// ask for it otherwise): only then is "不再使用" offered for it.
+    private var mainSecretIsOptional: Bool {
+        switch type {
+        case XDialConstants.lineTypeShadowsocks:
+            return method.trimmed.lowercased() == "none"
+        case XDialConstants.lineTypeTrojan,
+             XDialConstants.lineTypeAnyTLS,
+             XDialConstants.lineTypeVMess,
+             XDialConstants.lineTypeVLESS:
+            return false
+        case XDialConstants.lineTypeTUIC:
+            // The password next to a UUID on the line; a UUID-only line's secret IS its UUID.
+            return tuicLostPasswordReference != nil
+        default:
+            // Hysteria2, SOCKS, HTTP, SSH.
+            return true
+        }
+    }
+
+    /// The private key this SSH line had in the keychain when the sheet opened, if any. Never shown in
+    /// the UI. Read from what was captured then, not from the store: a line deleted meanwhile has its
+    /// secrets cleaned up, and "另存为新线路" (`lineCopy`) still has to copy the key.
     private var storedSSHPrivateKey: String? {
         guard let existingLine,
               existingLine.type == XDialConstants.lineTypeSSH,
-              let stored = existingLine.credentialRef.flatMap({ store.credentials[$0] }),
+              let stored = existingLine.credentialRef.flatMap({ openedSecrets[$0] }),
               XDialEditorValidation.looksLikeSSHPrivateKey(stored) else {
             return nil
         }
@@ -917,10 +968,18 @@ struct LineEditorSheet: View {
                     }
             }
             EditorProblemCaption(problems, .secret)
-            lostSecretNote(existingLine?.credentialRef, label: mainSecretField.label, fieldText: mainSecretField.text)
+            lostSecretNote(
+                existingLine?.credentialRef,
+                label: mainSecretField.label,
+                fieldText: mainSecretField.text,
+                optional: mainSecretIsOptional
+            )
             secretClearedNoticeText
             if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
-                Text("UUID 保存在钥匙串，不写入配置库明文。")
+                // `XDialEditorMerge.lineUpdate` leaves a plain UUID where it is unless it is changed.
+                Text(hasPlainUUIDOnLine
+                    ? "这条线路的 UUID 原本明文记在配置库里：不改动就原样保留；改了之后存到钥匙串。"
+                    : "UUID 保存在钥匙串，不写入配置库明文。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if type == XDialConstants.lineTypeTUIC {
@@ -1044,7 +1103,14 @@ struct LineEditorSheet: View {
                 }
                 if !obfsType.isEmpty {
                     SecureField("混淆密码（存于钥匙串）", text: $obfsPasswordInput)
-                    lostSecretNote(existingLine?.obfsPasswordRef, label: "混淆密码", fieldText: obfsPasswordInput)
+                    // Required while obfuscation is on; switching it off drops the lost password.
+                    lostSecretNote(
+                        existingLine?.obfsPasswordRef,
+                        label: "混淆密码",
+                        fieldText: obfsPasswordInput,
+                        optional: false,
+                        withoutIt: "不用混淆就把上面的“混淆”改为“不使用”"
+                    )
                 }
                 EditorProblemCaption(problems, .obfs)
                 TextField("上行带宽 (Mbps)", text: $upMbpsText, prompt: Text("留空则不限定（使用 BBR）"))
@@ -1336,7 +1402,14 @@ struct LineEditorSheet: View {
             }
             SecureField("令牌密钥（TOTP 等，可选，存于钥匙串）", text: $totpSecretInput)
             EditorProblemCaption(problems, .openConnectToken)
-            lostSecretNote(existingLine?.openconnect?.totpCredentialRef, label: "令牌密钥", fieldText: totpSecretInput)
+            // Required while a token mode is chosen (the engine refuses a software token without one).
+            lostSecretNote(
+                existingLine?.openconnect?.totpCredentialRef,
+                label: "令牌密钥",
+                fieldText: totpSecretInput,
+                optional: ocTokenMode.trimmed.isEmpty,
+                withoutIt: "不用软件令牌就把令牌模式改为“不使用软件令牌”"
+            )
             SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
             EditorProblemCaption(problems, .openConnectCookie)
             lostSecretNote(existingLine?.openconnect?.cookieRef, label: "Cookie", fieldText: ocCookieInput)
@@ -1417,7 +1490,7 @@ struct LineEditorSheet: View {
             EditorProblemCaption(problems, .wireGuardLocalAddress)
             SecureField("私钥（存于钥匙串）", text: $wgPrivateKeyInput)
             EditorProblemCaption(problems, .wireGuardPrivateKey)
-            lostSecretNote(existingLine?.wireguard?.privateKeyRef, label: "私钥", fieldText: wgPrivateKeyInput)
+            lostSecretNote(existingLine?.wireguard?.privateKeyRef, label: "私钥", fieldText: wgPrivateKeyInput, optional: false)
             TextField("MTU", text: $wgMTUText, prompt: Text("可选，留空使用引擎默认值"))
             EditorProblemCaption(problems, .extra)
             secretClearedNoticeText
@@ -1441,7 +1514,7 @@ struct LineEditorSheet: View {
            existingLine?.type == XDialConstants.lineTypeWireGuard,
            (existingLine?.wireguard?.peers.count ?? 0) > 1 {
             Section("其余 Peer") {
-                Text("这里只完整编辑第一个 Peer。其余 Peer 保存时原样保留；它们的预共享密钥丢失时可以在下面重新填写，也可以删掉不用的 Peer。要改它们的其它设置，请通过分享链接或订阅重新导入。")
+                Text("这里只完整编辑第一个 Peer。其余 Peer 保存时原样保留；它们的预共享密钥丢失时可以在下面重新填写或选择不再使用，也可以删掉不用的 Peer。要改它们的其它设置，请通过分享链接或订阅重新导入。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1508,13 +1581,17 @@ struct LineEditorSheet: View {
                 .buttonStyle(.borderless)
             }
             if entry.isPreSharedKeyMissing {
+                let input = wgExtraPeerPSKInputs[entry.index] ?? ""
                 SecureField(
-                    "第 \(entry.number) 个 Peer 的预共享密钥（之前保存的已丢失）",
+                    "第 \(entry.number) 个 Peer 的预共享密钥（可选，存于钥匙串）",
                     text: Binding(
                         get: { wgExtraPeerPSKInputs[entry.index] ?? "" },
                         set: { wgExtraPeerPSKInputs[entry.index] = $0 }
                     )
                 )
+                // Given up by its reference name, so removing other peers in the same save cannot make
+                // it land on another peer.
+                lostSecretNote(entry.peer.preSharedKeyRef, label: "第 \(entry.number) 个 Peer 的预共享密钥", fieldText: input)
             }
         }
     }
@@ -1672,8 +1749,8 @@ struct LineEditorSheet: View {
                     edited: built.draft.line,
                     editedSecrets: built.draft.credentials,
                     current: current,
-                    // A field typed into again after "不再使用" counts as retyped.
-                    clearedReferences: clearedSecretRefs.subtracting(built.draft.credentials.keys)
+                    // Matched by name; a field typed into again after "不再使用" wins over it.
+                    clearedReferences: clearedSecretRefs
                 )
             } else {
                 // Deleted while open: saved as a NEW manual line (`lineCopy`), never as the old one
@@ -1686,7 +1763,14 @@ struct LineEditorSheet: View {
                     built.draft.line,
                     editedSecrets: built.draft.credentials,
                     fallbackSecrets: openedSecrets,
-                    newID: store.suggestedObjectID(basedOn: built.draft.line.name, kind: .line)
+                    newID: store.suggestedObjectID(basedOn: built.draft.line.name, kind: .line),
+                    // Reference names some line of the library already holds are not handed to the copy.
+                    in: store.library,
+                    // A secret already lost when the sheet opened, left untouched and not given up with
+                    // "不再使用", gets a new reference without a value: the rules ask for it again,
+                    // as when saving over the line.
+                    original: existingLine,
+                    clearedReferences: clearedSecretRefs
                 )
             }
         } else {
@@ -1830,46 +1914,30 @@ struct LineEditorSheet: View {
         let cleanUUID = uuid.trimmed
         let cleanSecret = secretInput.trimmed
         var mainSecret: String?
+        /// The line keeps its main reference although nothing is written for it (a lost TUIC password).
+        var keepsLostMainReference = false
         switch type {
         case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
-            if let existingLine, existingLine.type == type,
-               let storedUUID = existingLine.uuid?.trimmed.nilIfEmpty,
-               existingLine.credentialRef?.trimmed.nilIfEmpty == nil,
-               cleanUUID == storedUUID {
-                // An untouched UUID kept in plain text on the line (an older library, another editor):
-                // left where it is, so saving an unchanged line writes nothing new.
-                line.uuid = storedUUID
-                mainSecret = nil
-            } else {
-                // Same shape as subscription imports: the UUID lives in the keychain only, and the
-                // compiler reads the credential whenever the plaintext `uuid` field is empty. Any text
-                // is a valid UUID here (upstream maps it to a UUIDv5); an empty one is reported by the
-                // shared rules.
-                line.uuid = nil
-                mainSecret = cleanUUID.nilIfEmpty
-            }
+            // Same shape as subscription imports: the UUID lives in the keychain only, and the compiler
+            // reads the credential whenever the plaintext `uuid` field is empty. Any text is a valid UUID
+            // here (upstream maps it to a UUIDv5); an empty one is reported by the shared rules. A line
+            // that has its UUID in plain text and is saved with it unchanged keeps it there
+            // (`XDialEditorMerge.lineUpdate`).
+            line.uuid = nil
+            mainSecret = cleanUUID.nilIfEmpty
         case XDialConstants.lineTypeTUIC:
-            if cleanUUID.isEmpty {
-                // Nothing to read as the UUID: the shared rules ask for it (a password alone would be
-                // taken for the UUID and reported as a malformed one).
-                line.uuid = nil
-                mainSecret = nil
-            } else if cleanSecret.isEmpty, let lostPasswordRef = tuicLostPasswordRef,
-                      !clearedSecretRefs.contains(lostPasswordRef) {
-                // The line has a password the keychain lost (the field showed empty and still is):
-                // it keeps its UUID + password layout and the password is asked for again, instead of
-                // the UUID silently taking the password's place. "不再使用" makes it UUID-only.
-                line.uuid = cleanUUID
-                mainSecret = nil
-            } else if cleanSecret.isEmpty {
-                line.uuid = nil
-                mainSecret = cleanUUID
-            } else {
-                // The model has a single `credential_ref`; with a password it holds the password,
-                // so the UUID has to stay on the line (imports produce the same layout).
-                line.uuid = cleanUUID
-                mainSecret = cleanSecret
-            }
+            // The shared mapping of the two fields: UUID + password, UUID-only, or (password lost and
+            // not given up with "不再使用") UUID + the lost password's reference, asked for again.
+            let layout = XDialEditorMerge.tuicCredentialLayout(
+                uuid: uuid,
+                password: secretInput,
+                original: existingLine,
+                openedSecrets: openedSecrets,
+                clearedReferences: clearedSecretRefs
+            )
+            line.uuid = layout.uuid
+            mainSecret = layout.mainSecret
+            keepsLostMainReference = layout.keepsLostPassword
         case XDialConstants.lineTypeSSH:
             line.uuid = nil
             if sshUsesPrivateKey {
@@ -1911,6 +1979,8 @@ struct LineEditorSheet: View {
             let ref = line.credentialRef?.trimmed.nilIfEmpty ?? "line:\(line.id):secret"
             line.credentialRef = ref
             lineCredentials[ref] = mainSecret
+        } else if keepsLostMainReference, let lostRef = existingLine?.credentialRef?.trimmed.nilIfEmpty {
+            line.credentialRef = lostRef
         } else {
             line.credentialRef = nil
         }

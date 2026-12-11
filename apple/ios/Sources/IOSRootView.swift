@@ -737,6 +737,8 @@ private struct IOSGlobalStatusBar: View {
     @State private var shownWarningReport: IOSSubscriptionWarningPresentation?
     /// The report the open sheet is showing, so closing it only clears that one (not a newer report).
     @State private var viewedWarningReport: SubscriptionWarningReport?
+    /// Same for the notes ("提示") of an import / refresh, shown in the same sheet.
+    @State private var viewedNotesReport: SubscriptionNotesReport?
 
     private static let noticeAutoDismissSeconds: UInt64 = 8
 
@@ -745,10 +747,12 @@ private struct IOSGlobalStatusBar: View {
         let errorText = actionError ?? store.lastError
         let noticeText = errorText == nil ? store.lastNotice : nil
         let warningReport = store.lastSubscriptionWarningReport
+        // What the import / refresh did, for information only: its own row, never counted with the warnings.
+        let notesReport = store.lastSubscriptionNotes.flatMap { $0.notes.isEmpty ? nil : $0 }
 
         // The container is always there (empty = no height) so the warning sheet outlives the rows that opened it.
         return VStack(spacing: 0) {
-            if showsPending || errorText != nil || noticeText != nil || warningReport != nil {
+            if showsPending || errorText != nil || noticeText != nil || warningReport != nil || notesReport != nil {
                 VStack(spacing: 8) {
                     if let errorText {
                         messageRow(errorText, symbol: "exclamationmark.triangle.fill", tint: XDialTheme.failed) {
@@ -769,6 +773,10 @@ private struct IOSGlobalStatusBar: View {
 
                     if let warningReport {
                         subscriptionWarningRow(warningReport)
+                    }
+
+                    if let notesReport {
+                        subscriptionNotesRow(notesReport)
                     }
 
                     if showsPending {
@@ -797,24 +805,74 @@ private struct IOSGlobalStatusBar: View {
             if let viewed = viewedWarningReport, store.lastSubscriptionWarningReport == viewed {
                 store.clearSubscriptionWarningReport()
             }
+            if let viewed = viewedNotesReport, store.lastSubscriptionNotes == viewed {
+                store.clearSubscriptionNotes()
+            }
             viewedWarningReport = nil
+            viewedNotesReport = nil
         }) { presentation in
-            IOSWarningListSheet(
-                title: "订阅警告",
-                summary: Self.warningHeadline(presentation.report),
-                warnings: presentation.report.warnings
-            )
+            switch presentation.content {
+            case .warnings(let report):
+                IOSWarningListSheet(
+                    title: "订阅警告",
+                    summary: Self.warningHeadline(report),
+                    warnings: report.warnings
+                )
+            case .notes(let report):
+                IOSWarningListSheet(
+                    title: "订阅提示",
+                    summary: Self.notesHeadline(report),
+                    warnings: report.notes
+                )
+            }
+        }
+    }
+
+    private static func operationName(_ operation: SubscriptionWarningReport.Operation) -> String {
+        switch operation {
+        case .imported: return "导入"
+        case .refreshed: return "刷新"
+        case .autoUpdated: return "自动更新"
         }
     }
 
     private static func warningHeadline(_ report: SubscriptionWarningReport) -> String {
-        let operation: String
-        switch report.operation {
-        case .imported: operation = "导入"
-        case .refreshed: operation = "刷新"
-        case .autoUpdated: operation = "自动更新"
+        "订阅「\(report.sourceName)」\(operationName(report.operation))时有 \(report.warnings.count) 条警告"
+    }
+
+    private static func notesHeadline(_ report: SubscriptionNotesReport) -> String {
+        "订阅「\(report.sourceName)」\(operationName(report.operation))时有 \(report.notes.count) 条提示"
+    }
+
+    /// The notes of the last import / refresh: neutral (nothing to fix), until looked at or dismissed.
+    private func subscriptionNotesRow(_ report: SubscriptionNotesReport) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(Self.notesHeadline(report))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Button("查看 \(report.notes.count) 条提示") {
+                    viewedNotesReport = report
+                    shownWarningReport = IOSSubscriptionWarningPresentation(content: .notes(report))
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderless)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("关闭") {
+                store.clearSubscriptionNotes()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderless)
+            .accessibilityLabel("关闭订阅提示")
         }
-        return "订阅「\(report.sourceName)」\(operation)时有 \(report.warnings.count) 条警告"
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     /// The notice only quotes the first two warnings and fades after a few seconds; this row stays until the
@@ -830,7 +888,7 @@ private struct IOSGlobalStatusBar: View {
                     .lineLimit(2)
                 Button(report.warnings.count > 1 ? "查看全部 \(report.warnings.count) 条警告" : "查看警告") {
                     viewedWarningReport = report
-                    shownWarningReport = IOSSubscriptionWarningPresentation(report: report)
+                    shownWarningReport = IOSSubscriptionWarningPresentation(content: .warnings(report))
                 }
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.borderless)
@@ -888,11 +946,18 @@ private struct IOSGlobalStatusBar: View {
 }
 
 private struct IOSSubscriptionWarningPresentation: Identifiable {
+    enum Content {
+        /// What needs attention (`AppStore.lastSubscriptionWarningReport`).
+        case warnings(SubscriptionWarningReport)
+        /// What the import / refresh did, for information only (`AppStore.lastSubscriptionNotes`).
+        case notes(SubscriptionNotesReport)
+    }
+
     let id = UUID()
-    let report: SubscriptionWarningReport
+    let content: Content
 }
 
-/// Full list behind a "查看全部 N 条警告" entry.
+/// Full list behind a "查看全部 N 条警告" / "查看 N 条提示" entry.
 private struct IOSWarningListSheet: View {
     let title: String
     let summary: String

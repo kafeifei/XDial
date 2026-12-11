@@ -137,9 +137,10 @@ public final class LibraryRecoveryModel {
     private(set) var errorMessage: String?
     /// Where the unreadable library file was moved to. Kept until the user dismisses the notice.
     private(set) var backupURL: URL?
-    /// What `resetUnreadableCredentials()` did: where the damaged data went and which lines need their
-    /// secrets again. Kept until the user dismisses it, since the lines stay unusable until then.
-    private(set) var credentialResetNotice: String?
+    /// Set by `resetCredentials`: the keychain item the damaged credential data was set aside as. While
+    /// set, `credentialResetFollowUp` reports the lines still missing a secret. Cleared when the user
+    /// dismisses the follow-up or once every line has its secrets again.
+    private(set) var credentialResetBackupAccount: String?
 
     public init(store: AppStore) {
         self.store = store
@@ -172,15 +173,17 @@ public final class LibraryRecoveryModel {
                 let backupAccount = try await store.resetUnreadableCredentials()
                 // Empty: the credentials turned out readable (or gone) and loading simply went on.
                 guard !backupAccount.isEmpty else { break }
-                // The store's notice names the lines to fix; it becomes the standing one here, so it
-                // is not shown a second time in the transient notice bar.
-                // (It is only written once loading went through.)
-                let storeNotice = store.isBootstrapped ? store.lastNotice : nil
-                credentialResetNotice = storeNotice
-                    ?? "钥匙串里的凭据数据已损坏，已重置（原数据另存为钥匙串条目「\(backupAccount)」）。请为用到密码的线路重新填写密码或密钥。"
-                if storeNotice != nil {
+                if store.isBootstrapped, store.linesMissingCredentials.isEmpty {
+                    // The store's own notice says that no line needs anything; it stays as it is.
+                    break
+                }
+                credentialResetBackupAccount = backupAccount
+                // The store's notice is a snapshot of the lines to fix (only written once loading went
+                // through). The follow-up says the same and keeps up with the lines filled in since.
+                if store.isBootstrapped {
                     store.clearNotice()
                 }
+                followMissingCredentials()
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -191,13 +194,93 @@ public final class LibraryRecoveryModel {
         backupURL = nil
     }
 
-    func dismissCredentialResetNotice() {
-        credentialResetNotice = nil
+    /// What is left to do after `resetCredentials`, computed from the lines as they are now: `nil` when
+    /// there is no reset to follow up, the library is not loaded, or no line is missing a secret.
+    var credentialResetFollowUp: CredentialResetFollowUp? {
+        guard let backupAccount = credentialResetBackupAccount, store.isBootstrapped else {
+            return nil
+        }
+        return CredentialResetFollowUp(
+            backupAccount: backupAccount,
+            missing: store.linesMissingCredentials,
+            sources: store.library.sources
+        )
+    }
+
+    func dismissCredentialResetFollowUp() {
+        credentialResetBackupAccount = nil
+    }
+
+    /// Ends the follow-up for good once every line has its secrets again, whether or not a window is
+    /// open to see it: a secret lost later for another reason is not "the reset" any more.
+    private func followMissingCredentials() {
+        guard credentialResetBackupAccount != nil else {
+            return
+        }
+        if store.isBootstrapped, store.linesMissingCredentials.isEmpty {
+            credentialResetBackupAccount = nil
+            return
+        }
+        withObservationTracking {
+            _ = store.isBootstrapped
+            _ = store.linesMissingCredentials
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.followMissingCredentials()
+            }
+        }
     }
 
     func revealBackupInFinder() {
         guard let backupURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([backupURL])
+    }
+}
+
+/// The lines still missing a secret after the damaged credentials were reset, and how to get each kind
+/// back. Built from `AppStore.linesMissingCredentials` every time it is shown, so it shrinks as lines are
+/// filled in. A line from a subscription gets its secret back by refreshing its source.
+struct CredentialResetFollowUp: Equatable {
+    let backupAccount: String
+    let missing: [XDialLine]
+    /// Names of the sources the subscription lines among `missing` come from, in library order.
+    let sourceNames: [String]
+    let manualCount: Int
+    let sourcedCount: Int
+
+    init?(backupAccount: String, missing: [XDialLine], sources: [XDialSource]) {
+        guard !missing.isEmpty else {
+            return nil
+        }
+        self.backupAccount = backupAccount
+        self.missing = missing
+        let sourced = missing.filter { !($0.sourceID ?? "").isEmpty }
+        let sourceIDs = Set(sourced.compactMap(\.sourceID))
+        sourceNames = sources.filter { sourceIDs.contains($0.id) }.map(\.name)
+        sourcedCount = sourced.count
+        manualCount = missing.count - sourced.count
+    }
+
+    var title: String {
+        "\(missing.count) 条线路需要重新填写密码或密钥"
+    }
+
+    /// Which lines, and what to do for each kind.
+    var detail: String {
+        let preview = missing.prefix(5).map { "「\($0.name)」" }.joined(separator: "、")
+        var parts = ["钥匙串里损坏的凭据已清除，线路本身都还在：\(preview)\(missing.count > 5 ? " 等" : "")。"]
+        if manualCount > 0 {
+            parts.append("手动添加的 \(manualCount) 条：在线路列表里编辑它（已标“需重新填写密码”），重新填写即可。")
+        }
+        if sourcedCount > 0 {
+            let names = sourceNames.map { "「\($0)」" }.joined(separator: "、")
+            parts.append("来自订阅的 \(sourcedCount) 条：刷新来源\(names)即可从订阅里重新取回；没有订阅地址的来源需要重新导入。")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    var backupNote: String {
+        "原数据另存为钥匙串条目「\(backupAccount)」。"
     }
 }
 

@@ -239,6 +239,9 @@ public struct TVRootView: View {
     /// 清单关闭（点按钮或按返回键都算）。订阅警告看过就清；
     /// 期间若又来了新一轮警告（比如自动更新），那一份留给用户下次再看。
     private func warningListClosed(_ list: TVWarningList) {
+        if case .subscriptionNotes(let report) = list.origin, store.lastSubscriptionNotes == report {
+            store.clearSubscriptionNotes()
+        }
         if case .subscriptionReport(let report) = list.origin,
            store.lastSubscriptionWarningReport == report {
             store.clearSubscriptionWarningReport()
@@ -839,6 +842,8 @@ private struct TVWarningList {
     enum Origin {
         case migration
         case subscriptionReport(SubscriptionWarningReport)
+        /// 订阅导入 / 刷新的「提示」（只是说明做了什么，不是警告，见 `AppStore.lastSubscriptionNotes`）。
+        case subscriptionNotes(SubscriptionNotesReport)
         case sourceImport
         case compile
     }
@@ -884,6 +889,21 @@ private struct TVWarningList {
             summary: "来源「\(report.sourceName)」最近一次\(operation)产生了 \(report.warnings.count) 条警告。"
                 + "有警告的条目通常是被跳过或降级处理的线路、线路组或规则。",
             warnings: report.warnings
+        )
+    }
+
+    /// 提示与警告分开列：不计入「N 条警告」，摘要里写明不需要处理。
+    static func subscriptionNotes(_ report: SubscriptionNotesReport) -> TVWarningList {
+        let operation = tvSubscriptionOperationName(report.operation)
+        return TVWarningList(
+            id: "subscription-notes-\(report.sourceID)",
+            origin: .subscriptionNotes(report),
+            title: "订阅提示 · \(report.sourceName)",
+            summary: "来源「\(report.sourceName)」最近一次\(operation)的 \(report.notes.count) 条提示。"
+                + "提示只是说明这次做了什么（比如保留了你改过的内容、新节点加进了哪个线路组），不是警告，不需要处理。",
+            warnings: report.notes,
+            emptyText: "没有提示。",
+            confirmTitle: "知道了"
         )
     }
 
@@ -1166,6 +1186,14 @@ private struct TVSharedBannersView: View {
         return report
     }
 
+    /// 订阅导入 / 刷新的提示：和警告分开，单独一条中性样式的横幅，不计入警告条数。
+    private var subscriptionNotes: SubscriptionNotesReport? {
+        guard let report = store.lastSubscriptionNotes, !report.notes.isEmpty else {
+            return nil
+        }
+        return report
+    }
+
     /// store 的通知。迁移刚完成时 store 会发一条「已从旧版配置库迁移…」，而下面的迁移横幅说的是同一件事，
     /// 横幅在就不再重复显示这条；凭据重置的通知同理（卡片在时不重复）。
     private var visibleNotice: String? {
@@ -1195,6 +1223,7 @@ private struct TVSharedBannersView: View {
             || visibleError != nil
             || visibleNotice != nil
             || subscriptionWarningReport != nil
+            || subscriptionNotes != nil
             || store.migrationSummary != nil
     }
 
@@ -1254,6 +1283,18 @@ private struct TVSharedBannersView: View {
                         actionTitle: "查看全部 \(report.warnings.count) 条警告",
                         onAction: { activeSheet = .warnings(.subscriptionReport(report)) },
                         onClose: { store.clearSubscriptionWarningReport() }
+                    )
+                    .focusSection()
+                }
+
+                if let notes = subscriptionNotes {
+                    messageBanner(
+                        text: "来源「\(notes.sourceName)」这次\(tvSubscriptionOperationName(notes.operation))另有 \(notes.notes.count) 条提示（不是警告，不需要处理）",
+                        symbol: "text.bubble",
+                        tint: .secondary,
+                        actionTitle: "查看 \(notes.notes.count) 条提示",
+                        onAction: { activeSheet = .warnings(.subscriptionNotes(notes)) },
+                        onClose: { store.clearSubscriptionNotes() }
                     )
                     .focusSection()
                 }
@@ -2269,6 +2310,14 @@ private struct TVSubscriptionsTabView: View {
     /// 来源行内直接展示的警告条数，超出的进「查看全部」。
     private static let inlineWarningCount = 2
 
+    /// 这个来源最近一次导入 / 刷新的提示（store 只留最近一份，看过或关掉横幅后就清掉）。
+    private func recentNotes(for source: XDialSource) -> SubscriptionNotesReport? {
+        guard let report = store.lastSubscriptionNotes, report.sourceID == source.id, !report.notes.isEmpty else {
+            return nil
+        }
+        return report
+    }
+
     private var sourcesSection: some View {
         let lineCountBySourceID = store.library.lines.reduce(into: [String: Int]()) { acc, line in
             if let sid = line.sourceID, !sid.isEmpty {
@@ -2342,6 +2391,13 @@ private struct TVSubscriptionsTabView: View {
                                     .buttonStyle(.bordered)
                                 }
 
+                                if let notes = recentNotes(for: source), notes.notes.count > Self.inlineWarningCount {
+                                    Button("查看全部 \(notes.notes.count) 条提示") {
+                                        activeSheet = .warnings(.subscriptionNotes(notes))
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+
                                 if let url = source.url, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Button("刷新") {
                                         Task { await refreshSource(source) }
@@ -2384,6 +2440,18 @@ private struct TVSubscriptionsTabView: View {
                                     Label(warning, systemImage: "exclamationmark.triangle")
                                         .font(.caption)
                                         .foregroundStyle(XDialTheme.connecting)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+
+                        if let notes = recentNotes(for: source) {
+                            // 提示与警告分开、用中性样式：只是说明最近一次导入 / 刷新做了什么。
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(notes.notes.prefix(Self.inlineWarningCount).enumerated()), id: \.offset) { _, note in
+                                    Label(note, systemImage: "info.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                         .lineLimit(2)
                                 }
                             }
@@ -4123,6 +4191,10 @@ private struct TVNewLineSheet: View {
     /// 保存时交给共享的三方合并（`XDialEditorMerge.lineUpdate`）认出哪些凭据框没动过：没动过的不写不删，
     /// 库里的值和引用原样保留（钥匙串里已经没有值的也一样）。放在 State 里，表单重建时不会被换成新值。
     @State private var openedSecrets: [String: String]
+    /// 用户对哪些丢失了值的凭据点了「不再使用」（引用名）。保存时作为 `clearedReferences` 交给共享合并：
+    /// 这条线路不再引用它们。只对共享规则允许不填的凭据提供（见 `LostSecret.canGiveUp`），可撤销；
+    /// 同一栏又填了新值时以新值为准（共享层保证）。换协议时清空（与 macOS 一致）：旧协议的凭据保存时本来就会清掉。
+    @State private var clearedSecretRefs: Set<String> = []
     /// 点过「保存」之后才显示校验问题，此后随输入实时更新（改对了就消失）。
     @State private var showsProblems = false
     /// 保存本身失败的原因：校验已通过，但 store 拒绝了（ID 冲突、写入失败……）。
@@ -4296,6 +4368,110 @@ private struct TVNewLineSheet: View {
         return TVLineTraits.sshUsesPrivateKey(editingLine, credentials: openedSecrets)
     }
 
+    /// 一份引用还在、钥匙串里却已经没有值的凭据（凭据重置、钥匙串条目丢失之后），打开表单时它的框是空的。
+    /// 框一直空着，保存时共享合并会保留引用，共享校验要求重新填写；可以不填的凭据还能选「不再使用」。
+    private struct LostSecret {
+        let ref: String
+        /// 说明里的叫法：「钥匙串里已没有之前保存的\(label)」。
+        let label: String
+        /// 对应输入框现在的内容；填了值就以新值为准，不再显示说明。
+        let fieldText: String
+        /// 共享校验允许这份凭据不填，才提供「不再使用」；必填的只能重新填写。
+        let canGiveUp: Bool
+        /// 不再使用它之后会怎样（接在说明后面）。
+        var giveUpEffect: String? = nil
+        /// 代替通用说明的话（SSH：电视上认不出它原来用的是密码还是私钥）。
+        var explanation: String? = nil
+        /// 主凭据丢的是 UUID（显示在 UUID 框下方），否则是密码（显示在密码框下方）。
+        var inUUIDField = false
+
+        var isShown: Bool {
+            fieldText.tvTrimmed.isEmpty
+        }
+    }
+
+    /// `ref` 是原线路上的引用、钥匙串里已没有它的值、表单仍是原协议时返回它。换了协议的话旧协议的凭据
+    /// 保存时本来就会清掉，不需要说明。
+    private func lostSecretRef(_ ref: String?) -> String? {
+        guard let editingLine, editingLine.type == lineType, isTypeEditable,
+              let ref = ref?.tvTrimmed.tvNilIfEmpty, openedSecrets[ref] == nil else {
+            return nil
+        }
+        return ref
+    }
+
+    /// 主凭据（`credential_ref`）丢失：它对应哪个输入框、叫什么、能不能不填（与共享校验同一口径：
+    /// Shadowsocks（加密方式 none 除外）、Trojan、AnyTLS 的密码与 VLESS / VMess / 只有 UUID 的 TUIC 的 UUID 必填）。
+    private var lostMainSecret: LostSecret? {
+        guard let editingLine, let ref = lostSecretRef(editingLine.credentialRef) else {
+            return nil
+        }
+        let hasPlainUUID = !(editingLine.uuid ?? "").tvTrimmed.isEmpty
+        switch lineType {
+        case XDialConstants.lineTypeVLESS, XDialConstants.lineTypeVMess:
+            // 线路上还有明文 UUID 时 UUID 框照常显示它，保存时由它补上凭据，不用说明。
+            return hasPlainUUID ? nil : LostSecret(ref: ref, label: "UUID", fieldText: uuid, canGiveUp: false, inUUIDField: true)
+        case XDialConstants.lineTypeTUIC:
+            // 「UUID 明文 + 密码」丢的是密码（可选）；只有 UUID 的线路丢的就是 UUID 本身（必填）。
+            return hasPlainUUID
+                ? LostSecret(ref: ref, label: "密码", fieldText: secret, canGiveUp: true,
+                             giveUpEffect: "这条线路改为只用 UUID 认证")
+                : LostSecret(ref: ref, label: "UUID", fieldText: uuid, canGiveUp: false, inUUIDField: true)
+        case XDialConstants.lineTypeShadowsocks:
+            return LostSecret(ref: ref, label: "密码", fieldText: secret, canGiveUp: ssMethod == "none")
+        case XDialConstants.lineTypeTrojan, XDialConstants.lineTypeAnyTLS:
+            return LostSecret(ref: ref, label: "密码", fieldText: secret, canGiveUp: false)
+        case XDialConstants.lineTypeSSH:
+            // 附加参数里写明了私钥的线路不显示密码框（见 `editsPrivateKeySSH`），丢失的问题列在保存按钮旁。
+            guard !editsPrivateKeySSH else { return nil }
+            // 判断「用私钥」靠的正是丢掉的那份值，电视上认不出它原来用的是密码还是私钥，两种情况都说清楚。
+            return LostSecret(
+                ref: ref,
+                label: "密码或私钥",
+                fieldText: secret,
+                canGiveUp: true,
+                explanation: Self.sshLostCredentialText
+            )
+        default:
+            // Hysteria2、SOCKS5、HTTP、OpenConnect 的密码都可以不填。
+            return LostSecret(ref: ref, label: "密码", fieldText: secret, canGiveUp: true)
+        }
+    }
+
+    private var lostUUID: LostSecret? {
+        lostMainSecret.flatMap { $0.inUUIDField ? $0 : nil }
+    }
+
+    private var lostPassword: LostSecret? {
+        lostMainSecret.flatMap { $0.inUUIDField ? nil : $0 }
+    }
+
+    private var lostTailscaleAuthKey: LostSecret? {
+        lostSecretRef(editingLine?.tailscale?.authKeyRef).map {
+            LostSecret(ref: $0, label: "Auth Key", fieldText: tailscaleAuthKey, canGiveUp: true,
+                       giveUpEffect: "连接时改为在电视上扫码登录")
+        }
+    }
+
+    private var lostOpenConnectTOTP: LostSecret? {
+        lostSecretRef(editingLine?.openconnect?.totpCredentialRef).map {
+            LostSecret(ref: $0, label: "令牌密钥", fieldText: ocTOTPInput, canGiveUp: true,
+                       giveUpEffect: editingLine?.openconnect?.tokenMode?.tvTrimmed.tvNilIfEmpty == nil
+                           ? nil : "软件令牌一并关闭，不再自动填动态码")
+        }
+    }
+
+    private var lostOpenConnectCookie: LostSecret? {
+        lostSecretRef(editingLine?.openconnect?.cookieRef).map {
+            LostSecret(ref: $0, label: "Cookie", fieldText: ocCookieInput, canGiveUp: true)
+        }
+    }
+
+    /// 私钥 SSH 线路的凭据丢失后，电视上认不出它原来用私钥（依据就是丢掉的那份值），密码框照常显示；
+    /// 这句话说明两种情况各该怎么办。输入框下方的说明与保存按钮旁的问题用同一句。
+    private static let sshLostCredentialText =
+        "这条线路原来的凭据已丢失：如果它用的是私钥，请到 Mac 或 iPhone 上重新粘贴私钥；用密码的话可在这里填写"
+
     /// 正在编辑的线路在库里的现值；编辑期间被删掉了就是 nil（保存时会按表单内容重新创建）。
     private var currentLine: XDialLine? {
         guard let editingLine else { return nil }
@@ -4313,7 +4489,8 @@ private struct TVNewLineSheet: View {
             name, lineType, server, portText, username,
             uuid, secret, tailscaleAuthKey, ocCookieInput, ocTOTPInput,
             ssMethod, tlsServerName, tailscaleHostname, tailscaleControlURL,
-            String(tlsEnabled), String(tlsInsecure), String(tailscaleAcceptRoutes), String(useAsFinal)
+            String(tlsEnabled), String(tlsInsecure), String(tailscaleAcceptRoutes), String(useAsFinal),
+            clearedSecretRefs.sorted().joined(separator: "\n")
         ]
     }
 
@@ -4468,27 +4645,35 @@ private struct TVNewLineSheet: View {
     /// - 编辑：交给共享的三方合并 `XDialEditorMerge.lineUpdate`——用户在表单上改过的字段和凭据写到库里这条线路的
     ///   现值上；没改过的字段跟随库里（编辑期间别处改过的不会被打开时的旧值盖掉）；没动过的凭据框不写不删
     ///  （钥匙串里已经没有值、显示为空、仍为空的也一样，引用保留）；把显示过值的凭据框清空 = 删除这份凭据；
-    ///   换了协议时只属于旧协议的字段和凭据一并清掉。电视端没有「清除」按钮，清空凭据只靠把显示过值的框删空，
-    ///   所以不需要 `clearedReferences`。
+    ///   换了协议时只属于旧协议的字段和凭据一并清掉。钥匙串里已经没有值的凭据，用户点了「不再使用」的
+    ///  （`clearedSecretRefs`）作为 `clearedReferences` 交给合并：这条线路不再引用它；同一栏又填了新值时以新值为准。
     /// - 编辑期间线路在别处被删掉了：另存为一条新的手动线路（三端统一，共享的 `XDialEditorMerge.lineCopy`）：
     ///   按名称推导一个没被占用的新 ID，用自己的引用名并复制凭据值（表单里的值优先，其次是打开时读到的值），
     ///   脱离原来的来源。不沿用原 ID 和原引用名：原引用若与别的线路共用，写回旧值会盖掉别人的密码。
+    ///   打开时就已丢失、没动过也没选「不再使用」的凭据，副本保留它（新引用名、没有值），校验要求重填。
     private func makeSave() -> LineSave {
+        let cleared = clearedSecretRefs
         guard let original = editingLine else {
-            let draft = makeDraft(base: nil)
+            let draft = makeDraft(base: nil, cleared: [])
             return LineSave(
                 edit: XDialLineEdit(line: draft.line, credentials: draft.secrets, isNew: true),
                 inputProblems: draft.inputProblems
             )
         }
-        let draft = makeDraft(base: original)
+        let draft = makeDraft(base: original, cleared: cleared)
         guard let current = currentLine else {
             let newID = store.library.uniqueID(basedOn: draft.line.name, kind: .line)
+            // 传入配置库：新线路的引用名会避开库里别的线路已经在用的名字，不会盖掉它们的密码。
+            // 传入打开时的线路和「不再使用」的引用：打开时值已丢失、框没动、没选「不再使用」的凭据，
+            // 副本照样挂上（新引用名、不写值），由共享校验要求重填，不会被悄悄去掉（与 `lineUpdate` 一致）。
             let edit = XDialEditorMerge.lineCopy(
                 draft.line,
                 editedSecrets: draft.secrets,
                 fallbackSecrets: openedSecrets,
-                newID: newID
+                newID: newID,
+                in: store.library,
+                original: original,
+                clearedReferences: cleared
             )
             return LineSave(edit: edit, inputProblems: draft.inputProblems)
         }
@@ -4497,7 +4682,8 @@ private struct TVNewLineSheet: View {
             openedSecrets: openedSecrets,
             edited: draft.line,
             editedSecrets: draft.secrets,
-            current: current
+            current: current,
+            clearedReferences: cleared
         )
         return LineSave(edit: edit, inputProblems: draft.inputProblems)
     }
@@ -4519,6 +4705,13 @@ private struct TVNewLineSheet: View {
     /// SSH 密码框里粘进了私钥：共享层照常拦下（单行输入保不住私钥的换行），但它给的办法是「切到私钥方式」，
     /// 电视端没有这个方式，换成电视上做得到的说法。拦不拦仍由共享层决定。
     private func adaptedForTV(_ problem: XDialEditorProblem) -> XDialEditorProblem {
+        // SSH 凭据丢失：共享层说「请重新填写密码或私钥」，电视上填不了私钥，换成两种情况各自的办法。
+        if problem.field == .secret,
+           lineType == XDialConstants.lineTypeSSH,
+           let lost = lostMainSecret, lost.isShown, !clearedSecretRefs.contains(lost.ref),
+           problem.message.contains("不在钥匙串里") {
+            return XDialEditorProblem(.secret, Self.sshLostCredentialText)
+        }
         if problem.field == .secret,
            lineType == XDialConstants.lineTypeSSH,
            !editsPrivateKeySSH,
@@ -4680,6 +4873,44 @@ private struct TVNewLineSheet: View {
         }
     }
 
+    /// 凭据框下方：钥匙串里已没有它之前保存的值、框也还空着时说明情况；可以不填的凭据再给一个「不再使用」
+    ///（保存时这条线路不再引用它），点过之后可以撤销。框里填了新值就不显示，以新值为准。
+    /// 点过保存之后说明改用错误样式：这时它就是挡住保存的那个问题（同一件事不在下方重复列）。
+    @ViewBuilder
+    private func lostSecretRows(_ lost: LostSecret?) -> some View {
+        if let lost, lost.isShown {
+            if clearedSecretRefs.contains(lost.ref) {
+                TVFormFeedbackRow(
+                    message: "保存后不再使用之前的\(lost.label)" + (lost.giveUpEffect.map { "：\($0)" } ?? "") + "。",
+                    style: .note
+                )
+                Button("撤销「不再使用」，改为重新填写") {
+                    clearedSecretRefs.remove(lost.ref)
+                }
+            } else {
+                let base = lost.explanation ?? "钥匙串里已没有之前保存的\(lost.label)，请重新填写"
+                let hint = lost.canGiveUp
+                    ? "；不再需要它的话选下方的「不再使用」" + (lost.giveUpEffect.map { "（\($0)）" } ?? "")
+                    : ""
+                TVFormFeedbackRow(message: base + hint, style: showsProblems ? .error : .note)
+                if lost.canGiveUp {
+                    Button("不再使用之前的\(lost.label)") {
+                        clearedSecretRefs.insert(lost.ref)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 某个凭据框下方要列的共享校验问题：`lost` 的说明正显示着时，「之前保存的值已经不在钥匙串里」那条
+    /// 说的是同一件事，不再重复（表单末尾的问题清单照常列全）。
+    private func fieldProblems(_ problems: [XDialEditorProblem], lost: LostSecret?) -> [XDialEditorProblem] {
+        guard let lost, lost.isShown, !clearedSecretRefs.contains(lost.ref) else {
+            return problems
+        }
+        return problems.filter { !$0.message.contains("不在钥匙串里") && $0.message != Self.sshLostCredentialText }
+    }
+
     private func tailscaleSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("Tailscale 配置") {
             TextField("主机名（可选，如 apple-tv）", text: $tailscaleHostname)
@@ -4689,7 +4920,8 @@ private struct TVNewLineSheet: View {
                 .keyboardType(.URL)
             tvProblemRows(problems, fields: [.tailscaleControlURL])
             SecureField("Auth Key（可选，留空则在电视扫码登录）", text: $tailscaleAuthKey)
-            tvProblemRows(problems, fields: [.tailscaleAuthKey])
+            lostSecretRows(lostTailscaleAuthKey)
+            tvProblemRows(fieldProblems(problems, lost: lostTailscaleAuthKey), fields: [.tailscaleAuthKey])
             Toggle("接受子网路由 (accept_routes)", isOn: $tailscaleAcceptRoutes)
         }
     }
@@ -4735,22 +4967,26 @@ private struct TVNewLineSheet: View {
             if TVLineTraits.usesUUID(lineType) {
                 TextField(uuidTitle, text: $uuid)
                     .autocorrectionDisabled()
-                tvProblemRows(problems, fields: [.uuid])
+                lostSecretRows(lostUUID)
+                tvProblemRows(fieldProblems(problems, lost: lostUUID), fields: [.uuid])
             }
 
             // 用私钥登录的 SSH 线路不给密码框：它的凭据电视端不动。
             if TVLineTraits.usesPassword(lineType) && !editsPrivateKeySSH {
                 SecureField(passwordTitle, text: $secret)
-                tvProblemRows(problems, fields: [.secret])
+                lostSecretRows(lostPassword)
+                tvProblemRows(fieldProblems(problems, lost: lostPassword), fields: [.secret])
             }
 
             if isOpenConnect {
                 SecureField("TOTP 密钥（可选，用于自动填动态码）", text: $ocTOTPInput)
                     .autocorrectionDisabled()
-                tvProblemRows(problems, fields: [.openConnectToken])
+                lostSecretRows(lostOpenConnectTOTP)
+                tvProblemRows(fieldProblems(problems, lost: lostOpenConnectTOTP), fields: [.openConnectToken])
                 SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
                     .autocorrectionDisabled()
-                tvProblemRows(problems, fields: [.openConnectCookie])
+                lostSecretRows(lostOpenConnectCookie)
+                tvProblemRows(fieldProblems(problems, lost: lostOpenConnectCookie), fields: [.openConnectCookie])
             }
         }
     }
@@ -4883,6 +5119,8 @@ private struct TVNewLineSheet: View {
         tailscaleAuthKey = secrets.tailscaleAuthKey
         ocCookieInput = secrets.cookie
         ocTOTPInput = secrets.totp
+        // 「不再使用」只对原协议下丢失的凭据有意义；换回原协议时重新显示说明，由用户再选。
+        clearedSecretRefs = []
 
         // 端口还是上一个协议的预填值（或空着）就跟着换成新协议的预填值；用户自己填的不动。规则在共享层。
         portText = XDialEditorValidation.portTextAfterTypeChange(portText, from: previousType, to: nextType)
@@ -5092,7 +5330,8 @@ private struct TVNewLineSheet: View {
     /// 只改用户在表单上改过的字段，再交给 `makeSave()` 做三方合并；新建时从一条空线路开始。
     /// 这里只做「输入 → 字段」的搬运和纯输入层面的处理（去空白、端口文本转数字）；
     /// 填得对不对全部由 `problems(for:)` 里的共享校验判断。
-    private func makeDraft(base: XDialLine?) -> LineDraft {
+    /// `cleared`：用户点了「不再使用」的引用名（TUIC 的凭据排布与 OpenConnect 的令牌模式要据此决定）。
+    private func makeDraft(base: XDialLine?, cleared: Set<String>) -> LineDraft {
         let library = store.library
         let cleanName = name.tvTrimmed
 
@@ -5184,20 +5423,27 @@ private struct TVNewLineSheet: View {
                 secrets[secretRef] = cleanUUID
             }
         case XDialConstants.lineTypeTUIC:
-            // 一条线路只有一个凭据位（与 macOS、iOS 一致）：有密码时凭据存密码，UUID 只能放明文（导入也是这样）；
-            // 没有密码时 UUID 本身进钥匙串，绝不挪到配置库明文里。UUID 没填就什么都不存：
-            // 只挂一个密码的话，编译器会把它当成 UUID，报出叫人看不懂的错。
-            if cleanUUID.isEmpty {
-                line.uuid = nil
-                line.credentialRef = nil
-            } else if cleanSecret.isEmpty {
-                line.uuid = nil
+            // 两个输入框怎么落到线路上由共享的 `tuicCredentialLayout` 决定（三端一致）：有密码时 UUID 放明文、
+            // 凭据存密码；没有密码时 UUID 本身进钥匙串；UUID 没填什么都不存。原线路「UUID 明文 + 密码」而密码
+            // 已不在钥匙串里、密码框仍空着时，保持这个排布、保留密码的引用，由共享规则要求重填——
+            // 不会把 UUID 挪进密码的位置（那样「需重新填写密码」的标记会消失，线路也连不上）。
+            let layout = XDialEditorMerge.tuicCredentialLayout(
+                uuid: cleanUUID,
+                password: cleanSecret,
+                original: base,
+                openedSecrets: openedSecrets,
+                clearedReferences: cleared
+            )
+            line.uuid = layout.uuid.flatMap { Self.editedText(line.uuid, input: $0) }
+            if let mainSecret = layout.mainSecret {
                 line.credentialRef = secretRef
-                secrets[secretRef] = cleanUUID
+                // 没动过的框交出打开时的原值（连首尾空白），共享合并才认得出没改。
+                secrets[secretRef] = mainSecret == cleanSecret.tvTrimmed ? cleanSecret
+                    : (mainSecret == cleanUUID.tvTrimmed ? cleanUUID : mainSecret)
+            } else if layout.keepsLostPassword {
+                line.credentialRef = base?.credentialRef
             } else {
-                line.uuid = Self.editedText(line.uuid, input: cleanUUID)
-                line.credentialRef = secretRef
-                secrets[secretRef] = cleanSecret
+                line.credentialRef = nil
             }
         default:
             if keepsSSHPrivateKey {
@@ -5223,6 +5469,15 @@ private struct TVNewLineSheet: View {
                 secrets[ref] = cleanCookie
             }
             let cleanTOTP = credentialInput(ocTOTPInput, loaded: loadedSecrets.totp)
+            // 电视上没有令牌模式的开关：用户不再用令牌密钥（把显示过的密钥删空，或对丢失的点了「不再使用」）时，
+            // 软件令牌一起关掉，否则共享规则会以「选了令牌模式就要填密钥」拦下，而电视上改不了令牌模式。
+            // 密钥框只是因为钥匙串里没了值而空着、用户没动它时不算，令牌模式照旧。
+            let totpRef = oc.totpCredentialRef?.tvTrimmed.tvNilIfEmpty
+            let givesUpTOTP = cleanTOTP.isEmpty
+                && (!loadedSecrets.totp.isEmpty || totpRef.map(cleared.contains) == true)
+            if givesUpTOTP, oc.tokenMode != nil {
+                oc.tokenMode = nil
+            }
             if cleanTOTP.isEmpty {
                 oc.totpCredentialRef = nil
             } else {

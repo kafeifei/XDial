@@ -149,14 +149,23 @@ public struct WorkspaceWindowView: View {
         }
     }
 
-    /// A complete warning list shown in a sheet ("查看全部 N 条警告").
+    /// A complete warning list shown in a sheet ("查看全部 N 条警告"), or the notes of an import
+    /// ("查看 N 条提示"), which use the same list.
     private struct WarningListContent: Identifiable {
+        /// What closing the sheet marks as read in the store.
+        enum ReadReport {
+            case none
+            /// `AppStore.lastSubscriptionWarningReport`.
+            case subscriptionWarnings
+            /// `AppStore.lastSubscriptionNotes`.
+            case subscriptionNotes
+        }
+
         let id = UUID()
         let title: String
         let subtitle: String
         let warnings: [String]
-        /// The list belongs to `AppStore.lastSubscriptionWarningReport`, which is cleared once it was read.
-        let clearsSubscriptionReportOnClose: Bool
+        let clearsOnClose: ReadReport
     }
 
     enum LineSheetTarget: Identifiable {
@@ -317,8 +326,8 @@ public struct WorkspaceWindowView: View {
             libraryBackupNoticeBar(backupURL)
         }
 
-        if let notice = recovery.credentialResetNotice {
-            credentialResetNoticeBar(notice)
+        if let followUp = recovery.credentialResetFollowUp {
+            credentialResetNoticeBar(followUp)
         }
 
         if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
@@ -369,6 +378,11 @@ public struct WorkspaceWindowView: View {
 
         if let report = store.lastSubscriptionWarningReport {
             subscriptionWarningBar(report)
+        }
+
+        // Kept apart from the warnings: what the import did, nothing to fix.
+        if let notes = store.lastSubscriptionNotes, !notes.notes.isEmpty {
+            subscriptionNotesBar(notes)
         }
     }
 
@@ -447,24 +461,31 @@ public struct WorkspaceWindowView: View {
         .background(XDialTheme.connecting.opacity(0.12))
     }
 
-    /// Stays until closed: the lines it names cannot connect until their secrets are entered again.
-    private func credentialResetNoticeBar(_ notice: String) -> some View {
-        HStack(spacing: 10) {
+    /// Stays until closed or until every line has its secrets again; follows the lines still missing one.
+    private func credentialResetNoticeBar(_ followUp: CredentialResetFollowUp) -> some View {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: "key.slash")
                 .foregroundStyle(XDialTheme.connecting)
-            Text(notice)
-                .font(.callout)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(followUp.title)
+                    .font(.callout.weight(.semibold))
+                Text(followUp.detail)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(followUp.backupNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .textSelection(.enabled)
             Spacer(minLength: 8)
-            if !store.linesMissingCredentials.isEmpty && selectedSection != .linesAndSources {
+            if selectedSection != .linesAndSources {
                 Button("查看线路") {
                     selectedSection = .linesAndSources
                 }
-                .help("线路列表里标着“需重新填写密码”的就是要补填的线路")
+                .help("线路列表里标着“需重新填写密码”的就是要补填的线路；订阅来的线路刷新所属来源即可")
             }
             Button("关闭") {
-                recovery.dismissCredentialResetNotice()
+                recovery.dismissCredentialResetFollowUp()
             }
             .buttonStyle(.borderless)
         }
@@ -540,7 +561,7 @@ public struct WorkspaceWindowView: View {
                     title: "订阅警告",
                     subtitle: "「\(report.sourceName)」\(Self.operationLabel(report.operation))时产生，共 \(report.warnings.count) 条",
                     warnings: report.warnings,
-                    clearsSubscriptionReportOnClose: true
+                    clearsOnClose: .subscriptionWarnings
                 )
             }
             Button("关闭") {
@@ -551,6 +572,38 @@ public struct WorkspaceWindowView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(XDialTheme.connecting.opacity(0.12))
+    }
+
+    /// Neutral, unlike the warning bar: the notes only say what the import / refresh did.
+    private func subscriptionNotesBar(_ report: SubscriptionNotesReport) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "info.circle")
+                .foregroundStyle(.secondary)
+            Text("订阅「\(report.sourceName)」\(Self.operationLabel(report.operation))时有 \(report.notes.count) 条提示")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button("查看 \(report.notes.count) 条提示") {
+                presentSubscriptionNotes(report)
+            }
+            Button("关闭") {
+                store.clearSubscriptionNotes()
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.secondary.opacity(0.08))
+    }
+
+    private func presentSubscriptionNotes(_ report: SubscriptionNotesReport) {
+        presentedWarningList = WarningListContent(
+            title: "订阅提示",
+            subtitle: "「\(report.sourceName)」\(Self.operationLabel(report.operation))时记录，共 \(report.notes.count) 条。只是说明这次做了什么，不需要处理。",
+            warnings: report.notes,
+            clearsOnClose: .subscriptionNotes
+        )
     }
 
     private static func operationLabel(_ operation: SubscriptionWarningReport.Operation) -> String {
@@ -668,8 +721,13 @@ public struct WorkspaceWindowView: View {
                     acknowledgeTitle: nil,
                     onAcknowledge: nil,
                     onClose: {
-                        if content.clearsSubscriptionReportOnClose {
+                        switch content.clearsOnClose {
+                        case .none:
+                            break
+                        case .subscriptionWarnings:
                             store.clearSubscriptionWarningReport()
+                        case .subscriptionNotes:
+                            store.clearSubscriptionNotes()
                         }
                     }
                 )
@@ -1475,11 +1533,11 @@ public struct WorkspaceWindowView: View {
     /// if a menu let the click through. Says why and returns `true` when `targetID` is refused.
     private func rejectsUnavailableExit(_ targetID: String, exits: ExitAvailabilityTable) -> Bool {
         guard let reason = exits.reason(for: targetID) else { return false }
-        guard exits.exists(targetID) else {
+        guard let name = store.library.knownTargetName(targetID) else {
             actionError = "这个出口已删除，不能选作出口"
             return true
         }
-        actionError = "「\(store.library.displayName(forTargetID: targetID))」\(reason)，不能选作出口"
+        actionError = "「\(name)」\(reason)，不能选作出口"
         return true
     }
 
@@ -1487,9 +1545,9 @@ public struct WorkspaceWindowView: View {
     @ViewBuilder
     private func staleExitBadge(_ targetID: String, exits: ExitAvailabilityTable) -> some View {
         if let reason = exits.reason(for: targetID) {
-            staleBadge(help: exits.exists(targetID)
-                ? "「\(store.library.displayName(forTargetID: targetID))」\(reason)，现在不能承载流量。请修好它，或换一个出口。"
-                : "这个出口已删除，请重新选择。")
+            staleBadge(help: store.library.knownTargetName(targetID).map {
+                "「\($0)」\(reason)，现在不能承载流量。请修好它，或换一个出口。"
+            } ?? "这个出口已删除，请重新选择。")
         }
     }
 
@@ -1612,6 +1670,10 @@ public struct WorkspaceWindowView: View {
                                         sourceAutoUpdateLines(source)
                                         if let warnings = source.importWarnings, !warnings.isEmpty {
                                             sourceWarningsLine(source, warnings: warnings)
+                                        }
+                                        if let notes = store.lastSubscriptionNotes, notes.sourceID == source.id,
+                                           !notes.notes.isEmpty {
+                                            sourceNotesLine(notes)
                                         }
                                     }
                                     Spacer()
@@ -2615,9 +2677,10 @@ public struct WorkspaceWindowView: View {
     }
 
     /// Warnings recorded on the source by its last import / refresh: a short preview plus the full list.
+    /// The warnings the source keeps from its last import / refresh (`importWarnings`: warnings only).
     private func sourceWarningsLine(_ source: XDialSource, warnings: [String]) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text("提示：\(WarningListFormatter.summary(warnings) ?? "")")
+            Text("警告：\(WarningListFormatter.summary(warnings) ?? "")")
                 .font(.caption2)
                 .foregroundStyle(XDialTheme.connecting)
                 .lineLimit(2)
@@ -2627,12 +2690,28 @@ public struct WorkspaceWindowView: View {
                         title: "订阅警告",
                         subtitle: "「\(source.name)」最近一次导入或刷新时记录，共 \(warnings.count) 条",
                         warnings: warnings,
-                        clearsSubscriptionReportOnClose: false
+                        clearsOnClose: .none
                     )
                 }
                 .buttonStyle(.link)
                 .font(.caption2)
             }
+        }
+    }
+
+    /// The notes of this source's latest import / refresh, while the store still has them unread.
+    /// Neutral: not warnings, and never counted with them.
+    private func sourceNotesLine(_ report: SubscriptionNotesReport) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("提示：\(report.notes.prefix(2).joined(separator: "；"))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Button(report.notes.count > 2 ? "查看全部 \(report.notes.count) 条提示" : "查看提示") {
+                presentSubscriptionNotes(report)
+            }
+            .buttonStyle(.link)
+            .font(.caption2)
         }
     }
 

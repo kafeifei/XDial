@@ -151,26 +151,27 @@ public struct MenuBarView: View {
             )
         }
 
-        if let notice = recovery.credentialResetNotice, store.isBootstrapped {
+        // Follows the lines still missing a secret; gone once they all have it again.
+        if let followUp = recovery.credentialResetFollowUp {
             VStack(alignment: .leading, spacing: 4) {
-                Label(notice, systemImage: "key.slash")
+                Label(followUp.title, systemImage: "key.slash")
                     .font(.caption.weight(.medium))
+                Text(followUp.detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 HStack(spacing: 12) {
-                    // Only while some line still lacks its secret: the notice may say none does.
-                    if !store.linesMissingCredentials.isEmpty {
-                        Button("去填写密码") {
-                            dismiss()
-                            if let onOpenLines {
-                                onOpenLines()
-                            } else {
-                                onOpenWorkspace()
-                            }
+                    Button("去填写密码") {
+                        dismiss()
+                        if let onOpenLines {
+                            onOpenLines()
+                        } else {
+                            onOpenWorkspace()
                         }
                     }
                     Button("知道了") {
-                        recovery.dismissCredentialResetNotice()
+                        recovery.dismissCredentialResetFollowUp()
                     }
                 }
                 .buttonStyle(.link)
