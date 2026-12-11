@@ -102,7 +102,24 @@ public final class AppStore {
     private var busyDepth = 0
     private var libraryMutationVersion: UInt64 = 0
     private var isConnecting = false
-    private var isDisconnecting = false
+    /// A `disconnect()` is in progress: the stop was issued and the tunnel has not settled yet.
+    /// A `connect()` issued meanwhile waits for it instead of racing the teardown, so hosts can show
+    /// "disconnecting" and still accept the tap.
+    ///
+    /// Bounded: the backend polls the system for at most 5 s (`NetworkExtensionTunnelBackend`
+    /// `stopPollTicks`). When the system still reports "disconnecting" after that, this flag clears
+    /// anyway and `connectionPhase` falls back to `.disconnected`, so `connect()` is available again
+    /// (a start then waits up to another 8 s for the old session to finish tearing down before it
+    /// starts the new one). No host can be left on "正在断开…" for good.
+    public private(set) var isDisconnecting = false
+    /// User connects that are waiting for a disconnect to settle before they start.
+    private var connectsWaitingForDisconnect = 0
+    @ObservationIgnored private var disconnectSettleWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Counts `disconnect()` calls: a connect requested before the latest one is cancelled by it.
+    @ObservationIgnored private var userDisconnectEpoch: UInt64 = 0
+    /// Counts explicit user intents (connect, reconnect, disconnect). What was inferred about the
+    /// user's wishes across an `await` is dropped when this moved meanwhile.
+    @ObservationIgnored private var userIntentEpoch: UInt64 = 0
     @ObservationIgnored private var queuedConnectRequest: ConnectRequest?
     @ObservationIgnored private var connectWaiters: [CheckedContinuation<Void, Error>] = []
     @ObservationIgnored private(set) var streamReconnectAttempt = 0
@@ -116,6 +133,17 @@ public final class AppStore {
     private var envelopeRefreshTask: Task<Void, Never>?
 
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
+    /// What follows loading the library (tunnel state, monitoring, launch auto-connect, timers) runs
+    /// exactly once per process, whoever loaded the library first: `bootstrap()` or a reload.
+    @ObservationIgnored private var didStartBootstrapTail = false
+    @ObservationIgnored private var bootstrapTailTask: Task<Void, Never>?
+    /// The engine carries out a live switch that could neither be saved nor undone: what runs and
+    /// what is saved differ although their fingerprints agree. Cleared by the next engine restart.
+    @ObservationIgnored private var hasUnsavedLiveSwitch = false
+    /// Live switches (selector member, Tailscale exit node) made since the applied configuration was
+    /// applied and not yet adopted as the applied baseline. See `syncRuntimeAfterLiveSwitches()`.
+    @ObservationIgnored private var liveSwitchSync: LiveSwitchSyncState?
+    @ObservationIgnored private var liveSwitchSyncTask: Task<Void, Never>?
     @ObservationIgnored private var hasDeferredAutomaticReload = false
     @ObservationIgnored private var deferredAutomaticReloadIsForced = false
     @ObservationIgnored private var autoPresentedOpenConnectChallenges: Set<String> = []
@@ -457,12 +485,31 @@ public final class AppStore {
         commandStreams.logs
     }
 
+    /// Live Tailscale endpoint states, each with the name of its line (`lineName`) so no surface has
+    /// to show the internal endpoint tag.
     public var tailscaleEndpoints: [TailscaleRuntimeSnapshot] {
-        commandStreams.tailscaleEndpoints
+        commandStreams.tailscaleEndpoints.map { snapshot in
+            var named = snapshot
+            named.lineName = lineName(forEndpointTag: snapshot.endpointTag)
+            return named
+        }
     }
 
+    /// Live OpenConnect endpoint states, each with the name of its line (`lineName`).
     public var openConnectEndpoints: [OpenConnectRuntimeSnapshot] {
-        commandStreams.openConnectEndpoints
+        commandStreams.openConnectEndpoints.map { snapshot in
+            var named = snapshot
+            named.lineName = lineName(forEndpointTag: snapshot.endpointTag)
+            return named
+        }
+    }
+
+    private func lineName(forEndpointTag tag: String) -> String? {
+        guard let name = library.lines.first(where: { $0.id == tag })?.name
+            .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return nil
+        }
+        return name
     }
 
     public var activeOpenConnectChallenge: (endpointTag: String, challenge: OpenConnectAuthChallengeSnapshot)? {
@@ -487,7 +534,7 @@ public final class AppStore {
     /// the system extension, tunnel start. Covers user requests, queued requests, automatic reconnect
     /// attempts and automatic reloads. `disconnect()` cancels it reliably.
     public var isConnectInFlight: Bool {
-        isConnecting
+        isConnecting || connectsWaitingForDisconnect > 0
     }
 
     /// Automatic reconnection is armed: a retry is waiting for its delay, for the network or for
@@ -527,6 +574,31 @@ public final class AppStore {
         lastNotice = nil
     }
 
+    /// Shows `message` where every other notice of the store appears (`lastNotice`). For events a
+    /// host UI notices itself (the macOS control socket could not start, a file was exported, ...),
+    /// so they reach the user through the same banner instead of a private one. Blank text is ignored.
+    public func postNotice(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+        lastNotice = trimmed
+    }
+
+    /// Shows `message` as the current error (`lastError`). With `affectsRuntime` it also counts as a
+    /// runtime failure (`runtimeLastError`, which e.g. turns the macOS menu bar icon into its
+    /// failure state); leave it off for problems that do not concern the tunnel. Blank text is ignored.
+    public func postError(_ message: String, affectsRuntime: Bool = false) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+        lastError = trimmed
+        if affectsRuntime {
+            runtimeLastError = trimmed
+        }
+    }
+
     // MARK: - Lifecycle
 
     /// Loads the library and credentials and brings the runtime up. Idempotent: a no-op once the
@@ -534,10 +606,14 @@ public final class AppStore {
     /// (`bootstrapFailure`) calling it again retries.
     public func bootstrap() async {
         if isBootstrapped {
+            // A reload may have loaded the library before bootstrap got to it; what follows loading
+            // is still part of bootstrapping.
+            await bootstrapTailTask?.value
             return
         }
         if let bootstrapTask {
             await bootstrapTask.value
+            await bootstrapTailTask?.value
             return
         }
         let task = Task { @MainActor [weak self] in
@@ -547,9 +623,15 @@ public final class AppStore {
         }
         bootstrapTask = task
         await task.value
+        await bootstrapTailTask?.value
     }
 
     private func runBootstrap() async {
+        guard !isBootstrapped else {
+            // `reloadFromDisk()` loaded the library while this run was waiting for its turn, and it
+            // started the tail itself.
+            return
+        }
         beginBusy()
         defer { endBusy() }
 
@@ -571,6 +653,13 @@ public final class AppStore {
             return
         }
 
+        adoptLoadedLibrary(loadResult, credentials: loadedCredentials)
+        await runBootstrapTailOnce()
+    }
+
+    /// The library and its credentials were read: make them the store's state. Shared by
+    /// `bootstrap()` and a `reloadFromDisk()` that gets there first.
+    private func adoptLoadedLibrary(_ loadResult: LibraryLoadResult, credentials loadedCredentials: [String: String]) {
         self.library = loadResult.library
         self.libraryMutationVersion &+= 1
         self.credentials = loadedCredentials
@@ -582,7 +671,7 @@ public final class AppStore {
             self.migrationSummary = sanitized
             self.migrationSummaryDate = persistedReport
                 .map { Date(timeIntervalSince1970: TimeInterval($0.migratedAt)) } ?? now()
-            self.lastNotice = "已从旧版配置库迁移 \(summary.importedProfiles) 个配置、\(summary.importedLines) 条线路"
+            self.lastNotice = summary.migrationNotice
         } else if let persistedReport {
             self.migrationSummary = persistedReport.summary(library: loadResult.library)
             self.migrationSummaryDate = Date(timeIntervalSince1970: TimeInterval(persistedReport.migratedAt))
@@ -593,9 +682,22 @@ public final class AppStore {
         }
         syncLibraryKeychainMirrorStatus()
         self.isBootstrapped = true
+        self.bootstrapFailure = nil
         self.lastError = nil
         self.runtimeLastError = nil
+    }
 
+    private func runBootstrapTailOnce() async {
+        guard !didStartBootstrapTail else {
+            return
+        }
+        didStartBootstrapTail = true
+        await runBootstrapTail()
+    }
+
+    /// Everything bootstrapping does once the library is loaded: mirror the tunnel state, attach
+    /// the command stream, start network monitoring, arm the subscription timer and auto-connect.
+    private func runBootstrapTail() async {
         await tunnelController.prepare()
         if tunnelController.phase.isConnected {
             wasTunnelActive = true
@@ -656,7 +758,13 @@ public final class AppStore {
               recoveryCoordinator.previousProcessSharedThisLoginSession else {
             return
         }
+        let intentEpoch = userIntentEpoch
         let probe = await tunnelController.probeLastDisconnect()
+        // The probe is an IPC round trip. A connect (or disconnect) the user asked for meanwhile is
+        // what they want NOW; a guess about what they did before launch must not overwrite it.
+        guard userIntentEpoch == intentEpoch, !isConnecting, !recoveryCoordinator.explicitDisconnect else {
+            return
+        }
         if recoveryCoordinator.shouldTreatLaunchStateAsUserDisconnect(
             isTunnelActiveNow: tunnelController.phase.isActive,
             lastDisconnect: probe
@@ -701,6 +809,72 @@ public final class AppStore {
             lastNotice = "无法读取的配置库已备份为 \(backupURL.lastPathComponent)，并已重置为全新配置库"
         }
         return backupURL
+    }
+
+    /// Recovery for a credential blob that exists in the keychain but cannot be decoded
+    /// (`BootstrapFailure.canResetCredentials`): retrying can never succeed, and without a way out
+    /// the app would be stuck on the failure screen for good.
+    ///
+    /// The unreadable data is first copied, byte for byte, to another keychain item (same service,
+    /// account `<credential account>.unreadable-<timestamp>`; it never leaves the keychain), then
+    /// the credentials are reset to empty and loading continues. The library itself is untouched:
+    /// lines, groups, scenarios and rules are all still there, only the secrets have to be entered
+    /// again. `lastNotice` names the lines concerned; `linesMissingCredentials` lists them.
+    ///
+    /// Returns the account name of the backup item. Throws
+    /// `AppStoreError.recoveryNotApplicable` for any other failure, in particular for a keychain
+    /// that merely cannot be read right now (locked): that one is retried, never reset.
+    @discardableResult
+    public func resetUnreadableCredentials() async throws -> String {
+        guard !isBootstrapped, let failure = bootstrapFailure, failure.canResetCredentials else {
+            throw AppStoreError.recoveryNotApplicable("当前没有需要重置的损坏凭据")
+        }
+        let service = BuildIdentity.credentialKeychainService
+        let account = BuildIdentity.credentialKeychainAccount
+        let accessGroup = KeychainStore.defaultAccessGroup
+        // Read it again: only what really is undecodable right now may be replaced.
+        guard let rawData = try secretStore.loadSecretData(service: service, account: account, accessGroup: accessGroup) else {
+            // Gone meanwhile: nothing to reset, plain loading will do.
+            await bootstrap()
+            return ""
+        }
+        guard (try? JSONDecoder().decode([String: String].self, from: rawData)) == nil else {
+            // Readable after all.
+            await bootstrap()
+            return ""
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let backupAccount = "\(account).unreadable-\(formatter.string(from: now()))"
+        // The backup comes first: if it cannot be written, nothing is reset.
+        try secretStore.saveSecretData(rawData, service: service, account: backupAccount, accessGroup: accessGroup)
+        try secretStore.saveCredentials([:])
+
+        await bootstrap()
+        if isBootstrapped {
+            let affected = linesMissingCredentials.map(\.name)
+            var notice = "钥匙串里的凭据数据已损坏，已重置（原数据另存为钥匙串条目「\(backupAccount)」）。"
+            if affected.isEmpty {
+                notice += "当前没有线路需要重新填写密码。"
+            } else {
+                let preview = affected.prefix(8).map { "「\($0)」" }.joined(separator: "、")
+                let tail = affected.count > 8 ? " 等 \(affected.count) 条线路" : ""
+                notice += "请为这些线路重新填写密码或密钥：\(preview)\(tail)。"
+            }
+            lastNotice = notice
+        }
+        return backupAccount
+    }
+
+    /// Lines that reference a credential (password, key, token, cookie) the keychain does not hold:
+    /// they cannot connect until it is entered again. Empty in normal operation; non-empty after
+    /// `resetUnreadableCredentials()` or when a secret was removed behind the app's back.
+    public var linesMissingCredentials: [XDialLine] {
+        library.lines.filter { line in
+            line.credentialRefs.contains { (credentials[$0] ?? "").isEmpty }
+        }
     }
 
     /// Hides the migration report for good (also removes the persisted copy).
@@ -834,17 +1008,47 @@ public final class AppStore {
         }
     }
 
+    /// Reads the library and credentials again (the CLI or another process wrote them).
+    ///
+    /// When the library never finished loading in this process (`bootstrap()` failed, or has not run
+    /// yet) this IS the load: it goes through the same steps as `bootstrap()`, and everything
+    /// bootstrap does after loading (tunnel state, network monitoring, launch auto-connect, the
+    /// subscription timer) is started as well, so the store is never "loaded" with half of its
+    /// lifecycle missing. `bootstrap()` awaits that part when called afterwards.
     public func reloadFromDisk() throws {
-        let reloadedLibrary = try libraryStore.reload()
+        guard isBootstrapped else {
+            let loadResult = try libraryStore.loadOrInitialize(using: coreBridge)
+            let loadedCredentials = try secretStore.loadCredentials()
+            adoptLoadedLibrary(loadResult, credentials: loadedCredentials)
+            startBootstrapTailAfterReload()
+            return
+        }
+        // Credentials first. Reading the library commits its digest ("this is what is on disk and in
+        // memory"): if the keychain read failed after that, the store would keep the previous library
+        // while believing it had seen the new file, never reload it, and overwrite it on the next save.
         let reloadedCredentials = try secretStore.loadCredentials()
+        let reloadedLibrary = try libraryStore.reload()
         self.library = reloadedLibrary
         self.libraryMutationVersion &+= 1
         self.credentials = reloadedCredentials
-        self.isBootstrapped = true
-        self.bootstrapFailure = nil
         self.lastError = nil
         self.runtimeLastError = nil
         libraryDidChange()
+    }
+
+    private func startBootstrapTailAfterReload() {
+        guard !didStartBootstrapTail, bootstrapTailTask == nil else {
+            return
+        }
+        bootstrapTailTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // A failed `bootstrap()` may still be mirroring the tunnel state.
+            await self.bootstrapTask?.value
+            self.beginBusy()
+            await self.runBootstrapTailOnce()
+            self.bootstrapTailTask = nil
+            self.endBusy()
+        }
     }
 
     /// Validates and persists the library (and, when given, the complete credential map) as one
@@ -868,6 +1072,19 @@ public final class AppStore {
         }
         try coreBridge.validateLibrary(updated)
         let previousLibrary = library
+        // Credentials only this save's removed references pointed at go with them: a line that was
+        // deleted, replaced by an import or a refresh, or edited so that a field no longer has a
+        // secret, must not leave that secret behind in the keychain. Only references that existed
+        // before and are gone now are touched; a credential that was never referenced (set ahead of
+        // the line that will use it) stays.
+        let droppedRefs = Self.credentialRefs(in: previousLibrary).subtracting(Self.credentialRefs(in: updated))
+        var updatedCredentials = updatedCredentials
+        if var explicit = updatedCredentials {
+            for ref in droppedRefs {
+                explicit.removeValue(forKey: ref)
+            }
+            updatedCredentials = explicit
+        }
         // Whatever happens below, report what the keychain copy looks like afterwards.
         defer { syncLibraryKeychainMirrorStatus() }
         do {
@@ -906,6 +1123,16 @@ public final class AppStore {
                     throw failure
                 }
                 throw credentialError
+            }
+        } else if droppedRefs.contains(where: { committedCredentials[$0] != nil }) {
+            // The caller only saved the library. Dropping the orphans is housekeeping: when the
+            // keychain cannot be written now they simply stay (unused) and the save still stands.
+            var pruned = committedCredentials
+            for ref in droppedRefs {
+                pruned.removeValue(forKey: ref)
+            }
+            if (try? secretStore.saveCredentials(pruned)) != nil {
+                committedCredentials = pruned
             }
         }
 
@@ -1163,6 +1390,10 @@ public final class AppStore {
     /// name no field points at would be silently unused. For a delete, a reference the PREVIOUS
     /// version of the line had is accepted too (the usual "field cleared, secret removed" edit), and
     /// a credential another line still shares is kept.
+    ///
+    /// A reference the previous version of the line had and the new one no longer has (the type
+    /// changed, obfuscation was switched off, ...) takes its credential with it even when the caller
+    /// does not mention it, unless another line still uses it.
     public func upsertLine(_ line: XDialLine, credentials lineCredentials: [String: String]) throws {
         let currentRefs = line.credentialRefs
         let previousRefs = library.lines.first(where: { $0.id == line.id })?.credentialRefs ?? []
@@ -1422,10 +1653,16 @@ public final class AppStore {
         // `library` still is the pre-import state the result was computed against.
         let previousScenarioIDs = Set(library.scenarios.map(\.id))
         var activatedScenarioID: String?
-        if activateAfterImport {
+        // Re-importing a source the library already has is never a first import. In particular,
+        // when the user deleted the scenario the source came with, the importer does not recreate it
+        // and returns no `scenario_id`: nothing is then activated, and the default scenario is not
+        // re-pointed at the source's group on the user's behalf either.
+        let isNewSource = !library.sources.contains { $0.id == sourceID }
+        if activateAfterImport, isNewSource {
             activatedScenarioID = targetLibrary.activateImportedSubscription(
                 sourceID: sourceID,
-                hadOnlyPristineDefaultScenario: library.hasOnlyPristineDefaultScenario
+                hadOnlyPristineDefaultScenario: library.hasOnlyPristineDefaultScenario,
+                importedScenarioID: applied.scenarioID
             )
         }
 
@@ -1442,9 +1679,9 @@ public final class AppStore {
         if let activatedScenarioID,
            let scenario = targetLibrary.scenarios.first(where: { $0.id == activatedScenarioID }) {
             notice += "，已选用场景「\(scenario.name)」"
-        } else if let scenario = targetLibrary.scenarios.first(where: {
-            $0.id == (applied.scenarioID ?? XDialLibrary.ownedScenarioID(forSourceID: sourceID))
-        }), !previousScenarioIDs.contains(scenario.id) {
+        } else if let scenario = applied.scenarioID.flatMap({ id in targetLibrary.scenarios.first(where: { $0.id == id }) })
+            ?? targetLibrary.ownedScenario(forSourceID: sourceID),
+            !previousScenarioIDs.contains(scenario.id) {
             // Not switched to on the user's behalf: say that it exists and where to pick it.
             notice += "，已创建场景「\(scenario.name)」，可在场景列表中切换"
         }
@@ -1454,7 +1691,7 @@ public final class AppStore {
         lastNotice = notice
 
         let importedLines = targetLibrary.lines.filter { $0.sourceID == sourceID }
-        let importedGroups = targetLibrary.groups.filter { $0.followSourceID == sourceID }
+        let importedGroups = targetLibrary.groupsOwned(bySourceID: sourceID)
         let importedRuleSets = targetLibrary.ruleSets.filter { $0.sourceID == sourceID }
         let importedScenario = applied.scenarioID.flatMap { sid in
             targetLibrary.scenarios.first(where: { $0.id == sid })
@@ -1633,6 +1870,11 @@ public final class AppStore {
     /// Lower bound applied to every source's auto-update interval.
     public nonisolated static let subscriptionAutoUpdateMinimumInterval: TimeInterval = 15 * 60
 
+    /// `updated_at` is seconds since 1970. A value this large (year 5138 as seconds) is milliseconds.
+    nonisolated static let millisecondTimestampThreshold: TimeInterval = 100_000_000_000
+    /// How far ahead of the clock `updated_at` may be and still count as "just updated".
+    nonisolated static let futureTimestampTolerance: TimeInterval = 120
+
     /// When this source's next automatic update is due (a past date means "due now"), or `nil` when
     /// it has no auto-update interval or no downloadable URL. Includes the back-off after a failure.
     public func nextSubscriptionAutoUpdateDate(forSourceID sourceID: String) -> Date? {
@@ -1646,9 +1888,19 @@ public final class AppStore {
         guard let interval = autoUpdateInterval(for: source) else {
             return nil
         }
-        // A timestamp from the future (clock moved back) must not postpone updates indefinitely.
-        let lastUpdate = min(Date(timeIntervalSince1970: TimeInterval(source.updatedAt ?? 0)), reference)
-        let scheduled = lastUpdate.addingTimeInterval(interval)
+        var updatedAt = TimeInterval(source.updatedAt ?? 0)
+        if updatedAt >= Self.millisecondTimestampThreshold {
+            // Milliseconds where seconds belong (written by an older build or another tool).
+            updatedAt /= 1000
+        }
+        var lastUpdate = Date(timeIntervalSince1970: max(0, updatedAt))
+        if lastUpdate.timeIntervalSince(reference) > Self.futureTimestampTolerance {
+            // A timestamp from the future (the clock was moved back, or the value is garbage) says
+            // nothing about when the source was last fetched. Clamping it to "now" would push the
+            // next update one interval ahead on every look, i.e. forever: treat it as never updated.
+            lastUpdate = .distantPast
+        }
+        let scheduled = lastUpdate == .distantPast ? reference : lastUpdate.addingTimeInterval(interval)
         if let notBefore = autoUpdateRetryNotBefore[source.id], notBefore > scheduled {
             return notBefore
         }
@@ -1809,6 +2061,7 @@ public final class AppStore {
             // automatic reconnection either.
             throw AppStoreError.libraryNotLoaded(bootstrapFailure?.message)
         }
+        userIntentEpoch &+= 1
         recoveryCoordinator.recordUserConnectIntent()
         automaticReconnectStoppedReason = nil
         reloadedOpenConnectErrorSignatures.removeAll()
@@ -1837,6 +2090,8 @@ public final class AppStore {
     /// Stops the tunnel and cancels whatever connect is in flight or queued (their callers get
     /// `AppStoreError.connectCancelledByDisconnect`), as well as any scheduled automatic reconnect.
     public func disconnect() async {
+        userIntentEpoch &+= 1
+        userDisconnectEpoch &+= 1
         recoveryCoordinator.recordUserDisconnectIntent()
         automaticReconnectStoppedReason = nil
         let opGen = nextGeneration()
@@ -1850,6 +2105,13 @@ public final class AppStore {
         defer {
             if self.tunnelOpGeneration == opGen {
                 self.isDisconnecting = false
+            }
+            // Connects that were waiting for this stop to settle go on now (or find out that a
+            // later disconnect cancelled them).
+            let settled = self.disconnectSettleWaiters
+            self.disconnectSettleWaiters.removeAll()
+            for waiter in settled {
+                waiter.resume()
             }
         }
 
@@ -1894,30 +2156,56 @@ public final class AppStore {
                 || groupIDs.contains(memberID)
         }
         guard effectiveEnabledMembers.contains(outboundTag) else {
-            let message = "目标节点 \(outboundTag) 不在线路组「\(initialGroup.name)」的有效启用成员中"
+            let message = "「\(library.displayName(forTargetID: outboundTag))」不是线路组「\(initialGroup.name)」里可用的成员（已停用或已移除）"
             lastError = message
             throw CoreBridgeError.coreFailure(message)
         }
 
         let wasConnected = tunnelController.phase.isConnected
+        // What the engine is using right now, to go back to should the save fail.
+        let previousRuntimeSelection = runtimeGroups.first(where: { $0.tag == groupTag })?.selected
+            ?? initialGroup.selected
+            ?? effectiveEnabledMembers.first
+        var didSwitchEngine = false
         if wasConnected && !tunnelController.usingSimulatedBackend {
             if runtimeGroups.isEmpty || runtimeGroups.contains(where: { $0.tag == groupTag }) {
                 try await commandStreams.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
+                didSwitchEngine = true
             }
         }
-        // The library may have changed while the engine call was in flight: resolve the group again.
-        guard let index = library.groups.firstIndex(where: { $0.id == groupTag }) else {
-            let message = "找不到线路组 \(groupTag)"
-            lastError = message
-            throw CoreBridgeError.coreFailure(message)
-        }
         let previousLibrary = library
-        var nextLib = library
-        nextLib.groups[index].selected = outboundTag
-        try saveLibrary(nextLib)
+        do {
+            // The library may have changed while the engine call was in flight: resolve the group again.
+            guard let index = library.groups.firstIndex(where: { $0.id == groupTag }) else {
+                let message = "找不到线路组 \(groupTag)"
+                lastError = message
+                throw CoreBridgeError.coreFailure(message)
+            }
+            var nextLib = library
+            nextLib.groups[index].selected = outboundTag
+            try saveLibrary(nextLib)
+        } catch {
+            if didSwitchEngine {
+                // The engine already uses the new member, the library does not say so: put the
+                // engine back rather than leave the two apart without anyone knowing.
+                var didRevert = previousRuntimeSelection == outboundTag
+                if !didRevert, let previousRuntimeSelection, !previousRuntimeSelection.isEmpty {
+                    didRevert = (try? await commandStreams.selectOutbound(
+                        groupTag: groupTag,
+                        outboundTag: previousRuntimeSelection
+                    )) != nil
+                }
+                if !didRevert {
+                    reportUnsavedLiveSwitch(
+                        what: "线路组「\(initialGroup.name)」的出口",
+                        saveError: error
+                    )
+                }
+            }
+            throw error
+        }
         if wasConnected {
-            mirrorLiveSwitchIntoAppliedConfiguration(.selector(groupTag: groupTag), value: outboundTag)
-            await syncRuntimeAfterHotSwitch(previousLibrary: previousLibrary, kind: .selector(groupTag: groupTag))
+            await recordLiveSwitch(.selector(groupTag: groupTag), value: outboundTag, previousLibrary: previousLibrary)
         }
     }
 
@@ -1932,7 +2220,7 @@ public final class AppStore {
             scenarioID: scenarioID ?? activeScenarioID,
             target: target
         )
-        let report = enrichExplainReport(rawReport, using: library)
+        let report = enrichExplainReport(rawReport, using: library, explainedScenarioID: scenarioID ?? activeScenarioID)
         self.lastExplainReport = report
         return report
     }
@@ -1949,19 +2237,74 @@ public final class AppStore {
                 target: target
             )
         }.value
-        let report = enrichExplainReport(rawReport, using: libSnapshot)
+        let report = enrichExplainReport(rawReport, using: libSnapshot, explainedScenarioID: targetScenarioID)
         self.lastExplainReport = report
         return report
     }
 
-    private func enrichExplainReport(_ report: ExplainReport, using lib: XDialLibrary) -> ExplainReport {
+    /// Why an explain verdict for `scenarioID` (default: the selected scenario) may not describe
+    /// the traffic of the tunnel that is running right now: explain always works on the SAVED
+    /// configuration, and that is not what runs while edits are waiting to be applied or another
+    /// scenario is the running one. `nil` when not connected or when the two agree.
+    public func explainRuntimeDivergenceNote(forScenarioID scenarioID: String? = nil) -> String? {
+        guard connectionPhase.isConnected else {
+            return nil
+        }
+        let explainedID = scenarioID ?? activeScenarioID
+        let base = "按已保存的配置计算，尚未应用到当前连接，实际流量可能不同"
+        if let runningID = appliedScenarioID, !runningID.isEmpty, runningID != explainedID {
+            let running = library.scenarios.first(where: { $0.id == runningID })?.name ?? runningID
+            let explained = library.scenarios.first(where: { $0.id == explainedID })?.name ?? explainedID
+            return "\(base)（当前连接运行的是「\(running)」，这里按「\(explained)」计算）"
+        }
+        return hasPendingRuntimeChanges ? base : nil
+    }
+
+    private func enrichExplainReport(
+        _ report: ExplainReport,
+        using lib: XDialLibrary,
+        explainedScenarioID: String
+    ) -> ExplainReport {
         var enriched = report
         if enriched.routeTargetName.isEmpty || enriched.routeTargetName == enriched.routeTargetID {
             enriched.routeTargetName = lib.targetDisplayNameMap()[enriched.routeTargetID] ?? enriched.routeTargetID
         }
+        let ruleSetNames = lib.ruleSetNameMap()
         if let rsID = enriched.matchedRuleSetID, !rsID.isEmpty, (enriched.matchedRuleSetName ?? "").isEmpty {
-            enriched.matchedRuleSetName = lib.ruleSetNameMap()[rsID] ?? rsID
+            enriched.matchedRuleSetName = ruleSetNames[rsID] ?? rsID
         }
+        if enriched.scenarioName.isEmpty {
+            enriched.scenarioName = lib.scenarios.first(where: { $0.id == explainedScenarioID })?.name ?? ""
+        }
+        if !enriched.candidateRemoteRuleSetIDs.isEmpty {
+            enriched.candidateRemoteRuleSetNames = enriched.candidateRemoteRuleSetIDs.map { ruleSetNames[$0] ?? $0 }
+        }
+        // The core's reason names rule sets by ID; the user knows them by name.
+        if let reason = enriched.matchedCondition, !reason.isEmpty {
+            var readable = reason
+            let candidateIDs = enriched.candidateRemoteRuleSetIDs
+            if !candidateIDs.isEmpty {
+                let joinedIDs = candidateIDs.joined(separator: "、")
+                let joinedNames = candidateIDs.map { "「\(ruleSetNames[$0] ?? $0)」" }.joined()
+                readable = readable.replacingOccurrences(of: "远程规则集 \(joinedIDs)", with: "远程规则集\(joinedNames)")
+            }
+            if let rsID = enriched.matchedRuleSetID, !rsID.isEmpty, let name = ruleSetNames[rsID] {
+                // "取反命中规则集 X（…）" and "命中规则集 X 域名后缀 Y".
+                readable = readable.replacingOccurrences(of: "规则集 \(rsID)（", with: "规则集「\(name)」（")
+                readable = readable.replacingOccurrences(of: "规则集 \(rsID) ", with: "规则集「\(name)」")
+            }
+            enriched.matchedCondition = readable
+        }
+        // "经出口 hk-proxy 隧道加密 DoH 解析", "经 OpenConnect 端点 oc-1 内网 DNS 解析": the exit by name.
+        if !enriched.dnsResolutionDescription.isEmpty {
+            var readable = enriched.dnsResolutionDescription
+            for (id, name) in lib.targetDisplayNameMap()
+            where id != XDialConstants.lineDirect && id != XDialConstants.lineBlock && readable.contains(" \(id) ") {
+                readable = readable.replacingOccurrences(of: " \(id) ", with: "「\(name)」")
+            }
+            enriched.dnsResolutionDescription = readable
+        }
+        enriched.runtimeDivergenceNote = explainRuntimeDivergenceNote(forScenarioID: explainedScenarioID)
         return enriched
     }
 
@@ -2180,10 +2523,14 @@ public final class AppStore {
         // A literal address that matches no known peer cannot be switched live (the engine wants a
         // StableID): it is only saved and stays "pending" until the next reload.
         let canSwitchRuntime = trimmedID.isEmpty || !runtimeStableID.isEmpty
+        // The exit node the engine uses right now ("" = none), to go back to should the save fail.
+        let previousRuntimeStableID = snapshot?.exitNode?.stableID ?? ""
         var didSwitchRuntime = false
+        var didSwitchEngine = false
         if wasConnected && canSwitchRuntime {
             if !tunnelController.usingSimulatedBackend {
                 try await commandStreams.setTailscaleExitNode(endpointTag: endpointTag, stableID: runtimeStableID)
+                didSwitchEngine = true
             }
             didSwitchRuntime = true
         }
@@ -2198,15 +2545,46 @@ public final class AppStore {
         var ts = nextLib.lines[index].tailscale ?? XDialTailscaleOptions()
         ts.exitNode = persistedValue
         nextLib.lines[index].tailscale = ts
-        try saveLibrary(nextLib)
+        do {
+            try saveLibrary(nextLib)
+        } catch {
+            if didSwitchEngine {
+                var didRevert = previousRuntimeStableID == runtimeStableID
+                if !didRevert {
+                    didRevert = (try? await commandStreams.setTailscaleExitNode(
+                        endpointTag: endpointTag,
+                        stableID: previousRuntimeStableID
+                    )) != nil
+                }
+                if !didRevert {
+                    reportUnsavedLiveSwitch(
+                        what: "Tailscale 线路「\(nextLib.lines[index].name)」的出口节点",
+                        saveError: error
+                    )
+                }
+            }
+            throw error
+        }
 
         if wasConnected && didSwitchRuntime {
-            mirrorLiveSwitchIntoAppliedConfiguration(.tailscaleExitNode(endpointTag: endpointTag), value: persistedValue)
-            await syncRuntimeAfterHotSwitch(
-                previousLibrary: previousLibrary,
-                kind: .tailscaleExitNode(endpointTag: endpointTag)
+            await recordLiveSwitch(
+                .tailscaleExitNode(endpointTag: endpointTag),
+                value: persistedValue,
+                previousLibrary: previousLibrary
             )
         }
+    }
+
+    /// A live switch took effect in the engine, saving it failed, and the engine could not be put
+    /// back either: what runs and what is saved now differ without the fingerprints showing it.
+    /// Say so and keep "pending changes" up until a real reload brings the two back together.
+    private func reportUnsavedLiveSwitch(what: String, saveError: Error) {
+        hasUnsavedLiveSwitch = true
+        hasPendingRuntimeChanges = true
+        let message = "\(what)已在当前连接中切换，但保存失败（\(saveError.localizedDescription)），也没能切回原来的设置。"
+            + "当前连接与已保存的配置不一致，请点「立即应用」恢复一致。"
+        lastError = message
+        runtimeLastError = message
     }
 
     private nonisolated static func looksLikeIPAddress(_ value: String) -> Bool {
@@ -2310,6 +2688,26 @@ public final class AppStore {
         guard isBootstrapped else {
             throw AppStoreError.libraryNotLoaded(bootstrapFailure?.message)
         }
+        if isDisconnecting {
+            // A stop is still settling. Starting on top of it would race the teardown (the system
+            // drops a start issued while the session is disconnecting, which then shows up as
+            // "disconnected right after start") and would take this store's state out from under
+            // the disconnect that is finishing. Let the stop land first.
+            guard request.origin == .user else {
+                // Nobody asked for this one, and the user is switching the tunnel off.
+                throw AppStoreError.connectCancelledByDisconnect
+            }
+            let epochAtRequest = userDisconnectEpoch
+            connectsWaitingForDisconnect += 1
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                disconnectSettleWaiters.append(continuation)
+            }
+            connectsWaitingForDisconnect -= 1
+            guard userDisconnectEpoch == epochAtRequest else {
+                // Disconnected again after this connect was requested.
+                throw AppStoreError.connectCancelledByDisconnect
+            }
+        }
         if isConnecting {
             // Merge into the connect that is already running: the latest request wins and this
             // caller is resumed with the real, final outcome (success, failure or cancellation).
@@ -2342,6 +2740,10 @@ public final class AppStore {
                 self.queuedConnectRequest = nil
             }
             self.endBusy()
+            // The tunnel is up but the command stream is not attached (it did not come up in time,
+            // or a failed reload left the old service running): nothing else would ever retry,
+            // because the stream never connected and so never "dropped". Self-guarding.
+            self.startCommandStreamReconnectLoopIfNeeded()
         }
 
         var request = firstRequest
@@ -2375,7 +2777,14 @@ public final class AppStore {
                 if !(error is CancellationError) {
                     self.lastError = error.localizedDescription
                     self.runtimeLastError = error.localizedDescription
-                    if request.isAutomaticRetry {
+                    // An automatic reload that failed AND took the tunnel down with it (the reload
+                    // could not be rolled back, or the fresh start that replaced it failed) is an
+                    // unexpected drop like any other. The phase change itself was not handled as
+                    // one because it happened while this connect was in flight.
+                    let reloadLostTheTunnel = request.origin == .automaticReload
+                        && !connectionPhase.isActive
+                        && connectionPhase != .disconnecting
+                    if request.isAutomaticRetry || reloadLostTheTunnel {
                         self.recoveryCoordinator.handleUnexpectedTunnelDrop(
                             lastError: error.localizedDescription,
                             hasInteractiveChallenge: activeOpenConnectChallenge != nil
@@ -2460,6 +2869,7 @@ public final class AppStore {
         var handshake: TunnelHandshakeResponse?
         var didRestartEngine = true
         if !request.forcesReload,
+           !hasUnsavedLiveSwitch,
            let fingerprint,
            connectionPhase.isConnected,
            appliedScenarioID == targetID,
@@ -2520,6 +2930,9 @@ public final class AppStore {
             runtimeFingerprint: fingerprint
         )
         if didRestartEngine {
+            // The engine runs exactly what was compiled again.
+            hasUnsavedLiveSwitch = false
+            liveSwitchSync = nil
             // The service was rebuilt: every earlier interactive challenge is void.
             autoPresentedOpenConnectChallenges.removeAll()
             if request.origin != .automaticReload {
@@ -2554,20 +2967,104 @@ public final class AppStore {
         case tailscaleExitNode(endpointTag: String)
     }
 
-    /// A live switch (selector member, Tailscale exit node) has already changed what the engine does.
-    /// When the freshly compiled configuration differs from the applied one ONLY by that switch, it is
-    /// handed to the extension (handshake fingerprint + cold-start snapshot) and adopted as the
-    /// applied baseline. Anything else, or a failure to tell the extension, leaves the change pending
-    /// so a real reload brings host, extension and engine back in step.
-    private func syncRuntimeAfterHotSwitch(previousLibrary: XDialLibrary, kind: HotSwitchKind) async {
+    private struct LiveSwitch {
+        var kind: HotSwitchKind
+        var value: String?
+    }
+
+    /// Live switches made since a configuration was applied and not yet adopted as the applied
+    /// baseline, together with that configuration as it was BEFORE the first of them.
+    private struct LiveSwitchSyncState {
+        var baseLibrary: XDialLibrary
+        var baseCredentials: [String: String]
+        var scenarioID: String
+        var fingerprint: String
+        var switches: [LiveSwitch]
+        /// A switch was recorded that no pass has looked at yet.
+        var needsPass: Bool
+    }
+
+    /// A live switch (selector member, Tailscale exit node) has already changed what the engine does
+    /// and was saved. Remembers it, mirrors it into the snapshot of what is running, and brings host,
+    /// extension and engine back in step (see `runOneLiveSwitchSyncPass`).
+    private func recordLiveSwitch(_ kind: HotSwitchKind, value: String?, previousLibrary: XDialLibrary) async {
         guard connectionPhase.isConnected,
-              !isConnecting,
-              !isDisconnecting,
               let scenarioID = appliedScenarioID,
-              let appliedFingerprint = appliedRuntimeFingerprint,
-              !appliedFingerprint.isEmpty else {
+              let fingerprint = appliedRuntimeFingerprint,
+              !fingerprint.isEmpty else {
+            mirrorLiveSwitchIntoAppliedConfiguration(kind, value: value)
             return
         }
+        if let state = liveSwitchSync, state.scenarioID != scenarioID || state.fingerprint != fingerprint {
+            // Something else was applied since: those switches belong to a configuration that is gone.
+            liveSwitchSync = nil
+        }
+        if liveSwitchSync == nil {
+            // Taken BEFORE the mirror below: what was applied, untouched by any live switch. Without
+            // a snapshot (host relaunched next to a tunnel with edits pending) the library as it was
+            // before this switch is the best there is.
+            let applied = validAppliedConfiguration(forScenarioID: scenarioID)
+            liveSwitchSync = LiveSwitchSyncState(
+                baseLibrary: applied?.library ?? previousLibrary,
+                baseCredentials: applied?.credentials ?? credentials,
+                scenarioID: scenarioID,
+                fingerprint: fingerprint,
+                switches: [],
+                needsPass: false
+            )
+        }
+        liveSwitchSync?.switches.append(LiveSwitch(kind: kind, value: value))
+        liveSwitchSync?.needsPass = true
+        mirrorLiveSwitchIntoAppliedConfiguration(kind, value: value)
+        await syncRuntimeAfterLiveSwitches()
+    }
+
+    /// Runs the sync passes one at a time, however many switches arrive: every caller returns once
+    /// a pass that saw its switch has finished.
+    ///
+    /// Two quick switches used to run two passes side by side. The first was thrown away because the
+    /// library had changed under it, the second compared against a library that already held the
+    /// first switch and concluded "other edits are pending": both gave up and "pending changes" stayed
+    /// on although engine and library agreed.
+    private func syncRuntimeAfterLiveSwitches() async {
+        while liveSwitchSync?.needsPass == true || liveSwitchSyncTask != nil {
+            if let running = liveSwitchSyncTask {
+                await running.value
+                continue
+            }
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                while self.liveSwitchSync?.needsPass == true {
+                    self.liveSwitchSync?.needsPass = false
+                    await self.runOneLiveSwitchSyncPass()
+                }
+                self.liveSwitchSyncTask = nil
+            }
+            liveSwitchSyncTask = task
+            await task.value
+        }
+    }
+
+    /// When the current library differs from the configuration that was applied ONLY by the live
+    /// switches made since (all of which the engine already carries out), the freshly compiled
+    /// configuration is handed to the extension (handshake fingerprint + cold-start snapshot) and
+    /// adopted as the applied baseline. Anything else, or a failure to tell the extension, leaves the
+    /// change pending so a real reload brings host, extension and engine back in step; the switches
+    /// stay on record, so a later one can still be adopted together with them.
+    private func runOneLiveSwitchSyncPass() async {
+        guard let state = liveSwitchSync,
+              connectionPhase.isConnected,
+              !isConnecting,
+              !isDisconnecting,
+              appliedScenarioID == state.scenarioID,
+              appliedRuntimeFingerprint == state.fingerprint else {
+            return
+        }
+        let scenarioID = state.scenarioID
+        let appliedFingerprint = state.fingerprint
+        let switches = state.switches
+        let baseLibrary = state.baseLibrary
+        let baseCredentials = state.baseCredentials
         let opGen = tunnelOpGeneration
         let mutationVersion = libraryMutationVersion
         let currentLibrary = library
@@ -2581,8 +3078,8 @@ public final class AppStore {
         let compiledPair = try? await Task.detached(priority: .userInitiated) {
             () throws -> (before: CompiledScenarioPayload, after: CompiledScenarioPayload) in
             let before = try bridge.compileScenarioWithOptions(
-                previousLibrary,
-                credentials: credsSnapshot,
+                baseLibrary,
+                credentials: baseCredentials,
                 scenarioID: scenarioID,
                 workingDir: workDir,
                 ruleSetCacheDir: cachePath,
@@ -2605,7 +3102,6 @@ public final class AppStore {
 
         func isStillCurrent() -> Bool {
             tunnelOpGeneration == opGen
-                && libraryMutationVersion == mutationVersion
                 && connectionPhase.isConnected
                 && !isConnecting
                 && !isDisconnecting
@@ -2613,35 +3109,49 @@ public final class AppStore {
                 && appliedRuntimeFingerprint == appliedFingerprint
         }
 
-        guard let compiledPair, isStillCurrent() else {
+        guard isStillCurrent() else {
+            return
+        }
+        if libraryMutationVersion != mutationVersion {
+            // The library moved on while compiling (another live switch, or an edit). What was
+            // compiled is stale: judge the newest state instead of giving up.
+            liveSwitchSync?.needsPass = true
+            return
+        }
+        guard let compiledPair else {
             return
         }
         let before = compiledPair.before
         let after = compiledPair.after
-        // Other edits were already waiting to be applied: this switch does not change that.
+        // The base no longer compiles to what runs (other edits were already waiting when the first
+        // switch was made, or the environment changed): these switches do not change that.
         guard before.runtimeFingerprint == appliedFingerprint else {
             return
         }
-        // The switched object is not part of the running scenario.
-        guard !after.runtimeFingerprint.isEmpty, after.runtimeFingerprint != appliedFingerprint else {
+        guard !after.runtimeFingerprint.isEmpty else {
             return
         }
-        let isEquivalentToReload: Bool
-        switch kind {
-        case .selector(let groupTag):
-            isEquivalentToReload = CompiledConfigComparator.differOnlyInSelectorDefault(
-                before.singBoxJSON,
-                after.singBoxJSON,
-                selectorTag: groupTag
-            )
-        case .tailscaleExitNode(let endpointTag):
-            isEquivalentToReload = CompiledConfigComparator.differOnlyInTailscaleExitNode(
-                before.singBoxJSON,
-                after.singBoxJSON,
-                endpointTag: endpointTag
-            )
+        guard after.runtimeFingerprint != appliedFingerprint else {
+            // The switched objects are not part of the running scenario: nothing to bring in step.
+            liveSwitchSync = nil
+            return
         }
-        guard isEquivalentToReload else {
+        var selectorTags: Set<String> = []
+        var tailscaleEndpointTags: Set<String> = []
+        for item in switches {
+            switch item.kind {
+            case .selector(let groupTag):
+                selectorTags.insert(groupTag)
+            case .tailscaleExitNode(let endpointTag):
+                tailscaleEndpointTags.insert(endpointTag)
+            }
+        }
+        guard CompiledConfigComparator.differOnlyInLiveSwitches(
+            before.singBoxJSON,
+            after.singBoxJSON,
+            selectorTags: selectorTags,
+            tailscaleEndpointTags: tailscaleEndpointTags
+        ) else {
             return
         }
         do {
@@ -2657,8 +3167,8 @@ public final class AppStore {
             return
         }
         appliedRuntimeFingerprint = after.runtimeFingerprint
-        // `currentLibrary` is the applied configuration plus this switch (that is what the checks
-        // above established): an automatic reload must keep the switch, not undo it.
+        // `currentLibrary` is the applied configuration plus these switches (that is what the checks
+        // above established): an automatic reload must keep the switches, not undo them.
         appliedConfiguration = AppliedConfigurationSnapshot(
             library: currentLibrary,
             credentials: credsSnapshot,
@@ -2667,6 +3177,23 @@ public final class AppStore {
         )
         lastCompiledPayload = after
         lastCompileWarnings = after.warnings
+        // Switches recorded while the extension was being told start from the new baseline.
+        let later = Array((liveSwitchSync?.switches ?? []).dropFirst(switches.count))
+        if later.isEmpty {
+            liveSwitchSync = nil
+        } else {
+            liveSwitchSync = LiveSwitchSyncState(
+                baseLibrary: currentLibrary,
+                baseCredentials: credsSnapshot,
+                scenarioID: scenarioID,
+                fingerprint: after.runtimeFingerprint,
+                switches: later,
+                needsPass: true
+            )
+            for item in later {
+                mirrorLiveSwitchIntoAppliedConfiguration(item.kind, value: item.value)
+            }
+        }
         refreshPendingRuntimeChangesState()
     }
 
@@ -2846,11 +3373,16 @@ public final class AppStore {
             guard let self, !Task.isCancelled, !self.connectionPhase.isActive, !self.isConnecting else {
                 return
             }
-            guard case .success(let compiled) = outcome else {
+            let compiled: CompiledScenarioPayload
+            switch outcome {
+            case .success(let payload):
+                compiled = payload
+            case .failure(let error):
                 // The saved configuration does not compile any more. A start snapshot left over from
                 // an earlier configuration must not be what a system-initiated start (Settings
-                // toggle, on-demand) brings up: withdraw it.
-                await self.tunnelController.clearPendingStartSnapshot()
+                // toggle, on-demand) brings up: withdraw it, and leave the reason for that start to
+                // report.
+                await self.tunnelController.withdrawPendingStartSnapshot(reason: error.localizedDescription)
                 return
             }
             self.lastCompileWarnings = compiled.warnings
@@ -2920,6 +3452,8 @@ public final class AppStore {
         appliedRuntimeFingerprint = nil
         appliedScenarioID = nil
         appliedConfiguration = nil
+        liveSwitchSync = nil
+        hasUnsavedLiveSwitch = false
     }
 
     private func refreshPendingRuntimeChangesState() {
@@ -2942,6 +3476,7 @@ public final class AppStore {
             )
             pendingRuntimeChangesError = nil
             hasPendingRuntimeChanges = scenarioDiffers
+                || hasUnsavedLiveSwitch
                 || (appliedRuntimeFingerprint != nil && !currentFP.isEmpty && currentFP != appliedRuntimeFingerprint)
             if !scenarioDiffers, !currentFP.isEmpty, currentFP == appliedRuntimeFingerprint,
                let appliedScenarioID,
@@ -3036,6 +3571,12 @@ public final class AppStore {
             reloadedOpenConnectErrorSignatures[endpointTag] = signature
         }
         requestAutomaticReload(forced: true)
+    }
+
+    private nonisolated static func credentialRefs(in library: XDialLibrary) -> Set<String> {
+        library.lines.reduce(into: Set<String>()) { refs, line in
+            refs.formUnion(line.credentialRefs)
+        }
     }
 
     private func pruneUnreferencedCredentials(

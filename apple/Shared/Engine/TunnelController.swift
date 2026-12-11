@@ -13,6 +13,29 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
     case reloadUnconfirmed(String)
     /// The extension refused or failed to persist a hot-switch configuration envelope.
     case envelopeUpdateFailed(String)
+    /// The system did not let the app add (or change) its VPN configuration: the user answered
+    /// "Don't Allow" in the system dialog, or dismissed it. Carries the system's own text.
+    case vpnPermissionDenied(String)
+
+    /// What `vpnPermissionDenied` says. `NetworkRecoveryCoordinator.classifyFailure` treats it as
+    /// terminal: retrying would only put the system dialog in front of the user again and again.
+    public static let vpnPermissionDeniedMessage = "需要允许添加 VPN 配置才能连接，请再点一次连接并在系统弹窗里选择允许"
+
+    /// Translates what saving the VPN configuration to the system preferences threw. A refused
+    /// permission dialog arrives as `NEVPNError.configurationReadWriteFailed` ("permission denied")
+    /// on all three platforms; everything else is passed through.
+    public static func mappingPreferencesSaveError(_ error: Error) -> Error {
+        let nsError = error as NSError
+        let description = nsError.localizedDescription
+        let isReadWriteFailure = nsError.domain == NEVPNErrorDomain
+            && nsError.code == NEVPNError.Code.configurationReadWriteFailed.rawValue
+        // Other domains have been seen to carry the same refusal (NEConfigurationErrorDomain).
+        let saysPermissionDenied = description.range(of: "permission denied", options: .caseInsensitive) != nil
+        if isReadWriteFailure || (nsError.domain.hasPrefix("NE") && saysPermissionDenied) {
+            return TunnelControllerError.vpnPermissionDenied(description)
+        }
+        return error
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -28,6 +51,13 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
             return "启动隧道失败：\(message)"
         case .reloadUnconfirmed(let message):
             return "重载未确认：\(message)"
+        case .vpnPermissionDenied(let detail):
+            // The refusal itself reads "permission denied"; anything else the system said is kept.
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.range(of: "permission denied", options: .caseInsensitive) != nil {
+                return Self.vpnPermissionDeniedMessage
+            }
+            return "\(Self.vpnPermissionDeniedMessage)（系统信息：\(trimmed)）"
         case .envelopeUpdateFailed(let message):
             return "同步运行配置快照失败：\(message)"
         }
@@ -64,6 +94,9 @@ public protocol TunnelBackendControlling: AnyObject {
     /// Withdraws a start snapshot the host wrote for system-initiated starts (iOS / tvOS shared
     /// envelope), because the configuration it was compiled from is no longer valid.
     func clearPendingStartSnapshot() async
+    /// Same, with the reason a start that finds nothing valid should report. Defaults to
+    /// `clearPendingStartSnapshot()`.
+    func withdrawPendingStartSnapshot(reason: String) async
 }
 
 public extension TunnelBackendControlling {
@@ -88,6 +121,11 @@ public extension TunnelBackendControlling {
     }
 
     func clearPendingStartSnapshot() async {}
+
+    func withdrawPendingStartSnapshot(reason: String) async {
+        _ = reason
+        await clearPendingStartSnapshot()
+    }
 }
 
 @MainActor
@@ -214,6 +252,92 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
     }
 }
 
+/// Who issued the start or stop that is in progress, and whether a teardown is one this backend
+/// asked for itself.
+///
+/// Every start and every stop takes a new attempt ID, and "starting" / "stopping" only hold while
+/// the attempt that set them is still the current one. A connect that supersedes an unfinished stop
+/// therefore ends "stopping" by itself; with plain flags the superseded stop returned early without
+/// clearing its flag, and from then on a VPN switched off in System Settings was no longer
+/// recognized as the user's doing.
+struct TunnelAttemptLedger {
+    /// How long a `.disconnected` after a stop this backend issued itself (start timeout) is
+    /// attributed to that stop.
+    static let internalStopGraceSeconds: TimeInterval = 20
+
+    private(set) var currentAttemptID: UInt64 = 0
+    private var startingAttemptID: UInt64?
+    private var stoppingAttemptID: UInt64?
+    private var internalStopDeadline: TimeInterval?
+
+    /// A new start: supersedes whatever start or stop was in progress.
+    mutating func beginStart() -> UInt64 {
+        currentAttemptID &+= 1
+        startingAttemptID = currentAttemptID
+        return currentAttemptID
+    }
+
+    /// A new stop request: supersedes whatever was in progress. "Stopping" only begins with
+    /// `markStopIssued`, once a stop was really sent to a live session.
+    mutating func beginStop() -> UInt64 {
+        currentAttemptID &+= 1
+        return currentAttemptID
+    }
+
+    mutating func markStopIssued(_ attemptID: UInt64) {
+        guard attemptID == currentAttemptID else { return }
+        stoppingAttemptID = attemptID
+    }
+
+    mutating func finishStart(_ attemptID: UInt64) {
+        if startingAttemptID == attemptID {
+            startingAttemptID = nil
+        }
+    }
+
+    mutating func finishStop(_ attemptID: UInt64) {
+        if stoppingAttemptID == attemptID {
+            stoppingAttemptID = nil
+        }
+    }
+
+    func isCurrent(_ attemptID: UInt64) -> Bool {
+        attemptID == currentAttemptID
+    }
+
+    var isStarting: Bool {
+        startingAttemptID == currentAttemptID
+    }
+
+    var isStopping: Bool {
+        stoppingAttemptID == currentAttemptID
+    }
+
+    /// The backend is about to stop the session itself. `session.stopTunnel()` returns at once and
+    /// the status change arrives later, so the expectation has to outlive the call.
+    mutating func expectInternalStop(now: TimeInterval) {
+        internalStopDeadline = now + Self.internalStopGraceSeconds
+    }
+
+    /// Whether a teardown observed now is the one this backend asked for. Expires by itself.
+    mutating func isInternalStopPending(now: TimeInterval) -> Bool {
+        guard let deadline = internalStopDeadline else { return false }
+        if now < deadline {
+            return true
+        }
+        internalStopDeadline = nil
+        return false
+    }
+
+    /// The session reported `.disconnected` / `.invalid`: the stop this backend issued has landed.
+    /// Nothing else ends the expectation early. In particular a late `.connected` does not: the
+    /// tunnel may come up in the very moment the start timeout stops it, and the `.disconnected`
+    /// that follows is still this backend's own doing, not the user switching the VPN off.
+    mutating func internalStopDidLand() {
+        internalStopDeadline = nil
+    }
+}
+
 private final class IPCContinuationGate: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Data?, Error>?
@@ -254,15 +378,15 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     public var onExternalUserDisconnect: (@MainActor () -> Void)?
 
     private var manager: NETunnelProviderManager?
-    private var startAttemptID: UInt64 = 0
-    private var isStartingInternally = false
-    private var isStoppingInternally = false
-    /// Uptime deadline until which the next `.disconnected` status is attributed to a stop this backend
-    /// issued itself (start timeout). `session.stopTunnel()` returns immediately and the status change
-    /// arrives asynchronously, so a flag reset right after the call would let that notification be
-    /// misread as the user switching the VPN off.
-    private var internalStopExpectedUntil: TimeInterval?
-    private static let internalStopGraceSeconds: TimeInterval = 20
+    /// Attempt ownership of "starting" / "stopping" and the expectation of a self-issued stop.
+    private var ledger = TunnelAttemptLedger()
+    private var isStartingInternally: Bool { ledger.isStarting }
+    private var isStoppingInternally: Bool { ledger.isStopping }
+    /// How long a start waits for a session that is still tearing down before it starts it again
+    /// (ticks of 100 ms: 8 s).
+    private static let stopSettleTicks = 80
+    /// How long `stopTunnel()` waits for the session to report `.disconnected` (ticks of 100 ms: 5 s).
+    static let stopPollTicks = 50
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
 
     public init() {}
@@ -299,27 +423,27 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws {
-        startAttemptID &+= 1
-        let attemptID = startAttemptID
-        isStartingInternally = true
-        defer {
-            if self.startAttemptID == attemptID {
-                self.isStartingInternally = false
-            }
-        }
+        // Takes over from an unfinished stop as well: "stopping" belongs to that stop's attempt.
+        let attemptID = ledger.beginStart()
+        defer { self.ledger.finishStart(attemptID) }
         if case .failed = phase {
             phase = .disconnected
         }
         registerStatusObserverIfNeeded()
-        let ensured = try await ensureManager(scenarioID: scenarioID)
-        guard self.startAttemptID == attemptID else { return }
         let manager: NETunnelProviderManager
-        if ensured.freshlySaved {
-            manager = ensured.manager
-        } else {
-            manager = try await updateAndSaveManager(ensured.manager, scenarioID: scenarioID)
+        do {
+            let ensured = try await ensureManager(scenarioID: scenarioID)
+            guard self.ledger.isCurrent(attemptID) else { return }
+            if ensured.freshlySaved {
+                manager = ensured.manager
+            } else {
+                manager = try await updateAndSaveManager(ensured.manager, scenarioID: scenarioID)
+            }
+        } catch {
+            // The user refusing the "add VPN configuration" dialog ends up here.
+            throw TunnelControllerError.mappingPreferencesSaveError(error)
         }
-        guard self.startAttemptID == attemptID else { return }
+        guard self.ledger.isCurrent(attemptID) else { return }
         persistStartEnvelopeIfSupported(
             singBoxJSON: singBoxJSON,
             scenarioID: scenarioID,
@@ -328,6 +452,24 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
 
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw TunnelControllerError.invalidProviderSession
+        }
+
+        // A stop that has not settled yet (the user connected again right after disconnecting, or a
+        // start timeout just tore the session down): starting a session that is still disconnecting
+        // is dropped by the system and would be reported as "disconnected right after start". Wait
+        // for the teardown to finish first.
+        if session.status == .disconnecting {
+            for _ in 0..<Self.stopSettleTicks {
+                do {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                } catch {
+                    throw CancellationError()
+                }
+                guard self.ledger.isCurrent(attemptID) else { return }
+                if session.status != .disconnecting {
+                    break
+                }
+            }
         }
 
         activeScenarioID = scenarioID
@@ -350,7 +492,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         // Wait up to 15s for the extension to finish opening utun and report .connected (or fail after entering .connecting).
         var sawNonDisconnected = false
         for tick in 0..<150 {
-            if self.startAttemptID != attemptID {
+            if !self.ledger.isCurrent(attemptID) {
                 return
             }
             let currentStatus = session.status
@@ -362,18 +504,18 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 sawNonDisconnected = true
             }
             if (sawNonDisconnected || tick >= 20) && (currentStatus == .disconnected || currentStatus == .invalid) {
-                if self.startAttemptID != attemptID {
+                if !self.ledger.isCurrent(attemptID) {
                     return
                 }
                 if let disconnectError = await fetchDisconnectError(from: session) {
-                    if self.startAttemptID != attemptID {
+                    if !self.ledger.isCurrent(attemptID) {
                         return
                     }
                     let msg = disconnectError.localizedDescription
                     phase = .failed(msg)
                     throw TunnelControllerError.startFailed(msg)
                 }
-                if self.startAttemptID != attemptID {
+                if !self.ledger.isCurrent(attemptID) {
                     return
                 }
                 let fallbackMsg = "隧道启动后断开"
@@ -388,19 +530,24 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 // connection somebody else just started, and let status notifications drive the phase.
                 throw CancellationError()
             }
-            if self.startAttemptID != attemptID {
+            if !self.ledger.isCurrent(attemptID) {
                 return
             }
         }
-        if self.startAttemptID != attemptID {
+        if !self.ledger.isCurrent(attemptID) {
             return
         }
 
-        let timeoutMsg = "等待隧道连接就绪超时（15 秒）"
         let statusBeforeStop = session.status
+        if statusBeforeStop == .connected {
+            // It came up during the last wait: that is a success, not a timeout to tear down.
+            syncPhase(from: statusBeforeStop)
+            return
+        }
+        let timeoutMsg = "等待隧道连接就绪超时（15 秒）"
         if statusBeforeStop != .disconnected && statusBeforeStop != .invalid {
             // Keep the internal-stop marker until the status really reaches `.disconnected`.
-            internalStopExpectedUntil = ProcessInfo.processInfo.systemUptime + Self.internalStopGraceSeconds
+            ledger.expectInternalStop(now: ProcessInfo.processInfo.systemUptime)
         }
         phase = .failed(timeoutMsg)
         session.stopTunnel()
@@ -408,8 +555,23 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func clearPendingStartSnapshot() async {
+        await withdrawPendingStartSnapshot(reason: "")
+    }
+
+    public func withdrawPendingStartSnapshot(reason: String) async {
         #if !os(macOS)
-        TunnelEnvelopeStore.clearSharedEnvelope()
+        // The extension's working directory lives in the app group container, so its own sealed
+        // copy of the last configuration can be removed from here too; the marker covers whatever
+        // could not be removed.
+        TunnelEnvelopeStore.withdrawStartSnapshots(
+            reason: reason,
+            extensionWorkingDirectory: BuildIdentity.workingDirectoryURL
+        )
+        #else
+        // Accepted limitation: the system extension keeps its copy in its own container, which the
+        // host cannot write to. A start from System Settings while the saved configuration does not
+        // compile brings up the last configuration that ran.
+        _ = reason
         #endif
     }
 
@@ -424,12 +586,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     private var isInternalStopPending: Bool {
-        guard let deadline = internalStopExpectedUntil else { return false }
-        if ProcessInfo.processInfo.systemUptime < deadline {
-            return true
-        }
-        internalStopExpectedUntil = nil
-        return false
+        ledger.isInternalStopPending(now: ProcessInfo.processInfo.systemUptime)
     }
 
     public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
@@ -476,9 +633,8 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func stopTunnel() async {
-        startAttemptID &+= 1
-        let stopAttemptID = startAttemptID
-        isStartingInternally = false
+        // Supersedes a start in progress: "starting" belongs to that start's attempt.
+        let stopAttemptID = ledger.beginStop()
         guard let session = manager?.connection as? NETunnelProviderSession else {
             phase = .disconnected
             return
@@ -487,22 +643,23 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             phase = .disconnected
             return
         }
-        isStoppingInternally = true
-        defer {
-            if self.startAttemptID == stopAttemptID {
-                self.isStoppingInternally = false
-            }
-        }
+        ledger.markStopIssued(stopAttemptID)
+        defer { self.ledger.finishStop(stopAttemptID) }
         phase = .disconnecting
         session.stopTunnel()
 
-        for _ in 0..<50 {
+        // Bounded: at most `Self.stopPollTicks` × 100 ms (5 s). A session the system still reports as
+        // disconnecting after that is left to the status observer, and the phase falls back to
+        // `.disconnected` instead of staying "disconnecting" for as long as the system takes: a host
+        // must never be stuck on "正在断开…" with connecting disabled. A start issued meanwhile waits
+        // for the teardown itself (`stopSettleTicks`) before it starts the session again.
+        for _ in 0..<Self.stopPollTicks {
             do {
                 try await Task.sleep(nanoseconds: 100_000_000)
             } catch {
                 break
             }
-            guard self.startAttemptID == stopAttemptID else { return }
+            guard self.ledger.isCurrent(stopAttemptID) else { return }
             let st = session.status
             if st == .disconnected || st == .invalid {
                 phase = .disconnected
@@ -513,11 +670,14 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             }
         }
 
-        guard self.startAttemptID == stopAttemptID else { return }
+        guard self.ledger.isCurrent(stopAttemptID) else { return }
         let finalStatus = session.status
-        if finalStatus == .disconnected || finalStatus == .invalid {
+        switch finalStatus {
+        case .disconnected, .invalid, .disconnecting:
+            // `.disconnecting` past the bound: see above. The observer still reports whatever the
+            // session does next (a late `.disconnected`, or `.connected` should the stop not take).
             phase = .disconnected
-        } else {
+        default:
             syncPhase(from: finalStatus)
         }
     }
@@ -660,17 +820,18 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             let status = connection.status
             Task { @MainActor [weak self] in
                 guard let self, let current = self.manager?.connection, ObjectIdentifier(current) == connectionID else { return }
-                if status == .connected {
-                    self.internalStopExpectedUntil = nil
-                } else if self.isInternalStopPending {
+                if self.isInternalStopPending {
                     // Teardown we issued ourselves after a start timeout: keep the `.failed` phase
                     // (and its message) instead of flapping through `.disconnecting`, and never
-                    // report it as a user disconnect.
+                    // report it as a user disconnect. A late `.connected` does not end the
+                    // expectation (see `TunnelAttemptLedger`): only the `.disconnected` of the stop
+                    // this backend issued does, or its expiry.
                     if status == .disconnected || status == .invalid {
-                        self.internalStopExpectedUntil = nil
+                        self.ledger.internalStopDidLand()
                         self.syncPhase(from: status)
-                    } else if status == .disconnecting, case .failed = self.phase {
-                        // Swallow: the failure is already on screen.
+                    } else if case .failed = self.phase, status == .disconnecting || status == .connected {
+                        // Swallow: the failure is already on screen, and a session that is being
+                        // torn down must not be shown as connected for a moment.
                     } else {
                         self.syncPhase(from: status)
                     }
@@ -738,6 +899,10 @@ public final class TunnelController {
     public var onExternalUserDisconnect: (@MainActor () -> Void)?
 
     private var backend: any TunnelBackendControlling
+    /// Counts every "the user wants the tunnel down": `disconnect()` and a stop from outside the app
+    /// that the backend attributes to the user. A connect that began before the latest one is no
+    /// longer wanted.
+    @ObservationIgnored private var disconnectEpoch: UInt64 = 0
 
     public init(backend: (any TunnelBackendControlling)? = nil) {
         if let backend {
@@ -767,6 +932,7 @@ public final class TunnelController {
         scenarioID: String,
         runtimeFingerprint: String? = nil
     ) async throws -> TunnelHandshakeResponse? {
+        let epochAtEntry = disconnectEpoch
         if backend.phase.isConnected {
             var unconfirmedReason = "隧道扩展未返回重载结果"
             do {
@@ -820,7 +986,13 @@ public final class TunnelController {
                     throw TunnelControllerError.reloadUnconfirmed(unconfirmedReason)
                 }
             }
-            // The session went away in the meantime -> fall through to a fresh start.
+            // The session went away in the meantime. When that is because the user stopped the
+            // tunnel while the reload was in flight (`disconnect()`, or the VPN switch in System
+            // Settings), starting it again here would bring back a tunnel they just switched off.
+            guard disconnectEpoch == epochAtEntry else {
+                throw CancellationError()
+            }
+            // Otherwise (the extension died under the reload) fall through to a fresh start.
         }
 
         do {
@@ -858,6 +1030,7 @@ public final class TunnelController {
     }
 
     public func disconnect() async {
+        disconnectEpoch &+= 1
         await backend.stopTunnel()
         phase = backend.phase
         lastHandshake = nil
@@ -959,6 +1132,11 @@ public final class TunnelController {
         await backend.clearPendingStartSnapshot()
     }
 
+    /// See `TunnelBackendControlling.withdrawPendingStartSnapshot(reason:)`.
+    public func withdrawPendingStartSnapshot(reason: String) async {
+        await backend.withdrawPendingStartSnapshot(reason: reason)
+    }
+
     public func persistConfigurationSnapshot(
         singBoxJSON: String,
         scenarioID: String,
@@ -981,6 +1159,7 @@ public final class TunnelController {
             self.onPhaseChanged?(newPhase)
         }
         backend.onExternalUserDisconnect = { [weak self] in
+            self?.disconnectEpoch &+= 1
             self?.onExternalUserDisconnect?()
         }
     }

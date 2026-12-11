@@ -8,6 +8,10 @@ public enum CoreBridgeError: Error, LocalizedError, Sendable {
     case encodingFailed(String)
     case decodingFailed(String)
     case coreFailure(String)
+    /// The core rejected the library. `readable` is what to show (positions and IDs replaced by
+    /// names, one problem per line, see `CoreErrorHumanizer`); `raw` is the core's own text,
+    /// unchanged, for logs and bug reports.
+    case validationFailed(readable: String, raw: String)
 
     public var errorDescription: String? {
         switch self {
@@ -19,7 +23,30 @@ public enum CoreBridgeError: Error, LocalizedError, Sendable {
             return "核心响应解析失败：\(detail)"
         case .coreFailure(let detail):
             return detail
+        case .validationFailed(let readable, _):
+            return readable
         }
+    }
+
+    /// The core's own error text where there is one, untouched by `CoreErrorHumanizer`.
+    public var rawCoreMessage: String? {
+        switch self {
+        case .coreFailure(let detail):
+            return detail
+        case .validationFailed(_, let raw):
+            return raw
+        case .libboxUnavailable, .encodingFailed, .decodingFailed:
+            return nil
+        }
+    }
+
+    /// The error for a core message about `library`: readable when the core addressed things by
+    /// position or by ID, the plain message otherwise.
+    public static func describing(_ rawMessage: String, library: XDialLibrary) -> CoreBridgeError {
+        if let readable = CoreErrorHumanizer.humanize(rawMessage, library: library) {
+            return .validationFailed(readable: readable, raw: rawMessage)
+        }
+        return .coreFailure(rawMessage)
     }
 }
 
@@ -408,7 +435,7 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
         var nsError: NSError?
         let ok = XdialboxValidateLibrary(libraryJSON, &nsError)
         if !ok || nsError != nil {
-            throw CoreBridgeError.coreFailure(nsError?.localizedDescription ?? "配置校验失败")
+            throw CoreBridgeError.describing(nsError?.localizedDescription ?? "配置校验失败", library: library)
         }
         #else
         _ = library
@@ -436,7 +463,7 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
             &nsError
         )
         if let nsError {
-            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+            throw CoreBridgeError.describing(nsError.localizedDescription, library: library)
         }
         return try decodeJSONString(CompiledScenarioPayload.self, from: resultJSON)
         #else
@@ -467,7 +494,7 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
             &nsError
         )
         if let nsError {
-            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+            throw CoreBridgeError.describing(nsError.localizedDescription, library: library)
         }
         return try decodeJSONString(CompiledScenarioPayload.self, from: resultJSON)
         #else
@@ -502,7 +529,7 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
             &nsError
         )
         if let nsError {
-            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+            throw CoreBridgeError.describing(nsError.localizedDescription, library: library)
         }
         return try decodeJSONString(CompiledScenarioPayload.self, from: resultJSON)
         #else
@@ -533,7 +560,7 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
             &nsError
         )
         if let nsError {
-            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+            throw CoreBridgeError.describing(nsError.localizedDescription, library: library)
         }
         return fingerprint
         #else
@@ -568,7 +595,7 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
             &nsError
         )
         if let nsError {
-            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+            throw CoreBridgeError.describing(nsError.localizedDescription, library: library)
         }
         return fingerprint
         #else
@@ -645,7 +672,7 @@ public final class LibboxCoreBridge: CoreDriving, Sendable {
         var nsError: NSError?
         let resultJSON = XdialboxExplainTarget(libraryJSON, scenarioID, target, &nsError)
         if let nsError {
-            throw CoreBridgeError.coreFailure(nsError.localizedDescription)
+            throw CoreBridgeError.describing(nsError.localizedDescription, library: library)
         }
         return try decodeJSONString(ExplainReport.self, from: resultJSON)
         #else

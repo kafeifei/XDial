@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Deletion Impact
@@ -19,7 +20,7 @@ public struct DeletionImpact: Sendable, Hashable {
     public struct ScenarioChange: Sendable, Hashable, Identifiable {
         public var id: String
         public var name: String
-        /// The default exit points at a removed line or group. A forced delete resets it to direct.
+        /// The fallback exit points at a removed line or group. A forced delete resets it to direct.
         public var resetsFinalLineToDirect: Bool
         /// Rules that reference a removed line, group or rule set. A forced delete removes them.
         public var removedRuleCount: Int
@@ -65,13 +66,15 @@ public struct DeletionImpact: Sendable, Hashable {
 
     // What disappears together with the object.
     public var removedLines: [ObjectRef] = []
-    /// Groups removed in the cascade: the source's own groups plus `emptiedGroups`.
+    /// Groups removed in the cascade: the source's own groups (the ones the import generated for
+    /// it, see `XDialLibrary.isGroupOwned(_:bySourceID:)`) plus `emptiedGroups`.
     public var removedGroups: [ObjectRef] = []
     /// Groups of the user's own that are removed only because the delete leaves them without any
     /// usable member (subset of `removedGroups`). Source deletion only.
     public var emptiedGroups: [ObjectRef] = []
     public var removedRuleSets: [ObjectRef] = []
-    /// The scenario a subscription import created for the source (`<sourceID>-scenario`).
+    /// The scenario a subscription import created for the source
+    /// (`XDialLibrary.ownedScenarioID(forSourceID:)`).
     public var removedScenarios: [ObjectRef] = []
 
     // What survives but references something that disappears.
@@ -165,7 +168,7 @@ public struct DeletionImpact: Sendable, Hashable {
         }
         for scenario in affectedScenarios {
             var parts: [String] = []
-            if scenario.resetsFinalLineToDirect { parts.append("默认出口改为直连") }
+            if scenario.resetsFinalLineToDirect { parts.append("兜底出口改为直连") }
             if scenario.removedRuleCount > 0 { parts.append("移除 \(scenario.removedRuleCount) 条规则") }
             lines.append("场景「\(scenario.name)」：\(parts.joined(separator: "，"))")
         }
@@ -265,7 +268,7 @@ private struct LibraryRemovalView {
     }
 
     /// Groups reachable from any surviving scenario (enabled rules, remote rule-set download detours,
-    /// default exit, nested members, line detours), mirroring the validator's `visitForGroups`.
+    /// fallback exit, nested members, line detours), mirroring the validator's `visitForGroups`.
     func scenarioReachableGroupIDs(excludingScenarioIDs: Set<String> = []) -> Set<String> {
         let ruleSetByID = Dictionary(
             library.ruleSets.map { ($0.id, $0) },
@@ -327,9 +330,146 @@ struct SourceDeletionPlan {
 }
 
 public extension XDialLibrary {
-    /// ID of the scenario a subscription import creates for a source.
+    // MARK: What a subscription import generates for a source
+    //
+    // Mirrors of `core/subscription/parser.go` / `merge.go`. The importer does not record which
+    // groups and which scenario it generated for a source: they are recognized by their IDs, so the
+    // derivation here has to stay byte-for-byte the same as the Go one.
+
+    /// `sanitizeSlug`: lower case, every run of characters outside `a-z0-9` becomes one `-`, no
+    /// `-` at either end, cut to `maxLength` (0 = unlimited) and trimmed of a trailing `-` again.
+    static func subscriptionSlug(_ text: String, maxLength: Int = 0) -> String {
+        var slug = ""
+        var pendingSeparator = false
+        for original in text.unicodeScalars {
+            // Go lowercases scalar by scalar (simple case mapping): "İ" becomes "i", not "i" + dot.
+            let scalar = original.properties.lowercaseMapping.unicodeScalars.first ?? original
+            let isSlugCharacter = (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+            if isSlugCharacter {
+                if pendingSeparator, !slug.isEmpty {
+                    slug.append("-")
+                }
+                pendingSeparator = false
+                slug.unicodeScalars.append(scalar)
+            } else {
+                pendingSeparator = true
+            }
+        }
+        if maxLength > 0, slug.count > maxLength {
+            slug = String(slug.prefix(maxLength))
+            while slug.hasSuffix("-") {
+                slug.removeLast()
+            }
+        }
+        return slug
+    }
+
+    /// `ownedGroupIDPrefix`: the prefix of every group ID the importer generates for a source
+    /// (`<slug of the source ID, 20 characters>-grp-`).
+    static func ownedGroupIDPrefix(forSourceID sourceID: String) -> String {
+        let slug = subscriptionSlug(sourceID, maxLength: 20)
+        return (slug.isEmpty ? "sub" : slug) + "-grp-"
+    }
+
+    /// `generatedScenarioID`: the ID of the scenario the importer generates for a source. A source
+    /// ID whose slug fits into 32 characters gives `<slug>-scenario`; a longer one is cut to 32
+    /// characters and carries a short hash of the full source ID (`<slug32>-<hash6>-scenario`).
+    ///
+    /// Prefer the `scenario_id` the bridge returns from an import; this derivation is for the places
+    /// that have no import result at hand (deleting a source).
     static func ownedScenarioID(forSourceID sourceID: String) -> String {
-        "\(sourceID)-scenario"
+        guard subscriptionSlug(sourceID).count > ownedScenarioSlugLength else {
+            return legacyOwnedScenarioID(forSourceID: sourceID)
+        }
+        let digest = SHA256.hash(data: Data(sourceID.utf8))
+        let hash = digest.map { String(format: "%02x", $0) }.joined().prefix(6)
+        return "\(subscriptionSlug(sourceID, maxLength: ownedScenarioSlugLength))-\(hash)-scenario"
+    }
+
+    /// `legacyGeneratedScenarioID`: what every source got before long source IDs carried a hash.
+    private static func legacyOwnedScenarioID(forSourceID sourceID: String) -> String {
+        let slug = subscriptionSlug(sourceID, maxLength: ownedScenarioSlugLength)
+        return (slug.isEmpty ? "sub" : slug) + "-scenario"
+    }
+
+    private static let ownedScenarioSlugLength = 32
+
+    /// The scenario the importer generated for this source, when the library still has it: the one
+    /// with the current ID, else the one with the legacy ID (builds before the hash was added). The
+    /// legacy ID of a long source ID is only its first 32 characters, so it is not attributed to
+    /// this source while another source would claim the same ID.
+    func ownedScenario(forSourceID sourceID: String) -> XDialScenario? {
+        let currentID = Self.ownedScenarioID(forSourceID: sourceID)
+        if let scenario = scenarios.first(where: { $0.id == currentID }) {
+            return scenario
+        }
+        let legacyID = Self.legacyOwnedScenarioID(forSourceID: sourceID)
+        guard legacyID != currentID, let scenario = scenarios.first(where: { $0.id == legacyID }) else {
+            return nil
+        }
+        let isAmbiguous = sources.contains { other in
+            other.id != sourceID
+                && (Self.ownedScenarioID(forSourceID: other.id) == legacyID
+                    || Self.legacyOwnedScenarioID(forSourceID: other.id) == legacyID)
+        }
+        return isAmbiguous ? nil : scenario
+    }
+
+    /// Whether the importer generated `group` for the source. Same decision as `sourceGroupIDs` in
+    /// `core/subscription/merge.go`, rule for rule:
+    ///
+    /// 1. `follow_source_id == sourceID` (the default group of a lines-only import): owned.
+    /// 2. Otherwise, when it follows another source, or its ID does not start with
+    ///    `ownedGroupIDPrefix(forSourceID:)`: not owned (a group of the user's own, whatever it holds).
+    /// 3. Otherwise (a static group of a full Clash / Surge import, recognized by its ID prefix):
+    ///    owned when it holds a line of this source, or holds no line of anyone else (only
+    ///    `direct` / `block`, other groups, IDs that no longer exist). A group whose lines all come
+    ///    from elsewhere is not: the prefix carries only the first 20 slug characters of the source
+    ///    ID, so another source may share it.
+    func isGroupOwned(_ group: XDialLineGroup, bySourceID sourceID: String) -> Bool {
+        ownedGroupIDs(forSourceID: sourceID).contains(group.id)
+    }
+
+    /// The groups the importer generated for the source (see `isGroupOwned(_:bySourceID:)`), in
+    /// library order.
+    func groupsOwned(bySourceID sourceID: String) -> [XDialLineGroup] {
+        let owned = ownedGroupIDs(forSourceID: sourceID)
+        return groups.filter { owned.contains($0.id) }
+    }
+
+    private func ownedGroupIDs(forSourceID sourceID: String) -> Set<String> {
+        // Not a source ID anything can carry (Go would take every unfollowed group for it).
+        guard !sourceID.isEmpty else {
+            return []
+        }
+        let prefix = Self.ownedGroupIDPrefix(forSourceID: sourceID)
+        let sourceLineIDs = Set(lines.lazy.filter { $0.sourceID == sourceID }.map(\.id))
+        let allLineIDs = Set(lines.map(\.id))
+        var owned: Set<String> = []
+        for group in groups {
+            let followed = group.followSourceID ?? ""
+            if followed == sourceID {
+                owned.insert(group.id)
+                continue
+            }
+            guard followed.isEmpty, group.id.hasPrefix(prefix) else {
+                continue
+            }
+            var hasOwnLine = false
+            var hasForeignLine = false
+            for member in group.members ?? [] {
+                if sourceLineIDs.contains(member) {
+                    hasOwnLine = true
+                } else if allLineIDs.contains(member) {
+                    hasForeignLine = true
+                }
+            }
+            if hasOwnLine || !hasForeignLine {
+                owned.insert(group.id)
+            }
+        }
+        return owned
     }
 
     // MARK: Source
@@ -353,7 +493,7 @@ public extension XDialLibrary {
             let resetsFinal = scenario.finalLineID == lineID
             let matchingRules = scenario.rules.filter { $0.lineID == lineID }
             if resetsFinal {
-                impact.blockingReferences.append("场景「\(scenario.name)」默认出口")
+                impact.blockingReferences.append("场景「\(scenario.name)」兜底出口")
             }
             for rule in matchingRules {
                 let ruleSetName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
@@ -474,7 +614,8 @@ extension XDialLibrary {
     }
 
     func sourceDeletionPlan(sourceID: String) -> SourceDeletionPlan {
-        let ownedScenarioID = Self.ownedScenarioID(forSourceID: sourceID)
+        // The scenario the importer generated for the source, under whichever ID it was given.
+        let ownedScenarioID = ownedScenario(forSourceID: sourceID)?.id ?? Self.ownedScenarioID(forSourceID: sourceID)
         guard let source = sources.first(where: { $0.id == sourceID }) else {
             return SourceDeletionPlan(
                 impact: DeletionImpact(kind: .source, objectID: sourceID, objectName: sourceID, exists: false),
@@ -488,7 +629,9 @@ extension XDialLibrary {
 
         let ownedLines = lines.filter { $0.sourceID == sourceID }
         let ownedLineIDs = Set(ownedLines.map(\.id))
-        let ownedGroups = groups.filter { $0.followSourceID == sourceID }
+        // The groups the import generated for the source go with it, whatever they still hold (a
+        // static Clash group keeps `direct` after its nodes are gone and would be left as an orphan).
+        let ownedGroups = groupsOwned(bySourceID: sourceID)
         let ownedRuleSets = ruleSets.filter { $0.sourceID == sourceID }
         let ownedRuleSetIDs = Set(ownedRuleSets.map(\.id))
 

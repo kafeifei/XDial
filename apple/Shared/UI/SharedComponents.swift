@@ -410,7 +410,7 @@ public struct ScenarioOrbCard: View {
                         }
                     }
 
-                    Text("\(scenario.rules.filter(\.isEnabled).count) 条规则 · 兜底 \(finalLineName)")
+                    Text("\(scenario.ruleCountSummary) · 兜底出口 \(finalLineName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -685,6 +685,37 @@ public struct OpenConnectAuthSheet: View {
         return true
     }
 
+    /// Whether the login result the server asks for can be entered on this device at all. Apple TV
+    /// has no browser to take cookies or response headers from; a request the server sent incomplete
+    /// cannot be completed by hand anywhere.
+    private static func canCompleteManually(_ mode: OpenConnectBrowserCompletionMode) -> Bool {
+        switch mode {
+        case .callback:
+            return true
+        case .cookies, .headers:
+            #if os(tvOS)
+            return false
+            #else
+            return true
+            #endif
+        case .unsupported:
+            return false
+        }
+    }
+
+    /// A submit action is offered at all: not when the only thing to submit is a browser result
+    /// that cannot be entered here (it would be a button that can never be pressed).
+    private var offersSubmit: Bool {
+        guard isBrowserOnlyChallenge, let browser = challenge.browserRequest else {
+            return true
+        }
+        return Self.canCompleteManually(browser.completionMode)
+    }
+
+    private var submitTitle: String {
+        (isSubmitting || isAwaitingNextStep) ? "提交中..." : "提交"
+    }
+
     public var body: some View {
         NavigationStack {
             Form {
@@ -713,11 +744,16 @@ public struct OpenConnectAuthSheet: View {
                 if let browser = challenge.browserRequest {
                     Section("SSO 浏览器认证") {
                         #if os(tvOS)
-                        Text("Apple TV 没有浏览器：请用手机扫码打开认证地址完成登录，再把下面要求的内容填回这里。")
+                        Text(
+                            Self.canCompleteManually(browser.completionMode)
+                                ? "Apple TV 没有浏览器：请用手机扫码打开认证地址完成登录，再把下面要求的内容填回这里。"
+                                : "这一步无法在 Apple TV 上完成。"
+                        )
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Self.canCompleteManually(browser.completionMode) ? Color.secondary : XDialTheme.failed)
 
-                        if let qrImage = XDialTheme.makeQRCodeImage(from: browser.url) {
+                        if Self.canCompleteManually(browser.completionMode),
+                           let qrImage = XDialTheme.makeQRCodeImage(from: browser.url) {
                             HStack {
                                 Spacer()
                                 qrImage
@@ -769,10 +805,23 @@ public struct OpenConnectAuthSheet: View {
                     }
                 }
 
-                if let errorMessage {
+                // The outcome of a submit belongs next to the submit action. macOS shows the
+                // confirmation action right below the form; elsewhere the toolbar is far away (or, on
+                // tvOS, hard to reach), so the form carries an equivalent button of its own.
+                if offersSubmit || errorMessage != nil {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(XDialTheme.failed)
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .foregroundStyle(XDialTheme.failed)
+                        }
+                        #if !os(macOS)
+                        if offersSubmit {
+                            Button(submitTitle) {
+                                Task { await submit() }
+                            }
+                            .disabled(!canSubmit)
+                        }
+                        #endif
                     }
                 }
             }
@@ -786,11 +835,13 @@ public struct OpenConnectAuthSheet: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button((isSubmitting || isAwaitingNextStep) ? "提交中..." : "提交") {
-                        Task { await submit() }
+                if offersSubmit {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(submitTitle) {
+                            Task { await submit() }
+                        }
+                        .disabled(!canSubmit)
                     }
-                    .disabled(!canSubmit)
                 }
             }
             .onAppear {
@@ -834,11 +885,52 @@ public struct OpenConnectAuthSheet: View {
     /// so only the inputs that mode can use are offered, under the names the server asked for.
     @ViewBuilder
     private func manualBrowserEntry(for browser: OpenConnectBrowserRequestSnapshot) -> some View {
+        #if os(tvOS)
+        if !Self.canCompleteManually(browser.completionMode) {
+            // Nothing to type in here: say so and where it can be done instead.
+            Text(Self.appleTVWayOut(for: browser.completionMode))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            manualBrowserFields(for: browser)
+        }
+        #else
+        manualBrowserFields(for: browser)
+        #endif
+    }
+
+    #if os(tvOS)
+    /// Where a browser login Apple TV cannot finish can be finished.
+    private static func appleTVWayOut(for mode: OpenConnectBrowserCompletionMode) -> String {
+        let what: String
+        switch mode {
+        case .cookies:
+            what = "服务器要求从浏览器里取出登录后的 Cookie"
+        case .headers:
+            what = "服务器要求从浏览器里取出登录后页面的响应头"
+        case .callback, .unsupported:
+            what = "服务器下发的浏览器认证请求不完整，无法手动完成"
+        }
+        return "\(what)，Apple TV 上做不到。可以：\n"
+            + "• 在电脑或手机上的 XDial 里连接这条线路完成登录；\n"
+            + "• 或者在电脑上完成 SSO 登录、拿到会话 Cookie 后，填进这条线路的「Cookie（SSO 可选）」字段，再回到 Apple TV 重新连接。\n"
+            + "现在可以先点「取消」。"
+    }
+    #endif
+
+    @ViewBuilder
+    private func manualBrowserFields(for browser: OpenConnectBrowserRequestSnapshot) -> some View {
         switch browser.completionMode {
         case .callback:
+            #if os(tvOS)
+            Text("登录完成后浏览器会跳转到以 \(browser.callbackURLPrefixes.joined(separator: " 或 ")) 开头的地址。用 iPhone 复制这个完整地址，选中下面的输入框后在 iPhone 弹出的 Apple TV 键盘里粘贴。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            #else
             Text("登录完成后浏览器会跳转到以 \(browser.callbackURLPrefixes.joined(separator: " 或 ")) 开头的地址，把完整地址粘贴到这里。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            #endif
             TextField("回调地址", text: $browserCallbackURL)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -1373,6 +1465,9 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
 public struct TailscaleStatusSheet: View {
     private let initialSnapshot: TailscaleRuntimeSnapshot
     private let liveSnapshotProvider: (() -> TailscaleRuntimeSnapshot?)?
+    /// The name of the Tailscale line this endpoint belongs to. `nil` uses the snapshot's own
+    /// `lineName` (filled in by `AppStore.tailscaleEndpoints`), and only without either the tag.
+    private let lineName: String?
     public let onSelectExitNode: (String) async throws -> Void
     public let onLogout: () async throws -> Void
 
@@ -1383,11 +1478,13 @@ public struct TailscaleStatusSheet: View {
 
     public init(
         snapshot: TailscaleRuntimeSnapshot,
+        lineName: String? = nil,
         onSelectExitNode: @escaping (String) async throws -> Void,
         onLogout: @escaping () async throws -> Void
     ) {
         self.initialSnapshot = snapshot
         self.liveSnapshotProvider = nil
+        self.lineName = lineName
         self.onSelectExitNode = onSelectExitNode
         self.onLogout = onLogout
     }
@@ -1395,13 +1492,25 @@ public struct TailscaleStatusSheet: View {
     public init(
         initialSnapshot: TailscaleRuntimeSnapshot,
         liveSnapshot: @escaping () -> TailscaleRuntimeSnapshot?,
+        lineName: String? = nil,
         onSelectExitNode: @escaping (String) async throws -> Void,
         onLogout: @escaping () async throws -> Void
     ) {
         self.initialSnapshot = initialSnapshot
         self.liveSnapshotProvider = liveSnapshot
+        self.lineName = lineName
         self.onSelectExitNode = onSelectExitNode
         self.onLogout = onLogout
+    }
+
+    private var displayedLineName: String {
+        for candidate in [lineName, currentSnapshot.lineName] {
+            let trimmed = (candidate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return currentSnapshot.endpointTag
     }
 
     private var currentSnapshot: TailscaleRuntimeSnapshot {
@@ -1435,9 +1544,9 @@ public struct TailscaleStatusSheet: View {
                     }
                 }
 
-                Section("节点状态") {
-                    LabeledContent("端点", value: currentSnapshot.endpointTag)
-                    LabeledContent("状态", value: currentSnapshot.stateText.isEmpty ? currentSnapshot.backendState : currentSnapshot.stateText)
+                Section("连接状态") {
+                    LabeledContent("线路", value: displayedLineName)
+                    LabeledContent("状态", value: currentSnapshot.statusDescription)
                     if let networkName = currentSnapshot.networkName {
                         LabeledContent("Tailnet", value: networkName)
                     }
@@ -1539,12 +1648,19 @@ public struct TailscaleStatusSheet: View {
                     .disabled(!hasLiveSnapshot)
                 }
 
+                // What the last action said goes at the end, next to the closing action (macOS shows
+                // "完成" right below the list; tvOS gets an equivalent button in the list itself).
                 if let actionError {
                     Section {
                         Text(actionError)
                             .foregroundStyle(XDialTheme.failed)
                     }
                 }
+                #if os(tvOS)
+                Section {
+                    Button("完成") { dismiss() }
+                }
+                #endif
             }
             .navigationTitle("Tailscale 状态")
             .toolbar {
@@ -1669,27 +1785,43 @@ public struct ExplainInspectorView: View {
                         Label(report.target, systemImage: "scope")
                             .font(.headline)
                         Spacer()
-                        Text(report.isFallback ? "兜底路由" : "规则命中")
+                        Text(report.verdictLabel)
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(
-                                (report.isFallback ? XDialTheme.connecting : XDialTheme.connected).opacity(0.14),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(report.isFallback ? XDialTheme.connecting : XDialTheme.connected)
+                            .background(Self.verdictTint(report.verdict).opacity(0.14), in: Capsule())
+                            .foregroundStyle(Self.verdictTint(report.verdict))
+                    }
+
+                    // Explain works on the SAVED configuration; say so when that is not what runs.
+                    if let divergence = report.runtimeDivergenceNote, !divergence.isEmpty {
+                        Label(divergence, systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(XDialTheme.connecting)
+                    }
+
+                    if let uncertain = report.uncertainSummary {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(uncertain)
+                                .font(.callout.weight(.medium))
+                            if let explanation = report.uncertaintyExplanation {
+                                Text(explanation)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
 
                     Divider()
 
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                         GridRow {
-                            Text("当前场景").foregroundStyle(.secondary)
-                            Text(scenarioName)
+                            Text("按场景").foregroundStyle(.secondary)
+                            Text(report.scenarioName.isEmpty ? scenarioName : report.scenarioName)
                         }
                         GridRow {
-                            Text("出口线路").foregroundStyle(.secondary)
-                            Text("\(report.routeTargetName) (\(report.routeTargetID))")
+                            Text(report.isUncertain ? "都未命中时的出口" : "出口").foregroundStyle(.secondary)
+                            Text(report.routeTargetName.isEmpty ? report.routeTargetID : report.routeTargetName)
                                 .fontWeight(.medium)
                         }
                         if let rsName = report.matchedRuleSetName ?? report.matchedRuleSetID {
@@ -1700,12 +1832,12 @@ public struct ExplainInspectorView: View {
                         }
                         if let cond = report.matchedCondition, !cond.isEmpty {
                             GridRow {
-                                Text("命中条件").foregroundStyle(.secondary)
-                                Text(cond).font(.callout.monospaced())
+                                Text("判定依据").foregroundStyle(.secondary)
+                                Text(cond)
                             }
                         }
                         GridRow {
-                            Text("DNS 视角").foregroundStyle(.secondary)
+                            Text("DNS 解析").foregroundStyle(.secondary)
                             Text(report.dnsResolutionDescription.isEmpty ? report.dnsServerTag : report.dnsResolutionDescription)
                         }
                     }
@@ -1726,6 +1858,19 @@ public struct ExplainInspectorView: View {
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 )
             }
+        }
+    }
+
+    private static func verdictTint(_ verdict: ExplainReport.Verdict) -> Color {
+        switch verdict {
+        case .ruleMatched:
+            return XDialTheme.connected
+        case .builtIn:
+            return XDialTheme.accent
+        case .fallback:
+            return XDialTheme.connecting
+        case .uncertain:
+            return .orange
         }
     }
 

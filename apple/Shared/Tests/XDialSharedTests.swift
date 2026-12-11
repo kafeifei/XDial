@@ -740,6 +740,7 @@ final class XDialSharedTests: XCTestCase {
           "matched_reason": "命中第 1 条场景规则（规则集 rs-dev：匹配 domain_suffix github.com）",
           "selected_line_id": "hk-proxy",
           "selected_line_type": "vless",
+          "is_fallback": false,
           "dns_server_tag": "dns-via-hk-proxy",
           "dns_perspective": "经出口线路 hk-proxy 加密远端解析（DoH）",
           "candidate_remote_rule_sets": ["rs-remote-ads"]
@@ -748,6 +749,7 @@ final class XDialSharedTests: XCTestCase {
 
         let report = try JSONDecoder().decode(ExplainReport.self, from: goLayer2JSON)
         XCTAssertEqual(report.scenarioID, "work")
+        XCTAssertEqual(report.scenarioName, "办公")
         XCTAssertEqual(report.targetKind, "domain")
         XCTAssertEqual(report.routeTargetID, "hk-proxy")
         XCTAssertEqual(report.matchedRuleSetID, "rs-dev")
@@ -755,8 +757,15 @@ final class XDialSharedTests: XCTestCase {
         XCTAssertEqual(report.dnsServerTag, "dns-via-hk-proxy")
         XCTAssertEqual(report.dnsResolutionDescription, "经出口线路 hk-proxy 加密远端解析（DoH）")
         XCTAssertFalse(report.isFallback)
-        XCTAssertTrue(report.notes.contains(where: { $0.contains("rs-remote-ads") }))
+        // A remote rule set ordered before the matching rule makes the verdict uncertain: a state of
+        // its own, no longer a note with raw IDs.
+        XCTAssertEqual(report.candidateRemoteRuleSetIDs, ["rs-remote-ads"])
+        XCTAssertTrue(report.isUncertain)
+        XCTAssertEqual(report.verdict, .uncertain)
+        XCTAssertFalse(report.notes.contains(where: { $0.contains("rs-remote-ads") }))
+        XCTAssertEqual(report.uncertaintyExplanation?.contains("「rs-remote-ads」"), true)
 
+        // Go's real text for "nothing matched, nothing in the way" (core/compiler/explain.go).
         let goFallbackIPJSON = """
         {
           "target": "8.8.8.8",
@@ -764,9 +773,10 @@ final class XDialSharedTests: XCTestCase {
           "scenario_id": "work",
           "scenario_name": "办公",
           "matched_rule_index": -1,
-          "matched_reason": "未命中显式规则，使用场景默认出口 (final)",
+          "matched_reason": "未命中任何规则，走场景兜底出口 final",
           "selected_line_id": "direct",
           "selected_line_type": "direct",
+          "is_fallback": true,
           "dns_server_tag": "none",
           "dns_perspective": "目标为字面量 IP，无需 DNS 解析"
         }
@@ -776,6 +786,43 @@ final class XDialSharedTests: XCTestCase {
         XCTAssertEqual(ipReport.targetKind, "ip")
         XCTAssertEqual(ipReport.routeTargetID, "direct")
         XCTAssertTrue(ipReport.isFallback)
+        XCTAssertEqual(ipReport.verdict, .fallback)
+        XCTAssertNil(ipReport.uncertaintyExplanation)
+
+        // The third state: nothing decidable offline matched, but remote rule sets are in the way.
+        // `is_fallback` is false, the exit shown is only where the target ends if none of them hits.
+        let goUncertainJSON = """
+        {
+          "target": "example.org",
+          "parsed_host": "example.org",
+          "scenario_id": "work",
+          "scenario_name": "办公",
+          "matched_rule_index": -1,
+          "matched_reason": "未命中本地可判定的规则；运行时可能命中远程规则集 rs-ads、rs-media，否则走兜底出口",
+          "selected_line_id": "hk-proxy",
+          "selected_line_type": "vless",
+          "is_fallback": false,
+          "dns_server_tag": "dns-via-hk-proxy",
+          "dns_perspective": "经出口线路 hk-proxy 加密远端解析（DoH）",
+          "candidate_remote_rule_sets": ["rs-ads", "rs-media"]
+        }
+        """.data(using: .utf8)!
+        var uncertain = try JSONDecoder().decode(ExplainReport.self, from: goUncertainJSON)
+        XCTAssertFalse(uncertain.isFallback)
+        XCTAssertEqual(uncertain.verdict, .uncertain)
+        XCTAssertEqual(uncertain.verdictLabel, "结果不确定")
+        uncertain.candidateRemoteRuleSetNames = ["广告", "流媒体"]
+        XCTAssertEqual(uncertain.candidateRemoteRuleSetsDescription, "「广告」「流媒体」")
+        XCTAssertEqual(uncertain.uncertaintyExplanation?.contains("兜底出口"), true)
+
+        // A core that predates `is_fallback` must not call the uncertain verdict a fallback either.
+        let legacyUncertain = try JSONDecoder().decode(
+            ExplainReport.self,
+            from: Data(String(decoding: goUncertainJSON, as: UTF8.self)
+                .replacingOccurrences(of: "\"is_fallback\": false,", with: "").utf8)
+        )
+        XCTAssertFalse(legacyUncertain.isFallback)
+        XCTAssertEqual(legacyUncertain.verdict, .uncertain)
     }
 
     func testLibraryStoreEnforces0600PermissionsAndBlocksUnloadedOverwrite() throws {
@@ -3186,6 +3233,73 @@ final class XDialSharedFixPackTests: XCTestCase {
         try await h.store.selectOutbound(groupTag: "sel", outboundTag: "node-b")
         XCTAssertEqual(simulated.envelopeUpdateCount, updatesBefore)
         XCTAssertTrue(h.store.hasPendingRuntimeChanges)
+        await h.store.disconnect()
+    }
+
+    /// Round 2, item 21: the engine is switched first; when saving the choice then fails, the engine
+    /// is switched back so the two never silently disagree. Only when that fails too is the
+    /// configuration left "to be applied" with an error saying so.
+    @MainActor
+    func testSelectorSwitchWhoseSaveFailsPutsTheEngineBack() async throws {
+        let h = makeHarness("hot-selector-save-fails", backend: .gated)
+        let gated = try XCTUnwrap(h.gated)
+        gated.reportsRuntimeFingerprint = true
+        await h.store.bootstrap()
+        try h.store.upsertLine(trojanLine("node-a"))
+        try h.store.upsertLine(trojanLine("node-b"))
+        try h.store.upsertGroup(XDialLineGroup(
+            id: "sel",
+            name: "手动",
+            mode: XDialConstants.groupModeSelector,
+            members: ["node-a", "node-b"],
+            selected: "node-a"
+        ))
+        try h.store.upsertScenario(XDialScenario(id: "pro", name: "Pro", finalLineID: "sel"))
+        try await h.store.connect(scenarioID: "pro")
+        XCTAssertTrue(h.store.connectionPhase.isConnected)
+        XCTAssertFalse(h.store.hasPendingRuntimeChanges)
+
+        var commands: [CommandStreamManager.LiveSwitchCommand] = []
+        var refuseRevert = false
+        h.store.commandStreams.liveSwitchHandlerForTesting = { command in
+            commands.append(command)
+            if refuseRevert, command == .selectOutbound(groupTag: "sel", outboundTag: "node-a") {
+                throw CoreBridgeError.coreFailure("引擎拒绝")
+            }
+        }
+
+        // The library file cannot be written: no new file can be created next to it.
+        let vaultDirectory = h.vaultURL.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: vaultDirectory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vaultDirectory.path)
+        }
+
+        do {
+            try await h.store.selectOutbound(groupTag: "sel", outboundTag: "node-b")
+            XCTFail("The save was expected to fail")
+        } catch {}
+        XCTAssertEqual(commands, [
+            .selectOutbound(groupTag: "sel", outboundTag: "node-b"),
+            .selectOutbound(groupTag: "sel", outboundTag: "node-a"),
+        ])
+        XCTAssertEqual(h.store.library.groups.first { $0.id == "sel" }?.selected, "node-a")
+        XCTAssertFalse(h.store.hasPendingRuntimeChanges, "Engine and library agree again")
+        XCTAssertFalse(h.store.lastError?.contains("没能切回") == true)
+
+        // The engine refuses to go back as well: say so and leave it "to be applied".
+        commands.removeAll()
+        refuseRevert = true
+        do {
+            try await h.store.selectOutbound(groupTag: "sel", outboundTag: "node-b")
+            XCTFail("The save was expected to fail")
+        } catch {}
+        XCTAssertEqual(commands.count, 2)
+        XCTAssertTrue(h.store.hasPendingRuntimeChanges)
+        XCTAssertTrue(h.store.lastError?.contains("没能切回") == true, h.store.lastError ?? "")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vaultDirectory.path)
+        h.store.commandStreams.liveSwitchHandlerForTesting = nil
         await h.store.disconnect()
     }
 

@@ -90,10 +90,14 @@ enum LibraryKeychainMirrorError: Error, LocalizedError {
 /// Counts and warnings of a completed legacy migration, persisted next to the library so the report
 /// stays readable on later launches. Deliberately carries neither the library nor any secret.
 public struct MigrationReportRecord: Codable, Sendable, Hashable {
+    /// Number of migrated sources (see `MigrationSummary.importedProfiles` for the name).
     public var importedProfiles: Int
     public var importedLines: Int
+    public var importedGroups: Int
     public var importedRuleSets: Int
     public var importedScenarios: Int
+    /// Number of secrets that went to the keychain. A count only, never the secrets.
+    public var importedSecrets: Int
     public var warnings: [String]
     /// Seconds since 1970.
     public var migratedAt: Int64
@@ -101,8 +105,10 @@ public struct MigrationReportRecord: Codable, Sendable, Hashable {
     public enum CodingKeys: String, CodingKey {
         case importedProfiles = "imported_profiles"
         case importedLines = "imported_lines"
+        case importedGroups = "imported_groups"
         case importedRuleSets = "imported_rule_sets"
         case importedScenarios = "imported_scenarios"
+        case importedSecrets = "imported_secrets"
         case warnings
         case migratedAt = "migrated_at"
     }
@@ -110,25 +116,45 @@ public struct MigrationReportRecord: Codable, Sendable, Hashable {
     public init(
         importedProfiles: Int = 0,
         importedLines: Int = 0,
+        importedGroups: Int = 0,
         importedRuleSets: Int = 0,
         importedScenarios: Int = 0,
+        importedSecrets: Int = 0,
         warnings: [String] = [],
         migratedAt: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
         self.importedProfiles = importedProfiles
         self.importedLines = importedLines
+        self.importedGroups = importedGroups
         self.importedRuleSets = importedRuleSets
         self.importedScenarios = importedScenarios
+        self.importedSecrets = importedSecrets
         self.warnings = warnings
         self.migratedAt = migratedAt
+    }
+
+    /// Records written before the group and secret counts existed have neither key.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.importedProfiles = try container.decodeIfPresent(Int.self, forKey: .importedProfiles) ?? 0
+        self.importedLines = try container.decodeIfPresent(Int.self, forKey: .importedLines) ?? 0
+        self.importedGroups = try container.decodeIfPresent(Int.self, forKey: .importedGroups) ?? 0
+        self.importedRuleSets = try container.decodeIfPresent(Int.self, forKey: .importedRuleSets) ?? 0
+        self.importedScenarios = try container.decodeIfPresent(Int.self, forKey: .importedScenarios) ?? 0
+        self.importedSecrets = try container.decodeIfPresent(Int.self, forKey: .importedSecrets) ?? 0
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.migratedAt = try container.decodeIfPresent(Int64.self, forKey: .migratedAt)
+            ?? Int64(Date().timeIntervalSince1970)
     }
 
     public init(summary: MigrationSummary, migratedAt: Int64 = Int64(Date().timeIntervalSince1970)) {
         self.init(
             importedProfiles: summary.importedProfiles,
             importedLines: summary.importedLines,
+            importedGroups: summary.importedGroups,
             importedRuleSets: summary.importedRuleSets,
             importedScenarios: summary.importedScenarios,
+            importedSecrets: summary.importedSecrets,
             warnings: summary.warnings,
             migratedAt: migratedAt
         )
@@ -141,8 +167,10 @@ public struct MigrationReportRecord: Codable, Sendable, Hashable {
             credentials: [:],
             importedProfiles: importedProfiles,
             importedLines: importedLines,
+            importedGroups: importedGroups,
             importedRuleSets: importedRuleSets,
             importedScenarios: importedScenarios,
+            importedSecrets: importedSecrets,
             warnings: warnings
         )
     }
@@ -651,6 +679,10 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
+    /// Carries over the two preferences the legacy macOS app kept in its defaults instead of in the
+    /// library and that still mean something here: the update channel and the local SOCKS/HTTP
+    /// port. Its "launch at login" preference is deliberately NOT carried over: that is a system
+    /// login item now and `XDialSettings.launchAtLogin` is no longer used.
     private func applyLegacyMacOSDefaultsIfPresent(to settings: inout XDialSettings, defaults: UserDefaults = .standard) {
         #if os(macOS)
         if let rawChannel = defaults.string(forKey: "xdial.update.channel")?

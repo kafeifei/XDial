@@ -49,8 +49,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         )
 
         guard let singBoxJSON = resolved.singBoxJSON, !singBoxJSON.isEmpty else {
-            let err = NSError(domain: "com.kafeifei.xdial.tunnel", code: 10, userInfo: [
-                NSLocalizedDescriptionKey: "缺少已编译的 sing-box 配置，无法启动隧道"
+            // A start the host is not part of, with nothing valid to run. When the host withdrew its
+            // snapshots (the saved configuration stopped compiling) say exactly that.
+            let err = NSError(domain: "com.kafeifei.xdial.tunnel", code: resolved.withdrawal == nil ? 10 : 14, userInfo: [
+                NSLocalizedDescriptionKey: resolved.withdrawal?.startErrorMessage
+                    ?? "缺少已编译的 sing-box 配置，无法启动隧道"
             ])
             recordError(err.localizedDescription, ifGeneration: generation)
             completionHandler(err)
@@ -576,7 +579,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         options: [String: NSObject]?,
         providerConfiguration: [String: Any]?,
         workingRoot: URL
-    ) -> (singBoxJSON: String?, scenarioID: String, runtimeFingerprint: String?) {
+    ) -> (
+        singBoxJSON: String?,
+        scenarioID: String,
+        runtimeFingerprint: String?,
+        withdrawal: TunnelStartSnapshotWithdrawal?
+    ) {
         let explicitScenarioID = (options?[TunnelProviderOptionKey.scenarioID] as? String)
         let explicitFingerprint = (options?[TunnelProviderOptionKey.runtimeFingerprint] as? String)
         let providerScenarioID = (providerConfiguration?[TunnelProviderOptionKey.scenarioID] as? String)
@@ -584,33 +592,31 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         if let explicitJSON = options?[TunnelProviderOptionKey.singBoxJSON] as? String,
            !explicitJSON.isEmpty {
             let scenarioID = explicitScenarioID ?? providerScenarioID ?? ""
-            return (explicitJSON, scenarioID, explicitFingerprint)
+            return (explicitJSON, scenarioID, explicitFingerprint, nil)
         }
 
-        let localEnvelope = TunnelEnvelopeStore.loadExtensionLocalEnvelope(in: workingRoot)
-            .flatMap { $0.singBoxJSON.isEmpty ? nil : $0 }
-        #if !os(macOS)
-        let sharedEnvelope = (try? TunnelEnvelopeStore.loadSharedEnvelope())
-            .flatMap { $0.singBoxJSON.isEmpty ? nil : $0 }
-        let chosenEnvelope: TunnelStartEnvelope?
-        if let localEnvelope, let sharedEnvelope {
-            chosenEnvelope = sharedEnvelope.updatedAt >= localEnvelope.updatedAt ? sharedEnvelope : localEnvelope
-        } else {
-            chosenEnvelope = sharedEnvelope ?? localEnvelope
-        }
+        // Not started by the host app (Settings toggle, on-demand, reboot): run the newest snapshot,
+        // unless the host has withdrawn its snapshots since.
+        #if os(macOS)
+        // The system extension only has its own sealed copy. The host cannot reach into this
+        // container while the extension is not running, so a withdrawal cannot be signalled here:
+        // accepted limitation, the copy of the last configuration that ran is what starts.
+        let sharedFileURL: URL? = nil
         #else
-        let chosenEnvelope = localEnvelope
+        let sharedFileURL: URL? = BuildIdentity.sharedTunnelEnvelopeFileURL
         #endif
-
-        if let chosenEnvelope {
+        switch TunnelEnvelopeStore.coldStartSnapshot(extensionWorkingDirectory: workingRoot, sharedFileURL: sharedFileURL) {
+        case .envelope(let chosenEnvelope):
             let scenarioID = explicitScenarioID
                 ?? (chosenEnvelope.scenarioID.isEmpty ? nil : chosenEnvelope.scenarioID)
                 ?? providerScenarioID
                 ?? ""
-            return (chosenEnvelope.singBoxJSON, scenarioID, chosenEnvelope.runtimeFingerprint)
+            return (chosenEnvelope.singBoxJSON, scenarioID, chosenEnvelope.runtimeFingerprint, nil)
+        case .withdrawn(let withdrawal):
+            return (nil, explicitScenarioID ?? providerScenarioID ?? "", explicitFingerprint, withdrawal)
+        case .unavailable:
+            return (nil, explicitScenarioID ?? providerScenarioID ?? "", explicitFingerprint, nil)
         }
-
-        return (nil, explicitScenarioID ?? providerScenarioID ?? "", explicitFingerprint)
     }
 
     private func resolveBaseDirectory(workingFallback: URL) -> URL {

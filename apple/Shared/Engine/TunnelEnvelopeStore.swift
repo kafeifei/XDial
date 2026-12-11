@@ -48,6 +48,42 @@ public struct TunnelStartEnvelope: Codable, Sendable, Equatable {
     }
 }
 
+/// The host took back every start snapshot because the configuration they were compiled from is no
+/// longer valid (the saved library stopped compiling). Left next to the shared envelope so that a
+/// start the host is not part of (Settings toggle, on-demand, reboot) says so instead of bringing up
+/// a configuration the user has since replaced.
+public struct TunnelStartSnapshotWithdrawal: Codable, Sendable, Equatable {
+    /// Why, in words that can be shown to the user. May be empty.
+    public var reason: String
+    /// Milliseconds since 1970. A snapshot written after this moment is valid again.
+    public var withdrawnAt: Int64
+
+    public enum CodingKeys: String, CodingKey {
+        case reason
+        case withdrawnAt = "withdrawn_at"
+    }
+
+    public init(reason: String, withdrawnAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        self.reason = reason
+        self.withdrawnAt = withdrawnAt
+    }
+
+    /// What a start that finds this marker reports.
+    public var startErrorMessage: String {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = "保存的配置已失效，无法直接启动：请打开 XDial 检查配置后再连接"
+        return trimmed.isEmpty ? base : "\(base)（\(trimmed)）"
+    }
+}
+
+/// What a start without an explicit configuration (not issued by the host app) has to go on.
+public enum TunnelColdStartSnapshot: Sendable, Equatable {
+    case envelope(TunnelStartEnvelope)
+    /// Every snapshot at hand predates a withdrawal: starting from one of them is refused.
+    case withdrawn(TunnelStartSnapshotWithdrawal)
+    case unavailable
+}
+
 public enum TunnelEnvelopeError: Error, LocalizedError, Sendable {
     case invalidKeyLength
     case missingKey
@@ -106,6 +142,8 @@ public enum TunnelEnvelopeStore {
         let key = try (keyProvider?() ?? loadOrCreateSharedKeychainKey())
         let combined = try sealEnvelope(envelope, using: key)
         try writeAtomically(combined, to: fileURL)
+        // There is a valid snapshot again.
+        try? FileManager.default.removeItem(at: startSnapshotWithdrawalURL(forSharedEnvelopeAt: fileURL))
     }
 
     public static func loadSharedEnvelope(
@@ -132,6 +170,113 @@ public enum TunnelEnvelopeStore {
         fileURL: URL = BuildIdentity.sharedTunnelEnvelopeFileURL
     ) {
         try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    // MARK: - Withdrawing start snapshots
+
+    /// Where the withdrawal marker for a shared envelope lives.
+    public static func startSnapshotWithdrawalURL(
+        forSharedEnvelopeAt fileURL: URL = BuildIdentity.sharedTunnelEnvelopeFileURL
+    ) -> URL {
+        fileURL.deletingLastPathComponent()
+            .appendingPathComponent("\(fileURL.lastPathComponent).withdrawn", isDirectory: false)
+    }
+
+    /// Takes back what a start without the host would use: leaves a withdrawal marker, removes the
+    /// shared envelope and, when the extension's working directory is writable from here (iOS /
+    /// tvOS: it lives in the app group container), the extension's own sealed copy of the last
+    /// configuration it ran. The marker is written FIRST: whatever cannot be removed afterwards is
+    /// older than it and therefore ignored by `coldStartSnapshot`.
+    ///
+    /// - Parameter extensionWorkingDirectory: `nil` where the host cannot reach it (macOS, where the
+    ///   system extension keeps its copy in its own container).
+    public static func withdrawStartSnapshots(
+        reason: String,
+        sharedFileURL: URL = BuildIdentity.sharedTunnelEnvelopeFileURL,
+        extensionWorkingDirectory: URL?,
+        now: Date = Date()
+    ) {
+        let marker = TunnelStartSnapshotWithdrawal(
+            reason: String(reason.prefix(2000)),
+            withdrawnAt: Int64(now.timeIntervalSince1970 * 1000)
+        )
+        if let data = try? JSONEncoder().encode(marker) {
+            try? writeAtomically(data, to: startSnapshotWithdrawalURL(forSharedEnvelopeAt: sharedFileURL))
+        }
+        try? FileManager.default.removeItem(at: sharedFileURL)
+        if let extensionWorkingDirectory {
+            localLock.lock()
+            defer { localLock.unlock() }
+            for name in [envelopeFileName, legacyConfigFileName, legacyScenarioFileName] {
+                try? FileManager.default.removeItem(
+                    at: extensionWorkingDirectory.appendingPathComponent(name, isDirectory: false)
+                )
+            }
+        }
+    }
+
+    /// The withdrawal marker, when there is one. A marker that cannot be read still counts (dated by
+    /// its file): the host only ever writes it to say "do not start from what is lying around".
+    public static func loadStartSnapshotWithdrawal(
+        sharedFileURL: URL = BuildIdentity.sharedTunnelEnvelopeFileURL
+    ) -> TunnelStartSnapshotWithdrawal? {
+        let markerURL = startSnapshotWithdrawalURL(forSharedEnvelopeAt: sharedFileURL)
+        guard FileManager.default.fileExists(atPath: markerURL.path) else {
+            return nil
+        }
+        if let data = try? readBoundedData(at: markerURL),
+           let marker = try? JSONDecoder().decode(TunnelStartSnapshotWithdrawal.self, from: data) {
+            return marker
+        }
+        let modified = (try? FileManager.default.attributesOfItem(atPath: markerURL.path))?[.modificationDate] as? Date
+        return TunnelStartSnapshotWithdrawal(
+            reason: "",
+            withdrawnAt: Int64((modified ?? Date()).timeIntervalSince1970 * 1000)
+        )
+    }
+
+    /// Chooses what a start without an explicit configuration runs: the newer of the shared envelope
+    /// (written by the host) and the extension's own sealed copy, unless the host withdrew its
+    /// snapshots after both were written.
+    public static func resolveColdStartSnapshot(
+        local: TunnelStartEnvelope?,
+        shared: TunnelStartEnvelope?,
+        withdrawal: TunnelStartSnapshotWithdrawal?
+    ) -> TunnelColdStartSnapshot {
+        let usable = [shared, local].compactMap { $0 }.filter { !$0.singBoxJSON.isEmpty }
+        // The shared envelope comes first, so it wins a tie.
+        let newest = usable.reduce(nil as TunnelStartEnvelope?) { best, candidate in
+            guard let best else { return candidate }
+            return candidate.updatedAt > best.updatedAt ? candidate : best
+        }
+        if let withdrawal {
+            if let newest, newest.updatedAt > withdrawal.withdrawnAt {
+                return .envelope(newest)
+            }
+            return .withdrawn(withdrawal)
+        }
+        return newest.map(TunnelColdStartSnapshot.envelope) ?? .unavailable
+    }
+
+    /// `resolveColdStartSnapshot` over what is on disk.
+    ///
+    /// - Parameter sharedFileURL: `nil` where no shared envelope exists (macOS: the system
+    ///   extension only has its own copy, and the host cannot leave it a marker either).
+    public static func coldStartSnapshot(
+        extensionWorkingDirectory: URL,
+        sharedFileURL: URL?,
+        keyProvider: (() throws -> SymmetricKey)? = nil
+    ) -> TunnelColdStartSnapshot {
+        let local = loadExtensionLocalEnvelope(in: extensionWorkingDirectory)
+        guard let sharedFileURL else {
+            return resolveColdStartSnapshot(local: local, shared: nil, withdrawal: nil)
+        }
+        let shared = try? loadSharedEnvelope(fileURL: sharedFileURL, keyProvider: keyProvider)
+        return resolveColdStartSnapshot(
+            local: local,
+            shared: shared,
+            withdrawal: loadStartSnapshotWithdrawal(sharedFileURL: sharedFileURL)
+        )
     }
 
     // MARK: - Extension-Local Sealed Snapshot

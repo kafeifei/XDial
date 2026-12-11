@@ -244,6 +244,20 @@ public final class CommandStreamManager {
         tailscaleEndpoints = snapshots
     }
 
+    func replaceGroupsForTesting(_ snapshots: [RuntimeGroupSnapshot]) {
+        groups = snapshots
+    }
+
+    /// The two commands that change what a running engine does without a reload.
+    enum LiveSwitchCommand: Sendable, Equatable {
+        case selectOutbound(groupTag: String, outboundTag: String)
+        case setTailscaleExitNode(endpointTag: String, stableID: String)
+    }
+
+    /// Test seam: when set, stands in for the engine for `LiveSwitchCommand`s (no command client
+    /// needed). Throw from it to simulate the engine refusing.
+    @ObservationIgnored var liveSwitchHandlerForTesting: (@MainActor (LiveSwitchCommand) async throws -> Void)?
+
     private func teardown(preservingPendingAuthentication: Bool) {
         isManuallyDisconnecting = true
         activeConnectionID = UUID()
@@ -290,6 +304,10 @@ public final class CommandStreamManager {
     }
 
     public func selectOutbound(groupTag: String, outboundTag: String) async throws {
+        if let liveSwitchHandlerForTesting {
+            try await liveSwitchHandlerForTesting(.selectOutbound(groupTag: groupTag, outboundTag: outboundTag))
+            return
+        }
         #if canImport(Libbox)
         guard let client = commandClient else {
             throw CommandStreamError.notConnected
@@ -398,6 +416,10 @@ public final class CommandStreamManager {
     }
 
     public func setTailscaleExitNode(endpointTag: String, stableID: String) async throws {
+        if let liveSwitchHandlerForTesting {
+            try await liveSwitchHandlerForTesting(.setTailscaleExitNode(endpointTag: endpointTag, stableID: stableID))
+            return
+        }
         #if canImport(Libbox)
         guard let client = commandClient else {
             throw CommandStreamError.notConnected

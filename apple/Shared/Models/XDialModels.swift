@@ -245,7 +245,7 @@ public struct XDialLibrary: Codable, Sendable, Hashable {
 
         for scenario in scenarios {
             if scenario.finalLineID == targetID {
-                refs.append("场景「\(scenario.name)」默认出口")
+                refs.append("场景「\(scenario.name)」兜底出口")
             }
             for rule in scenario.rules where rule.lineID == targetID {
                 let rsName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
@@ -791,6 +791,18 @@ public struct XDialWireGuardOptions: Codable, Sendable, Hashable {
         self.mtu = mtu
         self.peers = peers
     }
+
+    /// The Go model writes `local_address` and `peers` without `omitempty`: a WireGuard line that
+    /// has none yet (a draft, or a line some tool created half-filled) is stored as
+    /// `"local_address": null, "peers": null`. That must decode (to empty, which validation then
+    /// reports as "missing") instead of making the whole library unreadable.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.localAddress = try container.decodeIfPresent([String].self, forKey: .localAddress) ?? []
+        self.privateKeyRef = try container.decodeIfPresent(String.self, forKey: .privateKeyRef) ?? ""
+        self.mtu = try container.decodeIfPresent(UInt32.self, forKey: .mtu)
+        self.peers = try container.decodeIfPresent([XDialWireGuardPeer].self, forKey: .peers) ?? []
+    }
 }
 
 public struct XDialWireGuardPeer: Codable, Sendable, Hashable {
@@ -832,9 +844,10 @@ public struct XDialWireGuardPeer: Codable, Sendable, Hashable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.server = try container.decode(String.self, forKey: .server)
-        self.serverPort = try container.decode(UInt16.self, forKey: .serverPort)
-        self.publicKey = try container.decode(String.self, forKey: .publicKey)
+        // Missing values decode to "empty" like the Go model does; validation reports them.
+        self.server = try container.decodeIfPresent(String.self, forKey: .server) ?? ""
+        self.serverPort = try container.decodeIfPresent(UInt16.self, forKey: .serverPort) ?? 0
+        self.publicKey = try container.decodeIfPresent(String.self, forKey: .publicKey) ?? ""
         self.preSharedKeyRef = try container.decodeIfPresent(String.self, forKey: .preSharedKeyRef)
         self.allowedIPs = try container.decodeIfPresent([String].self, forKey: .allowedIPs)
         self.reserved = try Self.decodeReserved(from: container)
@@ -1044,6 +1057,34 @@ public struct XDialScenario: Codable, Sendable, Hashable, Identifiable {
         self.rules = try container.decodeIfPresent([XDialScenarioRule].self, forKey: .rules) ?? []
         self.finalLineID = try container.decodeIfPresent(String.self, forKey: .finalLineID) ?? XDialConstants.lineDirect
     }
+
+    /// Rules that take part in routing.
+    public var enabledRuleCount: Int {
+        rules.reduce(0) { $0 + ($1.isEnabled ? 1 : 0) }
+    }
+
+    /// Rules that are kept in the scenario but switched off.
+    public var disabledRuleCount: Int {
+        rules.count - enabledRuleCount
+    }
+
+    /// The one way every surface states how many rules a scenario has: the number that is in
+    /// effect, with the switched-off ones mentioned separately so the two never get mixed up.
+    /// "3 条规则", "3 条规则（另 2 条停用）", "没有规则", "没有生效的规则（2 条停用）".
+    public var ruleCountSummary: String {
+        let enabled = enabledRuleCount
+        let disabled = disabledRuleCount
+        switch (enabled, disabled) {
+        case (0, 0):
+            return "没有规则"
+        case (0, _):
+            return "没有生效的规则（\(disabled) 条停用）"
+        case (_, 0):
+            return "\(enabled) 条规则"
+        default:
+            return "\(enabled) 条规则（另 \(disabled) 条停用）"
+        }
+    }
 }
 
 public struct XDialScenarioRule: Codable, Sendable, Hashable, Identifiable {
@@ -1109,6 +1150,12 @@ public struct XDialSettings: Codable, Sendable, Hashable {
     public var remoteDNSServer: String?
     public var remoteDNSPath: String?
     public var updateChannel: String?
+    /// 已不使用，仅为兼容保留；登录项状态以系统为准。
+    ///
+    /// Nothing reads or writes this any more: whether XDial opens at login is whatever the system
+    /// says (`SMAppService` on macOS), which the user can also change in System Settings behind the
+    /// app's back. The field only stays so that libraries written by earlier builds, and by the Go
+    /// side (`launch_at_login`), keep round-tripping unchanged.
     public var launchAtLogin: Bool?
 
     public enum CodingKeys: String, CodingKey {
@@ -1304,6 +1351,9 @@ public struct TailscalePeerSnapshot: Sendable, Hashable, Identifiable {
 
 public struct TailscaleRuntimeSnapshot: Sendable, Hashable, Identifiable {
     public var endpointTag: String
+    /// Name of the Tailscale line behind `endpointTag` (the tag is the line ID). Filled in by
+    /// `AppStore.tailscaleEndpoints`; `nil` when the line is not in the library (any more).
+    public var lineName: String?
     public var backendState: String
     public var stateText: String
     public var authURL: String?
@@ -1432,6 +1482,9 @@ public struct OpenConnectAuthChallengeSnapshot: Sendable, Hashable, Identifiable
 
 public struct OpenConnectRuntimeSnapshot: Sendable, Hashable, Identifiable {
     public var endpointTag: String
+    /// Name of the OpenConnect line behind `endpointTag` (the tag is the line ID). Filled in by
+    /// `AppStore.openConnectEndpoints`; `nil` when the line is not in the library (any more).
+    public var lineName: String?
     public var state: String
     public var stateText: String
     public var error: String?
@@ -1572,8 +1625,109 @@ public struct ExplainReport: Codable, Sendable, Hashable {
     public var routeTargetName: String
     public var dnsServerTag: String
     public var dnsResolutionDescription: String
+    /// True only when the target certainly ends at the scenario's final exit: nothing matched and
+    /// no remote rule set stood in the way.
     public var isFallback: Bool
     public var notes: [String]
+    /// Name of the scenario the verdict was computed for ("" when the core did not say).
+    public var scenarioName: String
+    /// Remote rule sets ordered before the verdict. Their content is only known to the running
+    /// engine, so a non-empty list means the verdict is NOT certain: any of them may match first
+    /// and send the target to its own exit.
+    public var candidateRemoteRuleSetIDs: [String]
+    /// Display names for `candidateRemoteRuleSetIDs`, same order (filled in by `AppStore`).
+    public var candidateRemoteRuleSetNames: [String]
+    /// Set by `AppStore` when, at the time of the analysis, the tunnel was running something else
+    /// than the saved configuration the verdict was computed from (edits not applied yet, or another
+    /// scenario running): the real traffic may go elsewhere. `nil` when the two agreed.
+    public var runtimeDivergenceNote: String?
+
+    /// How sure the verdict is and where it comes from.
+    public enum Verdict: Sendable, Hashable {
+        /// A scenario rule matched and nothing can get in before it.
+        case ruleMatched
+        /// A built-in rule decided (intranet suffixes of Tailscale / OpenConnect, their subnets,
+        /// the LAN and localhost protection).
+        case builtIn
+        /// Nothing matched: the scenario's final exit, for certain.
+        case fallback
+        /// A remote rule set ordered before the verdict may match first; `routeTargetID` is only
+        /// where the target goes if none of them does.
+        case uncertain
+    }
+
+    public var isUncertain: Bool {
+        !candidateRemoteRuleSetIDs.isEmpty
+    }
+
+    public var verdict: Verdict {
+        if isUncertain {
+            return .uncertain
+        }
+        if isFallback {
+            return .fallback
+        }
+        return (matchedRuleSetID ?? "").isEmpty ? .builtIn : .ruleMatched
+    }
+
+    /// Short label for `verdict`.
+    public var verdictLabel: String {
+        switch verdict {
+        case .ruleMatched:
+            return "规则命中"
+        case .builtIn:
+            return "内置规则"
+        case .fallback:
+            return "兜底出口"
+        case .uncertain:
+            return "结果不确定"
+        }
+    }
+
+    /// The remote rule sets that may decide before the verdict, as the user knows them:
+    /// "「广告拦截」「流媒体」". Empty when the verdict is certain.
+    public var candidateRemoteRuleSetsDescription: String {
+        let names = candidateRemoteRuleSetIDs.enumerated().map { index, id in
+            index < candidateRemoteRuleSetNames.count && !candidateRemoteRuleSetNames[index].isEmpty
+                ? candidateRemoteRuleSetNames[index]
+                : id
+        }
+        return names.map { "「\($0)」" }.joined()
+    }
+
+    /// Why the verdict is not certain and what the shown exit means then. `nil` when it is certain.
+    public var uncertaintyExplanation: String? {
+        guard isUncertain else {
+            return nil
+        }
+        let sets = candidateRemoteRuleSetsDescription
+        let outcome = endsAtFallbackUnlessACandidateMatches
+            ? "下面的出口是它们都没命中时走的兜底出口"
+            : "下面的出口是它们都没命中时的结果"
+        return "排在前面的远程规则集\(sets)的内容只有运行中的引擎知道，这里无法判断它们会不会先命中；\(outcome)。"
+    }
+
+    /// The uncertain verdict in one line: "不确定：可能命中远程规则集「广告」「流媒体」，否则走兜底出口「香港」".
+    /// `nil` when the verdict is certain.
+    public var uncertainSummary: String? {
+        guard isUncertain else {
+            return nil
+        }
+        let exitName = "「\(routeTargetName.isEmpty ? routeTargetID : routeTargetName)」"
+        let otherwise = endsAtFallbackUnlessACandidateMatches ? "否则走兜底出口\(exitName)" : "否则走\(exitName)"
+        return "不确定：可能命中远程规则集\(candidateRemoteRuleSetsDescription)，\(otherwise)"
+    }
+
+    /// Nothing decidable offline matched: without a candidate matching, the scenario's fallback exit.
+    private var endsAtFallbackUnlessACandidateMatches: Bool {
+        (matchedRuleSetID ?? "").isEmpty && !isBuiltInMatch
+    }
+
+    /// The core's reason names a built-in rule rather than "nothing matched".
+    private var isBuiltInMatch: Bool {
+        let reason = matchedCondition ?? ""
+        return reason.hasPrefix("命中") || reason.contains("第一层")
+    }
 
     public enum CodingKeys: String, CodingKey {
         case scenarioID = "scenario_id"
@@ -1588,6 +1742,9 @@ public struct ExplainReport: Codable, Sendable, Hashable {
         case dnsResolutionDescription = "dns_resolution_description"
         case isFallback = "is_fallback"
         case notes
+        case scenarioName = "scenario_name"
+        case candidateRemoteRuleSetNames = "candidate_remote_rule_set_names"
+        case runtimeDivergenceNote = "runtime_divergence_note"
     }
 
     private enum GoCodingKeys: String, CodingKey {
@@ -1614,8 +1771,16 @@ public struct ExplainReport: Codable, Sendable, Hashable {
         dnsServerTag: String = "",
         dnsResolutionDescription: String = "",
         isFallback: Bool = false,
-        notes: [String] = []
+        notes: [String] = [],
+        scenarioName: String = "",
+        candidateRemoteRuleSetIDs: [String] = [],
+        candidateRemoteRuleSetNames: [String] = [],
+        runtimeDivergenceNote: String? = nil
     ) {
+        self.scenarioName = scenarioName
+        self.candidateRemoteRuleSetIDs = candidateRemoteRuleSetIDs
+        self.candidateRemoteRuleSetNames = candidateRemoteRuleSetNames
+        self.runtimeDivergenceNote = runtimeDivergenceNote
         self.scenarioID = scenarioID
         self.target = target
         self.targetKind = targetKind
@@ -1636,6 +1801,12 @@ public struct ExplainReport: Codable, Sendable, Hashable {
 
         self.scenarioID = try container.decodeIfPresent(String.self, forKey: .scenarioID) ?? ""
         self.target = try container.decodeIfPresent(String.self, forKey: .target) ?? ""
+        self.scenarioName = try container.decodeIfPresent(String.self, forKey: .scenarioName) ?? ""
+        self.candidateRemoteRuleSetIDs = try goContainer
+            .decodeIfPresent([String].self, forKey: .candidateRemoteRuleSets) ?? []
+        self.candidateRemoteRuleSetNames = try container
+            .decodeIfPresent([String].self, forKey: .candidateRemoteRuleSetNames) ?? []
+        self.runtimeDivergenceNote = try container.decodeIfPresent(String.self, forKey: .runtimeDivergenceNote)
 
         let parsedHost = try goContainer.decodeIfPresent(String.self, forKey: .parsedHost)
         let parsedIP = try goContainer.decodeIfPresent(String.self, forKey: .parsedIP)
@@ -1669,21 +1840,24 @@ public struct ExplainReport: Codable, Sendable, Hashable {
             ?? ""
 
         if let explicitFallback = try container.decodeIfPresent(Bool.self, forKey: .isFallback) {
+            // The core says so itself (and says `false` for every verdict that is not certain).
             self.isFallback = explicitFallback
         } else if let matchedRuleIndex = try goContainer.decodeIfPresent(Int.self, forKey: .matchedRuleIndex) {
+            // A core that does not emit `is_fallback` yet: nothing matched, no built-in rule
+            // decided, and no remote rule set could still get in the way.
+            let reason = self.matchedCondition ?? ""
             self.isFallback = matchedRuleIndex < 0
                 && (self.matchedRuleSetID ?? "").isEmpty
-                && !(self.matchedCondition ?? "").contains("第一层")
+                && !reason.contains("第一层")
+                && !reason.hasPrefix("命中")
+                && self.candidateRemoteRuleSetIDs.isEmpty
         } else {
             self.isFallback = false
         }
 
-        var decodedNotes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
-        if let candidates = try goContainer.decodeIfPresent([String].self, forKey: .candidateRemoteRuleSets),
-           !candidates.isEmpty {
-            decodedNotes.append("候选远程规则集未在离线态展开：\(candidates.joined(separator: ", "))")
-        }
-        self.notes = decodedNotes
+        // The candidate remote rule sets are a state of their own (`isUncertain`), shown with their
+        // names; they are no longer folded into the notes as a line of raw IDs.
+        self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1700,6 +1874,17 @@ public struct ExplainReport: Codable, Sendable, Hashable {
         try container.encode(dnsResolutionDescription, forKey: .dnsResolutionDescription)
         try container.encode(isFallback, forKey: .isFallback)
         try container.encode(notes, forKey: .notes)
+        if !scenarioName.isEmpty {
+            try container.encode(scenarioName, forKey: .scenarioName)
+        }
+        if !candidateRemoteRuleSetIDs.isEmpty {
+            var goContainer = encoder.container(keyedBy: GoCodingKeys.self)
+            try goContainer.encode(candidateRemoteRuleSetIDs, forKey: .candidateRemoteRuleSets)
+        }
+        if !candidateRemoteRuleSetNames.isEmpty {
+            try container.encode(candidateRemoteRuleSetNames, forKey: .candidateRemoteRuleSetNames)
+        }
+        try container.encodeIfPresent(runtimeDivergenceNote, forKey: .runtimeDivergenceNote)
     }
 }
 
@@ -1884,14 +2069,33 @@ public struct SubscriptionRefreshResult: Codable, Sendable, Hashable {
     }
 }
 
+/// What a legacy-library migration produced: the new library, the secrets that go to the keychain,
+/// and the counts of the Go core's `MigrationReport` (`sources`, `lines`, `groups`, `rule_sets`,
+/// `scenarios`, `secrets`, `skipped`).
 public struct MigrationSummary: Codable, Sendable, Hashable {
     public var library: XDialLibrary
     public var credentials: [String: String]
+    /// Number of migrated SOURCES (the report's `sources`). The name is historical: one "profile"
+    /// of the legacy app becomes one source of the new library. Prefer `importedSources`.
     public var importedProfiles: Int
+    /// Number of migrated lines (the report's `lines`).
     public var importedLines: Int
+    /// Number of migrated line groups (the report's `groups`).
+    public var importedGroups: Int
+    /// Number of migrated rule sets (the report's `rule_sets`).
     public var importedRuleSets: Int
+    /// Number of migrated scenarios (the report's `scenarios`).
     public var importedScenarios: Int
+    /// Number of passwords, keys and tokens moved into the keychain (the report's `secrets`).
+    public var importedSecrets: Int
+    /// One line per item the migration had to skip ("name：reason").
     public var warnings: [String]
+
+    /// Number of migrated sources. Same value as `importedProfiles`, under the name the UI uses.
+    public var importedSources: Int {
+        get { importedProfiles }
+        set { importedProfiles = newValue }
+    }
 
     private struct GoSkippedItem: Decodable {
         var name: String
@@ -1901,15 +2105,19 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
     private struct GoMigrationReport: Decodable {
         var sources: Int?
         var lines: Int?
+        var groups: Int?
         var ruleSets: Int?
         var scenarios: Int?
+        var secrets: Int?
         var skipped: [GoSkippedItem]?
 
         enum CodingKeys: String, CodingKey {
             case sources
             case lines
+            case groups
             case ruleSets = "rule_sets"
             case scenarios
+            case secrets
             case skipped
         }
     }
@@ -1920,8 +2128,10 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
         case report
         case importedProfiles = "imported_profiles"
         case importedLines = "imported_lines"
+        case importedGroups = "imported_groups"
         case importedRuleSets = "imported_rule_sets"
         case importedScenarios = "imported_scenarios"
+        case importedSecrets = "imported_secrets"
         case warnings
     }
 
@@ -1930,16 +2140,20 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
         credentials: [String: String] = [:],
         importedProfiles: Int = 0,
         importedLines: Int = 0,
+        importedGroups: Int = 0,
         importedRuleSets: Int = 0,
         importedScenarios: Int = 0,
+        importedSecrets: Int = 0,
         warnings: [String] = []
     ) {
         self.library = library
         self.credentials = credentials
         self.importedProfiles = importedProfiles
         self.importedLines = importedLines
+        self.importedGroups = importedGroups
         self.importedRuleSets = importedRuleSets
         self.importedScenarios = importedScenarios
+        self.importedSecrets = importedSecrets
         self.warnings = warnings
     }
 
@@ -1950,14 +2164,18 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
         if let report = try container.decodeIfPresent(GoMigrationReport.self, forKey: .report) {
             self.importedProfiles = report.sources ?? 0
             self.importedLines = report.lines ?? 0
+            self.importedGroups = report.groups ?? 0
             self.importedRuleSets = report.ruleSets ?? 0
             self.importedScenarios = report.scenarios ?? 0
+            self.importedSecrets = report.secrets ?? 0
             self.warnings = (report.skipped ?? []).map { "\($0.name)：\($0.reason)" }
         } else {
             self.importedProfiles = try container.decodeIfPresent(Int.self, forKey: .importedProfiles) ?? 0
             self.importedLines = try container.decodeIfPresent(Int.self, forKey: .importedLines) ?? 0
+            self.importedGroups = try container.decodeIfPresent(Int.self, forKey: .importedGroups) ?? 0
             self.importedRuleSets = try container.decodeIfPresent(Int.self, forKey: .importedRuleSets) ?? 0
             self.importedScenarios = try container.decodeIfPresent(Int.self, forKey: .importedScenarios) ?? 0
+            self.importedSecrets = try container.decodeIfPresent(Int.self, forKey: .importedSecrets) ?? 0
             self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
         }
     }
@@ -1968,10 +2186,37 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
         try container.encode(credentials, forKey: .credentials)
         try container.encode(importedProfiles, forKey: .importedProfiles)
         try container.encode(importedLines, forKey: .importedLines)
+        try container.encode(importedGroups, forKey: .importedGroups)
         try container.encode(importedRuleSets, forKey: .importedRuleSets)
         try container.encode(importedScenarios, forKey: .importedScenarios)
+        try container.encode(importedSecrets, forKey: .importedSecrets)
         try container.encode(warnings, forKey: .warnings)
     }
+
+    /// "4 个来源、288 条线路、12 个线路组、132 个规则集、10 个场景": what was migrated, in the words
+    /// the rest of the UI uses. Sources and lines are always named, the rest only when there are any.
+    public var countsDescription: String {
+        var parts = ["\(importedProfiles) 个来源", "\(importedLines) 条线路"]
+        if importedGroups > 0 {
+            parts.append("\(importedGroups) 个线路组")
+        }
+        if importedRuleSets > 0 {
+            parts.append("\(importedRuleSets) 个规则集")
+        }
+        if importedScenarios > 0 {
+            parts.append("\(importedScenarios) 个场景")
+        }
+        return parts.joined(separator: "、")
+    }
+
+    /// One-time notice posted right after a migration.
+    public var migrationNotice: String {
+        "\(Self.migrationNoticePrefix) \(importedProfiles) 个来源、\(importedLines) 条线路"
+    }
+
+    /// What `migrationNotice` starts with (hosts that show their own migration banner use it to
+    /// tell the notice apart from others).
+    public static let migrationNoticePrefix = "已从旧版配置库迁移"
 }
 
 // MARK: - IPv6 Policy (shared by all three host UIs)

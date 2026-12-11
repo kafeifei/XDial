@@ -18,10 +18,15 @@ public struct BootstrapFailure: Sendable, Hashable {
     public let kind: BootstrapFailureKind
     /// Original error text, unmodified.
     public let message: String
+    /// The credential blob exists in the keychain but its contents cannot be decoded. Unlike a
+    /// keychain that cannot be read right now (locked, access not granted yet), this never clears
+    /// up by itself.
+    public let isCredentialDataCorrupt: Bool
 
-    public init(kind: BootstrapFailureKind, message: String) {
+    public init(kind: BootstrapFailureKind, message: String, isCredentialDataCorrupt: Bool = false) {
         self.kind = kind
         self.message = message
+        self.isCredentialDataCorrupt = isCredentialDataCorrupt
     }
 
     /// Short headline for the failure screen.
@@ -32,7 +37,7 @@ public struct BootstrapFailure: Sendable, Hashable {
         case .libraryUnreadable:
             return "配置库无法读取"
         case .credentialsUnreadable:
-            return "无法读取钥匙串中的凭据"
+            return isCredentialDataCorrupt ? "钥匙串中的凭据数据已损坏" : "无法读取钥匙串中的凭据"
         case .other:
             return "配置库加载失败"
         }
@@ -47,10 +52,15 @@ public struct BootstrapFailure: Sendable, Hashable {
     /// `AppStore.backupUnreadableLibraryAndReset()` applies.
     public var canBackupAndReset: Bool { kind == .libraryUnreadable }
 
+    /// `AppStore.resetUnreadableCredentials()` applies: the saved passwords and keys cannot be
+    /// decoded and never will be. The library (lines, scenarios, rules) is not affected; resetting
+    /// keeps a copy of the unreadable data and only means entering those secrets again.
+    public var canResetCredentials: Bool { kind == .credentialsUnreadable && isCredentialDataCorrupt }
+
     /// Failures that may clear up on their own (locked keychain, busy disk). Only these are retried
     /// automatically when the host becomes active; deterministic failures wait for the user.
     public var isPossiblyTransient: Bool {
-        kind == .credentialsUnreadable || kind == .other
+        (kind == .credentialsUnreadable && !isCredentialDataCorrupt) || kind == .other
     }
 
     public var recoveryHint: String {
@@ -60,16 +70,38 @@ public struct BootstrapFailure: Sendable, Hashable {
         case .libraryUnreadable:
             return "可以重试，或把无法读取的配置库备份后重置为全新配置库。"
         case .credentialsUnreadable:
-            return "请确认钥匙串已解锁并允许访问后重试。为避免覆盖钥匙串中的现有凭据，不会用空凭据继续。"
+            if isCredentialDataCorrupt {
+                return "保存的密码和密钥数据已损坏，重试也读不出来。可以重置凭据后继续使用："
+                    + "线路、场景和规则都会保留，损坏的原始数据会另存一份，之后只需要给用到密码的线路重新填写。"
+            }
+            return Self.keychainUnavailableHint
         case .other:
             return "请稍后重试。"
         }
     }
 
+    /// What to do about a keychain that cannot be read right now, in the terms of the platform.
+    static var keychainUnavailableHint: String {
+        let keepsExisting = "为避免覆盖钥匙串中的现有凭据，不会用空凭据继续。"
+        #if os(macOS)
+        return "请确认登录钥匙串已解锁，并在系统询问时允许 XDial 访问，然后重试。" + keepsExisting
+        #elseif os(tvOS)
+        return "Apple TV 刚启动时钥匙串可能还不可用，请稍等片刻后重试；仍然不行请重启 Apple TV。" + keepsExisting
+        #else
+        return "设备重启后要先解锁一次才能读取钥匙串，请解锁设备后重试。" + keepsExisting
+        #endif
+    }
+
     static func classify(_ error: Error, whileLoadingCredentials: Bool) -> BootstrapFailure {
         let message = error.localizedDescription
         if whileLoadingCredentials {
-            return BootstrapFailure(kind: .credentialsUnreadable, message: message)
+            // The keychain answered and handed over the blob; it is its content that cannot be
+            // decoded. Everything else (locked, denied, I/O) may work on the next try.
+            var isCorrupt = false
+            if let secretError = error as? SecretStoreError, case .decodingFailed = secretError {
+                isCorrupt = true
+            }
+            return BootstrapFailure(kind: .credentialsUnreadable, message: message, isCredentialDataCorrupt: isCorrupt)
         }
         if let storeError = error as? LibraryStoreError {
             switch storeError {
@@ -238,6 +270,48 @@ enum CompiledConfigComparator {
         return lhs.isEqual(rhs)
     }
 
+    /// Whether two compiled documents are identical once everything a live switch changes is ignored:
+    /// the `default` member of the given selectors and the `exit_node` of the given Tailscale
+    /// endpoints. Several live switches made one after the other are judged together this way.
+    static func differOnlyInLiveSwitches(
+        _ lhsJSON: String,
+        _ rhsJSON: String,
+        selectorTags: Set<String>,
+        tailscaleEndpointTags: Set<String>
+    ) -> Bool {
+        func normalized(_ json: String) -> NSDictionary? {
+            guard let data = json.data(using: .utf8),
+                  var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return nil
+            }
+            if let outbounds = root["outbounds"] as? [[String: Any]] {
+                root["outbounds"] = outbounds.map { outbound -> [String: Any] in
+                    guard let tag = outbound["tag"] as? String, selectorTags.contains(tag) else {
+                        return outbound
+                    }
+                    var stripped = outbound
+                    stripped.removeValue(forKey: "default")
+                    return stripped
+                }
+            }
+            if let endpoints = root["endpoints"] as? [[String: Any]] {
+                root["endpoints"] = endpoints.map { endpoint -> [String: Any] in
+                    guard let tag = endpoint["tag"] as? String, tailscaleEndpointTags.contains(tag) else {
+                        return endpoint
+                    }
+                    var stripped = endpoint
+                    stripped.removeValue(forKey: "exit_node")
+                    return stripped
+                }
+            }
+            return root as NSDictionary
+        }
+        guard let lhs = normalized(lhsJSON), let rhs = normalized(rhsJSON) else {
+            return false
+        }
+        return lhs.isEqual(rhs)
+    }
+
     private static func normalized(_ json: String, selectorTag: String) -> NSDictionary? {
         guard let data = json.data(using: .utf8),
               var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -290,9 +364,11 @@ public extension XDialLibrary {
 
     /// Makes a freshly imported subscription the configuration in use, but ONLY for a library that
     /// held nothing but the untouched default scenario before the import (`hadOnlyPristineDefaultScenario`,
-    /// i.e. a first import). Then the import's own scenario (`<sourceID>-scenario`) becomes active
-    /// when it created one; otherwise (lines-only import) the default scenario's exit is pointed at
-    /// the source's selector group (else its first group, else its first enabled line).
+    /// i.e. a first import). Then the import's own scenario becomes active when it created one:
+    /// `importedScenarioID` (the `scenario_id` the bridge returned) when given, else the one found by
+    /// `ownedScenario(forSourceID:)`. Otherwise (lines-only import) the default scenario's fallback
+    /// exit is pointed at the source's selector group (else its first group, else its first enabled
+    /// line).
     ///
     /// In every other case nothing is touched and `nil` is returned: someone who already has
     /// scenarios of their own does not get the selection moved (and, while connected, a "switch
@@ -301,18 +377,19 @@ public extension XDialLibrary {
     @discardableResult
     mutating func activateImportedSubscription(
         sourceID: String,
-        hadOnlyPristineDefaultScenario: Bool
+        hadOnlyPristineDefaultScenario: Bool,
+        importedScenarioID: String? = nil
     ) -> String? {
         guard hadOnlyPristineDefaultScenario else {
             return nil
         }
-        let importedScenarioID = Self.ownedScenarioID(forSourceID: sourceID)
-        if scenarios.contains(where: { $0.id == importedScenarioID }) {
-            settings.activeScenarioID = importedScenarioID
-            return importedScenarioID
+        let reportedScenario = importedScenarioID.flatMap { id in scenarios.first(where: { $0.id == id }) }
+        if let scenario = reportedScenario ?? ownedScenario(forSourceID: sourceID) {
+            settings.activeScenarioID = scenario.id
+            return scenario.id
         }
 
-        let sourceGroups = groups.filter { $0.followSourceID == sourceID }
+        let sourceGroups = groupsOwned(bySourceID: sourceID)
         let preferredTargetID = (
             sourceGroups.first(where: { $0.mode == XDialConstants.groupModeSelector }) ?? sourceGroups.first
         )?.id ?? lines.first(where: { $0.sourceID == sourceID && $0.isEnabled })?.id

@@ -463,7 +463,10 @@ public final class NetworkRecoveryCoordinator {
             "auth failed",
             "invalid credential",
             "permission denied",
-            "缺少"
+            "缺少",
+            // The user refused the system's "add VPN configuration" dialog: asking again and again
+            // behind their back is exactly what must not happen.
+            "允许添加 VPN 配置"
         ]
         for keyword in terminalKeywords {
             if trimmed.localizedCaseInsensitiveContains(keyword) {
