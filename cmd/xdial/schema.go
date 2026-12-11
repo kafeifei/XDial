@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"time"
 )
 
 type schemaDoc struct {
@@ -41,16 +42,21 @@ type exitCodeSchema struct {
 }
 
 type controlProtoDoc struct {
-	DefaultSocketTemplate       string   `json:"default_socket_template"`
-	SocketEnvOverride           string   `json:"socket_env_override"`
-	Framing                     string   `json:"framing"`
-	RequestFormat               string   `json:"request_format"`
-	SuccessResponseFormat       string   `json:"success_response_format"`
-	FailureResponseFormat       string   `json:"failure_response_format"`
-	DefaultTimeoutSeconds       int      `json:"default_timeout_seconds"`
-	LongOperationTimeoutSeconds int      `json:"long_operation_timeout_seconds"`
-	LongOperationMethods        []string `json:"long_operation_methods"`
-	MaxResponseBytes            int      `json:"max_response_bytes"`
+	DefaultSocketTemplate        string   `json:"default_socket_template"`
+	SocketEnvOverride            string   `json:"socket_env_override"`
+	Framing                      string   `json:"framing"`
+	RequestFormat                string   `json:"request_format"`
+	SuccessResponseFormat        string   `json:"success_response_format"`
+	FailureResponseFormat        string   `json:"failure_response_format"`
+	Methods                      []string `json:"methods"`
+	HostProcessingTimeoutSeconds int      `json:"host_processing_timeout_seconds"`
+	DefaultTimeoutSeconds        int      `json:"default_timeout_seconds"`
+	LongOperationTimeoutSeconds  int      `json:"long_operation_timeout_seconds"`
+	LongOperationMethods         []string `json:"long_operation_methods"`
+	TimeoutBehavior              string   `json:"timeout_behavior"`
+	RemoteErrorMapping           string   `json:"remote_error_mapping"`
+	MaxRequestBytes              int      `json:"max_request_bytes"`
+	MaxResponseBytes             int      `json:"max_response_bytes"`
 }
 
 type commandSchema struct {
@@ -63,6 +69,54 @@ type commandSchema struct {
 	DataFields map[string]string `json:"data_fields,omitempty"`
 	ErrorCodes []string          `json:"error_codes,omitempty"`
 	RPCMethod  string            `json:"rpc_method,omitempty"`
+}
+
+// onlineErrorCodes lists the codes any command that talks to the host can return, plus extras.
+// Host business failures always surface as ERR_REMOTE_ERROR (host code in error.details.remote_code).
+func onlineErrorCodes(extra ...string) []string {
+	codes := []string{
+		"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_HOST_TIMEOUT", "ERR_JSON_ENCODE",
+		"ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR",
+	}
+	return append(codes, extra...)
+}
+
+// statusDataFields documents the status payload built by the host (ControlSocketServer.buildStatusPayload).
+// status, connect, disconnect, switch and reload all return it; library import returns it plus extras.
+func statusDataFields() map[string]string {
+	return map[string]string{
+		"app_version":          "string，宿主应用版本号",
+		"build_number":         "string，宿主应用构建号",
+		"phase":                "string，隧道连接阶段：disconnected / connecting / connected / reasserting / disconnecting / failed",
+		"active_scenario_id":   "string，用户【选中】的场景 ID（下次连接/应用时使用）；不代表隧道正在运行它，正在运行的见 applied_scenario_id",
+		"active_scenario_name": "string，选中场景的名称",
+		"applied_scenario_id":  "string 或 null，隧道里【已生效/正在运行】的场景 ID；未连接时为 null。与 active_scenario_id 不同表示选了新场景但还没应用",
+		"has_pending_changes":  "bool，已连接时选中的场景或配置与正在运行的不一致（需要 xdial connect 重新应用）；未连接时恒为 false",
+		"scenarios":            "array，配置库中的全部场景，每项 {id: string, name: string}",
+		"uplink_bps":           "int，当前上行速率（字节/秒）",
+		"downlink_bps":         "int，当前下行速率（字节/秒）",
+		"uplink_total":         "int，本次连接累计上行字节数",
+		"downlink_total":       "int，本次连接累计下行字节数",
+		"connections":          "int，当前连接数（入站 + 出站）",
+		"memory_bytes":         "int，隧道进程内存占用（字节）",
+		"groups":               "array，【运行时】线路组，未连接时为空数组；每项 {tag: string, type: string, selectable: bool, selected: string, members: [{tag: string, type: string, url_test_time: int（最近测速的 Unix 秒，0 表示未测）, url_test_delay_ms: int}]}",
+		"library_groups":       "array，【配置库里】的线路组，未连接时也有；每项 {id: string, name: string, mode: \"selector\"|\"urltest\", selected: string 或 null（库里保存的默认选中）, members: [string]（有效成员 ID，含按来源自动收录的线路）}。select 的 group-id / outbound-id 取自这里",
+		"tailscale":            "array，Tailscale 端点运行状态，每项 {endpoint_tag: string, backend_state: string, state_text: string, auth_url: string 或 null（已脱敏）, network_name: string 或 null, magic_dns_suffix: string 或 null, self_ips: [string], exit_node_id: string 或 null, peers_count: int}",
+		"openconnect":          "array，OpenConnect 端点运行状态，每项 {endpoint_tag: string, state: string, state_text: string, error: string 或 null（已脱敏）, ipv4: [string], ipv6: [string], dns: [string], mtu: int, has_auth_challenge: bool}",
+		"last_error":           "string 或 null，最近一次运行错误（已脱敏）",
+	}
+}
+
+// withFields returns base plus extra entries, without mutating base.
+func withFields(base map[string]string, extra map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(extra))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
 }
 
 func buildSchemaDoc() schemaDoc {
@@ -97,20 +151,28 @@ func buildSchemaDoc() schemaDoc {
 			{Code: ExitOK, Name: "EXIT_OK", Meaning: "执行成功"},
 			{Code: ExitInvalidArg, Name: "EXIT_INVALID_ARGS", Meaning: "命令行参数或用法错误"},
 			{Code: ExitValidation, Name: "EXIT_VALIDATION", Meaning: "配置、订阅或 sing-box 实例校验错误"},
-			{Code: ExitHostUnavail, Name: "EXIT_HOST_UNAVAILABLE", Meaning: "宿主应用未运行或控制 socket 连接失败"},
-			{Code: ExitRuntime, Name: "EXIT_RUNTIME", Meaning: "运行时操作、IO、网络或迁移错误"},
+			{Code: ExitHostUnavail, Name: "EXIT_HOST_UNAVAILABLE", Meaning: "宿主应用未运行或控制 socket 连接失败/中断（ERR_HOST_UNAVAILABLE、ERR_SOCKET_WRITE、ERR_SOCKET_READ）"},
+			{Code: ExitRuntime, Name: "EXIT_RUNTIME", Meaning: "运行时操作、IO、网络或迁移错误；也包括宿主在运行但超时未响应（ERR_HOST_TIMEOUT）与宿主返回的业务错误（ERR_REMOTE_ERROR）"},
 		},
 		ControlProtocol: controlProtoDoc{
-			DefaultSocketTemplate:       "~/.xdial/v3/run/<release|debug>/control.sock",
-			SocketEnvOverride:           "XDIAL_SOCKET",
-			Framing:                     "Single-line UTF-8 JSON delimited by \\n over Unix domain socket",
-			RequestFormat:               `{"method": "<method>", "params": {...}}`,
-			SuccessResponseFormat:       `{"ok": true, "data": ...}`,
-			FailureResponseFormat:       `{"ok": false, "error": {"code": "...", "message": "...", "hint": "...", "details": ...}}`,
-			DefaultTimeoutSeconds:       10,
-			LongOperationTimeoutSeconds: 25,
-			LongOperationMethods:        []string{"connect", "switch", "urltest"},
-			MaxResponseBytes:            maxControlRespBytes,
+			DefaultSocketTemplate: "~/.xdial/v3/run/<release|debug>/control.sock",
+			SocketEnvOverride:     "XDIAL_SOCKET",
+			Framing:               "Single-line UTF-8 JSON delimited by \\n over Unix domain socket",
+			RequestFormat:         `{"method": "<method>", "params": {...}}`,
+			SuccessResponseFormat: `{"ok": true, "data": ...}`,
+			FailureResponseFormat: `{"ok": false, "error": {"code": "<host_code>", "message": "...", "hint": "..."}}`,
+			Methods: []string{
+				"status", "connect", "disconnect", "switch", "select", "urltest", "logs", "reload", "doctor",
+				"library_export", "library_import",
+			},
+			HostProcessingTimeoutSeconds: int(hostProcessingTimeout / time.Second),
+			DefaultTimeoutSeconds:        int(defaultControlTimeout / time.Second),
+			LongOperationTimeoutSeconds:  int(longControlTimeout / time.Second),
+			LongOperationMethods:         []string{"connect", "switch", "urltest"},
+			TimeoutBehavior:              "宿主单个请求最多处理 30 秒；CLI 的等待时间更长（35 秒），因此不会抢在宿主之前放弃。超时一律报 ERR_HOST_TIMEOUT（退出码 5，表示宿主在运行但可能卡住），与宿主未运行的 ERR_HOST_UNAVAILABLE（退出码 4）区分",
+			RemoteErrorMapping:           "宿主返回的业务错误在 CLI 信封里统一为 error.code = \"ERR_REMOTE_ERROR\"，宿主原始小写码（如 scenario_not_found、connect_failed、switch_failed、group_not_found、select_failed、no_urltest_group、urltest_failed、reload_failed、library_not_loaded、replace_required、invalid_library、import_failed、missing_param、invalid_param、unknown_method）放在 error.details.remote_code，message 与 hint 原样透传；唯一例外是宿主自己的处理超时 request_timeout，映射为 ERR_HOST_TIMEOUT",
+			MaxRequestBytes:              maxControlReqBytes,
+			MaxResponseBytes:             maxControlRespBytes,
 		},
 		Commands: []commandSchema{
 			{
@@ -138,7 +200,7 @@ func buildSchemaDoc() schemaDoc {
 					"json_envelope":    "统一 JSON 响应信封格式",
 					"global_flags":     "全局选项列表",
 					"exit_codes":       "固定退出码表",
-					"control_protocol": "宿主控制 Unix socket 协议说明（常规超时 10s，connect/switch/urltest 长操作超时 25s）",
+					"control_protocol": "宿主控制 Unix socket 协议说明（方法列表、超时、错误码映射与请求/响应大小上限）",
 					"commands":         "全部子命令定义列表",
 				},
 				ErrorCodes: []string{"ERR_INVALID_ARGS"},
@@ -189,7 +251,7 @@ func buildSchemaDoc() schemaDoc {
 				Flags: []flagSchema{
 					{Name: "--scenario", Type: "string", Description: "目标场景 ID（默认使用 active_scenario_id 或首个场景）"},
 					{Name: "--credentials", Type: "string", Description: "凭据字典 JSON 文件路径"},
-					{Name: "--local-port", Type: "bool", Default: "false", Description: "是否启用本地 mixed 入站（127.0.0.1:local_mixed_port）"},
+					{Name: "--local-port", Type: "bool", Default: "false", Description: "启用本地 mixed 入站（127.0.0.1:<端口>）。前提：配置库已设置 settings.local_mixed_port（非 0）；未设置时不会生成入站，warnings 里会给出“--local-port 未生效”"},
 					{Name: "--working-dir", Type: "string", Description: "运行时工作目录（用于 Tailscale state_directory 等）"},
 				},
 				DataFields: map[string]string{
@@ -199,7 +261,7 @@ func buildSchemaDoc() schemaDoc {
 					"active_lines":        "有效依赖闭包中的线路 ID 列表",
 					"active_groups":       "有效依赖闭包中的线路组 ID 列表",
 					"rule_sets":           "启用的规则集 ID 列表",
-					"warnings":            "编译警告（例如未注入凭据或 SOCKS TLS 提示）",
+					"warnings":            "编译警告（例如未注入凭据、SOCKS TLS 提示，或 --local-port 因 settings.local_mixed_port 未设置而未生效）",
 					"sing_box_config":     "标准 sing-box JSON 配置对象",
 				},
 				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_CREDENTIALS_INVALID", "ERR_COMPILE_FAILED", "ERR_SINGBOX_CHECK_FAILED"},
@@ -226,6 +288,7 @@ func buildSchemaDoc() schemaDoc {
 					"matched_rule_index":         "命中规则序号（-1 表示命中第一层内网后缀或回落 final）",
 					"matched_rule_set_id":        "命中的规则集 ID",
 					"matched_reason":             "命中原因说明",
+					"is_fallback":                "是否落到场景默认出口（没有任何规则命中时为 true）",
 					"selected_line_id":           "最终选定的出口线路或组 ID",
 					"selected_line_type":         "出口类型",
 					"dns_server_tag":             "对应的 sing-box DNS 服务器 tag",
@@ -265,7 +328,7 @@ func buildSchemaDoc() schemaDoc {
 				Name:    "sub import",
 				Mode:    "offline",
 				Usage:   "sub import <library-file> <sub-file-or-url> [--id <source-id>] [--name <name>] [--credentials-out <file>] [--lines-only] [--json]",
-				Summary: "导入新订阅或增量刷新已有来源并写回配置库 JSON（可选写出脱敏后的凭据字典）",
+				Summary: "导入新订阅或增量刷新已有来源并写回配置库 JSON 文件；解析出的凭据明文只会写进 --credentials-out 指定的文件，不带该参数时凭据不保存（线路将无法连接，输出里会警告）。只改文件，要进 App 需再执行 library import",
 				Args: []argSchema{
 					{Name: "library-file", Required: true, Description: "目标 XDial Library JSON 文件路径"},
 					{Name: "sub-file-or-url", Required: true, Description: "订阅文件路径或 http(s):// URL"},
@@ -273,21 +336,23 @@ func buildSchemaDoc() schemaDoc {
 				Flags: []flagSchema{
 					{Name: "--id", Type: "string", Description: "指定来源 ID（若已存在则按增量刷新模式更新）"},
 					{Name: "--name", Type: "string", Description: "来源显示名称"},
-					{Name: "--credentials-out", Type: "string", Description: "合并写入凭据字典的 JSON 文件路径（权限 0600）"},
+					{Name: "--credentials-out", Type: "string", Description: "把解析出的凭据【明文】合并写入该 JSON 文件（凭据键名 → 明文，权限 0600，未脱敏，请妥善保管）；不提供时凭据不会保存到任何地方"},
 					{Name: "--lines-only", Type: "bool", Default: "false", Description: "仅导入节点，忽略订阅内分流规则"},
 				},
 				DataFields: map[string]string{
-					"library_file":     "写回的配置库文件路径",
-					"credentials_file": "写回的凭据文件路径（若提供 --credentials-out）",
-					"refreshed":        "是否按已有来源执行了增量刷新",
-					"source_id":        "来源 ID",
-					"source_name":      "来源名称",
-					"total_lines":      "合并后配置库总线路数",
-					"total_groups":     "合并后总线路组数",
-					"total_rule_sets":  "合并后总规则集数",
-					"total_scenarios":  "合并后总场景数",
-					"credential_refs":  "本次相关凭据引用键名列表（不含明文）",
-					"warnings":         "导入/刷新警告",
+					"library_file":             "写回的配置库文件路径",
+					"credentials_file":         "写回的明文凭据文件路径（若提供 --credentials-out）",
+					"refreshed":                "是否按已有来源执行了增量刷新",
+					"source_id":                "来源 ID",
+					"source_name":              "来源名称",
+					"total_lines":              "合并后配置库总线路数",
+					"total_groups":             "合并后总线路组数",
+					"total_rule_sets":          "合并后总规则集数",
+					"total_scenarios":          "合并后总场景数",
+					"credential_refs":          "本次来源的线路引用的凭据键名列表（不含明文，不含其他来源的键）",
+					"credentials_saved":        "bool，本次解析出的凭据是否都已保存；未带 --credentials-out 而订阅含凭据时为 false",
+					"unsaved_credential_count": "int，未保存的凭据条数（>0 时这些线路无法连接）",
+					"warnings":                 "导入/刷新警告；凭据未保存时包含“N 条凭据未保存…”",
 				},
 				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_CONFIG_INVALID", "ERR_CREDENTIALS_INVALID", "ERR_FETCH_FAILED", "ERR_SUBSCRIPTION_INVALID", "ERR_JSON_ENCODE"},
 			},
@@ -295,23 +360,26 @@ func buildSchemaDoc() schemaDoc {
 				Name:    "import-legacy",
 				Mode:    "offline",
 				Usage:   "import-legacy [--vault <profiles.enc>] [--key-hex <64-hex>] [--output <library.json>] [--credentials-out <creds.json>] [--sync-keychain] [--dry-run] [--json]",
-				Summary: "只读解密并迁移旧版 ~/.xdial/configuration/profiles.enc（绝不回写或删除旧库，绝不打印明文凭据）",
+				Summary: "只读解密并迁移旧版 profiles.enc（绝不回写或删除旧库，绝不打印明文凭据）。不带 --output / --credentials-out / --sync-keychain 时只是预览，不写任何东西；写出的文件要进 App 需再执行 library import",
 				Flags: []flagSchema{
-					{Name: "--vault", Type: "string", Default: "~/.xdial/configuration/profiles.enc", Description: "旧版加密配置库路径"},
+					{Name: "--vault", Type: "string", Default: "~/.xdial/configuration/profiles.enc（设置了 XDIAL_HOME 时为 <XDIAL_HOME>/configuration/profiles.enc，与 App 一致）", Description: "旧版加密配置库路径"},
 					{Name: "--key-hex", Type: "string", Description: "64 位十六进制 AES-256 密钥（未传时在 macOS 自动从系统钥匙串只读获取）"},
 					{Name: "--output", Type: "string", Description: "写出迁移后的 Library JSON 文件路径（权限 0600，禁止直接写入 .enc）"},
 					{Name: "--credentials-out", Type: "string", Description: "写出迁移后的凭据字典 JSON 文件路径（权限 0600，禁止直接写入 .enc）"},
-					{Name: "--sync-keychain", Type: "bool", Default: "false", Description: "将迁移出的凭据同步合并写入 macOS 系统钥匙串（按 --identity 区分 release/debug）"},
+					{Name: "--sync-keychain", Type: "bool", Default: "false", Description: "【只同步凭据】把迁移出的凭据合并写入 macOS 系统钥匙串（按 --identity 区分 release/debug）；配置库本身不会进 App，要用 xdial library import。读取现有钥匙串条目失败时中止、不覆盖；同步后自动通知运行中的宿主重新加载凭据"},
 					{Name: "--dry-run", Type: "bool", Default: "false", Description: "仅输出迁移统计报告，绝不写盘、绝不写入钥匙串、绝不印出明文密码"},
 				},
 				DataFields: map[string]string{
-					"vault_path":      "读取的旧加密库路径",
-					"dry_run":         "是否为演练模式",
-					"report":          "迁移统计报告（sources/lines/groups/rule_sets/scenarios/secrets/skipped）",
-					"written_library": "写出的配置库路径（非 dry-run 且提供 --output）",
-					"written_creds":   "写出的凭据文件路径（非 dry-run 且提供 --credentials-out）",
-					"synced_keychain": "已同步凭据的目标钥匙串 service/account 标识（非 dry-run 且启用 --sync-keychain）",
-					"credential_refs": "迁移出的凭据引用键名列表（不含明文）",
+					"vault_path":         "读取的旧加密库路径",
+					"dry_run":            "是否为演练模式",
+					"written":            "bool，本次是否真的写入了文件或钥匙串；false 表示只是预览（--dry-run，或没给任何输出参数）",
+					"report":             "迁移统计报告（sources/lines/groups/rule_sets/scenarios/secrets/skipped）",
+					"written_library":    "写出的配置库路径（非 dry-run 且提供 --output）",
+					"written_creds":      "写出的明文凭据文件路径（非 dry-run 且提供 --credentials-out）",
+					"synced_keychain":    "已同步凭据的目标钥匙串 service/account 标识（非 dry-run 且启用 --sync-keychain）",
+					"host_reload":        "同步钥匙串后通知宿主重新加载的结果：reloaded（已重新加载）/ host_not_running（宿主未运行，下次启动生效）/ failed（未通知到，需手动 xdial reload）；仅 --sync-keychain 时出现",
+					"host_reload_detail": "host_reload 为 failed 时的原因",
+					"credential_refs":    "迁移出的凭据引用键名列表（不含明文）",
 				},
 				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_INVALID_KEY", "ERR_LEGACY_KEYCHAIN", "ERR_LEGACY_MIGRATION", "ERR_KEYCHAIN_SYNC", "ERR_IO", "ERR_JSON_ENCODE"},
 			},
@@ -319,89 +387,158 @@ func buildSchemaDoc() schemaDoc {
 				Name:       "status",
 				Mode:       "online",
 				Usage:      "status [--json]",
-				Summary:    "查询宿主运行状态、活动场景、隧道连接与分组选线摘要",
+				Summary:    "查询宿主运行状态：连接阶段、选中场景与已生效场景、流量、运行时线路组与配置库线路组",
 				RPCMethod:  "status",
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				DataFields: statusDataFields(),
+				ErrorCodes: onlineErrorCodes(),
 			},
 			{
 				Name:      "connect",
 				Mode:      "online",
 				Usage:     "connect [scenario-id] [--json]",
-				Summary:   "启动宿主隧道连接（可选指定目标场景 ID，长操作超时 25s）",
+				Summary:   "启动隧道，或在已连接时重新应用当前配置（可选指定场景 ID）；成功后返回 status 负载",
 				RPCMethod: "connect",
 				Args: []argSchema{
-					{Name: "scenario-id", Required: false, Description: "要连接的场景 ID"},
+					{Name: "scenario-id", Required: false, Description: "要连接的场景 ID（缺省为选中的场景 active_scenario_id）"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				DataFields: statusDataFields(),
+				ErrorCodes: onlineErrorCodes(),
 			},
 			{
 				Name:       "disconnect",
 				Mode:       "online",
 				Usage:      "disconnect [--json]",
-				Summary:    "断开宿主隧道连接",
+				Summary:    "断开隧道连接；返回 status 负载",
 				RPCMethod:  "disconnect",
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				DataFields: statusDataFields(),
+				ErrorCodes: onlineErrorCodes(),
 			},
 			{
 				Name:      "switch",
 				Mode:      "online",
 				Usage:     "switch <scenario-id> [--json]",
-				Summary:   "切换宿主当前活动场景并触发配置重载（长操作超时 25s）",
+				Summary:   "切换选中的场景：已连接时立即重载隧道并生效，未连接时只改选中场景（下次连接生效）；返回 status 负载",
 				RPCMethod: "switch",
 				Args: []argSchema{
-					{Name: "scenario-id", Required: true, Description: "目标场景 ID"},
+					{Name: "scenario-id", Required: true, Description: "目标场景 ID（见 status 的 scenarios）"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				DataFields: statusDataFields(),
+				ErrorCodes: onlineErrorCodes(),
 			},
 			{
 				Name:      "select",
 				Mode:      "online",
 				Usage:     "select <group-id> <outbound-id> [--json]",
-				Summary:   "在 selector 线路组内切换当前选中出口（不断流热切换）",
+				Summary:   "在 selector 线路组内切换选中出口：已连接时不断流热切换并写入配置；未连接时只写入配置，下次连接生效",
 				RPCMethod: "select",
 				Args: []argSchema{
-					{Name: "group-id", Required: true, Description: "selector 线路组 ID"},
-					{Name: "outbound-id", Required: true, Description: "组内目标线路或子组 ID"},
+					{Name: "group-id", Required: true, Description: "selector 线路组 ID（见 status 的 library_groups[].id）"},
+					{Name: "outbound-id", Required: true, Description: "组内目标线路或子组 ID（见 status 的 library_groups[].members）"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				DataFields: map[string]string{
+					"group_id":    "string，已切换的线路组 ID",
+					"outbound_id": "string，新选中的成员 ID",
+				},
+				ErrorCodes: onlineErrorCodes(),
 			},
 			{
 				Name:      "urltest",
 				Mode:      "online",
 				Usage:     "urltest [group-id] [--json]",
-				Summary:   "触发线路组测速（可指定 group-id 或测速全部组，长操作超时 25s）",
+				Summary:   "触发线路组测速（需隧道已连接；可指定 group-id，缺省测全部组）。只触发不等结果，延迟见之后 status 的 groups[].members[].url_test_delay_ms",
 				RPCMethod: "urltest",
 				Args: []argSchema{
 					{Name: "group-id", Required: false, Description: "要测速的线路组 ID"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				DataFields: map[string]string{
+					"tested_groups": "array of string，已触发测速的线路组 ID 列表",
+				},
+				ErrorCodes: onlineErrorCodes(),
 			},
 			{
 				Name:      "logs",
 				Mode:      "online",
 				Usage:     "logs [--limit <n>] [--json]",
-				Summary:   "获取宿主最近运行日志",
+				Summary:   "获取宿主运行日志。最多返回 500 条；内容是最近一次连接会话的运行日志，隧道从未连上（例如连接失败）时为空",
 				RPCMethod: "logs",
 				Flags: []flagSchema{
-					{Name: "--limit", Type: "int", Default: "100", Description: "返回日志最大条数"},
+					{Name: "--limit", Type: "int", Default: "100", Description: "返回日志最大条数（宿主上限 500，超过按 500 处理）"},
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_HOST_UNAVAILABLE", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				DataFields: map[string]string{
+					"count":   "int，本次返回的日志条数",
+					"entries": "array，按时间先后排列，每项 {timestamp: string（ISO 8601）, level: int（sing-box 日志级别数值）, message: string（敏感字段已脱敏）}",
+				},
+				ErrorCodes: onlineErrorCodes(),
+			},
+			{
+				Name:       "reload",
+				Mode:       "online",
+				Usage:      "reload [--json]",
+				Summary:    "让宿主从磁盘上的加密配置库与钥匙串重新加载配置和凭据（外部改过钥匙串或配置库后使用）；返回 status 负载。已连接时不会重载隧道，是否需要重新应用见 has_pending_changes",
+				RPCMethod:  "reload",
+				DataFields: statusDataFields(),
+				ErrorCodes: onlineErrorCodes(),
+			},
+			{
+				Name:      "library export",
+				Mode:      "online",
+				Usage:     "library export [--output <file>] [--json]",
+				Summary:   "把 App 正在使用的配置库导出为明文 JSON（凭据明文不导出，只给键名），之后可用 config check / config compile / explain 等离线命令检查",
+				RPCMethod: "library_export",
+				Flags: []flagSchema{
+					{Name: "--output", Type: "string", Description: "写入该文件（权限 0600，禁止 .enc 路径）；不提供时把配置库 JSON 打到 stdout（--json 时放在 data.library）"},
+				},
+				DataFields: map[string]string{
+					"written":                 "bool，是否已写入文件",
+					"path":                    "string，写入路径（提供 --output 时）",
+					"counts":                  "object，各类对象数量 {sources: int, lines: int, groups: int, rule_sets: int, scenarios: int}",
+					"credential_refs":         "array of string，配置库线路引用的凭据键名（已排序，不含明文）",
+					"missing_credential_refs": "array of string，被引用但宿主钥匙串里没有明文的凭据键名（对应线路无法连接）",
+					"library":                 "object，配置库文档（model.Library）；仅在未提供 --output 时出现",
+				},
+				ErrorCodes: onlineErrorCodes(),
+			},
+			{
+				Name:      "library import",
+				Mode:      "online",
+				Usage:     "library import <file> [--credentials <json-file>] --replace [--json]",
+				Summary:   "用明文 JSON 配置库【整体替换】App 的配置库（离线命令的产物进 App 的唯一通道）。先在本地校验，不通过不发请求；已连接时不会自动重载隧道，需再执行 xdial connect 应用。建议先 library export 备份",
+				RPCMethod: "library_import",
+				Args: []argSchema{
+					{Name: "file", Required: true, Description: "XDial Library JSON 文件路径（init / sub import / import-legacy / library export 的产物）"},
+				},
+				Flags: []flagSchema{
+					{Name: "--credentials", Type: "string", Description: "明文凭据 JSON 文件（凭据键名 → 明文，例如 sub import --credentials-out 的产物）；只发送配置库引用到的键，与宿主钥匙串现有凭据合并（同名覆盖，其余保留）"},
+					{Name: "--replace", Type: "bool", Default: "false", Description: "必填确认：本命令会整体替换宿主当前配置库；缺少时报 ERR_INVALID_ARGS"},
+				},
+				DataFields: withFields(statusDataFields(), map[string]string{
+					"counts":                  "object，替换后各类对象数量 {sources: int, lines: int, groups: int, rule_sets: int, scenarios: int}",
+					"pending_runtime_changes": "bool，true 表示隧道已连接且新配置尚未生效，需要 xdial connect 重新应用",
+					"credentials_updated":     "int，本次写入宿主钥匙串的凭据条数",
+					"missing_credential_refs": "array of string，被引用但宿主钥匙串里没有明文的凭据键名",
+					"library_file":            "string，导入的配置库文件路径",
+					"credentials_file":        "string，使用的凭据文件路径（提供 --credentials 时）",
+					"ignored_credential_keys": "array of string，凭据文件中未被配置库引用而被忽略的键名（提供 --credentials 时）",
+					"warnings":                "array of string，CLI 给出的警告（凭据缺失、凭据键被忽略）",
+				}),
+				ErrorCodes: onlineErrorCodes("ERR_CONFIG_INVALID", "ERR_VALIDATION", "ERR_CREDENTIALS_INVALID", "ERR_REQUEST_TOO_LARGE"),
 			},
 			{
 				Name:      "doctor",
 				Mode:      "hybrid",
 				Usage:     "doctor [--json]",
-				Summary:   "运行宿主与本地环境诊断；宿主未启动时也会离线返回诊断条目与启动提示",
+				Summary:   "运行宿主与本地环境诊断；宿主未启动或无响应时也会返回本地诊断条目与提示（退出码 0）",
 				RPCMethod: "doctor",
 				DataFields: map[string]string{
-					"host_running": "宿主控制服务是否在线",
-					"identity":     "解析使用的宿主身份 (release/debug/custom)",
-					"socket_path":  "检查的控制 socket 路径",
-					"checks":       "诊断检查项列表 (name, status, detail, hint)",
-					"host":         "宿主在线返回的详细诊断数据",
-					"hints":        "建议操作提示",
+					"host_running":    "bool，宿主进程是否在运行（连得上控制 socket）",
+					"host_responsive": "bool，宿主是否在超时内答复；host_running=true 且 host_responsive=false 表示宿主在运行但卡住",
+					"identity":        "string，解析使用的宿主身份 (release/debug/custom)",
+					"socket_path":     "string，检查的控制 socket 路径",
+					"checks":          "array，诊断检查项，每项 {name: string, status: \"ok\"|\"warn\"|\"error\", detail: string, hint: string（可缺省）}；宿主未通过的检查以 host.<name> 出现",
+					"host":            "object，宿主在线时返回的诊断数据 {identity: string, app_version: string, build_number: string, app_bundle_id: string, tunnel_bundle_id: string, phase: string, has_pending_changes: bool, scenario_count: int, line_count: int, group_count: int, rule_set_count: int, control_socket_path: string, checks: [{name: string, ok: bool, detail: string}]}",
+					"hints":           "array of string，建议操作提示",
 				},
-				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_JSON_ENCODE", "ERR_SOCKET_WRITE", "ERR_SOCKET_READ", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
+				ErrorCodes: []string{"ERR_INVALID_ARGS", "ERR_IO", "ERR_JSON_ENCODE", "ERR_PROTOCOL_INVALID", "ERR_REMOTE_ERROR"},
 			},
 		},
 	}

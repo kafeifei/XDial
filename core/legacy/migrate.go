@@ -883,11 +883,14 @@ func (m *migrator) migrateEmbeddedSubscription(profileIdx, subIdx int, rec legac
 }
 
 func (m *migrator) convertLine(l legacyLine, rec legacyRecord, sourceID, newID, name string) (model.Line, string) {
+	// The legacy `udp` flag is the subscription's "this node may relay UDP" declaration (Clash `udp`,
+	// Surge `udp-relay`), not sing-box UDP-over-TCP; only an explicit udp_over_tcp (here or in
+	// native_options) turns UoT on.
 	ln := model.Line{
 		ID:         newID,
 		Name:       name,
 		SourceID:   sourceID,
-		UDPOverTCP: l.UDP || l.UDPOverTCP,
+		UDPOverTCP: l.UDPOverTCP,
 	}
 	insecure := l.Insecure || l.Insecure2
 
@@ -2909,18 +2912,335 @@ func (m *migrator) sanitizeLineExtra(lineIdx int) {
 	}
 }
 
+// validateAndSanitizeCompiledScenarios makes every migrated scenario compile into a configuration
+// the sing-box engine accepts. A legacy library must never fail to migrate as a whole because of one
+// bad node or rule, so a scenario that does not compile is degraded step by step and every step is
+// recorded in the report:
+//
+//  1. lines in the scenario closure that do not compile on their own are disabled, and whatever
+//     referenced them falls back;
+//  2. rules that still keep the scenario from compiling are removed;
+//  3. as a last resort the scenario becomes "no rules, default exit direct".
 func (m *migrator) validateAndSanitizeCompiledScenarios() error {
 	for i := range m.lib.Lines {
 		if m.lib.Lines[i].IsEnabled() && len(m.lib.Lines[i].Extra) > 0 {
 			m.sanitizeLineExtra(i)
 		}
 	}
-	for _, sc := range m.lib.Scenarios {
-		if err := m.checkScenarioCompile(sc.ID); err != nil {
-			return fmt.Errorf("场景 %q (%s): %w", sc.Name, sc.ID, err)
+	for i := range m.lib.Scenarios {
+		m.ensureScenarioCompiles(i)
+	}
+	if err := m.lib.Validate(); err != nil {
+		// Safety net: the library was valid before the degradation above, so resetting every
+		// scenario to direct leaves nothing reachable that could still violate an invariant.
+		for i := range m.lib.Scenarios {
+			sc := &m.lib.Scenarios[i]
+			if len(sc.Rules) > 0 || (sc.FinalLineID != "" && sc.FinalLineID != model.LineDirect) {
+				m.degradeScenarioToDirect(i)
+			}
+		}
+		m.repairUnusableReferences()
+		if err := m.lib.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// ensureScenarioCompiles applies the degradation ladder to one scenario until it compiles.
+func (m *migrator) ensureScenarioCompiles(scIdx int) {
+	scID := m.lib.Scenarios[scIdx].ID
+	if m.checkScenarioCompile(scID) == nil {
+		return
+	}
+
+	// Step 1: bad lines. Disabling a line can orphan detours, groups and scenario references
+	// anywhere in the library, so they are repaired before the scenario is checked again.
+	if m.disableUncompilableClosureLines(scIdx) {
+		m.repairUnusableReferences()
+		if m.checkScenarioCompile(scID) == nil {
+			return
+		}
+	}
+	if m.stripUncompilableClosureDetours(scIdx) {
+		m.repairUnusableReferences()
+		if m.checkScenarioCompile(scID) == nil {
+			return
+		}
+	}
+
+	// Step 2: bad rules (and a default exit that cannot be compiled).
+	m.dropUncompilableRules(scIdx)
+	if m.checkScenarioCompile(scID) == nil {
+		return
+	}
+
+	// Step 3: nothing else helped.
+	m.degradeScenarioToDirect(scIdx)
+}
+
+func (m *migrator) degradeScenarioToDirect(scIdx int) {
+	sc := &m.lib.Scenarios[scIdx]
+	sc.Rules = nil
+	sc.FinalLineID = model.LineDirect
+	m.addSkipped("场景 "+sc.Name, fmt.Sprintf("场景「%s」无法通过引擎校验，已降级为直连，请手动重建", sc.Name))
+}
+
+// compileFailureReason renders a compile / engine error as a short single-line reason for the report.
+func compileFailureReason(err error) string {
+	msg := strings.Join(strings.Fields(compiler.ShortEngineReason(err)), " ")
+	if r := []rune(msg); len(r) > 160 {
+		msg = string(r[:160]) + "…"
+	}
+	return msg
+}
+
+// checkLineOwnDefinition checks a line without its extra.detour, so the verdict is about the line
+// itself: a front proxy that cannot be compiled is reported on that front proxy, not on every line
+// chained through it.
+func (m *migrator) checkLineOwnDefinition(lineIdx int) error {
+	ln := &m.lib.Lines[lineIdx]
+	if _, hasDetour := ln.Extra["detour"]; !hasDetour {
+		return m.checkSingleLineCompile(lineIdx)
+	}
+	saved := ln.Extra
+	var own map[string]any
+	for k, v := range saved {
+		if k == "detour" {
+			continue
+		}
+		if own == nil {
+			own = map[string]any{}
+		}
+		own[k] = v
+	}
+	ln.Extra = own
+	err := m.checkSingleLineCompile(lineIdx)
+	ln.Extra = saved
+	return err
+}
+
+// disableUncompilableClosureLines disables every enabled line reachable from the scenario whose own
+// definition does not compile, and reports whether any line was disabled.
+func (m *migrator) disableUncompilableClosureLines(scIdx int) bool {
+	lineIdx := make(map[string]int, len(m.lib.Lines))
+	for i, ln := range m.lib.Lines {
+		lineIdx[ln.ID] = i
+	}
+	disabled := false
+	for _, reachable := range m.lib.ScenarioReachableLines(&m.lib.Scenarios[scIdx]) {
+		idx, ok := lineIdx[reachable.ID]
+		if !ok || !m.lib.Lines[idx].IsEnabled() {
+			continue
+		}
+		err := m.checkLineOwnDefinition(idx)
+		if err == nil {
+			continue
+		}
+		m.lib.Lines[idx].Enabled = model.BoolPtr(false)
+		m.addSkipped("线路 "+m.lib.Lines[idx].Name, fmt.Sprintf("无法通过引擎校验（%s），已自动停用", compileFailureReason(err)))
+		disabled = true
+	}
+	return disabled
+}
+
+// stripUncompilableClosureDetours removes extra.detour from reachable lines that compile on their own
+// but not together with their front proxy chain, and reports whether any detour was removed.
+func (m *migrator) stripUncompilableClosureDetours(scIdx int) bool {
+	lineIdx := make(map[string]int, len(m.lib.Lines))
+	for i, ln := range m.lib.Lines {
+		lineIdx[ln.ID] = i
+	}
+	stripped := false
+	for _, reachable := range m.lib.ScenarioReachableLines(&m.lib.Scenarios[scIdx]) {
+		idx, ok := lineIdx[reachable.ID]
+		if !ok {
+			continue
+		}
+		ln := &m.lib.Lines[idx]
+		if _, hasDetour := ln.Extra["detour"]; !ln.IsEnabled() || !hasDetour {
+			continue
+		}
+		if m.checkSingleLineCompile(idx) == nil {
+			continue
+		}
+		delete(ln.Extra, "detour")
+		if len(ln.Extra) == 0 {
+			ln.Extra = nil
+		}
+		m.addSkipped("线路 "+ln.Name+" detour", "原前置代理无法通过引擎校验，已自动剥离 detour")
+		stripped = true
+	}
+	return stripped
+}
+
+// repairUnusableReferences restores the model invariants after lines were disabled or detours were
+// removed: dangling detours are stripped, groups left without any usable member leave their parent
+// groups, stale selections are reset, and rule-set download detours, scenario default exits and
+// scenario rules that no longer resolve to a usable target fall back like everywhere else in the
+// migration (direct download, direct exit, rule skipped).
+func (m *migrator) repairUnusableReferences() {
+	for round := 0; round <= len(m.lib.Lines)+len(m.lib.Groups); round++ {
+		m.buildRoutingIndex()
+		changed := false
+		for i := range m.lib.Lines {
+			ln := &m.lib.Lines[i]
+			detour, _ := ln.Extra["detour"].(string)
+			detour = strings.TrimSpace(detour)
+			if !ln.IsEnabled() || detour == "" || m.isTargetActiveForRouting(detour) {
+				continue
+			}
+			delete(ln.Extra, "detour")
+			if len(ln.Extra) == 0 {
+				ln.Extra = nil
+			}
+			m.addSkipped("线路 "+ln.Name+" detour", "原前置代理不可用，已自动剥离 detour")
+			changed = true
+		}
+		if changed {
+			// Usability of everything chained through those lines has to be recomputed.
+			continue
+		}
+		for i := range m.lib.Groups {
+			grp := &m.lib.Groups[i]
+			var kept []string
+			for _, mem := range grp.Members {
+				if _, isGroup := m.groupByID[mem]; isGroup && !m.isTargetActiveForRouting(mem) {
+					m.addSkipped("线路组 "+grp.Name+" 成员 "+mem, "该子线路组已没有可用成员，已自动移除")
+					changed = true
+					continue
+				}
+				kept = append(kept, mem)
+			}
+			grp.Members = kept
+		}
+		if !changed {
+			break
+		}
+	}
+	m.buildRoutingIndex()
+
+	for i := range m.lib.Groups {
+		grp := &m.lib.Groups[i]
+		if grp.Selected == "" {
+			continue
+		}
+		effective := m.effectiveGroupMembers(*grp)
+		if slices.Contains(effective, grp.Selected) && m.isTargetActiveForRouting(grp.Selected) {
+			continue
+		}
+		grp.Selected = ""
+		for _, mem := range effective {
+			if m.isTargetActiveForRouting(mem) {
+				grp.Selected = mem
+				break
+			}
+		}
+	}
+
+	for i := range m.lib.RuleSets {
+		rs := &m.lib.RuleSets[i]
+		if rs.DownloadDetour == "" || m.isTargetActiveForRouting(rs.DownloadDetour) {
+			continue
+		}
+		rs.DownloadDetour = ""
+		m.addSkipped("规则 "+rs.Name+" 的下载代理", "原下载线路不可用或已停用，已改为直连下载")
+	}
+
+	for i := range m.lib.Scenarios {
+		sc := &m.lib.Scenarios[i]
+		if sc.FinalLineID != "" && !m.isTargetActiveForRouting(sc.FinalLineID) {
+			m.addSkipped("场景 "+sc.Name+" 默认出口 "+sc.FinalLineID, "原默认出口不可用或已停用，已回退为直连")
+			sc.FinalLineID = model.LineDirect
+		}
+		var kept []model.ScenarioRule
+		for _, r := range sc.Rules {
+			if !m.isTargetActiveForRouting(r.LineID) {
+				m.addSkipped("场景 "+sc.Name+" 规则 "+m.ruleSetLabel(r.RuleSetID), fmt.Sprintf("出口 %s 不可用或已停用，已跳过该规则", r.LineID))
+				continue
+			}
+			kept = append(kept, r)
+		}
+		sc.Rules = kept
+	}
+}
+
+// ruleSetLabel returns the rule-set's display name for report entries, falling back to its ID.
+func (m *migrator) ruleSetLabel(ruleSetID string) string {
+	for _, rs := range m.lib.RuleSets {
+		if rs.ID == ruleSetID && strings.TrimSpace(rs.Name) != "" {
+			return rs.Name
+		}
+	}
+	return ruleSetID
+}
+
+// dropUncompilableRules removes the rules that keep the scenario from compiling. When the scenario
+// does not even compile without rules, its default exit is the culprit and falls back to direct first.
+func (m *migrator) dropUncompilableRules(scIdx int) {
+	sc := &m.lib.Scenarios[scIdx]
+	rules := sc.Rules
+	if len(rules) == 0 {
+		return
+	}
+	try := func(candidate []model.ScenarioRule) error {
+		sc.Rules = candidate
+		return m.checkScenarioCompile(sc.ID)
+	}
+
+	if baseErr := try(nil); baseErr != nil {
+		origFinal := sc.FinalLineID
+		if origFinal == "" || origFinal == model.LineDirect {
+			// Not caused by rules or the default exit: nothing to salvage at this step.
+			sc.Rules = rules
+			return
+		}
+		sc.FinalLineID = model.LineDirect
+		if try(nil) != nil {
+			sc.FinalLineID = origFinal
+			sc.Rules = rules
+			return
+		}
+		m.addSkipped("场景 "+sc.Name+" 默认出口 "+origFinal, fmt.Sprintf("无法通过引擎校验（%s），已回退为直连", compileFailureReason(baseErr)))
+	}
+
+	skip := func(r model.ScenarioRule, err error) {
+		m.addSkipped("场景 "+sc.Name+" 规则 "+m.ruleSetLabel(r.RuleSetID), fmt.Sprintf("无法通过引擎校验（%s），已移除该规则", compileFailureReason(err)))
+	}
+	// Bisection keeps the number of compilations small when only a few of many rules are bad.
+	var filter func(part []model.ScenarioRule) []model.ScenarioRule
+	filter = func(part []model.ScenarioRule) []model.ScenarioRule {
+		if len(part) == 0 {
+			return nil
+		}
+		err := try(part)
+		if err == nil {
+			return part
+		}
+		if len(part) == 1 {
+			skip(part[0], err)
+			return nil
+		}
+		mid := len(part) / 2
+		left := filter(part[:mid])
+		right := filter(part[mid:])
+		return append(append([]model.ScenarioRule{}, left...), right...)
+	}
+	kept := filter(rules)
+	if len(kept) > 0 && try(kept) != nil {
+		// Rules that only fail in combination: keep each rule that still compiles with the ones before it.
+		var compatible []model.ScenarioRule
+		for _, r := range kept {
+			candidate := append(append([]model.ScenarioRule{}, compatible...), r)
+			if err := try(candidate); err != nil {
+				skip(r, err)
+				continue
+			}
+			compatible = candidate
+		}
+		kept = compatible
+	}
+	sc.Rules = kept
 }
 
 // MigrateSingleProfileVault rehydrates a single legacy Profile (raw JSON, ProfilePersistenceEnvelope,

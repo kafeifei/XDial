@@ -305,6 +305,9 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	} else {
 		finalLineID = model.LineDirect
 	}
+	// rule-provider name -> format label, for providers referenced by RULE-SET rules whose format
+	// sing-box cannot load; every rule bound to them is dropped.
+	unsupportedProviders := map[string]string{}
 
 	for _, rawRule := range rawRules {
 		line := strings.TrimSpace(rawRule)
@@ -408,11 +411,13 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			pURL := strings.TrimSpace(prov.URL)
 			u, err := url.Parse(pURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				unsupportedProviders[providerName] = providerLabelNoURL
 				addWarning(fmt.Sprintf("rule-provider %q 缺少有效 http/https URL，已忽略", providerName))
 				continue
 			}
 			format, ok := clashProviderFormat(pURL, prov.Format)
 			if !ok {
+				unsupportedProviders[providerName] = clashProviderFormatLabel(pURL, prov.Format)
 				addWarning(fmt.Sprintf("rule-provider %q 格式 %q (%s) 不是 sing-box 支持的 .srs/.json 规则集，已忽略", providerName, prov.Format, pURL))
 				continue
 			}
@@ -424,6 +429,11 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	}
 
 	ruleSets, scenRules := agg.finish()
+
+	if summary := unsupportedProvidersSummary(unsupportedProviders); summary != "" {
+		// Losing these rules silently changes where traffic goes, so the summary leads the warnings.
+		src.ImportWarnings = append([]string{summary}, src.ImportWarnings...)
+	}
 
 	res.Groups = groups
 	res.RuleSets = ruleSets
@@ -437,6 +447,57 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	}
 	res.Source = src
 	return res, true, nil
+}
+
+// providerLabelNoURL labels rule-providers that carry no downloadable URL (file / inline providers).
+const providerLabelNoURL = "无下载地址"
+
+// unsupportedProvidersSummary builds the single headline warning for rule-providers that were dropped
+// because sing-box cannot load them, e.g. "订阅中有 3 个规则集格式不受支持（mrs/yaml/text），…".
+func unsupportedProvidersSummary(providers map[string]string) string {
+	if len(providers) == 0 {
+		return ""
+	}
+	present := map[string]bool{}
+	for _, label := range providers {
+		present[label] = true
+	}
+	var formats []string
+	for _, label := range []string{"mrs", "yaml", "text", providerLabelNoURL} {
+		if present[label] {
+			formats = append(formats, label)
+		}
+	}
+	detail := ""
+	if len(formats) > 0 {
+		detail = "（" + strings.Join(formats, "/") + "）"
+	}
+	return fmt.Sprintf("订阅中有 %d 个规则集格式不受支持%s，对应分流规则未导入，流量会落到兜底出口", len(providers), detail)
+}
+
+// clashProviderFormatLabel names the unsupported rule-provider format (mrs / yaml / text) for warnings.
+func clashProviderFormatLabel(rawURL, provFormat string) string {
+	lowerURL := strings.ToLower(strings.TrimSpace(rawURL))
+	if idx := strings.IndexAny(lowerURL, "?#"); idx >= 0 {
+		lowerURL = lowerURL[:idx]
+	}
+	switch {
+	case strings.HasSuffix(lowerURL, ".mrs"):
+		return "mrs"
+	case strings.HasSuffix(lowerURL, ".yaml"), strings.HasSuffix(lowerURL, ".yml"):
+		return "yaml"
+	case strings.HasSuffix(lowerURL, ".txt"), strings.HasSuffix(lowerURL, ".list"):
+		return "text"
+	}
+	switch strings.ToLower(strings.TrimSpace(provFormat)) {
+	case "mrs":
+		return "mrs"
+	case "yaml", "yml":
+		return "yaml"
+	case "text", "txt", "list":
+		return "text"
+	}
+	return ""
 }
 
 func clashProviderFormat(rawURL, provFormat string) (string, bool) {
@@ -645,6 +706,10 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		if server == "" || port == 0 {
 			return model.Line{}, false, fmt.Sprintf("Trojan 节点 %q 缺少服务器或端口，已跳过", name)
 		}
+		transport, unsupported := extractClashTransport(pm)
+		if unsupported != "" {
+			return model.Line{}, false, unsupportedClashTransportWarning(name, unsupported)
+		}
 		lineID := tracker.lineID(name, model.LineTypeTrojan)
 		ln := model.Line{
 			ID:         lineID,
@@ -654,7 +719,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			Server:     server,
 			ServerPort: port,
 			TLS:        extractClashTLS(pm, true),
-			Transport:  extractClashTransport(pm),
+			Transport:  transport,
 			Multiplex:  extractClashMultiplex(pm),
 		}
 		if pw := mapStr(pm, "password"); pw != "" {
@@ -672,6 +737,10 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		if uuid == "" {
 			return model.Line{}, false, fmt.Sprintf("VMess 节点 %q 缺少 UUID，已跳过", name)
 		}
+		transport, unsupported := extractClashTransport(pm)
+		if unsupported != "" {
+			return model.Line{}, false, unsupportedClashTransportWarning(name, unsupported)
+		}
 		lineID := tracker.lineID(name, model.LineTypeVMess)
 		ref := "cred:" + lineID
 		creds[ref] = uuid
@@ -687,7 +756,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			Security:      firstNonEmptyStr(mapStr(pm, "cipher"), "auto"),
 			UDPOverTCP:    mapBool(pm, "udp-over-tcp"),
 			TLS:           extractClashTLS(pm, false),
-			Transport:     extractClashTransport(pm),
+			Transport:     transport,
 			Multiplex:     extractClashMultiplex(pm),
 		}
 		if pe := mapStr(pm, "packet-encoding"); pe != "" {
@@ -703,6 +772,10 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		if uuid == "" {
 			return model.Line{}, false, fmt.Sprintf("VLESS 节点 %q 缺少 UUID，已跳过", name)
 		}
+		transport, unsupported := extractClashTransport(pm)
+		if unsupported != "" {
+			return model.Line{}, false, unsupportedClashTransportWarning(name, unsupported)
+		}
 		lineID := tracker.lineID(name, model.LineTypeVLESS)
 		ref := "cred:" + lineID
 		creds[ref] = uuid
@@ -716,7 +789,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			CredentialRef: ref,
 			Flow:          mapStr(pm, "flow"),
 			TLS:           extractClashTLS(pm, false),
-			Transport:     extractClashTransport(pm),
+			Transport:     transport,
 			Multiplex:     extractClashMultiplex(pm),
 		}
 		if pe := mapStr(pm, "packet-encoding"); pe != "" {
@@ -1004,11 +1077,22 @@ func extractClashTLS(pm map[string]any, defaultTLS bool) *model.TLSOptions {
 	}
 }
 
-func extractClashTransport(pm map[string]any) *model.TransportOptions {
+func unsupportedClashTransportWarning(name, transport string) string {
+	return (&unsupportedTransportError{node: name, transport: transport}).Error()
+}
+
+// extractClashTransport maps the Clash `network` field to transport options. A missing value, "tcp"
+// and "raw" mean plain TCP (nil, ""); unsupported is the raw value when it names any other transport
+// XDial cannot express (xhttp, kcp, splithttp ...), so the caller can skip the node instead of
+// importing it as plain TCP.
+func extractClashTransport(pm map[string]any) (tr *model.TransportOptions, unsupported string) {
 	netType := strings.ToLower(strings.TrimSpace(mapStr(pm, "network")))
 	switch netType {
+	case "", "tcp", "raw":
+		return nil, ""
+
 	case "ws":
-		tr := &model.TransportOptions{Type: "ws"}
+		tr = &model.TransportOptions{Type: "ws"}
 		if ws, ok := pm["ws-opts"].(map[string]any); ok {
 			tr.Path = mapStr(ws, "path")
 			tr.Headers = mapStringMap(ws, "headers")
@@ -1020,10 +1104,9 @@ func extractClashTransport(pm map[string]any) *model.TransportOptions {
 				tr.Type = "httpupgrade"
 			}
 		}
-		return tr
 
 	case "httpupgrade":
-		tr := &model.TransportOptions{Type: "httpupgrade"}
+		tr = &model.TransportOptions{Type: "httpupgrade"}
 		if hu, ok := pm["httpupgrade-opts"].(map[string]any); ok {
 			tr.Path = mapStr(hu, "path")
 			tr.Headers = mapStringMap(hu, "headers")
@@ -1034,25 +1117,22 @@ func extractClashTransport(pm map[string]any) *model.TransportOptions {
 			tr.Path = mapStr(ws, "path")
 			tr.Headers = mapStringMap(ws, "headers")
 		}
-		return tr
 
 	case "grpc":
-		tr := &model.TransportOptions{Type: "grpc"}
+		tr = &model.TransportOptions{Type: "grpc"}
 		if g, ok := pm["grpc-opts"].(map[string]any); ok {
 			tr.ServiceName = mapStr(g, "grpc-service-name")
 		}
-		return tr
 
 	case "h2":
-		tr := &model.TransportOptions{Type: "http"}
+		tr = &model.TransportOptions{Type: "http"}
 		if h2, ok := pm["h2-opts"].(map[string]any); ok {
 			tr.Path = mapStr(h2, "path")
 			tr.Host = mapStrSlice(h2, "host")
 		}
-		return tr
 
 	case "http":
-		tr := &model.TransportOptions{Type: "http"}
+		tr = &model.TransportOptions{Type: "http"}
 		if ho, ok := pm["http-opts"].(map[string]any); ok {
 			paths := mapStrSlice(ho, "path")
 			if len(paths) > 0 {
@@ -1060,9 +1140,11 @@ func extractClashTransport(pm map[string]any) *model.TransportOptions {
 			}
 			tr.Headers = mapStringMap(ho, "headers")
 		}
-		return tr
+
+	default:
+		return nil, netType
 	}
-	return nil
+	return tr, ""
 }
 
 func extractClashMultiplex(pm map[string]any) *model.MultiplexOptions {

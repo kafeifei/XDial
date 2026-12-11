@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -206,18 +207,7 @@ func (c *execContext) handleConfigCheck(args []string) int {
 	}
 
 	if err := lib.Validate(); err != nil {
-		var ve *model.ValidationError
-		var details any
-		if errorsAsValidation(err, &ve) {
-			details = ve.Issues
-		}
-		return c.fail(cmdName, &cliError{
-			ExitCode: ExitValidation,
-			Code:     "ERR_VALIDATION",
-			Message:  err.Error(),
-			Hint:     "请根据校验问题修正配置库 JSON 字段或引用关系",
-			Details:  details,
-		})
+		return c.fail(cmdName, validationCLIError(err))
 	}
 
 	requiredCreds := collectRequiredCredentials(lib)
@@ -361,6 +351,13 @@ func (c *execContext) handleConfigCompile(args []string) int {
 		})
 	}
 
+	// The compiler only emits the local mixed inbound when the library configures a port, so
+	// --local-port alone is a silent no-op on a default library. Say so instead of staying quiet.
+	warnings := slices.Clone(res.Warnings)
+	if *localPort && lib.Settings.LocalMixedPort == 0 {
+		warnings = append(warnings, "配置库未设置本地混合端口（settings.local_mixed_port），--local-port 未生效")
+	}
+
 	payload := struct {
 		ScenarioID         string         `json:"scenario_id"`
 		ScenarioName       string         `json:"scenario_name"`
@@ -377,11 +374,15 @@ func (c *execContext) handleConfigCompile(args []string) int {
 		ActiveLines:        nonNilSlice(res.ActiveLines),
 		ActiveGroups:       nonNilSlice(res.ActiveGroups),
 		RuleSets:           nonNilSlice(res.RuleSets),
-		Warnings:           res.Warnings,
+		Warnings:           warnings,
 		SingBoxConfig:      res.Config,
 	}
 
 	return c.success(cmdName, payload, func(w io.Writer) error {
+		// stdout stays a pure sing-box JSON document; warnings go to stderr.
+		for _, warn := range warnings {
+			fmt.Fprintf(c.Stderr, "警告: %s\n", warn)
+		}
 		if _, err := w.Write(res.SingBoxJSON); err != nil {
 			return err
 		}
@@ -744,31 +745,54 @@ func (c *execContext) handleSubImport(args []string) int {
 		})
 	}
 
-	credRefs := sortedCredentialKeys(updatedCreds)
+	// Only the keys this source's lines reference, not every key that happens to be in the file.
+	credRefs := sourceCredentialRefs(updatedLib, targetSrc.ID)
+
+	// Without --credentials-out the parsed secrets have nowhere to go: the library keeps each
+	// line's credential_ref but the secret itself is dropped. Never let that pass silently.
+	unsavedCount := 0
+	if *credsOut == "" {
+		for _, ref := range credRefs {
+			if updatedCreds[ref] != "" {
+				unsavedCount++
+			}
+		}
+	}
+	unsavedWarning := ""
+	warnings := slices.Clone(mergedWarnings)
+	if unsavedCount > 0 {
+		unsavedWarning = fmt.Sprintf("%d 条凭据未保存，线路将无法连接；请加 --credentials-out <file> 重新导入", unsavedCount)
+		warnings = append(warnings, unsavedWarning)
+	}
+
 	payload := struct {
-		LibraryFile     string   `json:"library_file"`
-		CredentialsFile string   `json:"credentials_file,omitempty"`
-		Refreshed       bool     `json:"refreshed"`
-		SourceID        string   `json:"source_id"`
-		SourceName      string   `json:"source_name"`
-		TotalLines      int      `json:"total_lines"`
-		TotalGroups     int      `json:"total_groups"`
-		TotalRuleSets   int      `json:"total_rule_sets"`
-		TotalScenarios  int      `json:"total_scenarios"`
-		CredentialRefs  []string `json:"credential_refs"`
-		Warnings        []string `json:"warnings,omitempty"`
+		LibraryFile            string   `json:"library_file"`
+		CredentialsFile        string   `json:"credentials_file,omitempty"`
+		Refreshed              bool     `json:"refreshed"`
+		SourceID               string   `json:"source_id"`
+		SourceName             string   `json:"source_name"`
+		TotalLines             int      `json:"total_lines"`
+		TotalGroups            int      `json:"total_groups"`
+		TotalRuleSets          int      `json:"total_rule_sets"`
+		TotalScenarios         int      `json:"total_scenarios"`
+		CredentialRefs         []string `json:"credential_refs"`
+		CredentialsSaved       bool     `json:"credentials_saved"`
+		UnsavedCredentialCount int      `json:"unsaved_credential_count"`
+		Warnings               []string `json:"warnings,omitempty"`
 	}{
-		LibraryFile:     libPath,
-		CredentialsFile: *credsOut,
-		Refreshed:       refreshed,
-		SourceID:        targetSrc.ID,
-		SourceName:      targetSrc.Name,
-		TotalLines:      len(updatedLib.Lines),
-		TotalGroups:     len(updatedLib.Groups),
-		TotalRuleSets:   len(updatedLib.RuleSets),
-		TotalScenarios:  len(updatedLib.Scenarios),
-		CredentialRefs:  credRefs,
-		Warnings:        mergedWarnings,
+		LibraryFile:            libPath,
+		CredentialsFile:        *credsOut,
+		Refreshed:              refreshed,
+		SourceID:               targetSrc.ID,
+		SourceName:             targetSrc.Name,
+		TotalLines:             len(updatedLib.Lines),
+		TotalGroups:            len(updatedLib.Groups),
+		TotalRuleSets:          len(updatedLib.RuleSets),
+		TotalScenarios:         len(updatedLib.Scenarios),
+		CredentialRefs:         credRefs,
+		CredentialsSaved:       unsavedCount == 0,
+		UnsavedCredentialCount: unsavedCount,
+		Warnings:               warnings,
 	}
 
 	return c.success(cmdName, payload, func(w io.Writer) error {
@@ -780,11 +804,19 @@ func (c *execContext) handleSubImport(args []string) int {
 		fmt.Fprintf(w, "配置库当前规模: %d 条线路, %d 个组, %d 个规则集, %d 个场景\n",
 			payload.TotalLines, payload.TotalGroups, payload.TotalRuleSets, payload.TotalScenarios)
 		if *credsOut != "" {
-			fmt.Fprintf(w, "已合并写入 %d 项凭据到 %s (0600)\n", len(credRefs), *credsOut)
+			fmt.Fprintf(w, "已把本次来源的 %d 项凭据明文合并写入 %s (0600，文件现共 %d 项)\n", len(credRefs), *credsOut, len(updatedCreds))
 		}
 		for _, warn := range mergedWarnings {
 			fmt.Fprintf(w, "提示: %s\n", warn)
 		}
+		if unsavedWarning != "" {
+			fmt.Fprintf(c.Stderr, "\n警告: %s\n\n", unsavedWarning)
+		}
+		nextStep := fmt.Sprintf("xdial library import %s --replace", libPath)
+		if *credsOut != "" {
+			nextStep = fmt.Sprintf("xdial library import %s --credentials %s --replace", libPath, *credsOut)
+		}
+		fmt.Fprintf(w, "下一步: 这里只改了 JSON 文件，执行 `%s` 才会进入 App（整体替换 App 当前配置库）\n", nextStep)
 		return nil
 	})
 }
@@ -819,15 +851,20 @@ func (c *execContext) handleImportLegacy(args []string) int {
 
 	resolvedVault := strings.TrimSpace(*vaultPath)
 	if resolvedVault == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return c.fail(cmdName, &cliError{
-				ExitCode: ExitRuntime,
-				Code:     "ERR_IO",
-				Message:  fmt.Sprintf("无法确定用户主目录: %v", err),
-			})
+		// With XDIAL_HOME set the host reads <XDIAL_HOME>/configuration/profiles.enc; follow it.
+		home := ""
+		if os.Getenv("XDIAL_HOME") == "" {
+			userHome, err := os.UserHomeDir()
+			if err != nil {
+				return c.fail(cmdName, &cliError{
+					ExitCode: ExitRuntime,
+					Code:     "ERR_IO",
+					Message:  fmt.Sprintf("无法确定用户主目录: %v", err),
+				})
+			}
+			home = userHome
 		}
-		resolvedVault = filepath.Join(home, ".xdial", "configuration", "profiles.enc")
+		resolvedVault = resolveLegacyVaultPath(home)
 	}
 
 	var key []byte
@@ -865,7 +902,7 @@ func (c *execContext) handleImportLegacy(args []string) int {
 		})
 	}
 
-	var writtenLib, writtenCreds, syncedKeychain string
+	var writtenLib, writtenCreds, syncedKeychain, hostReload, hostReloadDetail string
 	if !*dryRun {
 		if *syncKeychain {
 			svc, acct := credentialKeychainTarget(c.Global.Identity)
@@ -873,6 +910,9 @@ func (c *execContext) handleImportLegacy(args []string) int {
 				return c.fail(cmdName, kErr)
 			}
 			syncedKeychain = svc + "/" + acct
+			// A running host keeps credentials in memory and writes that whole set back on its next
+			// save, which would silently undo this sync. Make it reload right away.
+			hostReload, hostReloadDetail = hostReloadFn(effectiveCredentialIdentity(c.Global.Identity))
 		}
 		if *credsOut != "" {
 			raw, err := json.MarshalIndent(res.Credentials, "", "  ")
@@ -914,41 +954,72 @@ func (c *execContext) handleImportLegacy(args []string) int {
 		}
 	}
 
+	// "written" is true only when something actually landed on disk or in the keychain. Without
+	// --output / --credentials-out / --sync-keychain the command is just a preview.
+	written := writtenLib != "" || writtenCreds != "" || syncedKeychain != ""
+
 	credRefs := sortedCredentialKeys(res.Credentials)
 	payload := struct {
-		VaultPath      string                 `json:"vault_path"`
-		DryRun         bool                   `json:"dry_run"`
-		Report         legacy.MigrationReport `json:"report"`
-		WrittenLibrary string                 `json:"written_library,omitempty"`
-		WrittenCreds   string                 `json:"written_creds,omitempty"`
-		SyncedKeychain string                 `json:"synced_keychain,omitempty"`
-		CredentialRefs []string               `json:"credential_refs"`
+		VaultPath        string                 `json:"vault_path"`
+		DryRun           bool                   `json:"dry_run"`
+		Written          bool                   `json:"written"`
+		Report           legacy.MigrationReport `json:"report"`
+		WrittenLibrary   string                 `json:"written_library,omitempty"`
+		WrittenCreds     string                 `json:"written_creds,omitempty"`
+		SyncedKeychain   string                 `json:"synced_keychain,omitempty"`
+		HostReload       string                 `json:"host_reload,omitempty"`
+		HostReloadDetail string                 `json:"host_reload_detail,omitempty"`
+		CredentialRefs   []string               `json:"credential_refs"`
 	}{
-		VaultPath:      resolvedVault,
-		DryRun:         *dryRun,
-		Report:         res.Report,
-		WrittenLibrary: writtenLib,
-		WrittenCreds:   writtenCreds,
-		SyncedKeychain: syncedKeychain,
-		CredentialRefs: credRefs,
+		VaultPath:        resolvedVault,
+		DryRun:           *dryRun,
+		Written:          written,
+		Report:           res.Report,
+		WrittenLibrary:   writtenLib,
+		WrittenCreds:     writtenCreds,
+		SyncedKeychain:   syncedKeychain,
+		HostReload:       hostReload,
+		HostReloadDetail: hostReloadDetail,
+		CredentialRefs:   credRefs,
 	}
 
 	return c.success(cmdName, payload, func(w io.Writer) error {
 		mode := "迁移完成"
-		if *dryRun {
+		switch {
+		case *dryRun:
 			mode = "演练报告 (--dry-run，未写入任何文件)"
+		case !written:
+			mode = "仅预览，未写入任何文件"
 		}
 		fmt.Fprintf(w, "旧库 %s [%s]\n", mode, resolvedVault)
 		fmt.Fprintf(w, "统计: sources=%d, lines=%d, groups=%d, rule_sets=%d, scenarios=%d, secrets=%d\n",
 			res.Report.Sources, res.Report.Lines, res.Report.Groups, res.Report.RuleSets, res.Report.Scenarios, res.Report.Secrets)
+		if !*dryRun && !written {
+			fmt.Fprintln(w, "提示: 加 --output <library.json>（凭据另加 --credentials-out <creds.json>）才会写出迁移结果")
+		}
 		if writtenLib != "" {
 			fmt.Fprintf(w, "已写入配置库: %s (0600)\n", writtenLib)
 		}
 		if writtenCreds != "" {
-			fmt.Fprintf(w, "已写入凭据字典: %s (0600, 明文已保护)\n", writtenCreds)
+			fmt.Fprintf(w, "已写入凭据字典: %s (0600，内容为明文，请妥善保管)\n", writtenCreds)
 		}
 		if syncedKeychain != "" {
-			fmt.Fprintf(w, "已同步凭据至系统钥匙串: %s\n", syncedKeychain)
+			fmt.Fprintf(w, "已同步凭据至系统钥匙串: %s（只同步凭据，配置库不会因此进入 App）\n", syncedKeychain)
+			switch hostReload {
+			case hostReloadDone:
+				fmt.Fprintln(w, "已通知运行中的宿主重新加载凭据")
+			case hostReloadNotRunning:
+				fmt.Fprintln(w, "宿主未运行，下次启动时会读取新凭据")
+			default:
+				fmt.Fprintf(w, "警告: 未能通知宿主重新加载凭据（%s）；请手动执行 `xdial reload`，否则宿主下次保存配置时会用内存里的旧凭据覆盖钥匙串\n", hostReloadDetail)
+			}
+		}
+		if writtenLib != "" {
+			nextStep := fmt.Sprintf("xdial library import %s --replace", writtenLib)
+			if writtenCreds != "" {
+				nextStep = fmt.Sprintf("xdial library import %s --credentials %s --replace", writtenLib, writtenCreds)
+			}
+			fmt.Fprintf(w, "下一步: 执行 `%s` 才会进入 App（整体替换 App 当前配置库）\n", nextStep)
 		}
 		if len(res.Report.Skipped) > 0 {
 			fmt.Fprintf(w, "跳过项 (%d):\n", len(res.Report.Skipped))
@@ -984,20 +1055,24 @@ func credentialKeychainTarget(identityFlag string) (service, account string) {
 		sum := sha256.Sum256([]byte(customHome))
 		service = "com.kafeifei.xdial.v3.credentials." + hex.EncodeToString(sum[:4])
 	}
-	effectiveID := identityFlag
-	if effectiveID == "" {
-		if _, resolvedID, _, err := resolveControlSocket(""); err == nil && resolvedID == "debug" {
-			effectiveID = "debug"
-		} else {
-			effectiveID = "release"
-		}
-	}
-	if effectiveID == "debug" {
+	if effectiveCredentialIdentity(identityFlag) == "debug" {
 		account = "credentials-v3-debug"
 	} else {
 		account = "credentials-v3"
 	}
 	return service, account
+}
+
+// effectiveCredentialIdentity resolves which host install ("release" or "debug") owns the
+// credentials: the explicit --identity, else whichever host is detected, else release.
+func effectiveCredentialIdentity(identityFlag string) string {
+	if identityFlag != "" {
+		return identityFlag
+	}
+	if _, resolvedID, _, err := resolveControlSocket(""); err == nil && resolvedID == "debug" {
+		return "debug"
+	}
+	return "release"
 }
 
 func syncCredentialsToKeychain(service, account string, incoming model.Credentials) *cliError {
@@ -1010,13 +1085,33 @@ func syncCredentialsToKeychain(service, account string, incoming model.Credentia
 		}
 	}
 
+	// The item holds ALL of the user's credentials and is rewritten as a whole. Only a definite
+	// "item does not exist" may be treated as empty; any other read or parse failure must abort,
+	// otherwise the write below would wipe credentials we simply failed to read.
 	merged := model.Credentials{}
-	if existingRaw, err := readKeychainRawSecret(service, account); err == nil && len(bytes.TrimSpace(existingRaw)) > 0 {
+	existingRaw, readErr := readKeychainRawSecret(service, account)
+	switch {
+	case errors.Is(readErr, errKeychainItemNotFound):
+		// First sync for this identity: start from an empty set.
+	case readErr != nil:
+		return &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_KEYCHAIN_SYNC",
+			Message:  fmt.Sprintf("读取钥匙串现有凭据 (%s/%s) 失败，已中止同步以免覆盖现有凭据: %v", service, account, readErr),
+			Hint:     "确认当前用户登录钥匙串已解锁并允许访问，或改用 --credentials-out 导出 JSON 文件",
+		}
+	case len(bytes.TrimSpace(existingRaw)) > 0:
 		var existing model.Credentials
-		if json.Unmarshal(existingRaw, &existing) == nil {
-			for k, v := range existing {
-				merged[k] = v
+		if err := json.Unmarshal(existingRaw, &existing); err != nil {
+			return &cliError{
+				ExitCode: ExitRuntime,
+				Code:     "ERR_KEYCHAIN_SYNC",
+				Message:  fmt.Sprintf("钥匙串现有凭据 (%s/%s) 无法解析，已中止同步以免覆盖现有凭据: %v", service, account, err),
+				Hint:     "改用 --credentials-out 导出 JSON 文件，再用 `xdial library import <file> --credentials <creds> --replace` 导入",
 			}
+		}
+		for k, v := range existing {
+			merged[k] = v
 		}
 	}
 	for k, v := range incoming {
@@ -1050,7 +1145,7 @@ func writeKeychainRawSecret(service, account string, secret []byte) error {
 	defer cancel()
 	hexSecret := hex.EncodeToString(secret)
 	stdinLine := fmt.Sprintf("add-generic-password -U -s %q -a %q -X %s\n", service, account, hexSecret)
-	cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
+	cmd := exec.CommandContext(ctx, securityBinaryPath, "-i")
 	cmd.Stdin = strings.NewReader(stdinLine)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1064,10 +1159,20 @@ func writeKeychainRawSecret(service, account string, secret []byte) error {
 	return nil
 }
 
+// securityBinaryPath is a variable so tests can substitute a fake `security` executable.
+var securityBinaryPath = "/usr/bin/security"
+
+// errKeychainItemNotFound means the item definitely does not exist, as opposed to a keychain that
+// is locked, denied, timed out or otherwise unreadable.
+var errKeychainItemNotFound = errors.New("钥匙串条目不存在")
+
+// securityExitItemNotFound is the exit status `security` uses for errSecItemNotFound.
+const securityExitItemNotFound = 44
+
 func readKeychainRawSecret(service, account string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/security",
+	cmd := exec.CommandContext(ctx, securityBinaryPath,
 		"find-generic-password",
 		"-s", service,
 		"-a", account,
@@ -1076,9 +1181,28 @@ func readKeychainRawSecret(service, account string) ([]byte, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == securityExitItemNotFound {
+			return nil, errKeychainItemNotFound
+		}
+		if detail := securityFailureDetail(stderr.Bytes()); detail != "" {
+			return nil, fmt.Errorf("%w: %s", err, detail)
+		}
 		return nil, err
 	}
 	return parseSecurityGenericPasswordOutput(stderr.Bytes())
+}
+
+// securityFailureDetail extracts the tool's own diagnostic line. `-g` prints the secret on stderr,
+// so anything that is not a "security:" diagnostic is dropped rather than echoed.
+func securityFailureDetail(stderr []byte) string {
+	for _, rawLine := range bytes.Split(stderr, []byte("\n")) {
+		line := strings.TrimSpace(string(rawLine))
+		if strings.HasPrefix(line, "security:") {
+			return line
+		}
+	}
+	return ""
 }
 
 func parseSecurityGenericPasswordOutput(stderr []byte) ([]byte, error) {
@@ -1156,9 +1280,15 @@ func readLegacyKeychainKey() ([]byte, *cliError) {
 }
 
 func loadLibraryFile(path string) (*model.Library, *cliError) {
+	_, lib, cliErr := loadLibraryFileRaw(path)
+	return lib, cliErr
+}
+
+// loadLibraryFileRaw also returns the file's bytes for callers that forward the document as-is.
+func loadLibraryFileRaw(path string) ([]byte, *model.Library, *cliError) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, &cliError{
+		return nil, nil, &cliError{
 			ExitCode: ExitRuntime,
 			Code:     "ERR_IO",
 			Message:  fmt.Sprintf("读取配置文件 %s 失败: %v", path, err),
@@ -1167,14 +1297,30 @@ func loadLibraryFile(path string) (*model.Library, *cliError) {
 	}
 	lib, err := model.ParseLibrary(data)
 	if err != nil {
-		return nil, &cliError{
+		return nil, nil, &cliError{
 			ExitCode: ExitValidation,
 			Code:     "ERR_CONFIG_INVALID",
 			Message:  fmt.Sprintf("解析配置库 JSON 失败: %v", err),
 			Hint:     "检查 JSON 语法与字段类型是否正确",
 		}
 	}
-	return lib, nil
+	return data, lib, nil
+}
+
+// validationCLIError wraps a model.Validate failure, exposing the individual issues in details.
+func validationCLIError(err error) *cliError {
+	var ve *model.ValidationError
+	var details any
+	if errorsAsValidation(err, &ve) {
+		details = ve.Issues
+	}
+	return &cliError{
+		ExitCode: ExitValidation,
+		Code:     "ERR_VALIDATION",
+		Message:  err.Error(),
+		Hint:     "请根据校验问题修正配置库 JSON 字段或引用关系",
+		Details:  details,
+	}
 }
 
 func loadCredentialsFile(path string) (model.Credentials, *cliError) {
@@ -1260,6 +1406,16 @@ func loadSubscriptionSource(src string) (content []byte, sourceURL string, cliEr
 }
 
 func collectRequiredCredentials(lib *model.Library) []string {
+	return collectCredentialRefs(lib, func(model.Line) bool { return true })
+}
+
+// sourceCredentialRefs lists the credential keys referenced by the lines of one source.
+func sourceCredentialRefs(lib *model.Library, sourceID string) []string {
+	return collectCredentialRefs(lib, func(ln model.Line) bool { return ln.SourceID == sourceID })
+}
+
+// collectCredentialRefs returns the sorted, de-duplicated credential keys of the selected lines.
+func collectCredentialRefs(lib *model.Library, include func(model.Line) bool) []string {
 	seen := map[string]bool{}
 	add := func(ref string) {
 		if ref != "" {
@@ -1267,6 +1423,9 @@ func collectRequiredCredentials(lib *model.Library) []string {
 		}
 	}
 	for _, ln := range lib.Lines {
+		if !include(ln) {
+			continue
+		}
 		add(ln.CredentialRef)
 		add(ln.ObfsPasswordRef)
 		if ln.OpenConnect != nil {

@@ -57,16 +57,28 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 		src.ImportWarnings = append(src.ImportWarnings, msg)
 	}
 
-	var lines []model.Line
-	rawLines := strings.Split(strings.ReplaceAll(decodedText, "\r\n", "\n"), "\n")
-	for _, rawLine := range rawLines {
+	var uris []string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(decodedText, "\r\n", "\n"), "\n") {
 		u := strings.TrimSpace(rawLine)
 		if u == "" || strings.HasPrefix(u, "#") || strings.HasPrefix(u, "//") {
 			continue
 		}
+		uris = append(uris, u)
+	}
+	if len(uris) == 1 && looksLikeSubscriptionLink(uris[0]) {
+		return nil, errors.New("这看起来是订阅链接而不是节点：请改用「订阅链接」方式导入")
+	}
+
+	var lines []model.Line
+	for _, u := range uris {
 		ln, ok, err := parseSingleURI(u, src.ID, tracker, creds)
 		if err != nil {
-			addWarning(fmt.Sprintf("已跳过无效节点 URI（%v）", err))
+			var unsupported *unsupportedTransportError
+			if errors.As(err, &unsupported) {
+				addWarning(unsupported.Error())
+			} else {
+				addWarning(fmt.Sprintf("已跳过无效节点 URI（%v）", err))
+			}
 			continue
 		}
 		if ok {
@@ -102,6 +114,33 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 		}
 	}
 	return res, nil
+}
+
+// looksLikeSubscriptionLink reports whether a lone http(s):// entry is a subscription address pasted
+// into the node list by mistake rather than an HTTP proxy node: it carries no credentials but does
+// carry a real path or a query string. `http(s)://user:pass@host:port` and bare `http(s)://host[:port]`
+// stay valid HTTP proxy nodes.
+func looksLikeSubscriptionLink(raw string) bool {
+	u, err := splitRawURI(raw)
+	if err != nil || (u.scheme != "http" && u.scheme != "https") {
+		return false
+	}
+	if u.userinfo != "" || u.host == "" {
+		return false
+	}
+	return (u.path != "" && u.path != "/") || len(u.query) > 0
+}
+
+// unsupportedTransportError marks a node whose transport XDial cannot express for sing-box (xhttp,
+// kcp, splithttp ...). Such a node must be skipped instead of being imported as plain TCP, where it
+// would never connect and nothing would tell the user why.
+type unsupportedTransportError struct {
+	node      string
+	transport string
+}
+
+func (e *unsupportedTransportError) Error() string {
+	return fmt.Sprintf("已跳过节点「%s」：不支持的传输方式 %s", e.node, e.transport)
 }
 
 type parsedRawURI struct {
@@ -348,6 +387,10 @@ func parseTrojanURI(raw, sourceID string, tracker *stableIDTracker, creds model.
 	if name == "" {
 		name = fmt.Sprintf("%s:%d", u.host, u.port)
 	}
+	transport, unsupported := extractURITransport(u.query)
+	if unsupported != "" {
+		return model.Line{}, false, &unsupportedTransportError{node: name, transport: unsupported}
+	}
 	lineID := tracker.lineID(name, model.LineTypeTrojan)
 	ln := model.Line{
 		ID:         lineID,
@@ -357,7 +400,7 @@ func parseTrojanURI(raw, sourceID string, tracker *stableIDTracker, creds model.
 		Server:     u.host,
 		ServerPort: u.port,
 		TLS:        extractURITLS(u.query, u.host, true),
-		Transport:  extractURITransport(u.query),
+		Transport:  transport,
 	}
 	if pw != "" {
 		ref := "cred:" + lineID
@@ -412,6 +455,10 @@ func parseVMessURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 		if name == "" {
 			name = fmt.Sprintf("%s:%d", v.Add, portInt)
 		}
+		trOpts, unsupported := vmessJSONTransport(v)
+		if unsupported != "" {
+			return model.Line{}, false, &unsupportedTransportError{node: name, transport: unsupported}
+		}
 		lineID := tracker.lineID(name, model.LineTypeVMess)
 		ref := "cred:" + lineID
 		creds[ref] = strings.TrimSpace(v.ID)
@@ -425,27 +472,6 @@ func parseVMessURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 			}
 			if v.ALPN != "" {
 				tlsOpts.ALPN = splitNonEmptyCSV(v.ALPN)
-			}
-		}
-
-		var trOpts *model.TransportOptions
-		switch strings.ToLower(strings.TrimSpace(v.Net)) {
-		case "ws":
-			trOpts = &model.TransportOptions{Type: "ws", Path: v.Path}
-			if v.Host != "" {
-				trOpts.Headers = map[string]string{"Host": v.Host}
-			}
-		case "httpupgrade":
-			trOpts = &model.TransportOptions{Type: "httpupgrade", Path: v.Path}
-			if v.Host != "" {
-				trOpts.Host = []string{v.Host}
-			}
-		case "grpc":
-			trOpts = &model.TransportOptions{Type: "grpc", ServiceName: firstNonEmptyStr(v.Path, v.Host)}
-		case "h2", "http":
-			trOpts = &model.TransportOptions{Type: "http", Path: v.Path}
-			if v.Host != "" {
-				trOpts.Host = splitNonEmptyCSV(v.Host)
 			}
 		}
 
@@ -473,6 +499,10 @@ func parseVMessURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 	if name == "" {
 		name = fmt.Sprintf("%s:%d", u.host, u.port)
 	}
+	transport, unsupported := extractURITransport(u.query)
+	if unsupported != "" {
+		return model.Line{}, false, &unsupportedTransportError{node: name, transport: unsupported}
+	}
 	lineID := tracker.lineID(name, model.LineTypeVMess)
 	ref := "cred:" + lineID
 	creds[ref] = strings.TrimSpace(u.userinfo)
@@ -486,8 +516,38 @@ func parseVMessURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 		CredentialRef: ref,
 		Security:      firstNonEmptyStr(u.query.Get("encryption"), "auto"),
 		TLS:           extractURITLS(u.query, u.host, false),
-		Transport:     extractURITransport(u.query),
+		Transport:     transport,
 	}, true, nil
+}
+
+// vmessJSONTransport maps the V2RayN `net` field to transport options. unsupported is the raw value
+// when it names a transport other than plain TCP that XDial cannot express.
+func vmessJSONTransport(v vmessV2RayN) (tr *model.TransportOptions, unsupported string) {
+	netType := strings.ToLower(strings.TrimSpace(v.Net))
+	switch netType {
+	case "", "tcp", "raw":
+		return nil, ""
+	case "ws":
+		tr = &model.TransportOptions{Type: "ws", Path: v.Path}
+		if v.Host != "" {
+			tr.Headers = map[string]string{"Host": v.Host}
+		}
+	case "httpupgrade":
+		tr = &model.TransportOptions{Type: "httpupgrade", Path: v.Path}
+		if v.Host != "" {
+			tr.Host = []string{v.Host}
+		}
+	case "grpc":
+		tr = &model.TransportOptions{Type: "grpc", ServiceName: firstNonEmptyStr(v.Path, v.Host)}
+	case "h2", "http":
+		tr = &model.TransportOptions{Type: "http", Path: v.Path}
+		if v.Host != "" {
+			tr.Host = splitNonEmptyCSV(v.Host)
+		}
+	default:
+		return nil, netType
+	}
+	return tr, ""
 }
 
 func parseVLESSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
@@ -498,6 +558,10 @@ func parseVLESSURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 	name := strings.TrimSpace(u.fragment)
 	if name == "" {
 		name = fmt.Sprintf("%s:%d", u.host, u.port)
+	}
+	transport, unsupported := extractURITransport(u.query)
+	if unsupported != "" {
+		return model.Line{}, false, &unsupportedTransportError{node: name, transport: unsupported}
 	}
 	lineID := tracker.lineID(name, model.LineTypeVLESS)
 	ref := "cred:" + lineID
@@ -513,7 +577,7 @@ func parseVLESSURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 		CredentialRef: ref,
 		Flow:          u.query.Get("flow"),
 		TLS:           extractURITLS(u.query, u.host, false),
-		Transport:     extractURITransport(u.query),
+		Transport:     transport,
 	}, true, nil
 }
 
@@ -711,46 +775,48 @@ func extractURITLS(q url.Values, defaultHost string, defaultEnabled bool) *model
 	}
 }
 
-func extractURITransport(q url.Values) *model.TransportOptions {
+// extractURITransport maps the `type` query parameter to transport options. A missing value, "tcp",
+// "raw" and trojan-go's "original" mean plain TCP (nil, ""); unsupported is the raw value when it
+// names any other transport XDial cannot express, so the caller can skip the node instead of
+// importing it as plain TCP.
+func extractURITransport(q url.Values) (tr *model.TransportOptions, unsupported string) {
 	typ := strings.ToLower(strings.TrimSpace(q.Get("type")))
-	if typ == "" || typ == "tcp" || typ == "raw" {
-		return nil
-	}
 	switch typ {
+	case "", "tcp", "raw", "original":
+		return nil, ""
 	case "ws":
-		tr := &model.TransportOptions{
+		tr = &model.TransportOptions{
 			Type: "ws",
 			Path: q.Get("path"),
 		}
 		if host := q.Get("host"); host != "" {
 			tr.Headers = map[string]string{"Host": host}
 		}
-		return tr
 	case "httpupgrade":
-		tr := &model.TransportOptions{
+		tr = &model.TransportOptions{
 			Type: "httpupgrade",
 			Path: q.Get("path"),
 		}
 		if host := q.Get("host"); host != "" {
 			tr.Host = []string{host}
 		}
-		return tr
 	case "grpc":
-		return &model.TransportOptions{
+		tr = &model.TransportOptions{
 			Type:        "grpc",
 			ServiceName: firstNonEmptyStr(q.Get("serviceName"), q.Get("path")),
 		}
 	case "http", "h2":
-		tr := &model.TransportOptions{
+		tr = &model.TransportOptions{
 			Type: "http",
 			Path: q.Get("path"),
 		}
 		if host := q.Get("host"); host != "" {
 			tr.Host = splitNonEmptyCSV(host)
 		}
-		return tr
+	default:
+		return nil, typ
 	}
-	return nil
+	return tr, ""
 }
 
 func splitNonEmptyCSV(s string) []string {

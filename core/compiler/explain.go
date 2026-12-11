@@ -22,11 +22,12 @@ type ExplainResult struct {
 	ParsedPort              uint16   `json:"parsed_port,omitempty"`
 	ScenarioID              string   `json:"scenario_id"`
 	ScenarioName            string   `json:"scenario_name"`
-	MatchedRuleIndex        int      `json:"matched_rule_index"` // -1 表示命中 final 或第一层内网权威规则
+	MatchedRuleIndex        int      `json:"matched_rule_index"` // -1 表示命中 final、第一层内网权威规则或内置捕获/保护
 	MatchedRuleSetID        string   `json:"matched_rule_set_id,omitempty"`
 	MatchedReason           string   `json:"matched_reason"`
 	SelectedLineID          string   `json:"selected_line_id"`
 	SelectedLineType        string   `json:"selected_line_type"`
+	IsFallback              bool     `json:"is_fallback"` // 仅当真正落到场景默认出口 final 时为 true；始终输出（含 false）
 	DNSServerTag            string   `json:"dns_server_tag"`
 	DNSPerspective          string   `json:"dns_perspective"`
 	CandidateRemoteRuleSets []string `json:"candidate_remote_rule_sets,omitempty"`
@@ -140,16 +141,12 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 			continue
 		}
 
-		applicable, rawMatched, reason := matchInlineRuleSet(rs, parsedHost, parsedAddr, parsedPort)
-		if !applicable {
-			continue
-		}
-		matched := rawMatched
+		var matched bool
+		var reason string
 		if r.Invert {
-			matched = !rawMatched
-			if matched {
-				reason = fmt.Sprintf("取反命中规则集 %s（未命中其正向条件）", rs.ID)
-			}
+			matched, reason = matchInvertedInlineRule(rs, parsedHost, parsedAddr, parsedPort)
+		} else {
+			_, matched, reason = matchInlineRuleSet(rs, parsedHost, parsedAddr, parsedPort)
 		}
 		if matched {
 			return buildResult(idx, rs.ID, reason, r.LineID, candidates), nil
@@ -200,7 +197,37 @@ func Explain(lib *model.Library, scenarioID string, target string) (*ExplainResu
 	}
 
 	// Layer 3: Final fallback
-	return buildResult(-1, "", "未命中前置规则，回落到场景默认出口 final", finalLineID, candidates), nil
+	res := buildResult(-1, "", "未命中前置规则，回落到场景默认出口 final", finalLineID, candidates)
+	res.IsFallback = true
+	return res, nil
+}
+
+// matchInvertedInlineRule mirrors the route rule buildScenarioRouteRule emits for an inverted
+// scenario rule, so explain and the compiled configuration always agree:
+//
+//   - pure domain rule-set: `domain_regex ".+" AND NOT rule_set` — only connections that carry a
+//     domain are considered; a literal-IP target can never hit the rule.
+//   - pure IP rule-set: `NOT domain_regex ".+" AND NOT rule_set` — only connections without a domain
+//     are considered; a domain target can never hit the rule.
+//   - any other (mixed / port) rule-set: bare `NOT rule_set` — sing-box simply cannot match a
+//     condition whose dimension the connection lacks, so every target that satisfies none of the
+//     conditions hits the rule, including targets missing those dimensions altogether.
+func matchInvertedInlineRule(rs model.RuleSet, host string, addr netip.Addr, port uint16) (bool, string) {
+	pureDomain, pureIP := classifySingleDimensionRuleSet(rs, "")
+	switch {
+	case pureDomain && host == "":
+		return false, ""
+	case pureIP && host != "":
+		return false, ""
+	}
+	if _, rawMatched, _ := matchInlineRuleSet(rs, host, addr, port); rawMatched {
+		return false, ""
+	}
+	reason := fmt.Sprintf("取反命中规则集 %s（未命中其正向条件）", rs.ID)
+	if port == 0 && (len(rs.Ports) > 0 || len(rs.PortRanges) > 0) {
+		reason = fmt.Sprintf("取反命中规则集 %s（未命中其正向条件；目标未指定端口，端口条件按未命中推演）", rs.ID)
+	}
+	return true, reason
 }
 
 func resolveExplainDNS(sc *model.Scenario, ruleSetMap map[string]model.RuleSet, parsedHost string, parsedAddr netip.Addr, routeLineID string, finalLineID string, ocLine, tsLine *model.Line) (string, string) {

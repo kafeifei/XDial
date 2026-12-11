@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kafeifei/xdial/core/compiler"
 	"github.com/kafeifei/xdial/core/model"
 )
 
@@ -281,8 +282,10 @@ func TestMigratePlaintextFullFeaturesAndGracefulDowngrade(t *testing.T) {
 	if !ok {
 		t.Fatal("missing migrated shadowsocks line")
 	}
-	if !ss.UDPOverTCP {
-		t.Error("expected Shadowsocks UDPOverTCP=true")
+	// Legacy `udp: true` only records that the subscription declared UDP relay support; it must
+	// not turn on sing-box UDP-over-TCP (which needs a UoT-capable server).
+	if ss.UDPOverTCP {
+		t.Error("legacy udp=true must not be migrated to UDPOverTCP")
 	}
 	if ss.Extra["tcp_fast_open"] != true {
 		t.Errorf("expected Extra.tcp_fast_open=true, got %v", ss.Extra)
@@ -951,5 +954,338 @@ func TestMigrateSchema2ScenariosEmbeddedSubscriptionsGroupSourcesLogicalRulesAnd
 	}
 	if len(singleRes.Credentials) != 3 {
 		t.Fatalf("expected 3 rehydrated secrets in Credentials, got %d", len(singleRes.Credentials))
+	}
+}
+
+func skippedContaining(res *MigrationResult, name, reason string) bool {
+	for _, item := range res.Report.Skipped {
+		if strings.Contains(item.Name, name) && strings.Contains(item.Reason, reason) {
+			return true
+		}
+	}
+	return false
+}
+
+// A legacy library with a node or a group the engine cannot load must still migrate: the bad parts
+// are disabled / removed and reported, and scenarios that never touched them are left alone.
+func TestMigrateDegradesUncompilableLinesAndScenariosInsteadOfFailing(t *testing.T) {
+	legacyJSON := `{
+  "schemaVersion": 3,
+  "activeScenarioID": "s-clean",
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "P1",
+      "profile": {
+        "lines": [
+          { "id": "l-good", "name": "Good SS", "type": "shadowsocks", "ss_server": "1.2.3.4", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "pw" },
+          { "id": "l-good2", "name": "Good Trojan", "type": "trojan", "trojan_server": "t.example.com", "trojan_port": 443, "trojan_password": "pw2" },
+          { "id": "l-bad", "name": "Bad HY2", "type": "hysteria2", "hysteria2_server": "hy.example.com", "hysteria2_port": 443, "hysteria2_password": "pw3", "hysteria2_obfs_type": "weird-obfs" },
+          { "id": "l-chained", "name": "Chained Trojan", "type": "trojan", "trojan_server": "c.example.com", "trojan_port": 443, "trojan_password": "pw4", "native_options": { "detour": "l-bad" } }
+        ],
+        "rule_sets": [
+          { "id": "r1", "name": "Corp", "type": "manual", "domains": ["corp.example.com"] },
+          { "id": "r2", "name": "Media", "type": "manual", "domains": ["media.example.com"] },
+          { "id": "r3", "name": "Chat", "type": "manual", "domains": ["chat.example.com"] },
+          { "id": "r4", "name": "Chain", "type": "manual", "domains": ["chain.example.com"] }
+        ]
+      }
+    }
+  ],
+  "groups": [
+    { "id": "g-mix", "name": "Mixed", "type": "selector", "group_members": ["l-bad", "l-good"], "group_default": "l-bad" },
+    { "id": "g-badonly", "name": "Bad Only", "type": "selector", "group_members": ["l-bad"] },
+    { "id": "g-interval", "name": "Bad Interval", "type": "urltest", "group_members": ["l-good", "l-good2"], "group_url": "https://www.gstatic.com/generate_204", "group_interval": "soon" }
+  ],
+  "scenarios": [
+    {
+      "id": "s-clean", "name": "Clean", "default_line_id": "l-good2",
+      "bindings": [ { "rule_set_id": "r1", "line_id": "l-good" } ]
+    },
+    {
+      "id": "s-badline", "name": "Bad Line", "default_line_id": "l-bad",
+      "bindings": [
+        { "rule_set_id": "r1", "line_id": "g-mix" },
+        { "rule_set_id": "r2", "line_id": "g-badonly" },
+        { "rule_set_id": "r3", "line_id": "l-bad" },
+        { "rule_set_id": "r4", "line_id": "l-chained" }
+      ]
+    },
+    {
+      "id": "s-badgroup", "name": "Bad Group", "default_line_id": "g-interval",
+      "bindings": [
+        { "rule_set_id": "r1", "line_id": "g-interval" },
+        { "rule_set_id": "r2", "line_id": "l-good" }
+      ]
+    },
+    { "id": "s-finalonly", "name": "Final Only", "default_line_id": "g-interval" }
+  ]
+}`
+	res, err := MigratePlaintext([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("a legacy library with an uncompilable node must still migrate, got: %v", err)
+	}
+	lib := res.Library
+	if err := lib.Validate(); err != nil {
+		t.Fatalf("degraded library failed Validate(): %v", err)
+	}
+
+	lineByName := map[string]model.Line{}
+	for _, ln := range lib.Lines {
+		lineByName[ln.Name] = ln
+	}
+	groupByName := map[string]model.LineGroup{}
+	for _, g := range lib.Groups {
+		groupByName[g.Name] = g
+	}
+	scByName := map[string]model.Scenario{}
+	for _, sc := range lib.Scenarios {
+		scByName[sc.Name] = sc
+	}
+	rsNameByID := map[string]string{}
+	for _, rs := range lib.RuleSets {
+		rsNameByID[rs.ID] = rs.Name
+	}
+	ruleTargets := func(sc model.Scenario) map[string]string {
+		out := map[string]string{}
+		for _, r := range sc.Rules {
+			out[rsNameByID[r.RuleSetID]] = r.LineID
+		}
+		return out
+	}
+
+	// Step 1: the bad line is kept but disabled, with the engine's reason in the report.
+	bad, ok := lineByName["Bad HY2"]
+	if !ok {
+		t.Fatalf("the uncompilable line must be kept (disabled), lines: %+v", lib.Lines)
+	}
+	if bad.IsEnabled() {
+		t.Fatalf("the uncompilable line must be disabled")
+	}
+	if !skippedContaining(res, "线路 Bad HY2", "已自动停用") || !skippedContaining(res, "线路 Bad HY2", "weird-obfs") {
+		t.Fatalf("expected a skipped entry naming the bad line and the engine reason, got %+v", res.Report.Skipped)
+	}
+	for _, name := range []string{"Good SS", "Good Trojan", "Chained Trojan"} {
+		if !lineByName[name].IsEnabled() {
+			t.Errorf("line %q is fine on its own and must stay enabled", name)
+		}
+	}
+	// The line that was chained through the bad front proxy loses the detour instead of being disabled.
+	if _, hasDetour := lineByName["Chained Trojan"].Extra["detour"]; hasDetour {
+		t.Errorf("detour pointing at the disabled line must be stripped, got %v", lineByName["Chained Trojan"].Extra)
+	}
+	if !skippedContaining(res, "线路 Chained Trojan", "detour") {
+		t.Errorf("expected a skipped entry for the stripped detour, got %+v", res.Report.Skipped)
+	}
+
+	// References fall back: the mixed group keeps working on its good member.
+	mixed := groupByName["Mixed"]
+	if mixed.Selected != lineByName["Good SS"].ID {
+		t.Errorf("group selection must move off the disabled line, got %q", mixed.Selected)
+	}
+
+	badLine := scByName["Bad Line"]
+	if badLine.FinalLineID != model.LineDirect {
+		t.Errorf("default exit on the disabled line must fall back to direct, got %q", badLine.FinalLineID)
+	}
+	gotRules := ruleTargets(badLine)
+	if len(gotRules) != 2 || gotRules["Corp"] != mixed.ID || gotRules["Chain"] != lineByName["Chained Trojan"].ID {
+		t.Errorf("expected only the rules with a usable exit to survive, got %v", gotRules)
+	}
+	if !skippedContaining(res, "场景 Bad Line 默认出口", "已回退为直连") {
+		t.Errorf("expected a skipped entry for the default exit fallback, got %+v", res.Report.Skipped)
+	}
+	if !skippedContaining(res, "场景 Bad Line 规则 Media", "已跳过该规则") || !skippedContaining(res, "场景 Bad Line 规则 Chat", "已跳过该规则") {
+		t.Errorf("expected skipped entries for the rules that lost their exit, got %+v", res.Report.Skipped)
+	}
+
+	// Step 2: a group the engine cannot load costs only the default exit and the rule that used it.
+	badGroup := scByName["Bad Group"]
+	if badGroup.FinalLineID != model.LineDirect {
+		t.Errorf("default exit on the uncompilable group must fall back to direct, got %q", badGroup.FinalLineID)
+	}
+	gotRules = ruleTargets(badGroup)
+	if len(gotRules) != 1 || gotRules["Media"] != lineByName["Good SS"].ID {
+		t.Errorf("expected only the rule on the good line to survive, got %v", gotRules)
+	}
+	if !skippedContaining(res, "场景 Bad Group 默认出口", "已回退为直连") || !skippedContaining(res, "场景 Bad Group 规则 Corp", "已移除该规则") {
+		t.Errorf("expected skipped entries for the bad group's default exit and rule, got %+v", res.Report.Skipped)
+	}
+
+	// Step 3: with nothing left to remove, the scenario is reset to direct and the user is told to rebuild it.
+	finalOnly := scByName["Final Only"]
+	if finalOnly.FinalLineID != model.LineDirect || len(finalOnly.Rules) != 0 {
+		t.Errorf("expected the last-resort scenario to be no rules + direct, got %+v", finalOnly)
+	}
+	lastResort := false
+	for _, item := range res.Report.Skipped {
+		if item.Name == "场景 Final Only" && item.Reason == "场景「Final Only」无法通过引擎校验，已降级为直连，请手动重建" {
+			lastResort = true
+		}
+	}
+	if !lastResort {
+		t.Errorf("expected the last-resort notice in the report, got %+v", res.Report.Skipped)
+	}
+
+	// The scenario that never touched the bad parts is untouched.
+	clean := scByName["Clean"]
+	if clean.FinalLineID != lineByName["Good Trojan"].ID {
+		t.Errorf("clean scenario default exit changed: %q", clean.FinalLineID)
+	}
+	if got := ruleTargets(clean); len(got) != 1 || got["Corp"] != lineByName["Good SS"].ID {
+		t.Errorf("clean scenario rules changed: %v", got)
+	}
+	if lib.Settings.ActiveScenarioID != clean.ID {
+		t.Errorf("active scenario changed: %q", lib.Settings.ActiveScenarioID)
+	}
+	for _, item := range res.Report.Skipped {
+		if strings.Contains(item.Name, "场景 Clean") {
+			t.Errorf("clean scenario must not be reported: %+v", item)
+		}
+	}
+
+	// Every scenario now compiles into a configuration the engine accepts.
+	noV6 := false
+	for _, sc := range lib.Scenarios {
+		compiled, err := compiler.Compile(lib, compiler.CompileOptions{ScenarioID: sc.ID, Credentials: res.Credentials, EnableTUN: true, HostHasGlobalIPv6: &noV6})
+		if err != nil {
+			t.Fatalf("scenario %q does not compile after migration: %v", sc.Name, err)
+		}
+		if err := compiler.ValidateSingBoxOptions(compiled.SingBoxJSON); err != nil {
+			t.Fatalf("scenario %q is rejected by the engine after migration: %v", sc.Name, err)
+		}
+	}
+}
+
+// Only an explicit udp_over_tcp (top-level or inside native_options) enables UDP-over-TCP; the legacy
+// `udp` flag alone never does.
+func TestMigrateUDPOverTCPOnlyFromExplicitFlag(t *testing.T) {
+	legacyJSON := `{
+  "schemaVersion": 3,
+  "profiles": [
+    {
+      "id": "p1",
+      "name": "P1",
+      "profile": {
+        "lines": [
+          { "id": "l-udp", "name": "UDP Only", "type": "shadowsocks", "udp": true, "ss_server": "1.2.3.4", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "pw" },
+          { "id": "l-uot", "name": "Explicit UoT", "type": "shadowsocks", "udp": true, "udp_over_tcp": true, "ss_server": "1.2.3.5", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "pw" },
+          { "id": "l-native", "name": "Native UoT", "type": "shadowsocks", "ss_server": "1.2.3.6", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "pw", "native_options": { "udp_over_tcp": true } },
+          { "id": "l-plain", "name": "Plain", "type": "shadowsocks", "ss_server": "1.2.3.7", "ss_port": 8388, "ss_method": "aes-256-gcm", "ss_password": "pw" }
+        ]
+      }
+    }
+  ]
+}`
+	res, err := MigratePlaintext([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("MigratePlaintext failed: %v", err)
+	}
+	want := map[string]bool{"UDP Only": false, "Explicit UoT": true, "Native UoT": true, "Plain": false}
+	seen := 0
+	for _, ln := range res.Library.Lines {
+		expected, ok := want[ln.Name]
+		if !ok {
+			continue
+		}
+		seen++
+		if ln.UDPOverTCP != expected {
+			t.Errorf("line %q: UDPOverTCP=%v, want %v", ln.Name, ln.UDPOverTCP, expected)
+		}
+	}
+	if seen != len(want) {
+		t.Fatalf("expected %d migrated lines, saw %d: %+v", len(want), seen, res.Library.Lines)
+	}
+}
+
+// repairUnusableReferences must leave a library that passes Validate after a line was disabled.
+func TestRepairUnusableReferencesAfterDisablingLine(t *testing.T) {
+	lib := model.DefaultLibrary()
+	lib.Sources = []model.Source{{ID: "src", Name: "Src", Kind: model.SourceImported}}
+	socks := func(id string) model.Line {
+		return model.Line{ID: id, Name: id, SourceID: "src", Type: model.LineTypeSOCKS, Server: "198.51.100.1", ServerPort: 1080}
+	}
+	bad := socks("bad")
+	viaBad := socks("via-bad")
+	viaBad.Extra = map[string]any{"detour": "bad", "tcp_fast_open": true}
+	viaEmptyGroup := socks("via-empty-group")
+	viaEmptyGroup.Extra = map[string]any{"detour": "only-bad"}
+	lib.Lines = []model.Line{socks("good"), bad, viaBad, viaEmptyGroup}
+	lib.Groups = []model.LineGroup{
+		{ID: "only-bad", Name: "Only Bad", Mode: model.GroupModeSelector, Members: []string{"bad"}, Selected: "bad"},
+		{ID: "nested", Name: "Nested", Mode: model.GroupModeSelector, Members: []string{"only-bad", "good"}, Selected: "only-bad"},
+		{ID: "follow", Name: "Follow", Mode: model.GroupModeSelector, FollowSourceID: "src", Selected: "bad"},
+	}
+	lib.RuleSets = []model.RuleSet{
+		{ID: "rs-inline", Name: "Inline", Kind: model.RuleSetInline, DomainSuffixes: []string{"corp.example"}},
+		{ID: "rs-remote", Name: "Remote", Kind: model.RuleSetRemote, URL: "https://example.com/list.srs", DownloadDetour: "bad"},
+	}
+	lib.Scenarios = []model.Scenario{
+		{ID: "s1", Name: "S1", FinalLineID: "bad", Rules: []model.ScenarioRule{
+			{RuleSetID: "rs-inline", LineID: "only-bad"},
+			{RuleSetID: "rs-remote", LineID: "nested"},
+			{RuleSetID: "rs-inline", LineID: "via-bad"},
+			{RuleSetID: "rs-inline", LineID: "via-empty-group"},
+			{RuleSetID: "rs-inline", LineID: "bad"},
+		}},
+		{ID: "s2", Name: "S2", FinalLineID: "follow"},
+	}
+	lib.Settings.ActiveScenarioID = "s1"
+	if err := lib.Validate(); err != nil {
+		t.Fatalf("fixture must be valid before the line is disabled: %v", err)
+	}
+
+	m := &migrator{lib: lib, creds: model.Credentials{}}
+	m.lib.Lines[1].Enabled = model.BoolPtr(false)
+	if err := m.lib.Validate(); err == nil {
+		t.Fatalf("fixture must be invalid right after disabling the line, otherwise the repair is not exercised")
+	}
+	m.repairUnusableReferences()
+	if err := m.lib.Validate(); err != nil {
+		t.Fatalf("library must pass Validate after the repair: %v", err)
+	}
+
+	lineByID := map[string]model.Line{}
+	for _, ln := range m.lib.Lines {
+		lineByID[ln.ID] = ln
+	}
+	if _, has := lineByID["via-bad"].Extra["detour"]; has {
+		t.Errorf("detour to the disabled line must be stripped")
+	}
+	if lineByID["via-bad"].Extra["tcp_fast_open"] != true {
+		t.Errorf("unrelated extra keys must survive, got %v", lineByID["via-bad"].Extra)
+	}
+	if lineByID["via-empty-group"].Extra != nil {
+		t.Errorf("detour to the now empty group must be stripped, got %v", lineByID["via-empty-group"].Extra)
+	}
+	groupByID := map[string]model.LineGroup{}
+	for _, g := range m.lib.Groups {
+		groupByID[g.ID] = g
+	}
+	if got := groupByID["nested"]; len(got.Members) != 1 || got.Members[0] != "good" || got.Selected != "good" {
+		t.Errorf("empty sub-group must leave its parent and the selection must move on, got %+v", got)
+	}
+	if got := groupByID["follow"].Selected; got == "bad" || got == "" {
+		t.Errorf("follow-source group selection must move to a usable line, got %q", got)
+	}
+	if got := groupByID["only-bad"].Selected; got != "" {
+		t.Errorf("a group without usable members must have no selection, got %q", got)
+	}
+	if m.lib.RuleSets[1].DownloadDetour != "" {
+		t.Errorf("download detour on the disabled line must be cleared, got %q", m.lib.RuleSets[1].DownloadDetour)
+	}
+	s1 := m.lib.Scenarios[0]
+	if s1.FinalLineID != model.LineDirect {
+		t.Errorf("default exit must fall back to direct, got %q", s1.FinalLineID)
+	}
+	var targets []string
+	for _, r := range s1.Rules {
+		targets = append(targets, r.LineID)
+	}
+	if strings.Join(targets, ",") != "nested,via-bad,via-empty-group" {
+		t.Errorf("only rules with a usable exit must survive, got %v", targets)
+	}
+	if m.lib.Scenarios[1].FinalLineID != "follow" {
+		t.Errorf("a scenario whose exit is still usable must be left alone, got %q", m.lib.Scenarios[1].FinalLineID)
 	}
 }

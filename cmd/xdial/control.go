@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,22 +11,61 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	defaultControlTimeout = 10 * time.Second
-	connectControlTimeout = 25 * time.Second
+	// hostProcessingTimeout mirrors the per-request deadline the host enforces in
+	// ControlSocketServer.processLineBlocking. CLI deadlines must stay above it, otherwise the CLI
+	// gives up first and misreports a busy host as "not running".
+	hostProcessingTimeout = 30 * time.Second
 	maxControlRespBytes   = 16 << 20 // 16 MiB
+	// maxControlReqBytes mirrors ControlSocketServer.maxRequestBytes.
+	maxControlReqBytes = 8 << 20 // 8 MiB
+)
+
+// Deadlines for one request/response round trip. Variables (not constants) so tests can shorten them.
+var (
+	defaultControlTimeout = 35 * time.Second
+	longControlTimeout    = 35 * time.Second
 )
 
 func controlMethodTimeout(method string) time.Duration {
 	switch method {
 	case "connect", "switch", "urltest":
-		return connectControlTimeout
+		return longControlTimeout
 	default:
 		return defaultControlTimeout
+	}
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func formatSeconds(d time.Duration) string {
+	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64)
+}
+
+// hostTimeoutError reports a host that accepted the connection but did not answer in time.
+// It deliberately uses ExitRuntime instead of ExitHostUnavail: the host IS running.
+func hostTimeoutError(timeout time.Duration, details map[string]any) *cliError {
+	if details == nil {
+		details = map[string]any{}
+	}
+	details["timeout_seconds"] = timeout.Seconds()
+	return &cliError{
+		ExitCode: ExitRuntime,
+		Code:     "ERR_HOST_TIMEOUT",
+		Message:  fmt.Sprintf("宿主在 %s 秒内没有响应（宿主在运行但可能卡住）", formatSeconds(timeout)),
+		Hint:     "请查看 XDial 应用是否无响应，必要时退出并重新打开应用后重试；`xdial doctor` 可查看本地诊断",
+		Details:  details,
 	}
 }
 
@@ -96,6 +136,27 @@ func isUnixSocketAlive(sockPath string) bool {
 }
 
 func callControlSocket(sockPath string, method string, params map[string]any) (json.RawMessage, *cliError) {
+	reqBytes, mErr := json.Marshal(controlRequest{
+		Method: method,
+		Params: params,
+	})
+	if mErr != nil {
+		return nil, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_JSON_ENCODE",
+			Message:  mErr.Error(),
+		}
+	}
+	reqBytes = append(reqBytes, '\n')
+	if len(reqBytes) >= maxControlReqBytes {
+		return nil, &cliError{
+			ExitCode: ExitRuntime,
+			Code:     "ERR_REQUEST_TOO_LARGE",
+			Message:  fmt.Sprintf("控制请求 %d 字节，超过宿主单次请求上限 %d MiB", len(reqBytes), maxControlReqBytes>>20),
+			Hint:     "请精简配置库（例如把超大的内联规则集改为远程规则集）后重试",
+		}
+	}
+
 	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
 	if err != nil {
 		return nil, &cliError{
@@ -110,19 +171,10 @@ func callControlSocket(sockPath string, method string, params map[string]any) (j
 	timeout := controlMethodTimeout(method)
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	reqBytes, mErr := json.Marshal(controlRequest{
-		Method: method,
-		Params: params,
-	})
-	if mErr != nil {
-		return nil, &cliError{
-			ExitCode: ExitRuntime,
-			Code:     "ERR_JSON_ENCODE",
-			Message:  mErr.Error(),
-		}
-	}
-	reqBytes = append(reqBytes, '\n')
 	if _, wErr := conn.Write(reqBytes); wErr != nil {
+		if isTimeoutError(wErr) {
+			return nil, hostTimeoutError(timeout, nil)
+		}
 		return nil, &cliError{
 			ExitCode: ExitHostUnavail,
 			Code:     "ERR_SOCKET_WRITE",
@@ -146,11 +198,14 @@ func parseControlResponse(r io.Reader, timeout time.Duration) (json.RawMessage, 
 		}
 	}
 	if rErr != nil && (rErr != io.EOF || len(line) == 0) {
+		if isTimeoutError(rErr) {
+			return nil, hostTimeoutError(timeout, nil)
+		}
 		return nil, &cliError{
 			ExitCode: ExitHostUnavail,
 			Code:     "ERR_SOCKET_READ",
 			Message:  fmt.Sprintf("读取宿主响应失败: %v", rErr),
-			Hint:     fmt.Sprintf("宿主可能正在关闭或超时未响应（超时 %s）", timeout),
+			Hint:     "宿主在返回响应前关闭了连接（可能正在退出或重启），请稍后重试",
 		}
 	}
 
@@ -164,33 +219,51 @@ func parseControlResponse(r io.Reader, timeout time.Duration) (json.RawMessage, 
 	}
 
 	if !resp.OK {
-		errCode := "ERR_REMOTE_ERROR"
-		errMsg := "宿主返回操作失败"
-		errHint := ""
-		var details any
-		if resp.Error != nil {
-			if resp.Error.Code != "" {
-				errCode = resp.Error.Code
-			}
-			if resp.Error.Message != "" {
-				errMsg = resp.Error.Message
-			}
-			errHint = resp.Error.Hint
-			details = resp.Error.Details
-		}
-		return nil, &cliError{
-			ExitCode: ExitRuntime,
-			Code:     errCode,
-			Message:  errMsg,
-			Hint:     errHint,
-			Details:  details,
-		}
+		return nil, remoteCLIError(resp.Error)
 	}
 
 	if len(resp.Data) == 0 {
 		return json.RawMessage(`{}`), nil
 	}
 	return resp.Data, nil
+}
+
+// remoteCLIError wraps a failure reported by the host. Every host business error surfaces as
+// ERR_REMOTE_ERROR so callers can rely on the code set declared in `xdial schema`; the host's own
+// code (select_failed, scenario_not_found, ...) is preserved in details.remote_code.
+func remoteCLIError(remote *errorBody) *cliError {
+	out := &cliError{
+		ExitCode: ExitRuntime,
+		Code:     "ERR_REMOTE_ERROR",
+		Message:  "宿主返回操作失败",
+	}
+	if remote == nil {
+		return out
+	}
+	details := map[string]any{"remote_code": remote.Code}
+	if remote.Details != nil {
+		details["remote_details"] = remote.Details
+	}
+	// The host's own watchdog fired: it is running but its main thread did not finish in time.
+	if remote.Code == "request_timeout" {
+		if remote.Message != "" {
+			details["remote_message"] = remote.Message
+		}
+		timeoutErr := hostTimeoutError(hostProcessingTimeout, details)
+		if remote.Hint != "" {
+			timeoutErr.Hint = remote.Hint + "；" + timeoutErr.Hint
+		}
+		return timeoutErr
+	}
+	if remote.Message != "" {
+		out.Message = remote.Message
+	}
+	out.Hint = remote.Hint
+	if remote.Code == "unknown_method" {
+		out.Hint = "运行中的 XDial 应用版本不支持该命令，请更新应用后重试"
+	}
+	out.Details = details
+	return out
 }
 
 func (c *execContext) invokeControl(cmdName, method string, params map[string]any) int {
@@ -350,6 +423,49 @@ func (c *execContext) handleLogs(args []string) int {
 	})
 }
 
+func (c *execContext) handleReload(args []string) int {
+	fs := flag.NewFlagSet("reload", flag.ContinueOnError)
+	pos, cliErr := parseCommandArgs(fs, args)
+	if cliErr != nil {
+		return c.fail("reload", cliErr)
+	}
+	if len(pos) > 0 {
+		return c.fail("reload", &cliError{
+			ExitCode: ExitInvalidArg,
+			Code:     "ERR_INVALID_ARGS",
+			Message:  fmt.Sprintf("reload 不接受多余参数: %v", pos),
+			Hint:     "用法: xdial reload [--json]",
+		})
+	}
+	return c.invokeControl("reload", "reload", nil)
+}
+
+// Outcomes of asking a running host to reload its library and credentials.
+const (
+	hostReloadDone       = "reloaded"
+	hostReloadNotRunning = "host_not_running"
+	hostReloadFailed     = "failed"
+)
+
+// hostReloadFn is a variable so tests never talk to a real host.
+var hostReloadFn = requestHostReload
+
+// requestHostReload asks the host of the given identity to re-read library.enc and the keychain.
+// A host that is not running is a normal outcome, not an error.
+func requestHostReload(identity string) (state string, detail string) {
+	sockPath, _, _, sockErr := resolveControlSocket(identity)
+	if sockErr != nil {
+		return hostReloadFailed, sockErr.Message
+	}
+	if _, rpcErr := callControlSocket(sockPath, "reload", nil); rpcErr != nil {
+		if rpcErr.Code == "ERR_HOST_UNAVAILABLE" {
+			return hostReloadNotRunning, ""
+		}
+		return hostReloadFailed, rpcErr.Message
+	}
+	return hostReloadDone, ""
+}
+
 type doctorCheck struct {
 	Name   string `json:"name"`
 	Status string `json:"status"` // "ok", "warn", "error"
@@ -358,12 +474,14 @@ type doctorCheck struct {
 }
 
 type doctorReport struct {
-	HostRunning bool            `json:"host_running"`
-	Identity    string          `json:"identity"`
-	SocketPath  string          `json:"socket_path"`
-	Checks      []doctorCheck   `json:"checks"`
-	Host        json.RawMessage `json:"host,omitempty"`
-	Hints       []string        `json:"hints,omitempty"`
+	HostRunning bool `json:"host_running"`
+	// HostResponsive is false when the host accepted the connection but did not answer in time.
+	HostResponsive bool            `json:"host_responsive"`
+	Identity       string          `json:"identity"`
+	SocketPath     string          `json:"socket_path"`
+	Checks         []doctorCheck   `json:"checks"`
+	Host           json.RawMessage `json:"host,omitempty"`
+	Hints          []string        `json:"hints,omitempty"`
 }
 
 func (c *execContext) handleDoctor(args []string) int {
@@ -394,6 +512,7 @@ func (c *execContext) handleDoctor(args []string) int {
 	data, rpcErr := callControlSocket(sockPath, "doctor", nil)
 	if rpcErr == nil {
 		report.HostRunning = true
+		report.HostResponsive = true
 		report.Host = data
 		report.Checks = append(report.Checks, doctorCheck{
 			Name:   "control_socket",
@@ -401,6 +520,22 @@ func (c *execContext) handleDoctor(args []string) int {
 			Detail: fmt.Sprintf("宿主控制服务在线 (%s)", sockPath),
 		})
 		appendHostDoctorChecks(&report, data)
+	} else if rpcErr.Code == "ERR_HOST_TIMEOUT" {
+		// Connected but no answer: the host process is alive, so do not report it as "not running".
+		report.HostRunning = true
+		report.HostResponsive = false
+		report.Checks = append(report.Checks, doctorCheck{
+			Name:   "control_socket",
+			Status: "error",
+			Detail: fmt.Sprintf("宿主控制服务已连接但没有响应 (%s): %s", sockPath, rpcErr.Message),
+			Hint:   "宿主在运行但可能卡住：请查看 XDial 应用是否无响应，必要时退出并重新打开应用后再执行 `xdial doctor`",
+		})
+		report.Hints = append(report.Hints,
+			"宿主进程在运行但没有响应：请查看 XDial 应用是否卡住，必要时退出并重新打开应用。",
+		)
+		if isEnvOverride {
+			report.Hints = append(report.Hints, fmt.Sprintf("当前通过 XDIAL_SOCKET=%s 指定了自定义 socket 路径。", sockPath))
+		}
 	} else if rpcErr.ExitCode == ExitHostUnavail {
 		report.HostRunning = false
 		report.Checks = append(report.Checks, doctorCheck{
@@ -425,8 +560,10 @@ func (c *execContext) handleDoctor(args []string) int {
 
 	return c.success("doctor", report, func(w io.Writer) error {
 		statusLabel := "离线 (宿主未运行)"
-		if report.HostRunning {
+		if report.HostRunning && report.HostResponsive {
 			statusLabel = "在线"
+		} else if report.HostRunning {
+			statusLabel = "在运行但无响应"
 		}
 		fmt.Fprintf(w, "XDial Doctor 诊断 [宿主: %s | 身份: %s]\n", statusLabel, report.Identity)
 		fmt.Fprintf(w, "控制 Socket: %s\n\n", report.SocketPath)
@@ -467,6 +604,15 @@ func resolveExpectedLibraryVaultPath(home, identity string) string {
 	return filepath.Join(home, ".xdial", "v3", fileName)
 }
 
+// resolveLegacyVaultPath mirrors BuildIdentity.legacyProfilesPath: the host looks for the legacy
+// vault under XDIAL_HOME when that override is set, so the CLI must look in the same place.
+func resolveLegacyVaultPath(home string) string {
+	if customHome := os.Getenv("XDIAL_HOME"); customHome != "" {
+		return filepath.Join(customHome, "configuration", "profiles.enc")
+	}
+	return filepath.Join(home, ".xdial", "configuration", "profiles.enc")
+}
+
 func collectLocalDoctorChecks(identity string) []doctorCheck {
 	var checks []doctorCheck
 	checks = append(checks, doctorCheck{
@@ -501,7 +647,7 @@ func collectLocalDoctorChecks(identity string) []doctorCheck {
 		})
 	}
 
-	legacyEnc := filepath.Join(home, ".xdial", "configuration", "profiles.enc")
+	legacyEnc := resolveLegacyVaultPath(home)
 	if info, err := os.Stat(legacyEnc); err == nil {
 		checks = append(checks, doctorCheck{
 			Name:   "legacy_vault",
@@ -569,7 +715,59 @@ func appendUniqueHint(hints []string, hint string) []string {
 	return append(hints, hint)
 }
 
+// statusSummaryLines renders the headline of a status-shaped payload (status, connect, disconnect,
+// switch and reload all return one). It spells out the two scenario IDs because they mean different
+// things: active_scenario_id is what the user SELECTED, applied_scenario_id is what the tunnel RUNS.
+// Returns nil when the payload is not status-shaped.
+func statusSummaryLines(raw json.RawMessage) []string {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil
+	}
+	var st struct {
+		Phase      *string `json:"phase"`
+		ActiveID   *string `json:"active_scenario_id"`
+		ActiveName string  `json:"active_scenario_name"`
+		AppliedID  *string `json:"applied_scenario_id"`
+		Pending    bool    `json:"has_pending_changes"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil || st.Phase == nil || st.ActiveID == nil {
+		return nil
+	}
+
+	selected := *st.ActiveID
+	if st.ActiveName != "" {
+		selected = fmt.Sprintf("%s（%s）", *st.ActiveID, st.ActiveName)
+	}
+	applied := "无（隧道未连接）"
+	if _, reported := fields["applied_scenario_id"]; !reported {
+		applied = "未知（运行中的 XDial 应用版本未提供该字段）"
+	} else if st.AppliedID != nil && *st.AppliedID != "" {
+		applied = *st.AppliedID
+	}
+
+	lines := []string{
+		fmt.Sprintf("连接状态: %s", *st.Phase),
+		fmt.Sprintf("选中场景 (active_scenario_id): %s", selected),
+		fmt.Sprintf("已生效场景 (applied_scenario_id): %s", applied),
+	}
+	if st.Pending {
+		lines = append(lines, "注意: 选中的场景或配置尚未生效，隧道仍在运行旧配置；执行 `xdial connect` 应用")
+	}
+	return lines
+}
+
 func printRawDataHuman(w io.Writer, cmdName string, raw json.RawMessage) error {
+	if summary := statusSummaryLines(raw); len(summary) > 0 {
+		for _, line := range summary {
+			if _, err := fmt.Fprintln(w, line); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
+	}
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err == nil {
 		b, mErr := json.MarshalIndent(obj, "", "  ")

@@ -94,11 +94,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	subArgs := rest[1:]
 
 	if g.Help || hasHelpFlag(subArgs) {
-		if cmd == "config" && len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
-			return ctx.printSubHelp("config " + subArgs[0])
-		}
-		if cmd == "sub" && len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
-			return ctx.printSubHelp("sub " + subArgs[0])
+		if (cmd == "config" || cmd == "sub" || cmd == "library") && len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
+			return ctx.printSubHelp(cmd + " " + subArgs[0])
 		}
 		return ctx.printSubHelp(cmd)
 	}
@@ -134,6 +131,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return ctx.handleLogs(subArgs)
 	case "doctor":
 		return ctx.handleDoctor(subArgs)
+	case "reload":
+		return ctx.handleReload(subArgs)
+	case "library":
+		return ctx.handleLibrary(subArgs)
 	default:
 		return ctx.fail("xdial", &cliError{
 			ExitCode: ExitInvalidArg,

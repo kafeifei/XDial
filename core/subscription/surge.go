@@ -463,7 +463,11 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			Server:     server,
 			ServerPort: port,
 			Method:     method,
-			UDPOverTCP: parseSurgeBool(kv["udp-relay"]),
+		}
+		// Surge's udp-relay only says whether this proxy may carry UDP; it is not sing-box's
+		// UDP-over-TCP (which needs a sing-box compatible server). An explicit false turns UDP off.
+		if surgeExplicitFalse(kv, "udp-relay") {
+			ln.Network = "tcp"
 		}
 		if pw != "" {
 			ref := "cred:" + lineID
@@ -721,6 +725,21 @@ func isSurgeReject(s string) bool {
 func parseSurgeBool(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "true", "1", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// surgeExplicitFalse reports whether key is present and spelled as a false value (a missing key or
+// an unrecognised value is not an explicit false).
+func surgeExplicitFalse(kv map[string]string, key string) bool {
+	v, ok := kv[key]
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "false", "0", "no", "off":
 		return true
 	default:
 		return false

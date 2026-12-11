@@ -33,6 +33,20 @@ type parsedEnvelope struct {
 	Error         *errorBody      `json:"error"`
 }
 
+// TestMain keeps every test away from the developer's real XDial host and keychain: unless a test
+// sets up its own fake, the control socket points nowhere and the `security` tool does not exist.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "xd-test-*")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("XDIAL_SOCKET", filepath.Join(dir, "no-host.sock"))
+	securityBinaryPath = filepath.Join(dir, "no-security")
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func runCLI(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
@@ -892,8 +906,14 @@ func TestSchemaDocCompleteness(t *testing.T) {
 	if !strings.Contains(doc.JSONEnvelope.Failure, `"details"`) {
 		t.Errorf("expected failure envelope schema to document details, got %s", doc.JSONEnvelope.Failure)
 	}
-	if doc.ControlProtocol.LongOperationTimeoutSeconds != 25 {
-		t.Errorf("expected LongOperationTimeoutSeconds=25, got %d", doc.ControlProtocol.LongOperationTimeoutSeconds)
+	// The CLI must outwait the host's own per-request deadline, otherwise a busy host looks dead.
+	hostSeconds := doc.ControlProtocol.HostProcessingTimeoutSeconds
+	if hostSeconds != 30 {
+		t.Errorf("expected HostProcessingTimeoutSeconds=30 (ControlSocketServer.processLineBlocking), got %d", hostSeconds)
+	}
+	if doc.ControlProtocol.DefaultTimeoutSeconds <= hostSeconds || doc.ControlProtocol.LongOperationTimeoutSeconds <= hostSeconds {
+		t.Errorf("CLI timeouts (%ds/%ds) must exceed the host processing timeout (%ds)",
+			doc.ControlProtocol.DefaultTimeoutSeconds, doc.ControlProtocol.LongOperationTimeoutSeconds, hostSeconds)
 	}
 	byName := map[string]commandSchema{}
 	for _, cmd := range doc.Commands {
@@ -1103,6 +1123,14 @@ func TestBinaryKeychainParsingEncWriteGuardFilePermsSyncKeychainAndDoctorLibrary
 	}
 	t.Cleanup(func() { keychainSyncFn = origSyncFn })
 
+	var reloadedIdentity string
+	origReloadFn := hostReloadFn
+	hostReloadFn = func(identity string) (string, string) {
+		reloadedIdentity = identity
+		return hostReloadDone, ""
+	}
+	t.Cleanup(func() { hostReloadFn = origReloadFn })
+
 	migratedOut := filepath.Join(tmp, "migrated-out.json")
 	code, out, _ := runCLI(t, "--identity", "debug", "import-legacy", "--vault", vaultPath, "--key-hex", hex.EncodeToString(wantBinKey), "--output", migratedOut, "--sync-keychain", "--json")
 	if code != ExitOK {
@@ -1116,6 +1144,9 @@ func TestBinaryKeychainParsingEncWriteGuardFilePermsSyncKeychainAndDoctorLibrary
 	}
 	if len(syncedCreds) != 1 {
 		t.Fatalf("expected 1 synced credential, got %+v", syncedCreds)
+	}
+	if reloadedIdentity != "debug" {
+		t.Fatalf("expected the debug host to be asked to reload after --sync-keychain, got %q", reloadedIdentity)
 	}
 	if info, err := os.Stat(migratedOut); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 on migrated library JSON, got info=%v err=%v", info, err)

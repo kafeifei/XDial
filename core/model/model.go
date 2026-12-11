@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 const (
 	CurrentSchemaVersion = 1
@@ -187,8 +190,50 @@ type WireGuardPeer struct {
 	PublicKey           string   `json:"public_key"`
 	PreSharedKeyRef     string   `json:"pre_shared_key_ref,omitempty"`
 	AllowedIPs          []string `json:"allowed_ips,omitempty"`
-	Reserved            []uint8  `json:"reserved,omitempty"`
+	Reserved            ByteList `json:"reserved,omitempty"`
 	PersistentKeepalive uint16   `json:"persistent_keepalive,omitempty"`
+}
+
+// ByteList is a small byte sequence that is written as a JSON number array (the form sing-box
+// documents for `reserved` and the only form the Swift `[UInt8]` model decodes). Go's default
+// []uint8 encoding is a base64 string, which the Apple hosts reject, so reads accept both forms.
+type ByteList []uint8
+
+func (b ByteList) MarshalJSON() ([]byte, error) {
+	if b == nil {
+		return []byte("null"), nil
+	}
+	numbers := make([]int, len(b))
+	for i, v := range b {
+		numbers[i] = int(v)
+	}
+	return json.Marshal(numbers)
+}
+
+func (b *ByteList) UnmarshalJSON(data []byte) error {
+	var numbers []uint16
+	if err := json.Unmarshal(data, &numbers); err == nil {
+		if numbers == nil {
+			*b = nil
+			return nil
+		}
+		out := make(ByteList, len(numbers))
+		for i, v := range numbers {
+			if v > 255 {
+				return fmt.Errorf("字节值 %d 超出 0-255 范围", v)
+			}
+			out[i] = uint8(v)
+		}
+		*b = out
+		return nil
+	}
+	// Legacy form: files written by older builds carry Go's default base64 string.
+	var raw []byte
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("必须是 0-255 的数字数组或 base64 字符串")
+	}
+	*b = ByteList(raw)
+	return nil
 }
 
 type LineGroup struct {

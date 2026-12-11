@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -356,5 +357,41 @@ func TestValidateRejectsLoopbackSelfLoopToLocalMixedPort(t *testing.T) {
 	}
 	if err := okLib.Validate(); err != nil {
 		t.Fatalf("expected distinct loopback port to validate cleanly, got: %v", err)
+	}
+}
+
+func TestWireGuardReservedIsANumberArrayAndReadsBothForms(t *testing.T) {
+	peer := WireGuardPeer{Server: "wg.example.com", ServerPort: 51820, PublicKey: "pk", Reserved: ByteList{1, 2, 255}}
+	encoded, err := json.Marshal(peer)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	// The Apple hosts decode this field as [UInt8]; Go's default base64 form ("AQL/") is rejected there.
+	if !strings.Contains(string(encoded), `"reserved":[1,2,255]`) {
+		t.Fatalf("reserved must be a JSON number array, got %s", encoded)
+	}
+
+	for name, doc := range map[string]string{
+		"number array":  `{"server":"s","server_port":1,"public_key":"k","reserved":[1,2,255]}`,
+		"legacy base64": `{"server":"s","server_port":1,"public_key":"k","reserved":"AQL/"}`,
+	} {
+		var decoded WireGuardPeer
+		if err := json.Unmarshal([]byte(doc), &decoded); err != nil {
+			t.Fatalf("%s: unmarshal: %v", name, err)
+		}
+		if len(decoded.Reserved) != 3 || decoded.Reserved[0] != 1 || decoded.Reserved[1] != 2 || decoded.Reserved[2] != 255 {
+			t.Fatalf("%s: unexpected reserved %v", name, decoded.Reserved)
+		}
+	}
+
+	var absent WireGuardPeer
+	if err := json.Unmarshal([]byte(`{"server":"s","server_port":1,"public_key":"k"}`), &absent); err != nil || absent.Reserved != nil {
+		t.Fatalf("absent reserved must stay nil, got %v (err %v)", absent.Reserved, err)
+	}
+	if err := json.Unmarshal([]byte(`{"reserved":[1,256]}`), &absent); err == nil {
+		t.Fatalf("out-of-range byte must be rejected")
+	}
+	if omitted, _ := json.Marshal(WireGuardPeer{Server: "s"}); strings.Contains(string(omitted), "reserved") {
+		t.Fatalf("empty reserved must be omitted, got %s", omitted)
 	}
 }
