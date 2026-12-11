@@ -6,7 +6,7 @@ macOS、iOS 与 tvOS 同构的网络场景分流工具。底层仅依赖上游 `
 
 - **场景驱动分流**：来源（Source）、线路（Line）、线路组（LineGroup）、规则集（RuleSet）与场景（Scenario）正交解耦；同一套规则语义与编译核心贯穿 macOS 菜单栏、iOS、tvOS 与 CLI。
 - **企业与组网原生合一**：直接内置上游 `sing-box` 的 `openconnect`（Cisco AnyConnect，含密码、TOTP 与 SSO 网页登录）与 `tailscale`（登录、Exit Node、子网路由、MagicDNS 短域名）端点。
-- **严格防泄漏 DNS**：按“内网端点优先 → 场景规则同源映射 → 默认出口对齐”三层顺序生成 DNS 与路由配置，杜绝物理网卡明文 DNS 泄漏。
+- **严格防泄漏 DNS**：按“内网端点优先 → 场景规则同源映射 → 兜底出口对齐”三层顺序生成 DNS 与路由配置，杜绝物理网卡明文 DNS 泄漏。
 - **AI 友好的 CLI**：`xdial` 全命令支持 `--json`、`xdial schema` 自描述、离线配置编译校验与 `xdial explain <file> <域名|IP|URL>` 规则归因。
 - **平滑承接旧版**：首次启动支持只读解密导入旧版 `~/.xdial/configuration/profiles.enc` 配置库与凭据，不影响现有安装。
 
@@ -91,6 +91,6 @@ make build-tvos
 
 选了新场景但还没应用时两者不同，此时 `has_pending_changes` 为 `true`，执行 `xdial connect` 后才会一致。脚本判断“现在跑的是哪个场景”请看 `applied_scenario_id`。同理，`groups` 是运行时线路组（未连接时为空），`library_groups` 是配置库里保存的线路组（随时可查，`select` 的参数取自这里）。
 
-在线命令的错误码：App 没运行是 `ERR_HOST_UNAVAILABLE`（退出码 4）；App 在运行但超时没响应是 `ERR_HOST_TIMEOUT`（退出码 5）；App 返回的业务错误统一是 `ERR_REMOTE_ERROR`（退出码 5），App 的原始错误码在 `error.details.remote_code`。
+在线命令的错误码：App 没运行是 `ERR_HOST_UNAVAILABLE`（只有它用退出码 4）；App 在运行但超时没响应是 `ERR_HOST_TIMEOUT`、连上后通信中断是 `ERR_SOCKET_WRITE` / `ERR_SOCKET_READ`（退出码 5）；App 的配置库没加载时 `status` 里 `library_loaded` 为 `false`，先 `xdial reload` 或在 App 里恢复；App 返回的业务错误统一是 `ERR_REMOTE_ERROR`（退出码 5），App 的原始错误码在 `error.details.remote_code`。
 
 详细设计与边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。

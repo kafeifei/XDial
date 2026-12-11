@@ -7,7 +7,7 @@ Apple 三端（macOS / iOS / tvOS）同构的网络场景分流客户端，基�
 1. **三端同构，零 root 守护进程**：macOS（System Extension）、iOS（App Extension）与 tvOS（App Extension）共用同一份 `PacketTunnelProvider`、`ExtensionPlatformInterface` 与 Swift 状态层；不自建 root `LaunchDaemon`、不拆子进程、不用 `scutil` 改系统 DNS。
 2. **单一引擎，零本地补丁**：仅依赖上游正式版 `github.com/sagernet/sing-box`（及 Clash 解析所需的 `gopkg.in/yaml.v3`）。`go.mod` 禁止 `replace`，仓库禁止 `patches/` 与 `third_party/`。
 3. **薄编译层**：Go 核心只负责 XDial 领域模型（来源 / 线路 / 线路组 / 规则集 / 场景）校验、确定性编译为标准 `sing-box` 配置、`explain` 规则归因、订阅导入与旧库只读迁移；运行托管、规则集缓存、节点测速、OpenConnect 认证与 Tailscale 状态流全部复用上游 `libbox`。
-4. **DNS 防泄漏铁律**：已知目标先按场景确定出口线路，再走该线路对应的 DNS 解析视角；AnyConnect / Tailscale 内网后缀优先，场景规则同源生成 DNS 与路由规则，默认出口非直连时默认 DNS 必须经默认出口远端解析。
+4. **DNS 防泄漏铁律**：已知目标先按场景确定出口线路，再走该线路对应的 DNS 解析视角；AnyConnect / Tailscale 内网后缀优先，场景规则同源生成 DNS 与路由规则，兜底出口（场景 `final`）非直连时默认 DNS 必须经兜底出口远端解析。
 5. **本机开发与自动发 Debug**：日常单测与编译校验在 `build/` 和临时目录内运行，不触碰正式版 `/Applications/XDial.app`；代码改动经测试通过后，自动执行 `make install-debug` 构建并原子更新本机 `/Applications/XDial Debug.app`（后台平滑重启、热替换系统扩展并校验原活跃场景恢复连通）。
 
 ## 目录结构
