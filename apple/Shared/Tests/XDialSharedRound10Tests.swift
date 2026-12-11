@@ -172,9 +172,10 @@ final class XDialSharedRound10Tests: XCTestCase {
         XCTAssertTrue(XDialImportCopy.existingSource(forImportNamed: "新名", url: "https://sub.example/a", in: lib)?.note
                         .contains("，来源名称会改成「新名」。同一个订阅地址只对应一个来源") == true)
 
-        // Same name, another link (or no link): a new source, as the core does.
-        XCTAssertNil(XDialImportCopy.existingSource(forImportNamed: "机场", url: "https://sub.example/other", in: lib))
-        XCTAssertNil(XDialImportCopy.existingSource(forImportNamed: "机场", url: nil, in: lib))
+        // Same name, another link (or no link): a new source, as the core does; since the in-VM
+        // acceptance it is reported as a source of the same name (`XDialSharedAcceptanceTests`).
+        XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "机场", url: "https://sub.example/other", in: lib)?.updatesSource, false)
+        XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "机场", url: nil, in: lib)?.updatesSource, false)
 
         // A link no source has, whose ID is a source's whose link was changed: that source.
         let moved = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "", url: "https://sub.example/b", in: lib))

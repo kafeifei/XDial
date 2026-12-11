@@ -523,10 +523,7 @@ final class XDialSharedRound6Tests: XCTestCase {
     // MARK: Item 8 — one wording for "仅导入线路"
 
     func testLinesOnlyImportNote() {
-        XCTAssertEqual(
-            XDialImportCopy.linesOnlyNote(sourceName: " 机场 "),
-            "只导入线路，并生成线路组「机场」（手动选择）；有代理线路时另加「机场 自动选优」（自动测速）。不导入订阅自带的线路组、规则集和场景。如果配置库里只有没改过的默认场景，它会改名为「机场」并以这个线路组为出口。"
-        )
+        // The full sentence: `XDialSharedAcceptanceTests` (no "订阅" for what a file or text brings, since the in-VM acceptance).
         XCTAssertTrue(XDialImportCopy.linesOnlyNote(sourceName: "  ").contains("线路组「来源名」"))
         XCTAssertEqual(XDialImportCopy.linesOnlyNoteWithoutName, XDialImportCopy.linesOnlyNote(sourceName: ""))
     }

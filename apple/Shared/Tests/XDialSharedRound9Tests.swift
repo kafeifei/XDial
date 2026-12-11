@@ -64,22 +64,15 @@ final class XDialSharedRound9Tests: XCTestCase {
 
         XCTAssertEqual(Refresh.overwriteNote(for: line("sub-1234abcd"), in: lib),
                        "这条线路来自订阅「机场」：刷新订阅（含自动更新）时，除名称和启用状态外，其余设置都会恢复成订阅里的内容")
-        XCTAssertEqual(Refresh.overwriteNote(for: line("sub-d955bc"), in: lib),
-                       "这条线路来自导入的来源「我的节点」：用同一个来源名称再次导入时，除名称和启用状态外，其余设置都会恢复成导入内容里的样子")
-        XCTAssertEqual(Refresh.overwriteNote(for: line("sub-import"), in: lib),
-                       "这条线路来自导入的来源「订阅导入」：来源名称留空再次导入时，除名称和启用状态外，其余设置都会恢复成导入内容里的样子")
+        // The wording for imported sources changed after the in-VM acceptance: `XDialSharedAcceptanceTests`.
         XCTAssertNil(Refresh.overwriteNote(for: line(nil), in: lib))
         XCTAssertNil(Refresh.overwriteNote(for: line("home"), in: lib))
 
         XCTAssertEqual(Refresh.detourNote(for: line("sub-1234abcd"), in: lib),
                        "下次刷新订阅「机场」（含自动更新）时，前置代理会恢复成订阅里的设置")
-        XCTAssertEqual(Refresh.detourNote(for: line("sub-d955bc"), in: lib),
-                       "这条线路来自导入的来源「我的节点」：用同一个来源名称再次导入时，前置代理会恢复成导入内容里的设置")
         XCTAssertNil(Refresh.detourNote(for: line(nil), in: lib))
         XCTAssertEqual(Refresh.deletionNote(for: line("sub-1234abcd"), in: lib),
                        "这条线路来自订阅「机场」：订阅里还有它的话，下次刷新订阅（含自动更新）时会被重新加回来")
-        XCTAssertEqual(Refresh.deletionNote(for: line("sub-import"), in: lib),
-                       "这条线路来自导入的来源「订阅导入」：来源名称留空再次导入同一份内容时会被重新加回来")
         XCTAssertNil(Refresh.deletionNote(for: line("man"), in: lib))
     }
 
@@ -124,11 +117,6 @@ final class XDialSharedRound9Tests: XCTestCase {
         XCTAssertEqual(Refresh.revertNotice(original: original, originalSecrets: secrets, edited: edited,
                                             editedSecrets: ["cred:a": "new"], in: library()),
                        "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容")
-        var imported = line("sub-d955bc")
-        let importedOriginal = imported
-        imported.serverPort = 1
-        XCTAssertEqual(Refresh.revertNotice(original: importedOriginal, originalSecrets: [:], edited: imported, editedSecrets: [:], in: library()),
-                       "你改的「端口」会在下次用同一个来源名称「我的节点」再次导入时恢复成导入内容里的样子")
         var manual = line(nil)
         let manualOriginal = manual
         manual.server = "x"
@@ -160,10 +148,6 @@ final class XDialSharedRound9Tests: XCTestCase {
         XCTAssertEqual(Remedy.updateSubscription(sourceID: "s", sourceName: "机场").message,
                        "本机改不了，可以刷新订阅「机场」，按订阅当前内容更新这条线路；除名称和启用状态外，本机对这个订阅里各条线路的修改也会恢复")
         XCTAssertEqual(Remedy.updateSubscription(sourceID: "s", sourceName: "机场").action, "刷新订阅「机场」，按订阅当前内容更新这条线路")
-        XCTAssertEqual(Remedy.reimportSource(sourceID: "s", sourceName: "我的节点", nameLeftEmpty: false).message,
-                       "本机改不了，可以用来源名称「我的节点」重新导入同一份内容，按导入内容更新这条线路；除名称和启用状态外，本机对这个来源里各条线路的修改也会恢复")
-        XCTAssertEqual(Remedy.reimportSource(sourceID: "sub-import", sourceName: "订阅导入", nameLeftEmpty: true).action,
-                       "来源名称留空重新导入同一份内容，按导入内容更新这条线路")
         XCTAssertEqual(Remedy.deleteAndAddAgain.message, "本机改不了，可以删除这条线路后重新添加或导入")
         XCTAssertEqual(Remedy.deleteSourceAndAddAgain(sourceID: "home", sourceName: "Home").message,
                        "本机改不了，可以删除来源「Home」（连同其中的线路）后，重新添加或导入这条线路")

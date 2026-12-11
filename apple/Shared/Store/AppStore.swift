@@ -963,6 +963,19 @@ public final class AppStore {
         return backupURL
     }
 
+    /// The keychain account the unreadable credentials are set aside under: "<account>.unreadable-" and
+    /// the time in `timeZone` (this Mac's / device's by default: the name is shown to the user, who
+    /// compares it with the clock), e.g. "credentials-v3.unreadable-20261211-093515". Names made
+    /// earlier in UTC stay as they are.
+    nonisolated static func unreadableCredentialsBackupAccount(_ account: String, at date: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return "\(account).unreadable-\(formatter.string(from: date))"
+    }
+
     /// Recovery for a credential blob that exists in the keychain but cannot be decoded
     /// (`BootstrapFailure.canResetCredentials`): retrying can never succeed, and without a way out
     /// the app would be stuck on the failure screen for good.
@@ -995,11 +1008,7 @@ public final class AppStore {
             await bootstrap()
             return ""
         }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let backupAccount = "\(account).unreadable-\(formatter.string(from: now()))"
+        let backupAccount = Self.unreadableCredentialsBackupAccount(account, at: now())
         // The backup comes first: if it cannot be written, nothing is reset.
         try secretStore.saveSecretData(rawData, service: service, account: backupAccount, accessGroup: accessGroup)
         try secretStore.saveCredentials([:])

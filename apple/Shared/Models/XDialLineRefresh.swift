@@ -152,14 +152,15 @@ public enum XDialLineRefresh {
 
     /// The note at the top of a line editor, `nil` for a line nothing overwrites:
     /// - "这条线路来自订阅「机场」：刷新订阅（含自动更新）时，除名称和启用状态外，其余设置都会恢复成订阅里的内容";
-    /// - "这条线路来自导入的来源「节点」：用同一个来源名称再次导入时，除名称和启用状态外，其余设置都会恢复成导入内容里的样子"
-    ///   ("来源名称留空再次导入时" for a source named by an empty name field).
+    /// - "这条线路来自导入的来源「节点」：以后导入时只要把来源名称填为「节点」，除名称和启用状态外，其余设置都会恢复成
+    ///   导入内容里的样子" ("…把来源名称留空…" for a source named by an empty name field). Never "the same name
+    ///   again": the name may be one the import did not get by itself (the Mac's "另建为「config 2」").
     public static func overwriteNote(for line: XDialLine, in library: XDialLibrary) -> String? {
         switch overwriter(of: line, in: library) {
         case .subscription(_, let sourceName):
             return "这条线路来自订阅「\(sourceName)」：刷新订阅（含自动更新）时，除名称和启用状态外，其余设置都会恢复成订阅里的内容"
         case .reimport(_, let sourceName, let nameLeftEmpty):
-            return "这条线路来自导入的来源「\(sourceName)」：\(reimportWay(nameLeftEmpty))再次导入时，除名称和启用状态外，其余设置都会恢复成导入内容里的样子"
+            return "这条线路来自导入的来源「\(sourceName)」：以后导入时只要把\(importName(sourceName, nameLeftEmpty))，除名称和启用状态外，其余设置都会恢复成导入内容里的样子"
         case nil:
             return nil
         }
@@ -167,33 +168,34 @@ public enum XDialLineRefresh {
 
     /// The note under "去掉前置代理" (or the front proxy picker) of a line something overwrites:
     /// "下次刷新订阅「机场」（含自动更新）时，前置代理会恢复成订阅里的设置" /
-    /// "…用同一个来源名称再次导入时，前置代理会恢复成导入内容里的设置". `nil` otherwise.
+    /// "…以后导入时只要把来源名称填为「节点」，前置代理就会恢复成导入内容里的设置". `nil` otherwise.
     public static func detourNote(for line: XDialLine, in library: XDialLibrary) -> String? {
         switch overwriter(of: line, in: library) {
         case .subscription(_, let sourceName):
             return "下次刷新订阅「\(sourceName)」（含自动更新）时，前置代理会恢复成订阅里的设置"
         case .reimport(_, let sourceName, let nameLeftEmpty):
-            return "这条线路来自导入的来源「\(sourceName)」：\(reimportWay(nameLeftEmpty))再次导入时，前置代理会恢复成导入内容里的设置"
+            return "这条线路来自导入的来源「\(sourceName)」：以后导入时只要把\(importName(sourceName, nameLeftEmpty))，前置代理就会恢复成导入内容里的设置"
         case nil:
             return nil
         }
     }
 
     /// What deleting a line something overwrites leads to: "这条线路来自订阅「机场」：订阅里还有它的话，下次刷新
-    /// 订阅（含自动更新）时会被重新加回来" / "…用同一个来源名称再次导入同一份内容时会被重新加回来". `nil` otherwise.
+    /// 订阅（含自动更新）时会被重新加回来" / "…以后再次导入同一份内容并把来源名称填为「节点」时，它会被重新加回来".
+    /// `nil` otherwise.
     public static func deletionNote(for line: XDialLine, in library: XDialLibrary) -> String? {
         switch overwriter(of: line, in: library) {
         case .subscription(_, let sourceName):
             return "这条线路来自订阅「\(sourceName)」：订阅里还有它的话，下次刷新订阅（含自动更新）时会被重新加回来"
         case .reimport(_, let sourceName, let nameLeftEmpty):
-            return "这条线路来自导入的来源「\(sourceName)」：\(reimportWay(nameLeftEmpty))再次导入同一份内容时会被重新加回来"
+            return "这条线路来自导入的来源「\(sourceName)」：以后再次导入同一份内容并把\(importName(sourceName, nameLeftEmpty))时，它会被重新加回来"
         case nil:
             return nil
         }
     }
 
-    /// "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容" (or "…下次用同一个来源名称「节点」
-    /// 再次导入时恢复成导入内容里的样子"), for the fields `fieldsRevertedOnRefresh` lists. `nil` when
+    /// "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容" (or "…会在下次导入并把来源名称填为
+    /// 「节点」时恢复成导入内容里的样子"), for the fields `fieldsRevertedOnRefresh` lists. `nil` when
     /// nothing overwrites the line or nothing that would be reverted was changed.
     public static func revertNotice(
         original: XDialLine,
@@ -215,13 +217,14 @@ public enum XDialLineRefresh {
         case .subscription(_, let sourceName):
             return "你改的\(list)会在下次刷新订阅「\(sourceName)」时恢复成订阅里的内容"
         case .reimport(_, let sourceName, let nameLeftEmpty):
-            let way = nameLeftEmpty ? "来源名称留空" : "用同一个来源名称「\(sourceName)」"
-            return "你改的\(list)会在下次\(way)再次导入时恢复成导入内容里的样子"
+            return "你改的\(list)会在下次导入并把\(importName(sourceName, nameLeftEmpty))时恢复成导入内容里的样子"
         }
     }
 
-    private static func reimportWay(_ nameLeftEmpty: Bool) -> String {
-        nameLeftEmpty ? "来源名称留空" : "用同一个来源名称"
+    /// How an import lands in the source named `sourceName`, after "把": "来源名称填为「节点」" /
+    /// "来源名称留空" (`nameLeftEmpty`).
+    static func importName(_ sourceName: String, _ nameLeftEmpty: Bool) -> String {
+        nameLeftEmpty ? "来源名称留空" : "来源名称填为「\(sourceName)」"
     }
 
     // MARK: Changed fields

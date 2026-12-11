@@ -26,7 +26,7 @@ public enum XDialEditPlace: String, Sendable, Hashable {
 /// Usage, on the TV: `XDialEditorInputs.place(for: problems, lineType: type, on: .tv, sshUsesPrivateKey: …)`:
 /// `.thisDevice` → fix in the form; `.notOnThisDevice` → show
 /// `XDialEditorInputs.remedy(for: line, in: store.library, on: .tv).message` ("本机改不了，可以刷新订阅
-/// 「X」，按订阅当前内容更新这条线路；…" / "…用来源名称「X」重新导入同一份内容…" …). On the iPhone the same with
+/// 「X」，按订阅当前内容更新这条线路；…" / "…重新导入同一份内容并把来源名称填为「X」…" …). On the iPhone the same with
 /// `on: .iPhone`.
 public enum XDialEditorInputs {
     public enum Device: String, Sendable, Hashable {
@@ -204,8 +204,10 @@ public enum XDialEditorInputs {
         /// lists on every device).
         case updateSubscription(sourceID: String, sourceName: String)
         /// The line's source was imported from text or a file under a name a new import lands in
-        /// again: import the same content once more with that source name (`nameLeftEmpty`: with
-        /// the name field left empty). No deletion needed, the import replaces the source's lines.
+        /// again: import the same content once more with the name field filled in with that name
+        /// (`nameLeftEmpty`: left empty). Said as "把来源名称填为「X」", not "the same name": the name
+        /// may not be the one the import got by itself (the Mac's file import under "另建为「config 2」").
+        /// No deletion needed, the import replaces the source's lines.
         case reimportSource(sourceID: String, sourceName: String, nameLeftEmpty: Bool)
         /// This device can delete the line: delete it and add or import it again (a line added by
         /// hand, of a source that cannot be imported again: migrated from the old app, renamed, …,
@@ -222,8 +224,7 @@ public enum XDialEditorInputs {
             case .updateSubscription(_, let sourceName):
                 return "刷新订阅「\(sourceName)」，按订阅当前内容更新这条线路"
             case .reimportSource(_, let sourceName, let nameLeftEmpty):
-                let way = nameLeftEmpty ? "来源名称留空" : "用来源名称「\(sourceName)」"
-                return "\(way)重新导入同一份内容，按导入内容更新这条线路"
+                return "重新导入同一份内容并把\(XDialLineRefresh.importName(sourceName, nameLeftEmpty))，按导入内容更新这条线路"
             case .deleteAndAddAgain:
                 return "删除这条线路后重新添加或导入"
             case .deleteSourceAndAddAgain(_, let sourceName):
