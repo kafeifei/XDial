@@ -1,6 +1,8 @@
 package subscription
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
@@ -66,11 +68,13 @@ func (r legacyRemap) mappedLineID(id string) string {
 
 // remapLegacySourceIDs plans and applies the renames on lib (the library being merged into, which
 // still holds the source's old lines). oldSourceLines are those old lines, newLines the parsed ones,
-// and declaredGroups the proxy groups the subscription itself declares (nil when unknown).
+// and declaredGroups the proxy groups the subscription itself declares (nil when unknown). oldCreds
+// are the credentials the library has, newCreds the ones parsed from the subscription; they only
+// serve to tell apart nodes that share a name and differ in nothing else (either may be empty).
 //
 // Groups are only matched for a source that still has nodes migrated by an earlier build: a group
 // the user built in XDial is never taken over, whatever it is called and whatever it lists.
-func remapLegacySourceIDs(lib *model.Library, src model.Source, oldSourceLines, newLines []model.Line, declaredGroups []model.LineGroup) legacyRemap {
+func remapLegacySourceIDs(lib *model.Library, src model.Source, oldSourceLines, newLines []model.Line, declaredGroups []model.LineGroup, oldCreds, newCreds model.Credentials) legacyRemap {
 	var out legacyRemap
 	plan := planLegacyLineRemap(src.ID, oldSourceLines, newLines)
 	out.lines, out.legacy, out.warnings = plan.lines, plan.legacy, plan.warnings
@@ -80,7 +84,7 @@ func remapLegacySourceIDs(lib *model.Library, src model.Source, oldSourceLines, 
 	for _, to := range out.lines {
 		claimed[to] = true
 	}
-	shift := planPositionalLineRemap(src.ID, oldSourceLines, newLines, claimed)
+	shift := planPositionalLineRemap(src.ID, oldSourceLines, newLines, claimed, oldCreds, newCreds)
 	for from, to := range shift.lines {
 		if out.lines == nil {
 			out.lines = map[string]string{}
@@ -106,14 +110,15 @@ func remapLegacySourceIDs(lib *model.Library, src model.Source, oldSourceLines, 
 		rewriteTargetRefs(lib, out.groups)
 	}
 
-	if note := legacyRemapNote(src.Name, migrated, len(out.groups)); note != "" {
+	if note := legacyRemapNote(src.Name, migrated, len(out.groups), plan.unmatched); note != "" {
 		out.notes = []string{note}
 	}
 	return out
 }
 
-// legacyRemapNote says what was matched, naming only the kinds of which something was matched.
-func legacyRemapNote(sourceName string, lines, groups int) string {
+// legacyRemapNote says what was matched, naming only the kinds of which something was matched, and
+// how many migrated nodes had no counterpart in the subscription (unmatched) and were dropped.
+func legacyRemapNote(sourceName string, lines, groups, unmatched int) string {
 	var counted, kinds []string
 	if lines > 0 {
 		counted = append(counted, fmt.Sprintf("%d 个节点", lines))
@@ -123,11 +128,18 @@ func legacyRemapNote(sourceName string, lines, groups int) string {
 		counted = append(counted, fmt.Sprintf("%d 个线路组", groups))
 		kinds = append(kinds, "线路组")
 	}
-	if len(counted) == 0 {
+	switch {
+	case len(counted) == 0 && unmatched == 0:
 		return ""
+	case len(counted) == 0:
+		return fmt.Sprintf("来源「%s」里从旧版迁移来的 %d 个节点在订阅里都没有对应的节点，已按移除处理", sourceName, unmatched)
+	case unmatched == 0:
+		return fmt.Sprintf("来源「%s」里从旧版迁移来的 %s已对应到订阅里的%s，停用状态、线路组成员与场景引用均已保留",
+			sourceName, strings.Join(counted, "、"), strings.Join(kinds, "和"))
+	default:
+		return fmt.Sprintf("来源「%s」里从旧版迁移来的 %s已对应到订阅里的%s，它们的停用状态、线路组成员与场景引用已保留；另有 %d 个旧版节点在订阅里没有对应的节点，已按移除处理",
+			sourceName, strings.Join(counted, "、"), strings.Join(kinds, "和"), unmatched)
 	}
-	return fmt.Sprintf("来源「%s」里从旧版迁移来的 %s已对应到订阅里的%s，停用状态、线路组成员与场景引用均已保留",
-		sourceName, strings.Join(counted, "、"), strings.Join(kinds, "和"))
 }
 
 type lineMatchKey struct {
@@ -137,9 +149,10 @@ type lineMatchKey struct {
 
 // legacyLinePlan is the outcome of planLegacyLineRemap.
 type legacyLinePlan struct {
-	lines    map[string]string // old line ID -> stable line ID
-	legacy   bool              // the source had lines with IDs a parse does not generate
-	warnings []string
+	lines     map[string]string // old line ID -> stable line ID
+	legacy    bool              // the source had lines with IDs a parse does not generate
+	unmatched int               // migrated lines nothing was paired with
+	warnings  []string
 }
 
 // planLegacyLineRemap pairs each old line of sourceID whose ID neither survives the parse nor has
@@ -149,7 +162,8 @@ type legacyLinePlan struct {
 // not guessed but reported. An old line no new line is called like (renamed in XDial, or by the
 // provider) is then paired by sameNode, if exactly one new line and exactly one such old line match;
 // such a pair is reported for the user to check, since only its name tells it apart from another
-// node of the provider's.
+// node of the provider's. One that only shares type, server and port with nodes of the subscription
+// (a CDN entrance) is not paired, and the user is told that it was dropped and which nodes came in.
 func planLegacyLineRemap(sourceID string, oldSourceLines, newLines []model.Line) legacyLinePlan {
 	var plan legacyLinePlan
 	newIDs := lineIDSet(newLines)
@@ -235,7 +249,20 @@ func planLegacyLineRemap(sourceID string, oldSourceLines, newLines []model.Line)
 			}
 		}
 		if len(hits) == 0 {
-			continue // the node is gone from the subscription
+			// The node is gone from the subscription, unless it is one of the nodes on its entrance
+			// whose transport settings changed: nothing confirms which, so it is dropped, and said so.
+			var sharing []string
+			for _, n := range freshLines {
+				if !claimed[n.ID] && n.Type == o.Type && sameLineEndpoint(o, n) {
+					sharing = append(sharing, "「"+n.Name+"」")
+				}
+			}
+			if len(sharing) > 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"从旧版迁移来的节点「%s」（%s）在订阅里找不到可以确认的对应节点（同一服务器和端口上的节点传输设置都不一样），已按移除处理，它的名字、停用状态和在线路组、场景里的位置没有保留；订阅里同一服务器和端口上的%s作为新节点加入",
+					o.Name, lineHostPort(o), joinNamesCapped(sharing, 3)))
+			}
+			continue
 		}
 		rivals := 0
 		for _, other := range renamed {
@@ -254,8 +281,23 @@ func planLegacyLineRemap(sourceID string, oldSourceLines, newLines []model.Line)
 		warnings = append(warnings, fmt.Sprintf(
 			"节点「%s」在订阅里没有同名节点，按类型、服务器、端口（%s）和传输设置也对应到不止一个节点，无法确定是哪一个，它原来的名字、停用状态和在线路组、场景里的引用没有沿用", o.Name, lineHostPort(o)))
 	}
+	for _, list := range olds {
+		for _, o := range list {
+			if _, ok := out[o.ID]; !ok {
+				plan.unmatched++
+			}
+		}
+	}
 	plan.lines, plan.warnings = out, warnings
 	return plan
+}
+
+// joinNamesCapped joins quoted names, naming at most limit of them.
+func joinNamesCapped(names []string, limit int) string {
+	if len(names) <= limit {
+		return strings.Join(names, "、")
+	}
+	return fmt.Sprintf("%s等 %d 个节点", strings.Join(names[:limit], "、"), len(names))
 }
 
 func lineEndpoint(ln model.Line) (string, uint16) {
@@ -306,7 +348,18 @@ type lineIdentityKey struct {
 // that do not pick a node but tune it (cipher, flow, obfuscation, bandwidth).
 func lineIdentity(ln model.Line) lineIdentityKey {
 	server, _ := lineEndpoint(ln)
-	server = strings.ToLower(strings.TrimSpace(server))
+	return lineIdentityWith(ln, strings.ToLower(strings.TrimSpace(server)))
+}
+
+// explicitLineIdentity is lineIdentity without the defaults taken from the server, so that it still
+// matches after the provider moved a node to another server; the zero key means the line sets
+// nothing that tells it apart.
+func explicitLineIdentity(ln model.Line) lineIdentityKey {
+	return lineIdentityWith(ln, "")
+}
+
+// lineIdentityWith is lineIdentity with server standing in for an unset SNI or Host.
+func lineIdentityWith(ln model.Line, server string) lineIdentityKey {
 	var k lineIdentityKey
 	if t := ln.Transport; t != nil {
 		k.transport = strings.ToLower(strings.TrimSpace(t.Type))
@@ -395,18 +448,41 @@ type positionalPlan struct {
 	warnings []string
 }
 
+// lineSecret is a digest of the line's main secret in creds (password, UUID kept in the keychain,
+// WireGuard private key), or "" when creds does not have it.
+func lineSecret(ln model.Line, creds model.Credentials) string {
+	ref := ln.CredentialRef
+	if ref == "" && ln.WireGuard != nil {
+		ref = ln.WireGuard.PrivateKeyRef
+	}
+	secret := creds[ref]
+	if ref == "" || secret == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(ln.Type + "\x00" + secret))
+	return hex.EncodeToString(sum[:])
+}
+
 // planPositionalLineRemap follows the nodes a subscription lists several times under one name and
 // type. Their stable IDs only differ by a collision suffix handed out in subscription order ("-2",
 // "-3" ...), so when one of them leaves or another one is inserted the IDs shift and an ID no longer
-// stands for the same node. Within such a name the old and the new nodes are paired by sameNode
-// instead: first the ones that kept their ID, then the ones only each other match, then nodes that
-// cannot be told apart at all, in their order. What is left keeps its ID when both sides kept the
-// same IDs (nothing told the nodes apart, for instance after the provider moved every one of them to
-// a new server); otherwise an old node whose ID another node took is reported as replaced.
+// stands for the same node. Within such a name the old and the new nodes are paired by what they
+// are, never by their position:
+//
+//  1. sameNode, and the same secret when both secrets are known: first the nodes that kept their
+//     ID, then the ones only each other match, then nodes that cannot be told apart at all, in
+//     their order;
+//  2. then, for nodes the provider changed in part, by one property at a time: type, server and
+//     port; the explicit transport and TLS settings (explicitLineIdentity); the secret. Such a
+//     property only pairs a node when exactly one old and exactly one new node of the name have it.
+//
+// A new node that is still unpaired is a new node: enabled, with the subscription's name, nothing
+// inherited. An old one is gone; when another node now has its ID (and so its place in groups and
+// scenarios) the user is told.
 //
 // A name the subscription lists once is left alone: its stable ID stands for it even when the
 // provider moves it to another server. claimed holds new IDs migrated nodes were already paired with.
-func planPositionalLineRemap(sourceID string, oldSourceLines, newLines []model.Line, claimed map[string]bool) positionalPlan {
+func planPositionalLineRemap(sourceID string, oldSourceLines, newLines []model.Line, claimed map[string]bool, oldCreds, newCreds model.Credentials) positionalPlan {
 	plan := positionalPlan{lines: map[string]string{}, replaced: map[string]bool{}, vacated: map[string]bool{}}
 	type family struct{ olds, news []model.Line }
 	families := map[string]*family{}
@@ -461,17 +537,24 @@ func planPositionalLineRemap(sourceID string, oldSourceLines, newLines []model.L
 		for _, n := range f.news {
 			newByID[n.ID] = n
 		}
+		same := func(o, n model.Line) bool {
+			if !sameNode(o, n) {
+				return false
+			}
+			os, ns := lineSecret(o, oldCreds), lineSecret(n, newCreds)
+			return os == "" || ns == "" || os == ns
+		}
 		candidates := func(o model.Line) []model.Line {
 			var out []model.Line
 			for _, n := range f.news {
-				if !taken[n.ID] && sameNode(o, n) {
+				if !taken[n.ID] && same(o, n) {
 					out = append(out, n)
 				}
 			}
 			return out
 		}
 		for _, o := range f.olds {
-			if n, ok := newByID[o.ID]; ok && sameNode(o, n) {
+			if n, ok := newByID[o.ID]; ok && same(o, n) {
 				pair(o, n)
 			}
 		}
@@ -485,7 +568,7 @@ func planPositionalLineRemap(sourceID string, oldSourceLines, newLines []model.L
 			}
 			rivals := 0
 			for _, other := range f.olds {
-				if _, done := pairs[other.ID]; !done && sameNode(other, c[0]) {
+				if _, done := pairs[other.ID]; !done && same(other, c[0]) {
 					rivals++
 				}
 			}
@@ -502,30 +585,65 @@ func planPositionalLineRemap(sourceID string, oldSourceLines, newLines []model.L
 			}
 		}
 
-		var restOld []model.Line
-		restNew := map[string]bool{}
+		// Nodes the provider changed in part, one property at a time, only where it is unique.
+		byUniqueKey := func(key func(ln model.Line, creds model.Credentials) string) {
+			oldCount, newCount := map[string]int{}, map[string]int{}
+			newWith := map[string]model.Line{}
+			for _, o := range f.olds {
+				if k := key(o, oldCreds); k != "" {
+					oldCount[k]++
+				}
+			}
+			for _, n := range f.news {
+				if k := key(n, newCreds); k != "" {
+					newCount[k]++
+					newWith[k] = n
+				}
+			}
+			for _, o := range f.olds {
+				if _, done := pairs[o.ID]; done {
+					continue
+				}
+				k := key(o, oldCreds)
+				if k == "" || oldCount[k] != 1 || newCount[k] != 1 || taken[newWith[k].ID] {
+					continue
+				}
+				pair(o, newWith[k])
+			}
+		}
+		byUniqueKey(func(ln model.Line, _ model.Credentials) string {
+			if server, _ := lineEndpoint(ln); strings.TrimSpace(server) == "" {
+				return ""
+			}
+			return strings.ToLower(lineHostPort(ln))
+		})
+		byUniqueKey(func(ln model.Line, _ model.Credentials) string {
+			k := explicitLineIdentity(ln)
+			if k == (lineIdentityKey{}) {
+				return ""
+			}
+			return fmt.Sprintf("%+v", k)
+		})
+		byUniqueKey(lineSecret)
+
+		continuing := map[string]model.Line{} // new ID -> the old node it continues
 		for _, o := range f.olds {
-			if _, done := pairs[o.ID]; !done {
-				restOld = append(restOld, o)
+			if to, ok := pairs[o.ID]; ok {
+				continuing[to] = o
 			}
 		}
-		for _, n := range f.news {
-			if !taken[n.ID] {
-				restNew[n.ID] = true
+		for _, o := range f.olds {
+			if _, done := pairs[o.ID]; done {
+				continue
 			}
-		}
-		sameShape := len(restOld) == len(restNew)
-		for _, o := range restOld {
-			sameShape = sameShape && restNew[o.ID]
-		}
-		for _, o := range restOld {
-			holder, held := newByID[o.ID]
-			switch {
-			case sameShape:
-				pair(o, holder)
-			case held:
+			if holder, held := newByID[o.ID]; held {
 				plan.replaced[o.ID] = true
-				plan.warnings = append(plan.warnings, replacedLineWarning(o, holder, taken[holder.ID]))
+				prev, holderContinues := continuing[holder.ID]
+				holderName := holder.Name
+				if holderContinues && strings.TrimSpace(prev.Name) != "" {
+					holderName = prev.Name // the name keepUserLineNames gives it
+				}
+				plan.warnings = append(plan.warnings, replacedLineWarning(o, holder, holderName, holderContinues))
 			}
 		}
 
@@ -545,13 +663,14 @@ func planPositionalLineRemap(sourceID string, oldSourceLines, newLines []model.L
 }
 
 // replacedLineWarning tells the user that old left the subscription and holder, another node of the
-// same name, now has its place. holderContinues says whether holder is a node the library already
-// had (it keeps its own settings) or a new one.
-func replacedLineWarning(old, holder model.Line, holderContinues bool) string {
+// same name, now has its place. holderName is what holder is called in the library after the merge,
+// and holderContinues says whether holder is a node the library already had (it keeps its own
+// settings) or a new one.
+func replacedLineWarning(old, holder model.Line, holderName string, holderContinues bool) string {
 	msg := fmt.Sprintf("节点「%s」（%s）已从订阅中移除；订阅里同名的另一个节点「%s」（%s）接替了它在线路组和场景里的位置，原来指向它的地方现在会走这个节点，请核对",
-		old.Name, lineHostPort(old), holder.Name, lineHostPort(holder))
+		old.Name, lineHostPort(old), holderName, lineHostPort(holder))
 	var lost []string
-	if strings.TrimSpace(old.Name) != strings.TrimSpace(holder.Name) {
+	if strings.TrimSpace(old.Name) != strings.TrimSpace(holderName) {
 		lost = append(lost, fmt.Sprintf("名字「%s」", old.Name))
 	}
 	if !old.IsEnabled() {

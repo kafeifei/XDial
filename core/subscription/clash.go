@@ -216,6 +216,15 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		if warn != "" {
 			addWarning(warn)
 		}
+		// Mihomo's tfo / mptcp switch the dial options on; an explicit `udp: false` keeps UDP off the
+		// node (a missing udp is not read as false: most subscriptions leave it out).
+		if warn := applyNodeSwitches(&ln, nodeSwitches{
+			tfo:   mapBool(pm, "tfo"),
+			mptcp: mapBool(pm, "mptcp"),
+			noUDP: mapExplicitFalse(pm, "udp"),
+		}, "Clash"); warn != "" {
+			addWarning(warn)
+		}
 		checkSrv, checkPort := ln.Server, ln.ServerPort
 		if ln.Type == model.LineTypeWireGuard && checkSrv == "" && ln.WireGuard != nil && len(ln.WireGuard.Peers) > 0 {
 			checkSrv = ln.WireGuard.Peers[0].Server
@@ -1656,6 +1665,23 @@ func mapPort(m map[string]any, key string) uint16 {
 		return 0
 	}
 	return uint16(n)
+}
+
+// mapExplicitFalse reports whether key is present and spelled as false (a missing key, or a value
+// that is not a boolean, is not an explicit false).
+func mapExplicitFalse(m map[string]any, key string) bool {
+	switch x := m[key].(type) {
+	case bool:
+		return !x
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "false", "0", "no", "off":
+			return true
+		}
+	case int:
+		return x == 0
+	}
+	return false
 }
 
 func mapBool(m map[string]any, key string) bool {

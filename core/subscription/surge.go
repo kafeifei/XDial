@@ -92,6 +92,20 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		if warn != "" {
 			addWarning(warn)
 		}
+		// tfo=true switches TCP Fast Open on. udp-relay only applies to SOCKS5 and Shadowsocks (other
+		// protocols always relay UDP in Surge); it is not sing-box's UDP-over-TCP (which needs a
+		// sing-box compatible server), so only an explicit false is honoured, by keeping UDP off.
+		udpRelayOff := false
+		switch typ {
+		case "ss", "custom", "socks5", "socks5-tls":
+			udpRelayOff = surgeExplicitFalse(map[string]string{"udp-relay": surgeProxyOption(parts[1:], "udp-relay")}, "udp-relay")
+		}
+		if warn := applyNodeSwitches(&ln, nodeSwitches{
+			tfo:   parseSurgeBool(surgeProxyOption(parts[1:], "tfo")),
+			noUDP: udpRelayOff,
+		}, "Surge"); warn != "" {
+			addWarning(warn)
+		}
 		checkSrv, checkPort := ln.Server, ln.ServerPort
 		if ln.Type == model.LineTypeWireGuard && checkSrv == "" && ln.WireGuard != nil && len(ln.WireGuard.Peers) > 0 {
 			checkSrv = ln.WireGuard.Peers[0].Server
@@ -539,11 +553,6 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 			Server:     server,
 			ServerPort: port,
 			Method:     compiler.NormalizeShadowsocksMethod(method),
-		}
-		// Surge's udp-relay only says whether this proxy may carry UDP; it is not sing-box's
-		// UDP-over-TCP (which needs a sing-box compatible server). An explicit false turns UDP off.
-		if surgeExplicitFalse(kv, "udp-relay") {
-			ln.Network = "tcp"
 		}
 		if pw != "" {
 			ref := "cred:" + lineID

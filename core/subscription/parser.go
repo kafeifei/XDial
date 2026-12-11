@@ -104,6 +104,50 @@ func parseForMerge(lib *model.Library, content []byte, opts ParseOptions) (*Pars
 	return parseWithSourceID(content, opts, normalizeSourceID(opts))
 }
 
+// nodeSwitches are the per-node switches of a Clash or Surge node that sing-box has a dial option for.
+type nodeSwitches struct {
+	tfo   bool // TCP Fast Open: dial option tcp_fast_open
+	mptcp bool // Multipath TCP: dial option tcp_multi_path
+	noUDP bool // the node may not carry UDP: network "tcp"
+}
+
+// applyNodeSwitches carries sw over to ln. TCP Fast Open and Multipath TCP only concern the
+// protocols that dial their server over TCP (not Hysteria2, TUIC or WireGuard, which use UDP);
+// AnyTLS refuses TCP Fast Open, which is reported. "No UDP" is honoured by the protocols whose
+// sing-box outbound takes a network list and whose UDP relay Clash and Surge let a node switch off
+// (Shadowsocks, VMess, VLESS, Trojan, SOCKS); HTTP and SSH carry no UDP anyway. format names the
+// subscription format in the warning.
+func applyNodeSwitches(ln *model.Line, sw nodeSwitches, format string) string {
+	var warn string
+	setExtra := func(key string) {
+		if ln.Extra == nil {
+			ln.Extra = map[string]any{}
+		}
+		ln.Extra[key] = true
+	}
+	switch ln.Type {
+	case model.LineTypeShadowsocks, model.LineTypeVMess, model.LineTypeVLESS, model.LineTypeTrojan,
+		model.LineTypeSOCKS, model.LineTypeHTTP, model.LineTypeSSH, model.LineTypeAnyTLS:
+		if sw.tfo {
+			if ln.Type == model.LineTypeAnyTLS {
+				warn = fmt.Sprintf("%s 节点 %q 开启了 TCP Fast Open，AnyTLS 与它不兼容，已忽略这一项", format, ln.Name)
+			} else {
+				setExtra("tcp_fast_open")
+			}
+		}
+		if sw.mptcp {
+			setExtra("tcp_multi_path")
+		}
+	}
+	if sw.noUDP {
+		switch ln.Type {
+		case model.LineTypeShadowsocks, model.LineTypeVMess, model.LineTypeVLESS, model.LineTypeTrojan, model.LineTypeSOCKS:
+			ln.Network = "tcp"
+		}
+	}
+	return warn
+}
+
 // flushPendingGroupDetours gives up on the front proxies that are still pending and reports them.
 func (res *ParseResult) flushPendingGroupDetours() {
 	for _, p := range res.pendingGroupDetours {

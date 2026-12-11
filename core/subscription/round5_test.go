@@ -236,9 +236,10 @@ func TestDuplicateNameInsertionKeepsStateWithItsNode(t *testing.T) {
 	noRenameClaims(t, "insertion", report)
 }
 
-// Same-named nodes that swap places, and same-named nodes the provider moved to other servers (the
-// list keeping its shape), keep the user's names and disabled states without a warning; so does a
-// node whose name the subscription lists only once when it moves to another server.
+// Same-named nodes that swap places keep the user's names and disabled states without a warning; so
+// does a node whose name the subscription lists only once when it moves to another server. Same-named
+// nodes that all moved to other servers with nothing else to recognize them by are not matched by
+// their position: they come in as new nodes and the user is told what was dropped.
 func TestDuplicateNameSwapAndMoveKeepState(t *testing.T) {
 	lib, creds, src := importDupFixture(t, dupNameSubAB+"trojan://pw@s.example.com:443?sni=s.example.com#SG\n")
 	editLine(lib, "a.example.com", func(ln *model.Line) { ln.Name = "我的A"; ln.Enabled = model.BoolPtr(false) })
@@ -269,13 +270,12 @@ func TestDuplicateNameSwapAndMoveKeepState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := lineOnServer(t, moved, "a2.example.com"); a.Name != "我的A" || a.IsEnabled() {
-		t.Errorf("move: a keeps its state: %+v", a)
+	for _, server := range []string{"a2.example.com", "b2.example.com"} {
+		if ln := lineOnServer(t, moved, server); ln.Name != "HK" || !ln.IsEnabled() {
+			t.Errorf("move: %s is a new node and inherits nothing: %+v", server, ln)
+		}
 	}
-	if b := lineOnServer(t, moved, "b2.example.com"); b.Name != "我的B" || !b.IsEnabled() {
-		t.Errorf("move: b keeps its state: %+v", b)
-	}
-	if len(report.Warnings) != 0 {
-		t.Errorf("move: nothing was lost: %v", report.Warnings)
+	if !containsWarning(report.Warnings, "节点「我的A」（a.example.com:443）已从订阅中移除") || !containsWarning(report.Warnings, "节点「我的B」（b.example.com:443）已从订阅中移除") {
+		t.Errorf("move: what was dropped must be reported: %v", report.Warnings)
 	}
 }

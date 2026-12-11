@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -144,7 +145,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 		if !res.defaultGroups {
 			declared = append(append([]model.LineGroup(nil), res.Groups...), groupHints...)
 		}
-		remap = remapLegacySourceIDs(outLib, src, oldSourceLines, newLines, declared)
+		remap = remapLegacySourceIDs(outLib, src, oldSourceLines, newLines, declared, creds, res.Credentials)
 		remap.settleOldLineIDs(oldSourceLineIDs)
 		keepUserLineNames(newLines, oldSourceLines, remap)
 	}
@@ -459,7 +460,7 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 
 	// A source migrated by an earlier build gets its nodes and groups renamed to the stable IDs
 	// first, so that everything below matches them like any other source's.
-	remap := remapLegacySourceIDs(outLib, *existingSrc, oldSourceLines, newLines, declaredGroups)
+	remap := remapLegacySourceIDs(outLib, *existingSrc, oldSourceLines, newLines, declaredGroups, creds, res.Credentials)
 	remap.settleOldLineIDs(oldSourceLineIDs)
 	keepUserLineNames(newLines, oldSourceLines, remap)
 
@@ -1149,6 +1150,21 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 			return "已不存在"
 		}
 	}
+	// reselect points a selector group whose selection is no longer among its usable members at
+	// its first usable member (or at nothing), and tells the user which node was given up and why.
+	reselect := func(grp *model.LineGroup, effective []string) {
+		if grp.Selected == "" || slices.Contains(effective, grp.Selected) {
+			return
+		}
+		old := grp.Selected
+		grp.Selected = ""
+		if len(effective) > 0 {
+			grp.Selected = effective[0]
+			warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，已改选「%s」", grp.Name, names.target(old), unusableReason(old), names.target(grp.Selected)))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("线路组「%s」原来选中的「%s」%s，组里已没有可选的节点", grp.Name, names.target(old), unusableReason(old)))
+		}
+	}
 	// A line that loses its front proxy connects to its server directly from then on; that is only
 	// worth a warning for a line that is in use at all.
 	dropDetour := func(i int, target string) {
@@ -1281,22 +1297,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 			effective = effectiveGroupMembersFromIndex(*grp, enabledBySource)
 		}
 
-		if grp.Selected != "" {
-			stillValid := false
-			for _, m := range effective {
-				if m == grp.Selected {
-					stillValid = true
-					break
-				}
-			}
-			if !stillValid {
-				if len(effective) > 0 {
-					grp.Selected = effective[0]
-				} else {
-					grp.Selected = ""
-				}
-			}
-		}
+		reselect(grp, effective)
 	}
 
 	groupByID := make(map[string]model.LineGroup, len(lib.Groups))
@@ -1363,24 +1364,8 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) []string {
 		}
 		grp.Members = kept
 		groupByID[grp.ID] = *grp
-		effective := effectiveGroupMembersFromIndex(*grp, enabledBySource)
-		if grp.Selected != "" {
-			found := false
-			for _, m := range effective {
-				if m == grp.Selected {
-					found = true
-					break
-				}
-			}
-			if !found {
-				if len(effective) > 0 {
-					grp.Selected = effective[0]
-				} else {
-					grp.Selected = ""
-				}
-				groupByID[grp.ID] = *grp
-			}
-		}
+		reselect(grp, effectiveGroupMembersFromIndex(*grp, enabledBySource))
+		groupByID[grp.ID] = *grp
 	}
 
 	// Clean any line extra.detour pointing to an unusable/empty group.
