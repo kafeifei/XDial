@@ -236,15 +236,14 @@ public struct TVRootView: View {
         }
     }
 
-    /// 清单关闭（点按钮或按返回键都算）。订阅警告看过就清；
-    /// 期间若又来了新一轮警告（比如自动更新），那一份留给用户下次再看。
+    /// 清单关闭（点按钮或按返回键都算）。订阅警告看过就清：只清这份清单里列出的那几条（共享的
+    /// `clearSubscriptionWarningReport(report)`），期间自动更新新加的、别的来源的警告都留着，横幅接着显示下一份。
     private func warningListClosed(_ list: TVWarningList) {
         if case .subscriptionNotes(let report) = list.origin, store.lastSubscriptionNotes == report {
             store.clearSubscriptionNotes()
         }
-        if case .subscriptionReport(let report) = list.origin,
-           store.lastSubscriptionWarningReport == report {
-            store.clearSubscriptionWarningReport()
+        if case .subscriptionReport(let report) = list.origin {
+            store.clearSubscriptionWarningReport(report)
         }
     }
 
@@ -1277,13 +1276,14 @@ private struct TVSharedBannersView: View {
                 }
 
                 if let report = subscriptionWarningReport {
+                    // 每个来源一份警告，横幅显示最新那份；关掉（只去掉这份里显示过的）后下一份接着显示。
                     messageBanner(
-                        text: "来源「\(report.sourceName)」这次\(tvSubscriptionOperationName(report.operation))有 \(report.warnings.count) 条警告",
+                        text: tvSubscriptionWarningBannerText(report, among: store.subscriptionWarningReports),
                         symbol: "exclamationmark.bubble.fill",
                         tint: XDialTheme.connecting,
                         actionTitle: "查看全部 \(report.warnings.count) 条警告",
                         onAction: { activeSheet = .warnings(.subscriptionReport(report)) },
-                        onClose: { store.clearSubscriptionWarningReport() }
+                        onClose: { store.clearSubscriptionWarningReport(report) }
                     )
                     .focusSection()
                 }
@@ -1461,6 +1461,44 @@ private struct TVSharedBannersView: View {
 //
 // 线路类型、线路组模式、来源类型、端点状态的中文叫法都用共享层的映射（`XDialConstants.*DisplayName`、
 // `typeDisplayName` / `modeDisplayName` / `kindDisplayName` / `statusDescription`），这里不再各写一份。
+
+/// 订阅警告横幅的整句：`report`（最新那份）这次有几条警告；`reports`（各来源一份）里另有别的来源也有警告时
+/// 接一句「另有 N 个来源有警告」，关掉这份后下一份接着显示。
+private func tvSubscriptionWarningBannerText(_ report: SubscriptionWarningReport, among reports: [SubscriptionWarningReport]) -> String {
+    let text = "来源「\(report.sourceName)」这次\(tvSubscriptionOperationName(report.operation))有 \(report.warnings.count) 条警告"
+    let others = reports.filter { $0.sourceID != report.sourceID && !$0.warnings.isEmpty }.count
+    return others > 0 ? text + "；另有 \(others) 个来源有警告，关掉这条后接着显示" : text
+}
+
+/// 这次导入真正交给 store 的来源名称和订阅地址。「导入」按钮和名称框下方的提示用同一份，提示说的就是导入会做的。
+/// - 订阅地址（URL 导入）：去掉首尾空白、过了共享的格式检查才算；空的或格式不对时导入不会发生，返回 nil。
+///   文本导入没有地址（去向只看名称）。
+/// - 名称：填了就用填的（去掉首尾空白）；没填时 URL 导入用地址的主机名，其余自动起一个没有来源用过的名字
+///  （共享的 `XDialImportCopy.unusedSourceName`：「导入订阅」「导入订阅 2」…）。不能按来源个数编号：删过来源后
+///   会和已有来源同名，导入就落进那个来源、整批替换它的线路。主机名照用：同一订阅地址本来就是更新原来源，
+///   会落进已有来源的情况由名称框下方的提示说明（`XDialImportCopy.existingSource`）。
+private func tvImportTarget(
+    isURLImport: Bool,
+    typedName: String,
+    urlInput: String,
+    in library: XDialLibrary
+) -> (name: String, url: String?)? {
+    let name = typedName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard isURLImport else {
+        return (name.isEmpty ? XDialImportCopy.unusedSourceName(base: "导入订阅", in: library) : name, nil)
+    }
+    let url = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !url.isEmpty, XDialEditorValidation.httpURLProblem(url, label: "订阅地址") == nil else {
+        return nil
+    }
+    if !name.isEmpty {
+        return (name, url)
+    }
+    if let host = URL(string: url)?.host, !host.isEmpty {
+        return (host, url)
+    }
+    return (XDialImportCopy.unusedSourceName(base: "导入订阅", in: library), url)
+}
 
 private func tvSubscriptionOperationName(_ operation: SubscriptionWarningReport.Operation) -> String {
     switch operation {
@@ -2268,6 +2306,16 @@ private struct TVSubscriptionsTabView: View {
             }
 
             TextField("来源名称（例如 公司 / 机场，留空自动命名）", text: $subscriptionName)
+            // 这次导入会落进已有来源（同名、同一订阅地址等）时，导入前说清楚：会整批替换那个来源的线路。
+            // 名称和地址就是「导入」会交出去的那份（`tvImportTarget`）：留空时按自动起的名字或主机名算。
+            if let existing = tvImportTarget(
+                isURLImport: importMode == .url,
+                typedName: subscriptionName,
+                urlInput: subscriptionURL,
+                in: store.library
+            ).flatMap({ XDialImportCopy.existingSource(forImportNamed: $0.name, url: $0.url, in: store.library) }) {
+                TVFormFeedbackRow(message: existing.note, style: .note)
+            }
 
             if importMode == .url {
                 TextField("订阅 URL（http:// 或 https://）", text: $subscriptionURL)
@@ -2681,21 +2729,21 @@ private struct TVSubscriptionsTabView: View {
             cleanPayload = normalizedTextPayload(trimmedPayload)
         }
 
-        let customName = subscriptionName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName: String
-        if !customName.isEmpty {
-            resolvedName = customName
-        } else if importMode == .url, let host = URL(string: cleanPayload)?.host, !host.isEmpty {
-            resolvedName = host
-        } else {
-            resolvedName = "导入订阅 \(store.library.sources.count + 1)"
-        }
+        // 名称和地址与名称框下方的提示（`existingSource`）用同一份：提示说的就是这次导入会做的。
+        guard let target = tvImportTarget(
+            isURLImport: importMode == .url,
+            typedName: subscriptionName,
+            urlInput: subscriptionURL,
+            in: store.library
+        ) else { return }
+        let resolvedName = target.name
 
         do {
             // 导入后要不要启用导入结果由共享层统一决定（见 `postImportHint`），界面不再自己判断。
-            if importMode == .url {
+            // 只有 URL 导入有地址（`tvImportTarget`）。
+            if let url = target.url {
                 try await store.importSubscription(
-                    fromURL: cleanPayload,
+                    fromURL: url,
                     name: resolvedName,
                     linesOnly: importLinesOnly,
                     activateAfterImport: true

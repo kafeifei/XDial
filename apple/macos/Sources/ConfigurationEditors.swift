@@ -45,6 +45,12 @@ struct SubscriptionImportSheet: View {
                             .multilineTextAlignment(.leading)
                             .textFieldStyle(.roundedBorder)
                         EditorProblemCaption(problems, .name)
+                        if let existing = existingSourceImport {
+                            Label(existing.note, systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption)
+                                .foregroundStyle(XDialTheme.connecting)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 
@@ -145,6 +151,23 @@ struct SubscriptionImportSheet: View {
         )
         let shared = XDialEditorValidation.problems(for: source, in: store.library)
         return mergingInputProblems(problems, with: shared, supersededFields: [.url])
+    }
+
+    /// The source in the library this import would UPDATE instead of making a new one, with what that does
+    /// (`XDialImportCopy.existingSource`), from the name and link exactly as `performImport` hands them on.
+    /// By link: only once one is typed (the import needs it, and it alone decides the source). Pasted
+    /// text: by the name, only once one is typed (the import needs a name here).
+    private var existingSourceImport: XDialImportCopy.ExistingSourceImport? {
+        let cleanName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch mode {
+        case .url:
+            let cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanURL.isEmpty else { return nil }
+            return XDialImportCopy.existingSource(forImportNamed: cleanName, url: cleanURL, in: store.library)
+        case .text:
+            guard !cleanName.isEmpty else { return nil }
+            return XDialImportCopy.existingSource(forImportNamed: cleanName, url: nil, in: store.library)
+        }
     }
 
     private func performImport() async {

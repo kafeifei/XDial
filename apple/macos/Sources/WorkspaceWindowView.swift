@@ -64,6 +64,8 @@ public struct WorkspaceWindowView: View {
     @State private var scenarioNameDraft = ""
     @State private var showSubscriptionImport = false
     @State private var showFileImporter = false
+    /// A file read for "导入文件" whose name lands in a source that is already there: asked about first.
+    @State private var pendingFileImport: FileImportCollision?
     @State private var editingSource: XDialSource?
     @State private var editingLine: LineSheetTarget?
     @State private var editingGroup: GroupSheetTarget?
@@ -168,8 +170,10 @@ public struct WorkspaceWindowView: View {
         /// What closing the sheet marks as read in the store.
         enum ReadReport {
             case none
-            /// `AppStore.lastSubscriptionWarningReport`.
-            case subscriptionWarnings
+            /// The source's report the sheet showed: only those warnings are dismissed
+            /// (`AppStore.clearSubscriptionWarningReport(_:)`); what an automatic update added meanwhile,
+            /// and the other sources' reports, stay.
+            case subscriptionWarnings(SubscriptionWarningReport)
             /// `AppStore.lastSubscriptionNotes`.
             case subscriptionNotes
         }
@@ -247,6 +251,7 @@ public struct WorkspaceWindowView: View {
     private var isPresentingOtherModal: Bool {
         showSubscriptionImport
             || showFileImporter
+            || pendingFileImport != nil
             || editingSource != nil
             || editingLine != nil
             || editingGroup != nil
@@ -495,7 +500,7 @@ public struct WorkspaceWindowView: View {
                 Button("查看线路") {
                     selectedSection = .linesAndSources
                 }
-                .help("线路列表里标着“需重新填写密码”的就是要补填的线路；订阅来的线路刷新所属来源即可")
+                .help(followUp.viewLinesHelp)
             }
             Button("关闭") {
                 recovery.dismissCredentialResetFollowUp()
@@ -561,24 +566,34 @@ public struct WorkspaceWindowView: View {
         return "\(warningText) · 迁移于 \(date.formatted(date: .abbreviated, time: .shortened))"
     }
 
+    /// The newest source's warnings (`AppStore.subscriptionWarningReports` keeps one report per source);
+    /// closing it, or its list, dismisses what it showed, and the next source's report takes its place.
     private func subscriptionWarningBar(_ report: SubscriptionWarningReport) -> some View {
-        HStack(spacing: 10) {
+        let otherSources = store.subscriptionWarningReports.count - 1
+        return HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(XDialTheme.connecting)
             Text("订阅「\(report.sourceName)」\(Self.operationLabel(report.operation))时有 \(report.warnings.count) 条警告")
                 .font(.callout)
                 .lineLimit(1)
+            if otherSources > 0 {
+                Text("另有 \(otherSources) 个来源有警告")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .help("关闭这一份后，接着显示下一个来源的警告")
+            }
             Spacer(minLength: 8)
             Button("查看全部 \(report.warnings.count) 条警告") {
                 presentedWarningList = WarningListContent(
                     title: "订阅警告",
                     subtitle: "「\(report.sourceName)」\(Self.operationLabel(report.operation))时产生，共 \(report.warnings.count) 条",
                     warnings: report.warnings,
-                    clearsOnClose: .subscriptionWarnings
+                    clearsOnClose: .subscriptionWarnings(report)
                 )
             }
             Button("关闭") {
-                store.clearSubscriptionWarningReport()
+                store.clearSubscriptionWarningReport(report)
             }
             .buttonStyle(.borderless)
         }
@@ -737,8 +752,8 @@ public struct WorkspaceWindowView: View {
                         switch content.clearsOnClose {
                         case .none:
                             break
-                        case .subscriptionWarnings:
-                            store.clearSubscriptionWarningReport()
+                        case .subscriptionWarnings(let report):
+                            store.clearSubscriptionWarningReport(report)
                         case .subscriptionNotes:
                             store.clearSubscriptionNotes()
                         }
@@ -905,6 +920,31 @@ public struct WorkspaceWindowView: View {
                 allowsMultipleSelection: false
             ) { result in
                 handleImportedFile(result)
+            }
+            .confirmationDialog(
+                pendingFileImport?.title ?? "导入文件",
+                isPresented: Binding(
+                    get: { pendingFileImport != nil },
+                    set: { if !$0 { pendingFileImport = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingFileImport
+            ) { collision in
+                // Replaces that source's lines with the file's (what the note says).
+                Button(collision.updateTitle, role: .destructive) {
+                    pendingFileImport = nil
+                    importFileContent(collision.data, fileName: collision.fileName, as: collision.importName, updatingExisting: true)
+                }
+                // Checked again before importing: a name that got taken meanwhile is asked about as well.
+                Button(collision.separateTitle) {
+                    pendingFileImport = nil
+                    importFileContent(collision.data, fileName: collision.fileName, as: collision.separateName)
+                }
+                Button("取消", role: .cancel) {
+                    pendingFileImport = nil
+                }
+            } message: { collision in
+                Text(collision.existing.note)
             }
     }
 
@@ -3272,8 +3312,7 @@ public struct WorkspaceWindowView: View {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            let fallbackName = url.deletingPathExtension().lastPathComponent
-            let cleanName = fallbackName.isEmpty ? "本地导入" : fallbackName
+            let importName = Self.fileImportName(for: url)
             Task { @MainActor in
                 do {
                     let data = try await Task.detached(priority: .userInitiated) {
@@ -3283,12 +3322,7 @@ public struct WorkspaceWindowView: View {
                         }
                         return try Data(contentsOf: url)
                     }.value
-                    _ = try await store.importSubscriptionAsync(
-                        content: data,
-                        name: cleanName,
-                        sourceURL: nil,
-                        activateAfterImport: true
-                    )
+                    importFileContent(data, fileName: url.lastPathComponent, as: importName)
                 } catch {
                     actionError = error.localizedDescription
                 }
@@ -3296,6 +3330,75 @@ public struct WorkspaceWindowView: View {
         case .failure(let error):
             actionError = error.localizedDescription
         }
+    }
+
+    /// Imports a file's content under `importName`, unless that name lands in a source the library already
+    /// has (`XDialImportCopy.existingSource`, checked against the library as it is now): the import would
+    /// replace that source's lines, so the user is asked first (`pendingFileImport`). `updatingExisting`:
+    /// the user chose to update it.
+    private func importFileContent(_ data: Data, fileName: String, as importName: String, updatingExisting: Bool = false) {
+        actionError = nil
+        if !updatingExisting,
+           let collision = Self.fileImportCollision(data: data, fileName: fileName, importName: importName, in: store.library) {
+            pendingFileImport = collision
+            return
+        }
+        Task { @MainActor in
+            do {
+                _ = try await store.importSubscriptionAsync(
+                    content: data,
+                    name: importName,
+                    sourceURL: nil,
+                    activateAfterImport: true
+                )
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
+    }
+
+    /// The source name "导入文件" imports `url` under, exactly as handed to the import (which trims it):
+    /// the file's name without its extension, trimmed; "本地导入" when nothing is left.
+    fileprivate nonisolated static func fileImportName(for url: URL) -> String {
+        let name = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "本地导入" : name
+    }
+
+    /// What to ask before importing a file under `importName`, `nil` when that makes a new source. The
+    /// way to a new source is a name no source has and whose ID none has (`unusedSourceName`).
+    fileprivate nonisolated static func fileImportCollision(
+        data: Data,
+        fileName: String,
+        importName: String,
+        in library: XDialLibrary
+    ) -> FileImportCollision? {
+        guard let existing = XDialImportCopy.existingSource(forImportNamed: importName, url: nil, in: library) else {
+            return nil
+        }
+        return FileImportCollision(
+            data: data,
+            fileName: fileName,
+            importName: importName,
+            existing: existing,
+            separateName: XDialImportCopy.unusedSourceName(base: importName, in: library)
+        )
+    }
+
+    /// A file "导入文件" read whose import name lands in an existing source, and the two ways on.
+    fileprivate struct FileImportCollision {
+        let data: Data
+        /// The file's name as picked ("config.yaml"), for the dialog's title.
+        let fileName: String
+        /// The name the import uses (`fileImportName`).
+        let importName: String
+        /// The source it lands in, and what importing into it does (`note`).
+        let existing: XDialImportCopy.ExistingSourceImport
+        /// A name that makes a new source instead.
+        let separateName: String
+
+        var title: String { "导入文件「\(fileName)」" }
+        var updateTitle: String { "更新「\(existing.source.name)」" }
+        var separateTitle: String { "另建为「\(separateName)」" }
     }
 }
 

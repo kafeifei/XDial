@@ -588,7 +588,12 @@ struct IOSConfigView: View {
                     let baseName = url.deletingPathExtension().lastPathComponent
                     pendingFileImport = IOSImportedFile(
                         fileName: url.lastPathComponent,
-                        suggestedName: baseName.isEmpty ? "本地导入" : baseName,
+                        // Never the name of a source already there (two providers' "config.yaml" would land in
+                        // one source, the second replacing the first's lines): "config", else "config 2"…
+                        suggestedName: XDialImportCopy.unusedSourceName(
+                            base: baseName.isEmpty ? "本地导入" : baseName,
+                            in: store.library
+                        ),
                         data: data
                     )
                 } catch {
@@ -1850,12 +1855,43 @@ private struct IOSSubscriptionImportSheet: View {
     }
 
     private var hasRequiredInput: Bool {
-        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard !importName.isEmpty else { return false }
         if file != nil {
             return true
         }
         let payload = useText ? rawText : url
         return !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The source name `runImport` hands to the import. Never empty when it runs (`hasRequiredInput`).
+    private var importName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The subscription link `runImport` hands to the import, `nil` for content (a file, pasted text).
+    private var importLink: String? {
+        file == nil && !useText ? url.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+    }
+
+    /// What importing as filled in now does to a source already in the library (the shared rule, which is the
+    /// core's: the same link, else the source ID the link or the name gives), from exactly what `runImport` would
+    /// hand over: such an import UPDATES that source (its lines replaced by the new ones) instead of making a new
+    /// one, said under the name field before it happens. Nothing while the import could not run anyway (no name;
+    /// no link yet when importing by link: the name alone does not decide then).
+    private var existingSourceNote: String? {
+        guard !importName.isEmpty else { return nil }
+        if let link = importLink, link.isEmpty { return nil }
+        return XDialImportCopy.existingSource(forImportNamed: importName, url: importLink, in: store.library)?.note
+    }
+
+    @ViewBuilder
+    private var existingSourceRow: some View {
+        if let note = existingSourceNote {
+            Label(note + "。", systemImage: "arrow.triangle.2.circlepath")
+                .font(.caption)
+                .foregroundStyle(XDialTheme.connecting)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private static let activationNote = "配置库里还只有未改动的默认场景时，导入后会自动选用导入的结果；否则不改当前选中的场景。"
@@ -1935,6 +1971,7 @@ private struct IOSSubscriptionImportSheet: View {
     private func fileSection(_ file: IOSImportedFile) -> some View {
         Section {
             TextField("来源名称", text: $name)
+            existingSourceRow
             LabeledContent("文件", value: file.fileName)
             LabeledContent("大小", value: file.data.count.formatted(.byteCount(style: .file)))
         } footer: {
@@ -1945,6 +1982,7 @@ private struct IOSSubscriptionImportSheet: View {
     private var linkOrTextSection: some View {
         Section {
             TextField("来源名称", text: $name)
+            existingSourceRow
             Toggle("粘贴文本而非链接", isOn: $useText)
             if useText {
                 TextEditor(text: $rawText)
@@ -1970,7 +2008,8 @@ private struct IOSSubscriptionImportSheet: View {
     private func runImport() async {
         defer { isImporting = false }
         errorMessage = nil
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The very values `existingSourceNote` was worked out from.
+        let cleanName = importName
         // Only the input of the selected way in is used; the others never leak into the source.
         var content: Data?
         var cleanURL = ""
@@ -1979,7 +2018,7 @@ private struct IOSSubscriptionImportSheet: View {
         } else if useText {
             content = Data(rawText.utf8)
         } else {
-            cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanURL = importLink ?? ""
             if let problem = XDialEditorValidation.httpURLProblem(cleanURL, label: "订阅链接") {
                 errorMessage = problem
                 return
@@ -2128,6 +2167,8 @@ private struct IOSLineEditorSheet: View {
     /// library still holds exactly that, what is left to fix is the subscription's own line
     /// (`XDialEditorInputs.messageAfterRefresh`), and refreshing again is not offered.
     @State private var lineAfterFormRefresh: (line: XDialLine, sourceName: String)?
+    /// "刷新订阅" from this form removed the line: the subscription's name. Said at the top (`removedByRefreshText`).
+    @State private var lineRemovedByRefreshFrom: String?
 
     /// In the order of the protocol picker; shown by their shared display names.
     private static let supportedLineTypes: [String] = [
@@ -2459,6 +2500,8 @@ private struct IOSLineEditorSheet: View {
         // Next to the inputs: what this form can fix (the shared `XDialEditorInputs.iPhoneCanFix`). The rest is
         // listed in `otherProblemsSection` with where to fix it.
         let problems = allProblems.filter { XDialEditorInputs.iPhoneCanFix($0, lineType: type) }
+        // "还需要修改": what this page cannot fix (lost secrets without an input are listed from the start).
+        let otherProblems = showsProblems ? allProblems : checkedProblems.filter(Self.isLostSecretProblem)
         return NavigationStack {
             Form {
                 if existingLine != nil, currentLine == nil {
@@ -2479,9 +2522,11 @@ private struct IOSLineEditorSheet: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                } else if let subscriptionRefreshStatus {
+                } else if let status = (currentLine == nil ? lineRemovedByRefreshFrom : nil)
+                            .map({ removedByRefreshText(sourceName: $0, otherProblems: otherProblems) })
+                            ?? subscriptionRefreshStatus {
                     Section {
-                        Label(subscriptionRefreshStatus, systemImage: "arrow.clockwise")
+                        Label(status, systemImage: "arrow.clockwise")
                             .font(.callout)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -2522,7 +2567,7 @@ private struct IOSLineEditorSheet: View {
                     detourRows(problems)
                 }
 
-                otherProblemsSection(showsProblems ? allProblems : checkedProblems.filter(Self.isLostSecretProblem))
+                otherProblemsSection(otherProblems)
                 protocolChangeNotes
 
                 if type == XDialConstants.lineTypeOpenConnect {
@@ -3113,6 +3158,17 @@ private struct IOSLineEditorSheet: View {
         ).message
     }
 
+    /// What "刷新订阅" from this form says once it removed the line, under the "no longer in the library" notice (which
+    /// says what a save does now: a new manual line). The subscription no longer has a node by the line's name: maybe it
+    /// only renamed it (`XDialEditorInputs.messageAfterRefresh(lineRemoved: true)`). Where "还需要修改" is shown, its
+    /// footer is that very sentence, and the status only says the refresh is done.
+    private func removedByRefreshText(sourceName: String, otherProblems: [XDialEditorProblem]) -> String {
+        if !Self.notOnThisDevice(otherProblems, lineType: type).isEmpty {
+            return "订阅「\(sourceName)」已刷新。"
+        }
+        return "订阅「\(sourceName)」已刷新，里面已经没有叫这个名字的节点；如果只是订阅给它改了名，它会以新名字出现在线路列表里。"
+    }
+
     /// "刷新订阅「X」": spins only for this form's own refresh; any other work of the store (a refresh from the source
     /// list, an import, a connection) only keeps it from being pressed.
     private func refreshSubscriptionButton(_ offer: (sourceID: String, sourceName: String)) -> some View {
@@ -3197,6 +3253,7 @@ private struct IOSLineEditorSheet: View {
         let beforeSecrets = before.map { XDialEditorReload.storedSecrets(of: $0, in: store.credentials) }
         subscriptionRefreshStatus = nil
         lineAfterFormRefresh = nil
+        lineRemovedByRefreshFrom = nil
         errorMessage = nil
         refreshingSourceName = sourceName
         Task { @MainActor in
@@ -3205,7 +3262,7 @@ private struct IOSLineEditorSheet: View {
                 _ = try await store.refreshSubscription(sourceID: sourceID)
                 guard !isClosing else { return }
                 guard let after = currentLine else {
-                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，里面已经没有这条线路。"
+                    lineRemovedByRefreshFrom = sourceName
                     return
                 }
                 let changed = after != before

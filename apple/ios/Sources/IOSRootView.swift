@@ -735,7 +735,8 @@ private struct IOSGlobalStatusBar: View {
     /// Set only while this bar's own "应用" is running; `store.isBusy` alone also covers imports and refreshes.
     @State private var isApplying = false
     @State private var shownWarningReport: IOSSubscriptionWarningPresentation?
-    /// The report the open sheet is showing, so closing it only clears that one (not a newer report).
+    /// The report the open sheet is showing, so closing it only clears what it showed (not another source's report,
+    /// nor warnings an automatic update added meanwhile).
     @State private var viewedWarningReport: SubscriptionWarningReport?
     /// Same for the notes ("提示") of an import / refresh, shown in the same sheet.
     @State private var viewedNotesReport: SubscriptionNotesReport?
@@ -801,9 +802,9 @@ private struct IOSGlobalStatusBar: View {
             }
         }
         .sheet(item: $shownWarningReport, onDismiss: {
-            // Seen in full: drop it, unless a newer report replaced it meanwhile.
-            if let viewed = viewedWarningReport, store.lastSubscriptionWarningReport == viewed {
-                store.clearSubscriptionWarningReport()
+            // Seen in full: drop what it showed; the next source's report (if any) takes the row.
+            if let viewed = viewedWarningReport {
+                store.clearSubscriptionWarningReport(viewed)
             }
             if let viewed = viewedNotesReport, store.lastSubscriptionNotes == viewed {
                 store.clearSubscriptionNotes()
@@ -876,9 +877,11 @@ private struct IOSGlobalStatusBar: View {
     }
 
     /// The notice only quotes the first two warnings and fades after a few seconds; this row stays until the
-    /// user has looked at the full list or dismisses it.
+    /// user has looked at the full list or dismisses it. One source's report at a time (the newest); closing it
+    /// brings up the next source's, and the row says how many more sources have warnings.
     private func subscriptionWarningRow(_ report: SubscriptionWarningReport) -> some View {
-        HStack(alignment: .center, spacing: 8) {
+        let otherSources = max(0, store.subscriptionWarningReports.count - 1)
+        return HStack(alignment: .center, spacing: 8) {
             Image(systemName: "exclamationmark.bubble.fill")
                 .font(.caption)
                 .foregroundStyle(XDialTheme.connecting)
@@ -886,6 +889,11 @@ private struct IOSGlobalStatusBar: View {
                 Text(Self.warningHeadline(report))
                     .font(.caption)
                     .lineLimit(2)
+                if otherSources > 0 {
+                    Text("另有 \(otherSources) 个来源有警告，关掉这条后接着显示。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Button(report.warnings.count > 1 ? "查看全部 \(report.warnings.count) 条警告" : "查看警告") {
                     viewedWarningReport = report
                     shownWarningReport = IOSSubscriptionWarningPresentation(content: .warnings(report))
@@ -895,10 +903,11 @@ private struct IOSGlobalStatusBar: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Button("关闭") {
-                store.clearSubscriptionWarningReport()
+                store.clearSubscriptionWarningReport(report)
             }
             .font(.caption.weight(.semibold))
             .buttonStyle(.borderless)
+            .accessibilityLabel("关闭订阅「\(report.sourceName)」的警告")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

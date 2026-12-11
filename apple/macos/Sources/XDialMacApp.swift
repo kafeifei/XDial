@@ -203,7 +203,7 @@ public final class LibraryRecoveryModel {
         return CredentialResetFollowUp(
             backupAccount: backupAccount,
             missing: store.linesMissingCredentials,
-            sources: store.library.sources
+            library: store.library
         )
     }
 
@@ -239,26 +239,47 @@ public final class LibraryRecoveryModel {
 
 /// The lines still missing a secret after the damaged credentials were reset, and how to get each kind
 /// back. Built from `AppStore.linesMissingCredentials` every time it is shown, so it shrinks as lines are
-/// filled in. A line from a subscription gets its secret back by refreshing its source.
+/// filled in. Sorted by the shared remedy on the Mac (`XDialEditorInputs.remedy(for:in:on: .mac)`): a line
+/// of a subscription with a link gets its secret back when that subscription is refreshed, which also
+/// puts back what was changed on this Mac in that subscription's lines (the shared caveat). Every other
+/// line (added by hand, imported from text or a file, migrated from the old app) is filled in again in its
+/// editor: the Mac edits every field, and importing again would make another source or bring nothing.
 struct CredentialResetFollowUp: Equatable {
     let backupAccount: String
     let missing: [XDialLine]
-    /// Names of the sources the subscription lines among `missing` come from, in library order.
-    let sourceNames: [String]
-    let manualCount: Int
-    let sourcedCount: Int
+    /// Names of the subscriptions (sources with a link) the lines refreshed back come from, in library order.
+    let subscriptionNames: [String]
+    /// What refreshing those subscriptions also does (the shared `LineRemedy.caveat`), `nil` for none.
+    let refreshCaveat: String?
+    /// Lines a refresh of their subscription gets back.
+    let subscriptionCount: Int
+    /// Lines filled in again in the line editor.
+    let fillInCount: Int
 
-    init?(backupAccount: String, missing: [XDialLine], sources: [XDialSource]) {
+    init?(backupAccount: String, missing: [XDialLine], library: XDialLibrary) {
         guard !missing.isEmpty else {
             return nil
         }
         self.backupAccount = backupAccount
         self.missing = missing
-        let sourced = missing.filter { !($0.sourceID ?? "").isEmpty }
-        let sourceIDs = Set(sourced.compactMap(\.sourceID))
-        sourceNames = sources.filter { sourceIDs.contains($0.id) }.map(\.name)
-        sourcedCount = sourced.count
-        manualCount = missing.count - sourced.count
+        var subscriptionIDs: Set<String> = []
+        var caveat: String?
+        var refreshed = 0
+        for line in missing {
+            let remedy = XDialEditorInputs.remedy(for: line, in: library, on: .mac)
+            if case .updateSubscription(let sourceID, _) = remedy {
+                subscriptionIDs.insert(sourceID)
+                caveat = caveat ?? remedy.caveat
+                refreshed += 1
+            }
+        }
+        subscriptionNames = library.sources.filter { subscriptionIDs.contains($0.id) }.map(\.name)
+        subscriptionCount = refreshed
+        fillInCount = missing.count - refreshed
+        // "…本机对这个订阅里各条线路的修改也会恢复", said of every subscription refreshed when there are several.
+        refreshCaveat = subscriptionIDs.count > 1
+            ? caveat?.replacingOccurrences(of: "这个订阅", with: "这些订阅")
+            : caveat
     }
 
     var title: String {
@@ -269,14 +290,26 @@ struct CredentialResetFollowUp: Equatable {
     var detail: String {
         let preview = missing.prefix(5).map { "「\($0.name)」" }.joined(separator: "、")
         var parts = ["钥匙串里损坏的凭据已清除，线路本身都还在：\(preview)\(missing.count > 5 ? " 等" : "")。"]
-        if manualCount > 0 {
-            parts.append("手动添加的 \(manualCount) 条：在线路列表里编辑它（已标“需重新填写密码”），重新填写即可。")
+        if subscriptionCount > 0 {
+            let names = subscriptionNames.map { "「\($0)」" }.joined(separator: "、")
+            parts.append("来自订阅的 \(subscriptionCount) 条：刷新订阅\(names)即可从订阅里重新取回"
+                + (refreshCaveat.map { "；\($0)。" } ?? "。"))
         }
-        if sourcedCount > 0 {
-            let names = sourceNames.map { "「\($0)」" }.joined(separator: "、")
-            parts.append("来自订阅的 \(sourcedCount) 条：刷新来源\(names)即可从订阅里重新取回；没有订阅地址的来源需要重新导入。")
+        if fillInCount > 0 {
+            let lead = subscriptionCount > 0 ? "其余 \(fillInCount) 条：" : ""
+            parts.append("\(lead)在线路列表里编辑它（已标“需重新填写密码”），重新填写即可。")
         }
         return parts.joined(separator: "\n")
+    }
+
+    /// The help of the workspace banner's "查看线路".
+    var viewLinesHelp: String {
+        var text = "线路列表里标着“需重新填写密码”的就是要补填的线路，编辑它重新填写即可"
+        if subscriptionCount > 0 {
+            text += "；来自订阅的也可以刷新订阅取回"
+                + (refreshCaveat.map { "，但\($0)" } ?? "")
+        }
+        return text
     }
 
     var backupNote: String {
