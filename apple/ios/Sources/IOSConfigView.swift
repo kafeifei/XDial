@@ -2112,6 +2112,13 @@ private struct IOSLineEditorSheet: View {
     /// "载入最新值" changed the protocol (or the SSH login) and replaced credentials the user had typed: the shared
     /// sentence saying so (`XDialEditorReload.ReloadCredentialOutcome.notice`). Until the next load or protocol switch.
     @State private var reloadCredentialNotice: String?
+    /// "去掉前置代理" was pressed: the save drops `extra.detour` (this form cannot pick another front proxy, only take
+    /// it away). The merge keeps that as the user's change (`XDialEditorMerge.lineUpdate`: a key the edited `extra`
+    /// no longer has is removed, also when the library changed its value meanwhile).
+    @State private var detourRemoved = false
+    /// "刷新订阅" from "还需要修改" went through: what came of it for this line. At the top, as the section that had
+    /// the button goes once the refreshed line has nothing left to fix. Until the next load or update.
+    @State private var subscriptionRefreshStatus: String?
 
     /// In the order of the protocol picker; shown by their shared display names.
     private static let supportedLineTypes: [String] = [
@@ -2454,6 +2461,13 @@ private struct IOSLineEditorSheet: View {
                 } else if hasLibraryUpdate {
                     IOSUpdatedElsewhereNotice(subject: "这条线路", onLoadLatest: loadLatest)
                 }
+                if let subscriptionRefreshStatus {
+                    Section {
+                        Label(subscriptionRefreshStatus, systemImage: "arrow.clockwise")
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 if let reloadCredentialNotice {
                     // At the top, where "载入最新值" was pressed; a row of its own, which nothing typed into a field
                     // takes away (only the next load or a protocol switch here).
@@ -2472,7 +2486,7 @@ private struct IOSLineEditorSheet: View {
                     IOSFieldProblemRows(problems: problems, fields: [.objectID])
                     TextField("显示名称", text: $name)
                     IOSFieldProblemRows(problems: problems, fields: [.name])
-                    Picker("协议类型", selection: $type) {
+                    Picker("协议", selection: $type) {
                         ForEach(Self.supportedLineTypes, id: \.self) { lineType in
                             Text(XDialConstants.lineTypeDisplayName(lineType)).tag(lineType)
                         }
@@ -2486,12 +2500,7 @@ private struct IOSLineEditorSheet: View {
                     }
                     IOSFieldProblemRows(problems: problems, fields: [.type])
                     Toggle("启用该线路", isOn: $enabled)
-                    if let detour = detourText {
-                        Text(detour)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    detourRows(problems)
                 }
 
                 otherProblemsSection(showsProblems ? allProblems : checkedProblems.filter(Self.isLostSecretProblem))
@@ -2588,7 +2597,7 @@ private struct IOSLineEditorSheet: View {
     private var hasUnsavedChanges: Bool {
         // Emptying the secret inputs on the way out is not an edit.
         guard !isClosing, let openedForm else { return false }
-        return openedForm != formValues || !clearedSecretRefs.isEmpty
+        return openedForm != formValues || !clearedSecretRefs.isEmpty || detourRemoved
     }
 
     /// The library's copy of the line differs, in something this form shows, from the copy the form was built on (a
@@ -2597,11 +2606,25 @@ private struct IOSLineEditorSheet: View {
     /// inputs still show the old values, although a save takes the library's for them (`XDialEditorMerge.lineUpdate`):
     /// said in the form, with "载入最新值". Not while the sheet is closing (a save just changed the library).
     private var hasLibraryUpdate: Bool {
-        guard !isClosing, existingLine != nil, let opened = openedForm, let current = currentLine else {
+        guard !isClosing, let existingLine, let opened = openedForm, let current = currentLine else {
             return false
         }
-        return Self.formValues(for: current, credentials: store.credentials) != opened
+        return libraryFormValues(for: current, keepingLoginOf: opened) != opened
+            || current.detourTargetID != existingLine.detourTargetID
             || XDialEditorReload.otherPeerSignatures(of: current, credentials: store.credentials) != loadedPeerSignatures
+    }
+
+    /// What a fresh form shows for the library's `line`, except the SSH login when the line's stored secret cannot be
+    /// read (`XDialEditorReload.sshUsesPrivateKeyIfKnown` is nil: the keychain lost it): then `form`'s choice stays.
+    /// A key that went from the keychain is a lost secret (said by the lost-secret rows), not a login changed to a
+    /// password.
+    private func libraryFormValues(for line: XDialLine, keepingLoginOf form: FormValues) -> FormValues {
+        var values = Self.formValues(for: line, credentials: store.credentials)
+        if line.type == XDialConstants.lineTypeSSH,
+           XDialEditorReload.sshUsesPrivateKeyIfKnown(line, secrets: XDialEditorReload.storedSecrets(of: line, in: store.credentials)) == nil {
+            values.sshUsesPrivateKey = form.sshUsesPrivateKey
+        }
+        return values
     }
 
     /// The text inputs that hold credentials (keychain values, the UUID; the SSH key pasted here).
@@ -2626,8 +2649,9 @@ private struct IOSLineEditorSheet: View {
     private func loadLatest() {
         guard let current = currentLine, let opened = openedForm else { return }
         let latestSecrets = XDialEditorReload.storedSecrets(of: current, in: store.credentials)
-        let latest = Self.formValues(for: current, credentials: store.credentials)
         let now = formValues
+        // The SSH login the library's line has, or the form's own choice while its secret cannot be read.
+        let latest = libraryFormValues(for: current, keepingLoginOf: now)
         let credentialsWereEdited = Self.credentialTextFields.contains { now[keyPath: $0] != opened[keyPath: $0] }
             || Self.credentialFlagFields.contains { now[keyPath: $0] != opened[keyPath: $0] }
             || !clearedSecretRefs.isEmpty
@@ -2681,6 +2705,11 @@ private struct IOSLineEditorSheet: View {
         for (field, input) in Self.flagInputs {
             self[keyPath: input] = next[keyPath: field]
         }
+        if current.detourTargetID == nil {
+            // Nothing left to take away (removed elsewhere as well).
+            detourRemoved = false
+        }
+        subscriptionRefreshStatus = nil
         openedLine = current
         openedSecrets = latestSecrets
         loadedPeerSignatures = XDialEditorReload.otherPeerSignatures(of: current, credentials: store.credentials)
@@ -2970,60 +2999,73 @@ private struct IOSLineEditorSheet: View {
         }
     }
 
-    /// Problems this form cannot fix (`XDialEditorInputs.iPhoneCanFix`): settings it has no input for (they came
-    /// with a subscription or from the CLI: REALITY, a Hysteria2 / TUIC uTLS fingerprint, plugin, obfuscation…), and
-    /// secrets the keychain lost that it has no input for either (a WireGuard pre-shared key, a Hysteria2
-    /// obfuscation password). Where they can be fixed is the shared verdict (`XDialEditorInputs.place`).
+    /// Problems this form cannot fix (`XDialEditorInputs.iPhoneCanFix`, `place` is `.notOnThisDevice`): settings it
+    /// has no input for (they came with a subscription or an import: REALITY, a Hysteria2 / TUIC uTLS fingerprint,
+    /// plugin, obfuscation…), and secrets the keychain lost that it has no input for either (a WireGuard pre-shared
+    /// key, a Hysteria2 obfuscation password). Every device keeps its own library and nothing syncs them, so the
+    /// footer never sends people to another device: it says what can be done here, by where the line comes from
+    /// (the shared `XDialEditorInputs.remedy`), with "刷新订阅" right here for a subscription line.
     @ViewBuilder
     private func otherProblemsSection(_ problems: [XDialEditorProblem]) -> some View {
-        let others = problems.filter { !XDialEditorInputs.iPhoneCanFix($0, lineType: type) }
+        let others = problems.filter { XDialEditorInputs.place(for: $0, lineType: type, on: .iPhone) == .notOnThisDevice }
         if !others.isEmpty {
-            let lost = others.filter(Self.isLostSecretProblem)
-            let rest = others.filter { !Self.isLostSecretProblem($0) }
-            let hasPreSharedKey = lost.contains(where: Self.isPreSharedKeyProblem)
+            let remedy = lineRemedy
             Section {
                 IOSFieldProblemRows(problems: others, fields: Set(others.map(\.field)))
+                if case .updateSubscription(let sourceID, let sourceName) = remedy {
+                    Button {
+                        refreshSubscription(sourceID: sourceID, sourceName: sourceName)
+                    } label: {
+                        HStack {
+                            Label("刷新订阅「\(sourceName)」", systemImage: "arrow.clockwise")
+                            if store.isBusy {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(store.isBusy || isClosing)
+                }
             } header: {
                 Text("还需要修改")
             } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    let subscription = refreshableSourceName
-                    if !lost.isEmpty {
-                        let device = Self.editDeviceText(XDialEditorInputs.place(for: lost, lineType: type, on: .iPhone))
-                        Text((hasPreSharedKey
-                            ? "本页没有输入框，请在 \(device) 上编辑这条线路：重新填写预共享密钥，或删除该 Peer"
-                            : "本页没有输入框，请在 \(device) 上编辑这条线路重新填写")
-                            + (subscription.map { "；也可以更新订阅「\($0)」取回。" } ?? "。"))
-                    }
-                    if !rest.isEmpty {
-                        let device = Self.editDeviceText(XDialEditorInputs.place(for: rest, lineType: type, on: .iPhone))
-                        Text((lost.isEmpty ? "这几项" : "其余几项") + "在本页没有对应的输入框：请在 \(device) 上修改这条线路"
-                            + (subscription.map { "，或更新订阅「\($0)」。" } ?? "。"))
-                    }
-                }
+                Text(remedy.message + "。")
             }
         }
     }
 
-    /// The subscription this line came from, when updating it can bring the line's settings back: a source that
-    /// still exists and was imported from a link. A manual line, or one from pasted text / a file, has none.
-    private var refreshableSourceName: String? {
-        guard let sourceID = storedLine?.sourceID?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceID.isEmpty,
-              let source = store.library.sources.first(where: { $0.id == sourceID }),
-              source.url?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
-            return nil
-        }
-        return source.name
+    /// What can be done on this device about the line (the shared rule, by its source as the library has it now).
+    private var lineRemedy: XDialEditorInputs.LineRemedy {
+        XDialEditorInputs.remedy(for: storedLine ?? XDialLine(id: id, name: name, type: type), in: store.library)
     }
 
-    /// The device(s) `place` sends people to, for "请在 … 上编辑这条线路".
-    private static func editDeviceText(_ place: XDialEditPlace) -> String {
-        switch place {
-        case .macOrIPhone:
-            return "Mac 或 iPhone"
-        case .thisDevice, .macOnly:
-            // `.thisDevice` does not reach here (those problems sit next to their inputs).
-            return "Mac"
+    /// "刷新订阅": the source's refresh, as the source list runs it (a refresh replaces the subscription's lines). What
+    /// came of it for this line is said at the top (`subscriptionRefreshStatus`): what it changed is mostly settings
+    /// without an input here (REALITY…), which no "已在别处更新" shows. A line it removed gets the "no longer in the
+    /// library" notice. The problems are worked out again over the refreshed line either way (a save takes the
+    /// library's value for every input left alone). A failure is the error banner.
+    private func refreshSubscription(sourceID: String, sourceName: String) {
+        let before = currentLine
+        let beforeSecrets = before.map { XDialEditorReload.storedSecrets(of: $0, in: store.credentials) }
+        subscriptionRefreshStatus = nil
+        errorMessage = nil
+        Task { @MainActor in
+            do {
+                _ = try await store.refreshSubscription(sourceID: sourceID)
+                guard !isClosing else { return }
+                let after = currentLine
+                if after == nil {
+                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，里面已经没有这条线路。"
+                } else if after == before,
+                          after.map({ XDialEditorReload.storedSecrets(of: $0, in: store.credentials) }) == beforeSecrets {
+                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，这条线路没有变化。"
+                } else {
+                    subscriptionRefreshStatus = "订阅「\(sourceName)」已刷新，这条线路有变化。"
+                }
+            } catch {
+                guard !isClosing else { return }
+                errorMessage = "刷新订阅「\(sourceName)」失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -3130,7 +3172,7 @@ private struct IOSLineEditorSheet: View {
 
     /// `extra` is merged into the engine configuration as it is and has no inputs here: said, by the names people
     /// know (`extraDisplayNames`), while the form shows the stored protocol. Port hopping is said next to the port
-    /// instead, the front proxy in a row of its own (`detourText`).
+    /// instead, the front proxy in rows of its own (`detourRows`).
     private var preservedSettingsNote: String? {
         guard let stored = storedLine, stored.type == type else { return nil }
         let excluded = portHopping == nil ? ["detour"] : XDialLine.portHoppingExtraKeys.union(["detour"])
@@ -3139,17 +3181,47 @@ private struct IOSLineEditorSheet: View {
         return "此线路还带有编辑器没有提供入口的附加参数（\(names.joined(separator: "、"))），保存时原样保留；这类参数需通过分享链接/订阅导入。"
     }
 
-    /// The line's front proxy (`extra.detour`), read-only: this form has no picker for it, a save keeps it (also across
-    /// a protocol switch). By name; a target gone from the library is not shown by its ID. Where to change it is the
-    /// shared verdict for the field (`XDialEditorInputs.place`).
-    private var detourText: String? {
-        guard let targetID = storedLine?.detourTargetID else { return nil }
-        let place = XDialEditorInputs.place(for: XDialEditorProblem(.detour, ""), lineType: type, on: .iPhone)
-        let device = Self.editDeviceText(place)
-        guard let target = store.library.knownTargetName(targetID) else {
-            return "前置代理：已删除（在 \(device) 上重新选择或去掉）"
+    /// The front proxy of the line the form is built on (`existingLine`: as opened, or as last loaded; a change made
+    /// elsewhere meanwhile is announced by "已在别处更新", see `hasLibraryUpdate`).
+    private var detourTargetID: String? {
+        existingLine?.detourTargetID
+    }
+
+    /// The line's front proxy (`extra.detour`): by name (a target gone from the library says so, never its ID), and
+    /// "去掉前置代理", the one thing this form can do about it (no picker: it cannot be swapped for another). Taking
+    /// it away also fixes every front proxy problem (`XDialEditorInputs.iPhoneLineFields` has `.detour`), whose rows
+    /// sit here. A save keeps a front proxy left alone, also across a protocol switch.
+    @ViewBuilder
+    private func detourRows(_ problems: [XDialEditorProblem]) -> some View {
+        if let targetID = detourTargetID {
+            let targetName = store.library.knownTargetName(targetID)
+            if detourRemoved {
+                LabeledContent("前置代理") {
+                    Text("保存后去掉")
+                        .foregroundStyle(XDialTheme.connecting)
+                }
+                Button("撤销去掉") {
+                    detourRemoved = false
+                }
+            } else {
+                LabeledContent("前置代理") {
+                    if let targetName {
+                        Text("「\(targetName)」")
+                    } else {
+                        Text("已删除")
+                            .foregroundStyle(XDialTheme.failed)
+                    }
+                }
+                Button("去掉前置代理", role: .destructive) {
+                    detourRemoved = true
+                }
+                Text("本机不能更换前置代理，只能去掉；去掉后这条线路直接连接服务器。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            IOSFieldProblemRows(problems: problems, fields: [.detour])
         }
-        return "前置代理：「\(target)」（在 \(device) 上修改）"
     }
 
     /// VMess / VLESS have only the UUID; SSH has its own password / key inputs.
@@ -3500,7 +3572,8 @@ private struct IOSLineEditorSheet: View {
         case (false, true): left = " Reserved "
         case (false, false): return nil
         }
-        return "这是一个新的 Peer：原来的\(left)不会带过来，需要的话请在 Mac 上设置。"
+        // Clash configurations carry both (`pre-shared-key`, `reserved`), and this device imports them.
+        return "这是一个新的 Peer：原来的\(left)不会带过来，本机也不能设置；需要的话，删除这条线路后用带\(left)的完整配置重新导入。"
     }
 
     // MARK: Save
@@ -3528,7 +3601,7 @@ private struct IOSLineEditorSheet: View {
         var inputProblems: [InputProblem] = []
         let edited = makeLine(credentials: &typed, problems: &inputProblems)
 
-        let edit: XDialLineEdit
+        var edit: XDialLineEdit
         var isCopyOfDeletedLine = false
         var typeProblem: XDialEditorProblem?
         if let opened = existingLine {
@@ -3582,6 +3655,10 @@ private struct IOSLineEditorSheet: View {
             edit = XDialLineEdit(line: edited, credentials: typed, isNew: true)
         }
 
+        if detourRemoved, edit.line.extra?.isEmpty == true {
+            // The front proxy was all `extra` held.
+            edit.line.extra = nil
+        }
         let shared = XDialEditorValidation.problems(
             for: edit.line,
             credentials: edit.effectiveCredentials(over: store.credentials),
@@ -3666,7 +3743,7 @@ private struct IOSLineEditorSheet: View {
                 // Leftovers of the old protocol must not travel (`extra` is merged verbatim into the sing-box
                 // outbound and would be rejected there): only the protocol-agnostic parts carry over.
                 line = XDialLine(id: opened.id, name: cleanName, sourceID: opened.sourceID, type: type)
-                if let detour = opened.extra?["detour"] {
+                if !detourRemoved, let detour = opened.extra?["detour"] {
                     line.extra = ["detour": detour]
                 }
                 if Self.carriesMultiplex(from: opened.type, to: type) {
@@ -3691,6 +3768,11 @@ private struct IOSLineEditorSheet: View {
             line = XDialLine(id: newLineID(name: cleanName), name: cleanName, type: type)
         }
         line.name = cleanName
+        if detourRemoved, line.extra?["detour"] != nil {
+            // An empty `extra`, not none: the merge then removes only the front proxy and keeps what the library
+            // added to `extra` meanwhile (no `extra` at all would drop that too). `checkedDraft` tidies an empty one.
+            line.extra?["detour"] = nil
+        }
         if line.isEnabled != enabled {
             line.enabled = enabled ? nil : false
         }
@@ -4056,6 +4138,12 @@ private struct IOSGroupEditorSheet: View {
     @State private var interval: String
     @State private var toleranceText: String
     @State private var candidateSearchText = ""
+    /// The mode "载入最新值" just put into the picker: not the user's switch, so it keeps `reloadNotice`.
+    @State private var modeLoadedFromLibrary: String?
+    /// "载入最新值" brought the library's new mode and replaced settings the user had changed for the old one: the
+    /// shared sentence saying so (`XDialEditorReload.ReloadKindOutcome.notice`). Until the next load or a mode switch
+    /// by the user.
+    @State private var reloadNotice: String?
     @State private var errorMessage: String?
     /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
     /// inputs, until there are none left.
@@ -4135,19 +4223,34 @@ private struct IOSGroupEditorSheet: View {
     }
 
     /// "载入最新值": every input still showing what the form was built on takes the library's latest value; inputs
-    /// changed here keep the change. The form is then built on the library's copy (the merge's `original`, and what
-    /// "unsaved" is measured against).
+    /// changed here keep the change. Except when the load brings a new mode (changed elsewhere; the user had not
+    /// switched it here): the settings of the mode (default selection; test URL, interval, tolerance) all take the
+    /// library's values, also changed ones, and the shared notice says what was not carried over
+    /// (`XDialEditorReload.groupOutcomeOfReload`, asked before any input changes). The form is then built on the
+    /// library's copy (the merge's `original`, and what "unsaved" is measured against).
     private func loadLatest() {
         guard let current = currentGroup, let opened = openedForm else { return }
         let latest = Self.groupForm(for: current)
+        let outcome = XDialEditorReload.groupOutcomeOfReload(
+            base: existingGroup,
+            latest: current,
+            formMode: mode,
+            settingsWereEdited: selectedDefault != opened.selectedDefault || testURL != opened.testURL
+                || interval != opened.interval || toleranceText != opened.toleranceText
+        )
+        let follows = outcome.contentsFollowLibrary
         if name == opened.name { name = latest.name }
-        if mode == opened.mode { mode = latest.mode }
+        if mode == opened.mode, mode != latest.mode {
+            modeLoadedFromLibrary = latest.mode
+            mode = latest.mode
+        }
         if members == opened.members { members = latest.members }
         if followSourceID == opened.followSourceID { followSourceID = latest.followSourceID }
-        if selectedDefault == opened.selectedDefault { selectedDefault = latest.selectedDefault }
-        if testURL == opened.testURL { testURL = latest.testURL }
-        if interval == opened.interval { interval = latest.interval }
-        if toleranceText == opened.toleranceText { toleranceText = latest.toleranceText }
+        if follows || selectedDefault == opened.selectedDefault { selectedDefault = latest.selectedDefault }
+        if follows || testURL == opened.testURL { testURL = latest.testURL }
+        if follows || interval == opened.interval { interval = latest.interval }
+        if follows || toleranceText == opened.toleranceText { toleranceText = latest.toleranceText }
+        reloadNotice = outcome.notice
         openedGroup = current
         openedForm = latest
         errorMessage = nil
@@ -4237,6 +4340,9 @@ private struct IOSGroupEditorSheet: View {
                 } else if hasLibraryUpdate {
                     IOSUpdatedElsewhereNotice(subject: "这个线路组", onLoadLatest: loadLatest)
                 }
+                if let reloadNotice {
+                    IOSReloadNotice(text: reloadNotice)
+                }
                 infoSection(problems)
                 if isURLTest {
                     urlTestSection(problems)
@@ -4271,6 +4377,14 @@ private struct IOSGroupEditorSheet: View {
             }
             .onChange(of: currentGroup) { previous, current in
                 libraryCopyChanged(from: previous, to: current)
+            }
+            .onChange(of: mode) { _, next in
+                if let loaded = modeLoadedFromLibrary {
+                    modeLoadedFromLibrary = nil
+                    if loaded == next { return }
+                }
+                // The user's own switch: what the load said no longer applies.
+                reloadNotice = nil
             }
             .onChange(of: problems) { _, current in
                 guard showsProblems else { return }
@@ -4718,6 +4832,12 @@ private struct IOSRuleSetEditorSheet: View {
     @State private var downloadDetour: String
     @State private var updateInterval: String
     @State private var showDetourPicker = false
+    /// The type "载入最新值" just put into the picker: not the user's switch, so it keeps `reloadNotice`.
+    @State private var kindLoadedFromLibrary: String?
+    /// "载入最新值" brought the library's new type and replaced contents the user had changed for the old one: the
+    /// shared sentence saying so (`XDialEditorReload.ReloadKindOutcome.notice`). Until the next load or a type switch
+    /// by the user.
+    @State private var reloadNotice: String?
     @State private var errorMessage: String?
     /// A save was refused by the shared rules: from then on the problems are worked out live and shown next to the
     /// inputs, until there are none left.
@@ -4787,15 +4907,37 @@ private struct IOSRuleSetEditorSheet: View {
         return Self.ruleSetForm(for: current) != opened
     }
 
+    /// The inputs that belong to the type: the inline conditions and the remote download settings (not ID, name, type).
+    private static let contentFields: [WritableKeyPath<RuleSetForm, String>] = [
+        \.domainsText, \.suffixesText, \.keywordsText, \.regexesText, \.ipCIDRsText, \.portsText, \.portRangesText,
+        \.remoteURL, \.remoteFormat, \.downloadDetour, \.updateInterval
+    ]
+
     /// "载入最新值": every input still showing what the form was built on takes the library's latest value; inputs
-    /// changed here keep the change. The form is then built on the library's copy (the merge's `original`, and what
+    /// changed here keep the change. Except when the load brings a new type (changed elsewhere; the user had not
+    /// switched it here): the contents (inline conditions, remote settings) all take the library's values, also
+    /// changed ones, and the shared notice says what was not carried over (`XDialEditorReload.ruleSetOutcomeOfReload`,
+    /// asked before any input changes). The form is then built on the library's copy (the merge's `original`, and what
     /// "unsaved" is measured against).
     private func loadLatest() {
         guard let current = currentRuleSet, let opened = openedForm else { return }
         let latest = Self.ruleSetForm(for: current)
-        for (field, input) in Self.inputs where self[keyPath: input] == opened[keyPath: field] {
+        let now = formFingerprint
+        let outcome = XDialEditorReload.ruleSetOutcomeOfReload(
+            base: existingRuleSet,
+            latest: current,
+            formKind: kind,
+            contentsWereEdited: Self.contentFields.contains { now[keyPath: $0] != opened[keyPath: $0] }
+        )
+        if now.kind == opened.kind, now.kind != latest.kind {
+            kindLoadedFromLibrary = latest.kind
+        }
+        for (field, input) in Self.inputs
+        where self[keyPath: input] == opened[keyPath: field]
+            || (outcome.contentsFollowLibrary && Self.contentFields.contains(field)) {
             self[keyPath: input] = latest[keyPath: field]
         }
+        reloadNotice = outcome.notice
         openedRuleSet = current
         openedForm = latest
         errorMessage = nil
@@ -4836,6 +4978,9 @@ private struct IOSRuleSetEditorSheet: View {
                 } else if hasLibraryUpdate {
                     IOSUpdatedElsewhereNotice(subject: "这个规则集", onLoadLatest: loadLatest)
                 }
+                if let reloadNotice {
+                    IOSReloadNotice(text: reloadNotice)
+                }
                 Section("规则集基本信息") {
                     TextField(existingRuleSet == nil ? "规则集 ID（留空自动生成）" : "规则集 ID", text: $id)
                         .textInputAutocapitalization(.never)
@@ -4849,6 +4994,14 @@ private struct IOSRuleSetEditorSheet: View {
                         Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetRemote)).tag(XDialConstants.ruleSetRemote)
                     }
                     .pickerStyle(.segmented)
+                    .onChange(of: kind) { _, next in
+                        if let loaded = kindLoadedFromLibrary {
+                            kindLoadedFromLibrary = nil
+                            if loaded == next { return }
+                        }
+                        // The user's own switch: what the load said no longer applies.
+                        reloadNotice = nil
+                    }
                     IOSFieldProblemRows(problems: problems, fields: [.kind])
                 }
 
@@ -5411,6 +5564,24 @@ private func editorProblemsBannerText(_ problems: [XDialEditorProblem], listedAp
         place = "说明标在对应的输入框下面，本页改不了的 \(listedApart) 处列在「还需要修改」里。"
     }
     return "有 \(problems.count) 处需要修改，\(place)第一处：\(first.message)"
+}
+
+// MARK: - Reload Notice
+
+/// Second row of an editor after "载入最新值" brought a type / mode changed elsewhere and dropped what the user had
+/// changed for the old one (`XDialEditorReload.ReloadKindOutcome.notice`). A row of its own, which nothing typed into
+/// a field takes away.
+private struct IOSReloadNotice: View {
+    let text: String
+
+    var body: some View {
+        Section {
+            Label(text + "。", systemImage: "arrow.triangle.2.circlepath")
+                .font(.callout)
+                .foregroundStyle(XDialTheme.connecting)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 }
 
 // MARK: - Deleted Elsewhere Notice

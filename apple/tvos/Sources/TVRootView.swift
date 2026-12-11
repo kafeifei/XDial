@@ -1343,13 +1343,12 @@ private struct TVSharedBannersView: View {
     /// 刷新对应来源就能从订阅里重新取回密码（没有订阅地址的来源刷新不了，只能重新导入）。
     private func credentialResetCard(_ followUp: TVCredentialResetFollowUp, missing: [XDialLine]) -> some View {
         let manual = missing.filter { ($0.sourceID ?? "").isEmpty }
-        // 缺的那份密钥电视上没有输入框的不给「填写」按钮，按共享的「哪台设备能改」指去 Mac 或 iPhone
-        //（如 WireGuard 私钥）或只能去 Mac（如 WireGuard 预共享密钥、Hysteria2 混淆密码）。
+        // 缺的那份密钥电视上没有输入框的（如 WireGuard 密钥、Hysteria2 混淆密码）不给「填写」按钮，写明本机能做的补救
+        //（共享的 `XDialEditorInputs.remedy`）。三台设备的配置库互不同步，不指去别的设备。
         let places = Dictionary(manual.map { ($0.id, tvMissingCredentialPlace($0, library: store.library, credentials: store.credentials)) },
                                 uniquingKeysWith: { first, _ in first })
         let fillable = manual.filter { places[$0.id] == .thisDevice }
-        let macOrIPhone = manual.filter { places[$0.id] == .macOrIPhone }
-        let macOnly = manual.filter { places[$0.id] == .macOnly }
+        let notHere = manual.filter { places[$0.id] == .notOnThisDevice }
         let sourced = missing.filter { !($0.sourceID ?? "").isEmpty }
         let sourceIDs = Set(sourced.compactMap(\.sourceID))
         let sourceNames = store.library.sources
@@ -1374,13 +1373,9 @@ private struct TVSharedBannersView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
-                    if !macOrIPhone.isEmpty {
-                        Text("\(fillable.isEmpty ? "" : "另有")手动添加的 \(Self.lineList(macOrIPhone)) 缺的密钥电视上没有输入框（如 WireGuard 私钥）：请在 Mac 或 iPhone 上编辑这些线路填写。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !macOnly.isEmpty {
-                        Text("\(fillable.isEmpty && macOrIPhone.isEmpty ? "" : "另有")手动添加的 \(Self.lineList(macOnly)) 缺的密钥只有 Mac 上有输入框（如 WireGuard 预共享密钥、Hysteria2 混淆密码）：请在 Mac 上编辑这些线路填写。")
+                    if !notHere.isEmpty {
+                        Text("\(fillable.isEmpty ? "" : "另有")手动添加的 \(Self.lineList(notHere)) 缺的密钥电视上没有输入框（如 WireGuard 密钥、Hysteria2 混淆密码）。"
+                            + tvRemedyText(for: notHere, in: store.library))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -2615,15 +2610,10 @@ private struct TVSubscriptionsTabView: View {
                             Text(lineSubtitle(for: line))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            if missingCredentialIDs.contains(line.id), !(line.sourceID ?? "").isEmpty {
-                                // 订阅带来的端点电视上不能编辑：密码要从订阅里重新取回。
-                                Text("来自订阅：刷新对应来源即可取回密码")
-                                    .font(.caption)
-                                    .foregroundStyle(XDialTheme.connecting)
-                            } else if missingCredentialIDs.contains(line.id),
-                                      let remedy = tvMissingCredentialRemedy(
-                                        tvMissingCredentialPlace(line, library: store.library, credentials: store.credentials)
-                                      ) {
+                            if missingCredentialIDs.contains(line.id),
+                               let remedy = tvMissingCredentialRemedy(line, library: store.library, credentials: store.credentials) {
+                                // 电视上补不上的（订阅带来的端点不能编辑；手动线路缺的密钥没有输入框）：写明本机能做的补救，
+                                // 按来源分三种：刷新订阅 / 删除后重新导入 / 删除后重新添加或导入（共享的 `XDialEditorInputs.remedy`）。
                                 Text(remedy)
                                     .font(.caption)
                                     .foregroundStyle(XDialTheme.connecting)
@@ -3042,21 +3032,27 @@ private struct TVDiagnosticsTabView: View {
 /// 电视端的对象 ID 都是自动生成的，用户没法自己换一个；撞上已有对象时请他重试（会重新生成）。
 private let tvObjectIDConflictMessage = "自动生成的 ID 与已有对象冲突，没有保存任何内容。请再点一次重试。"
 
-/// 电视上做不到、要去别的设备上做的事。
-private let tvEnableLineElsewhere = "要启用这条线路，请到 Mac 或 iPhone 上操作"
-private let tvEditGroupElsewhere = "给线路组添加线路，请到 Mac 或 iPhone 上操作"
+/// 电视上做不到的事。三台设备的配置库互不同步，所以只说「本机不能」，不指去别的设备；办法只写电视上做得到的。
+private let tvCannotEnableLine = "本机不能启用线路"
+private let tvCannotEditGroup = "本机不能编辑线路组"
 
-/// 共享校验里给出的办法，有几条在电视上做不到：电视端不能启用 / 停用线路、不能编辑线路组，
-/// 规则也只能「更换出口」、不能改规则集。按共享层原文的结尾认出这几句，换成电视上能照做的说法。
-/// 共享层改了措辞、这里认不出时，原文照常显示（意思仍然对，只是办法里有一项电视上做不到）。
-/// 前半句（哪里出了问题）一律保留共享原文。
+/// 共享校验里给出的办法，有几条在电视上做不到：电视端不能启用 / 停用线路、不能编辑线路组、不能改前置代理和
+/// 规则集的下载出口，规则也只能「更换出口」、停用或移除，不能改规则集。按共享层原文的结尾认出这几句，换成电视上
+/// 能照做的说法（场景里换一个出口、选中规则更换出口 / 停用 / 移除）。共享层改了措辞、这里认不出时，原文照常显示
+/// （意思仍然对，只是办法里有一项电视上做不到）。前半句（哪里出了问题）一律保留共享原文。
 private let tvProblemRemedyRewrites: [(suffix: String, replacement: String)] = [
     // 兜底出口「X」已停用
-    ("，请启用它或换一个出口", "，请换一个兜底出口（\(tvEnableLineElsewhere)）"),
+    ("，请启用它或换一个出口", "，请换一个兜底出口（\(tvCannotEnableLine)）"),
     // 第 N 条规则的出口「X」已停用
-    ("，请启用它、换一个出口或停用这条规则", "，请选中这条规则「更换出口」或停用它（\(tvEnableLineElsewhere)）"),
-    // 线路组「X」没有可用的成员
-    ("，请给它添加线路或换一个出口", "，请换一个出口（\(tvEditGroupElsewhere)）"),
+    ("，请启用它、换一个出口或停用这条规则", "，请选中这条规则「更换出口」或停用它（\(tvCannotEnableLine)）"),
+    // 线路组「X」没有可用的成员（场景的兜底出口或某条规则的出口用到了它）
+    ("，请给它添加线路或换一个出口", "，请把用到它的兜底出口或规则换一个出口（\(tvCannotEditGroup)）"),
+    // 第 N 条规则的规则集「R」用来下载的出口「X」已停用
+    ("，请启用它或换一个下载出口", "，请选中这条规则停用或移除它（\(tvCannotEnableLine)，也不能更换下载出口）"),
+    // 线路的前置代理已被删除（线路编辑器；电视上不能改前置代理，保存按钮旁另有本机能做的补救）
+    ("，请重新选择或去掉前置代理", "（本机不能更换或去掉前置代理）"),
+    // 线路的前置代理「X」已停用（线路编辑器）
+    ("，请启用它或换一个前置代理", "（\(tvCannotEnableLine)，也不能更换前置代理）"),
     // 第 N 条规则的规则集已不存在：电视上不能给规则换规则集
     ("的规则集已不存在，请重新选择或删除这条规则", "的规则集已被删除，请选中这条规则把它移除"),
     // 第 N 条规则的出口已不存在
@@ -3065,8 +3061,10 @@ private let tvProblemRemedyRewrites: [(suffix: String, replacement: String)] = [
 
 /// 共享校验报的问题换成电视端能照着做的说法。规则本身（能不能存）完全由共享层决定，这里只改措辞：
 /// - 新对象的 ID 由电视端自动生成，用户没法「换一个」，冲突时请他重试；
-/// - 办法里含电视上做不到的事（启用线路、编辑线路组、给规则换规则集）的，换成做得到的办法，
-///   并写明哪些要去 Mac 或 iPhone 上做（见 `tvProblemRemedyRewrites`）；其余含「请启用它」的一律注明去 Mac 或 iPhone 上做。
+/// - 办法里含电视上做不到的事（启用线路、编辑线路组、改前置代理 / 下载出口、给规则换规则集）的，换成做得到的办法
+///  （见 `tvProblemRemedyRewrites`）；
+/// - 线路「A」的前置代理「B」已停用（场景用到了 A）：电视上能做的是把用到 A 的出口换掉；
+/// - 其余含「请启用它」的（共享层新加的说法）保留原文，注明本机不能启用线路，用户照其余办法做。
 private func tvAdaptedProblems(_ problems: [XDialEditorProblem]) -> [XDialEditorProblem] {
     problems.map { problem in
         if problem.field == .objectID {
@@ -3076,27 +3074,46 @@ private func tvAdaptedProblems(_ problems: [XDialEditorProblem]) -> [XDialEditor
             let head = String(problem.message.dropLast(rewrite.suffix.count))
             return XDialEditorProblem(problem.field, head + rewrite.replacement)
         }
-        // 兜底：其余「请启用它……」（前置代理、规则集的下载出口已停用等）给的办法电视上都做不到
-        //（不能启用线路，也不能改前置代理、下载出口），写明要去哪儿做。
-        if let range = problem.message.range(of: "，请启用它") {
-            var message = problem.message
-            message.replaceSubrange(range, with: "，请到 Mac 或 iPhone 上启用它")
-            return XDialEditorProblem(problem.field, message)
+        // 「线路「A」的前置代理「B」已停用，请启用它或给「A」换一个前置代理」：电视上既不能启用 B，也不能改 A 的前置代理。
+        let detourSuffix = "」换一个前置代理"
+        if problem.message.hasSuffix(detourSuffix),
+           let range = problem.message.range(of: "，请启用它或给「", options: .backwards),
+           range.upperBound <= problem.message.index(problem.message.endIndex, offsetBy: -detourSuffix.count) {
+            let owner = String(problem.message[range.upperBound..<problem.message.index(problem.message.endIndex, offsetBy: -detourSuffix.count)])
+            let head = String(problem.message[..<range.lowerBound])
+            return XDialEditorProblem(
+                problem.field,
+                head + "，请把用到「\(owner)」的兜底出口或规则换一个出口（\(tvCannotEnableLine)，也不能更换前置代理）"
+            )
+        }
+        if problem.message.contains("，请启用它") {
+            return XDialEditorProblem(problem.field, problem.message + "（\(tvCannotEnableLine)）")
         }
         return problem
     }
 }
 
-/// 这条线路缺的凭据（引用在、钥匙串里没有值）该在哪台设备上补：共享校验对它报的「之前保存的值已经不在
-/// 钥匙串里」那几条，交给共享的 `XDialEditorInputs.place`（电视 / Mac 或 iPhone / 只有 Mac，三端同一份清单）。
-/// 例如 WireGuard 私钥 Mac 或 iPhone 都能填，预共享密钥、Hysteria2 混淆密码只有 Mac 能填。
+/// 电视上补不上的那些线路，本机能做什么（共享的 `XDialEditorInputs.remedy`：刷新订阅 / 删除后重新导入 /
+/// 删除后重新添加或导入）。几条线路办法相同时说一次（「这些线路」），不同时逐条写。
+private func tvRemedyText(for lines: [XDialLine], in library: XDialLibrary) -> String {
+    let remedies = lines.map { XDialEditorInputs.remedy(for: $0, in: library) }
+    guard let first = remedies.first else { return "" }
+    if remedies.allSatisfy({ $0 == first }) {
+        return lines.count == 1 ? first.message : first.message.replacingOccurrences(of: "这条线路", with: "这些线路")
+    }
+    return "本机改不了：" + zip(lines, remedies).map { "「\($0.name)」可以\($1.action)" }.joined(separator: "；")
+}
+
+/// 这条线路缺的凭据（引用在、钥匙串里没有值）电视上的编辑器能不能补：共享校验对它报的「之前保存的值已经不在
+/// 钥匙串里」那几条，交给共享的 `XDialEditorInputs.place`（三端同一份清单）。例如 WireGuard 私钥、预共享密钥、
+/// Hysteria2 混淆密码电视上都没有输入框（`.notOnThisDevice`）。
 private func tvMissingCredentialPlace(_ line: XDialLine, library: XDialLibrary, credentials: [String: String]) -> XDialEditPlace {
     let lost = XDialEditorValidation.problems(for: line, credentials: credentials, in: library)
         .filter { $0.message.contains("不在钥匙串里") }
     // 与 `AppStore.linesMissingCredentials` 同一口径（`credentialRefsInUse`），缺凭据的线路总会报出这类问题；
-    // 万一没报出，电视能编辑的协议交给编辑器，其余指去 Mac。
+    // 万一没报出，电视能编辑的协议交给编辑器，其余算本机补不上。
     guard !lost.isEmpty else {
-        return TVLineTraits.isEditable(line.type) ? .thisDevice : .macOnly
+        return TVLineTraits.isEditable(line.type) ? .thisDevice : .notOnThisDevice
     }
     return XDialEditorInputs.place(
         for: lost,
@@ -3106,16 +3123,15 @@ private func tvMissingCredentialPlace(_ line: XDialLine, library: XDialLibrary, 
     )
 }
 
-/// 线路列表里缺密钥的手动线路下方那句话；电视上就能填的不写（行里有「编辑」）。
-private func tvMissingCredentialRemedy(_ place: XDialEditPlace) -> String? {
-    switch place {
-    case .thisDevice:
+/// 线路列表里缺密钥的线路下方那句话。手动添加、电视上就能填的不写（行里有「编辑」）；其余（订阅带来的端点电视上
+/// 不能编辑，手动线路缺的密钥电视上没有输入框）写本机能做的补救，按来源分三种（共享的 `XDialEditorInputs.remedy`）：
+/// 「本机改不了，可以刷新订阅「X」重新取回这条线路」/「…删除这条线路后重新导入」/「…删除这条线路后重新添加或导入」。
+private func tvMissingCredentialRemedy(_ line: XDialLine, library: XDialLibrary, credentials: [String: String]) -> String? {
+    if (line.sourceID ?? "").isEmpty,
+       tvMissingCredentialPlace(line, library: library, credentials: credentials) == .thisDevice {
         return nil
-    case .macOrIPhone:
-        return "缺的密钥电视上没有输入框：请在 Mac 或 iPhone 上编辑这条线路填写"
-    case .macOnly:
-        return "缺的密钥只有 Mac 上有输入框：请在 Mac 上编辑这条线路填写"
     }
+    return XDialEditorInputs.remedy(for: line, in: library).message
 }
 
 private enum TVQuickLinePreset: String, Identifiable {
@@ -3330,7 +3346,7 @@ private func tvProblemRows(_ problems: [XDialEditorProblem], excluding fields: S
 private extension View {
     /// 表单里有未保存的改动时拦住遥控器的返回键 / Menu 键：不直接关表单，交给调用方弹「放弃修改？」。
     /// 没有改动时不拦，系统照常关闭。要挂在表单页自己的内容上（NavigationStack 里面）：
-    /// 这样在「线路类型」「兜底出口」这类选择页按返回键仍然是回到表单，不会被拦。
+    /// 这样在「协议」「兜底出口」这类选择页按返回键仍然是回到表单，不会被拦。
     func tvInterceptsExit(when hasUnsavedChanges: Bool, perform action: @escaping () -> Void) -> some View {
         onExitCommand(perform: hasUnsavedChanges ? action : nil)
     }
@@ -4648,7 +4664,7 @@ private struct TVNewLineSheet: View {
     }
 
     /// 正在编辑一条用私钥登录的 SSH 线路。电视端的单行键盘输不了多行私钥，所以它的凭据一概不动：
-    /// 不显示密码框，线路类型也锁住（换了类型私钥就没了，而电视上填不回来）。
+    /// 不显示密码框，协议也锁住（换了协议私钥就没了，而电视上填不回来）。
     /// 只在表单仍是这条线路的协议时成立：用户已在本页换成别的协议，之后别处才把 SSH 改成私钥登录并被载入的，
     /// 表单照常是用户选的协议（选择器和密码框都在）。
     private var editsPrivateKeySSH: Bool {
@@ -4720,7 +4736,7 @@ private struct TVNewLineSheet: View {
                 label: "密码或私钥",
                 fieldText: secret,
                 canGiveUp: true,
-                explanation: Self.sshLostCredentialText
+                explanation: sshLostCredentialText
             )
         default:
             // Hysteria2、SOCKS5、HTTP、OpenConnect 的密码都可以不填。
@@ -4758,9 +4774,17 @@ private struct TVNewLineSheet: View {
     }
 
     /// 私钥 SSH 线路的凭据丢失后，电视上认不出它原来用私钥（依据就是丢掉的那份值），密码框照常显示；
-    /// 这句话说明两种情况各该怎么办。输入框下方的说明与保存按钮旁的问题用同一句。
-    private static let sshLostCredentialText =
-        "这条线路原来的凭据已丢失：如果它用的是私钥，请到 Mac 或 iPhone 上重新粘贴私钥；用密码的话可在这里填写"
+    /// 这句话说明两种情况各该怎么办（私钥电视上填不了，写本机能做的补救）。输入框下方的说明与保存按钮旁的问题用同一句。
+    private var sshLostCredentialText: String {
+        let remedy = (currentLine ?? editingLine).map { XDialEditorInputs.remedy(for: $0, in: store.library) } ?? .deleteAndAddAgain
+        return "这条线路原来的凭据已丢失：用密码登录的话可在这里重新填写；如果它用的是私钥，\(remedy.message)"
+    }
+
+    /// 电视上只能改名的线路（如 WireGuard），其余参数本机能做的补救（共享的 `XDialEditorInputs.remedy`）。
+    private var renameOnlyRemedy: String {
+        let remedy = (currentLine ?? editingLine).map { XDialEditorInputs.remedy(for: $0, in: store.library) } ?? .deleteAndAddAgain
+        return "本机改不了，可以\(remedy.action)。"
+    }
 
     /// 正在编辑的线路在库里的现值；编辑期间被删掉了就是 nil（保存时会按表单内容重新创建）。
     private var currentLine: XDialLine? {
@@ -4789,9 +4813,19 @@ private struct TVNewLineSheet: View {
     /// 编辑期间库里这条线路在别处变了，而且变的是表单上显示的内容（逐项比较输入框会显示的值；电视上不显示
     /// WireGuard 的 Peer，不比较它们）。没改动的输入框不会自己刷新，但保存时跟随库里的现值：提示一句，
     /// 并给「载入最新值」。自己保存成功、表单正在收起时不算（库里刚存下的就是这张表单的内容）。
+    /// 私钥登录的 SSH 线路：私钥不显示在表单上，它从钥匙串里丢了不会让哪个输入框的值变，但同样算更新——
+    /// 否则表单一直锁在「私钥 SSH」、密码框不出现，用户没有路可走。载入后按「凭据丢失」处理（密码框 + 说明，
+    /// 和刚打开一条丢了凭据的线路一样），不当成认证方式改了：共享的 `sshUsesPrivateKeyIfKnown` 对丢失的值给 nil。
     private var isUpdatedElsewhere: Bool {
-        guard !isClosing, let latest = latestInputs else { return false }
-        return latest != shownInputs
+        guard !isClosing, let current = currentLine, let editingLine, let latest = latestInputs else { return false }
+        if latest != shownInputs {
+            return true
+        }
+        let keyWhenFilled = XDialEditorReload.sshUsesPrivateKeyIfKnown(editingLine, secrets: openedSecrets)
+        let keyNow = XDialEditorReload.sshUsesPrivateKeyIfKnown(
+            current, secrets: XDialEditorReload.storedSecrets(of: current, in: store.credentials)
+        )
+        return editsPrivateKeySSH && keyWhenFilled == true && keyNow == nil
     }
 
     /// 「载入最新值」（规则三端一致，见共享的 `XDialEditorReload`）：没改动的输入框换成库里的现值，改过的保留；
@@ -4874,7 +4908,7 @@ private struct TVNewLineSheet: View {
         startingLine?.tls?.reality?.enabled == true
     }
 
-    /// 换了协议后保存会清掉的原有设置，写进「线路类型」脚注，不让清理悄悄发生（与 iOS、macOS 一致）。
+    /// 换了协议后保存会清掉的原有设置，写进「协议与名称」脚注，不让清理悄悄发生（与 iOS、macOS 一致）。
     private var droppedSettingsNote: String? {
         guard let editingLine, editingLine.type != lineType else { return nil }
         var notes: [String] = []
@@ -4922,7 +4956,7 @@ private struct TVNewLineSheet: View {
     }
 
     /// 原线路上存在、但 tvOS 编辑器不提供编辑的参数；保存时原样保留，在界面上如实告知。
-    /// 换了协议时只列带过去的那部分（`startingLine`），清掉的写在「线路类型」脚注里。
+    /// 换了协议时只列带过去的那部分（`startingLine`），清掉的写在「协议与名称」脚注里。
     private var preservedAdvancedItems: [String] {
         guard let base = startingLine else { return [] }
         var items: [String] = []
@@ -5081,7 +5115,7 @@ private struct TVNewLineSheet: View {
            lineType == XDialConstants.lineTypeSSH,
            let lost = lostMainSecret, lost.isShown, !clearedSecretRefs.contains(lost.ref),
            problem.message.contains("不在钥匙串里") {
-            return XDialEditorProblem(.secret, Self.sshLostCredentialText)
+            return XDialEditorProblem(.secret, sshLostCredentialText)
         }
         if problem.field == .secret,
            lineType == XDialConstants.lineTypeSSH,
@@ -5089,28 +5123,23 @@ private struct TVNewLineSheet: View {
            XDialEditorValidation.looksLikeSSHPrivateKey(secret) {
             return XDialEditorProblem(
                 .secret,
-                "SSH 密码框里填的是一段私钥：电视端不支持私钥登录，单行输入也保不住私钥的换行。请改填密码；要用私钥登录，请在 Mac 或 iPhone 上编辑这条线路。"
+                "SSH 密码框里填的是一段私钥：电视端不能填写私钥，单行输入也保不住私钥的换行。请改填密码；要用私钥登录，可以用「远程订阅链接」导入带私钥的 SSH 线路（Clash 或 Surge 配置）。"
             )
         }
         return problem
     }
 
-    /// 电视端没有输入框的那些问题该去哪儿改，由共享的 `XDialEditorInputs.place` 判断（三端同一份清单）：
-    /// iPhone 上也没有输入框的（REALITY、Hysteria2 / TUIC 的 uTLS 指纹、混淆密码、Peer 的预共享密钥、插件……）
-    /// 只说 Mac。电视上能编辑的都是手动添加的线路，不存在「刷新来源取回」这条路。
+    /// 电视端没有输入框的那些问题（REALITY、uTLS 指纹、混淆密码、Peer 的预共享密钥、插件、前置代理……）本机能做什么：
+    /// 是否有输入框由共享的 `XDialEditorInputs.place` 判断，补救用共享的 `XDialEditorInputs.remedy`。三台设备的配置库
+    /// 互不同步，不指去别的设备。电视上能编辑的都是手动添加的线路，补救就是「删除这条线路后重新添加或导入」。
+    /// 新建的线路还没存过，没有这类补救可说（问题照常列出）。
     private func elsewhereRemedy(for problems: [XDialEditorProblem]) -> String? {
         switch XDialEditorInputs.place(for: problems, lineType: lineType, on: .tv, sshUsesPrivateKey: editsPrivateKeySSH) {
         case .thisDevice:
             return nil
-        case .macOrIPhone:
-            return "其中有些参数电视端没有输入框，改不了：请在 Mac 或 iPhone 上编辑这条线路。"
-        case .macOnly:
-            let lostPreSharedKey = problems.contains {
-                $0.field == .wireGuardPeer && $0.message.contains("预共享密钥") && $0.message.contains("不在钥匙串里")
-            }
-            return lostPreSharedKey
-                ? "其中有些参数电视端和 iPhone 上都没有输入框：请在 Mac 上编辑这条线路，重新填写预共享密钥，或删除该 Peer。"
-                : "其中有些参数电视端和 iPhone 上都没有输入框：请在 Mac 上编辑这条线路。"
+        case .notOnThisDevice:
+            guard let line = currentLine ?? editingLine else { return nil }
+            return XDialEditorInputs.remedy(for: line, in: store.library).message
         }
     }
 
@@ -5119,7 +5148,7 @@ private struct TVNewLineSheet: View {
     var body: some View {
         let save = shownSave
         let problems = save.map { self.problems(for: $0) } ?? []
-        // 「请先载入最新值」在电视上就能做到（横幅里的按钮），不算「电视端改不了、去 Mac 或 iPhone」。
+        // 「请先载入最新值」在电视上就能做到（横幅里的按钮），不算「本机改不了」。
         let reloadFirst = save?.typeChangedElsewhere
         let editableFields = editableProblemFields
         return NavigationStack {
@@ -5139,8 +5168,8 @@ private struct TVNewLineSheet: View {
                     } else if isUpdatedElsewhere {
                         Section {
                             Label(
-                                // 电视上只编辑手动添加的线路，订阅刷新不会改它们：别处多半是 Mac 或 iPhone。
-                                "这条线路已在别处更新（例如在 Mac 或 iPhone 上）。你没改动的项保存时会采用最新值",
+                                // 不举例：电视上只编辑手动添加的线路，订阅刷新（含自动更新）不会改它们；Mac、iPhone 的配置库与电视互不同步。
+                                "这条线路已在别处更新，你没改动的项保存时会采用最新值",
                                 systemImage: "arrow.triangle.2.circlepath"
                             )
                             .font(.callout)
@@ -5159,30 +5188,30 @@ private struct TVNewLineSheet: View {
                     }
                     Section {
                         if isTypeEditable && !editsPrivateKeySSH {
-                            Picker("线路类型", selection: $lineType) {
+                            Picker("协议", selection: $lineType) {
                                 ForEach(TVLineTraits.editableTypes, id: \.self) { type in
                                     Text(XDialConstants.lineTypeDisplayName(type)).tag(type)
                                 }
                             }
                             .pickerStyle(.navigationLink)
                         } else {
-                            LabeledContent("线路类型", value: XDialConstants.lineTypeDisplayName(lineType))
+                            LabeledContent("协议", value: XDialConstants.lineTypeDisplayName(lineType))
                             Text(editsPrivateKeySSH
-                                ? "此线路使用私钥登录，电视端只能改名称、服务器地址、端口和用户名；私钥原样保留，线路类型也不能在这里更换。"
-                                : "这种线路的参数请在 Mac 或 iPhone 上编辑；这里只能改名称，其余配置原样保留。")
+                                ? "此线路使用私钥登录，电视端只能改名称、服务器地址、端口和用户名；私钥原样保留，协议也不能在这里更换。"
+                                : "这种线路电视上只能改名称，其余配置原样保留；要改其他参数，" + renameOnlyRemedy)
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
                         TextField("线路名称", text: $name)
                         tvProblemRows(problems, fields: [.name, .objectID, .type])
                     } header: {
-                        Text("线路类型与名称")
+                        Text("协议与名称")
                     } footer: {
                         if isTypeEditable && !editsPrivateKeySSH {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(editingLine != nil
-                                    ? "更换线路类型会清空已填的密码、UUID 等凭据，需要按新类型重新填写；TLS、传输层、多路复用在新类型也支持时会带过去。换回原来的类型会恢复这条线路已保存的凭据和设置。"
-                                    : "更换线路类型会清空已填的密码、UUID 等凭据，需要按新类型重新填写。")
+                                    ? "更换协议会清空已填的密码、UUID 等凭据，需要按新协议重新填写；TLS、传输层、多路复用在新协议也支持时会带过去。换回原来的协议会恢复这条线路已保存的凭据和设置。"
+                                    : "更换协议会清空已填的密码、UUID 等凭据，需要按新协议重新填写。")
                                 if let dropped = droppedSettingsNote {
                                     Label(dropped, systemImage: "exclamationmark.circle")
                                         .foregroundStyle(XDialTheme.connecting)
@@ -5330,7 +5359,7 @@ private struct TVNewLineSheet: View {
         guard let lost, lost.isShown, !clearedSecretRefs.contains(lost.ref) else {
             return problems
         }
-        return problems.filter { !$0.message.contains("不在钥匙串里") && $0.message != Self.sshLostCredentialText }
+        return problems.filter { !$0.message.contains("不在钥匙串里") && $0.message != sshLostCredentialText }
     }
 
     private func tailscaleSection(_ problems: [XDialEditorProblem]) -> some View {
@@ -5505,7 +5534,12 @@ private struct TVNewLineSheet: View {
                 : "该场景的兜底出口保持「\(currentFinalName)」不变。"
         }
         if let reason = fallbackUnavailableReason {
-            effect += "\n这条线路\(reason)，不能设为兜底出口（启用线路请到 Mac 或 iPhone 上操作）。"
+            // 停用的线路电视上启用不了：写本机能做的补救（手动线路：删除后重新添加或导入）。
+            if let line = currentLine, !line.isEnabled {
+                effect += "\n这条线路\(reason)，不能设为兜底出口（\(tvCannotEnableLine)；\(XDialEditorInputs.remedy(for: line, in: store.library).message)）。"
+            } else {
+                effect += "\n这条线路\(reason)，不能设为兜底出口。"
+            }
         }
         guard let pending = store.pendingScenarioSwitch else {
             return effect

@@ -1025,7 +1025,13 @@ struct LineEditorSheet: View {
             return nil
         }
         let secrets = XDialEditorReload.storedSecrets(of: current, in: store.credentials)
-        let fields = Self.formFields(for: current, secrets: secrets)
+        var fields = Self.formFields(for: current, secrets: secrets)
+        // The SSH login as far as it can be told: a private key that only went from the keychain is a
+        // lost secret, not a login changed to a password (shared `sshUsesPrivateKeyIfKnown`). Unknown,
+        // it stays what the form was filled with: no "已在别处更新" for it, and "载入最新值" keeps the
+        // form's choice (a choice the user made stays anyway).
+        fields.sshUsesPrivateKey = XDialEditorReload.sshUsesPrivateKeyIfKnown(current, secrets: secrets)
+            ?? loadedFields.sshUsesPrivateKey
         let peers = XDialEditorReload.otherPeerSignatures(of: current, credentials: store.credentials)
         return fields == loadedFields && peers == loadedPeerSignatures ? nil : (current, secrets, fields)
     }
@@ -1220,7 +1226,7 @@ struct LineEditorSheet: View {
                     }
                 }
             EditorProblemCaption(problems, .name)
-            Picker("协议类型", selection: $type) {
+            Picker("协议", selection: $type) {
                 ForEach(Self.supportedLineTypes, id: \.self) { lineType in
                     Text(Self.title(for: lineType)).tag(lineType)
                 }
@@ -2913,6 +2919,9 @@ struct GroupEditorSheet: View {
     private var existingGroup: XDialLineGroup? { baseGroup }
     /// Every field as it was filled in from `baseGroup` (see `libraryUpdate`).
     @State private var loadedFields: FormFields
+    /// Said by "载入最新值" when the group's mode changed elsewhere and settings of the old mode the
+    /// user had changed were not carried over (`XDialEditorReload.groupOutcomeOfReload`).
+    @State private var reloadModeNotice: String?
     /// Saved, or given up, and on the way out: "保存" and "取消" do nothing more, and the store change
     /// the save itself made is not reported as "已在别处更新" during the closing animation.
     @State private var isClosing = false
@@ -3057,15 +3066,41 @@ struct GroupEditorSheet: View {
         return fields == loadedFields ? nil : (current, fields)
     }
 
+    /// A setting of either mode (the selected member; test URL, interval, tolerance) differs from what
+    /// the form was filled with. Members belong to both modes and are not counted.
+    private var modeSettingsWereEdited: Bool {
+        let loaded = loadedFields
+        return defaultSelected != loaded.defaultSelected || testURL != loaded.testURL
+            || interval != loaded.interval || toleranceText != loaded.toleranceText
+    }
+
     /// "载入最新值": the untouched fields show the library's values, the changed ones stay, and the
     /// group as the library holds it now becomes what saving merges against.
     private func loadLatestValues() {
         guard let update = libraryUpdate else {
             return
         }
+        let next = update.fields
+        // Before the fields change. The mode changed elsewhere and this load brings it into the form:
+        // the settings of the mode all take the library's values, nothing set for the old mode is
+        // carried over (the shared rule); a mode the user picked here themselves stays, with its
+        // settings. Members follow the usual rule either way.
+        let outcome = XDialEditorReload.groupOutcomeOfReload(
+            base: existingGroup,
+            latest: update.object,
+            formMode: mode,
+            settingsWereEdited: modeSettingsWereEdited
+        )
+        if outcome.contentsFollowLibrary {
+            defaultSelected = next.defaultSelected
+            testURL = next.testURL
+            interval = next.interval
+            toleranceText = next.toleranceText
+        }
+        reloadModeNotice = outcome.notice
         baseGroup = update.object
-        takeUntouchedFields(from: update.fields, loaded: loadedFields)
-        loadedFields = update.fields
+        takeUntouchedFields(from: next, loaded: loadedFields)
+        loadedFields = next
         refreshMemberRuleProblems()
     }
 
@@ -3202,6 +3237,14 @@ struct GroupEditorSheet: View {
                 if !isClosing, libraryUpdate != nil {
                     EditorExternalUpdateNotice(objectNoun: "这个线路组", onLoadLatest: loadLatestValues)
                 }
+                if let reloadModeNotice {
+                    Section {
+                        Label(reloadModeNotice, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(XDialTheme.connecting)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 infoSection(problems)
                 if mode == XDialConstants.groupModeURLTest {
                     testSection(problems)
@@ -3269,7 +3312,15 @@ struct GroupEditorSheet: View {
                     }
                 }
             EditorProblemCaption(problems, .name)
-            Picker("模式", selection: $mode) {
+            // Set this way only by the user (a load sets `mode` directly): their own pick makes what
+            // the load said about the mode it brought past.
+            Picker("模式", selection: Binding(
+                get: { mode },
+                set: { picked in
+                    mode = picked
+                    reloadModeNotice = nil
+                }
+            )) {
                 Text(XDialConstants.groupModeDisplayName(XDialConstants.groupModeSelector))
                     .tag(XDialConstants.groupModeSelector)
                 Text(XDialConstants.groupModeDisplayName(XDialConstants.groupModeURLTest))
@@ -3600,7 +3651,7 @@ struct RuleSetEditorSheet: View {
     /// Every field as it was filled in from `baseRuleSet` (see `libraryUpdate`).
     @State private var loadedFields: FormFields
     /// Said by "载入最新值" when the rule set's type changed elsewhere and content the user had changed
-    /// was not carried over to it.
+    /// was not carried over to it (`XDialEditorReload.ruleSetOutcomeOfReload`).
     @State private var reloadKindNotice: String?
     /// Saved, or given up, and on the way out: "保存" and "取消" do nothing more, and the store change
     /// the save itself made is not reported as "已在别处更新" during the closing animation.
@@ -3767,16 +3818,16 @@ struct RuleSetEditorSheet: View {
             return
         }
         let next = update.fields
-        // The type changed elsewhere and this load brings it into the form (the user had not switched
-        // it here): as with a line's protocol, nothing typed for the old type is carried over, every
-        // content field shows the library's value, and the form says so when something typed went.
-        // A type the user picked here themselves stays, with what they typed for it.
-        let kindFollowsLibrary = existingRuleSet.map { $0.kind != update.object.kind } == true
-            && kind == loadedFields.kind
-        if kindFollowsLibrary {
-            reloadKindNotice = contentWasEdited
-                ? "类型已在别处改为「\(XDialConstants.ruleSetKindDisplayName(update.object.kind))」，你之前填的内容没有带过去"
-                : nil
+        // Before the fields change. The type changed elsewhere and this load brings it into the form:
+        // nothing typed for the old type is carried over (the shared rule, as for a line's protocol);
+        // a type the user picked here themselves stays, with what they typed for it.
+        let outcome = XDialEditorReload.ruleSetOutcomeOfReload(
+            base: existingRuleSet,
+            latest: update.object,
+            formKind: kind,
+            contentsWereEdited: contentWasEdited
+        )
+        if outcome.contentsFollowLibrary {
             domainsText = next.domainsText
             suffixesText = next.suffixesText
             keywordsText = next.keywordsText
@@ -3788,9 +3839,8 @@ struct RuleSetEditorSheet: View {
             remoteFormat = next.remoteFormat
             downloadDetour = next.downloadDetour
             updateInterval = next.updateInterval
-        } else {
-            reloadKindNotice = nil
         }
+        reloadKindNotice = outcome.notice
         baseRuleSet = update.object
         takeUntouchedFields(from: next, loaded: loadedFields)
         loadedFields = next
