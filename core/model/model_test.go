@@ -314,7 +314,7 @@ func TestValidateRejectsDetourToBlockAndCachesGroupEnabledState(t *testing.T) {
 	}
 	msg := err.Error()
 	for _, want := range []string{
-		"extra.detour: 不能是「阻断」，请改选一条线路或线路组，或去掉前置代理",
+		"extra.detour: 不能是「阻断」，请去掉前置代理",
 		`引用的线路组 "g-disabled" 没有可用启用成员`,
 		`引用的线路组 "g-nested-disabled" 没有可用启用成员`,
 	} {
@@ -417,7 +417,7 @@ func TestValidateFrontProxyMessages(t *testing.T) {
 	}
 	msg := err.Error()
 	for _, want := range []string{
-		`lines[0].extra.detour: 引用的线路或线路组 "gone-node" 不存在，请重新选择或去掉前置代理`,
+		`lines[0].extra.detour: 引用的线路或线路组 "gone-node" 不存在，请去掉前置代理`,
 		`lines[1].extra.detour: 必须是线路或线路组的 ID`,
 		`scenarios[0]: 引用的前置代理或下载出口线路 "jump" 已停用`,
 	} {

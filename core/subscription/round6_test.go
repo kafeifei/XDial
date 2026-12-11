@@ -292,7 +292,7 @@ func TestNodeSwitchesImport(t *testing.T) {
 	check("Clash vmess", surgeLineByName(t, res.Lines, "V"), true, false, "tcp")
 	check("Clash anytls", surgeLineByName(t, res.Lines, "A"), false, true, "")
 	check("Clash hysteria2", surgeLineByName(t, res.Lines, "H"), false, false, "")
-	if !containsWarning(warnings, `Clash 节点 "A" 开启了 TCP Fast Open，AnyTLS 与它不兼容`) {
+	if !containsWarning(warnings, `Clash 节点 "A" 开启了 TCP 快速打开（TFO），AnyTLS 与它不兼容，已忽略这一项`) {
 		t.Errorf("AnyTLS tfo must be reported: %v", warnings)
 	}
 	compileEveryScenario(t, lib, creds)

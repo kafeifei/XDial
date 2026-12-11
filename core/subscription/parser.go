@@ -106,7 +106,7 @@ func parseForMerge(lib *model.Library, content []byte, opts ParseOptions) (*Pars
 
 // nodeSwitches are the per-node switches of a Clash or Surge node that sing-box has a dial option for.
 type nodeSwitches struct {
-	tfo   bool // TCP Fast Open: dial option tcp_fast_open
+	tfo   bool // TCP Fast Open (TFO): dial option tcp_fast_open
 	mptcp bool // Multipath TCP: dial option tcp_multi_path
 	noUDP bool // the node may not carry UDP: network "tcp"
 }
@@ -130,7 +130,7 @@ func applyNodeSwitches(ln *model.Line, sw nodeSwitches, format string) string {
 		model.LineTypeSOCKS, model.LineTypeHTTP, model.LineTypeSSH, model.LineTypeAnyTLS:
 		if sw.tfo {
 			if ln.Type == model.LineTypeAnyTLS {
-				warn = fmt.Sprintf("%s 节点 %q 开启了 TCP Fast Open，AnyTLS 与它不兼容，已忽略这一项", format, ln.Name)
+				warn = fmt.Sprintf("%s 节点 %q 开启了 TCP 快速打开（TFO），AnyTLS 与它不兼容，已忽略这一项", format, ln.Name)
 			} else {
 				setExtra("tcp_fast_open")
 			}

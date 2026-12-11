@@ -181,6 +181,8 @@ func (lib *Library) Validate() error {
 	// Validate line extra.detour targets now that all line and group IDs are registered. The path
 	// already says it is the front proxy (the app shows "线路「X」的前置代理："), so the messages
 	// do not repeat it in front; they keep "不存在" for the reconnect logic and the app's ID removal.
+	// The remedy only asks for what the apps share: the iPhone can remove a front proxy but not pick
+	// another one.
 	for i, ln := range lib.Lines {
 		if rawDetour, hasDetour := ln.Extra["detour"]; hasDetour && rawDetour != nil {
 			p := fmt.Sprintf("lines[%d].extra.detour", i)
@@ -194,9 +196,9 @@ func (lib *Library) Validate() error {
 				continue
 			}
 			if detour == LineBlock {
-				add(p, "不能是「阻断」，请改选一条线路或线路组，或去掉前置代理")
+				add(p, "不能是「阻断」，请去掉前置代理")
 			} else if _, exists := targetIDs[detour]; !exists {
-				add(p, fmt.Sprintf("引用的线路或线路组 %q 不存在，请重新选择或去掉前置代理", detour))
+				add(p, fmt.Sprintf("引用的线路或线路组 %q 不存在，请去掉前置代理", detour))
 			}
 		}
 	}

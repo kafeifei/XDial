@@ -164,6 +164,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 		newLineIDs:       lineIDSet(newLines),
 		engineDisabled:   map[string]bool{},
 		names:            newNameBook(lib),
+		detoursBefore:    frontProxiesBefore(outLib, src.ID, remap),
 	}
 	engineWarnings := disableEngineRejectedLines(src, newLines, res.Credentials, state.engineDisabled)
 	if sourceExisted {
@@ -472,6 +473,7 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 		newLineIDs:       lineIDSet(newLines),
 		engineDisabled:   map[string]bool{},
 		names:            newNameBook(lib),
+		detoursBefore:    frontProxiesBefore(outLib, sourceID, remap),
 	}
 	engineWarnings := disableEngineRejectedLines(res.Source, newLines, res.Credentials, state.engineDisabled)
 	inheritUserDisabledLines(lib, res.Source, newLines, oldSourceLines, outCreds, remap)
@@ -558,10 +560,34 @@ type mergeState struct {
 	engineDisabled   map[string]bool   // lines this merge disabled because the engine refused them
 	names            nameBook          // names of the library before the merge, for warnings
 	selectedBefore   map[string]string // each group's selection before the cleanup, by group ID
+	// detoursBefore is the front proxy (extra.detour, "" for none) every line had before the merge,
+	// keyed by the line's ID after it (see frontProxiesBefore). A line missing from it is new.
+	detoursBefore map[string]string
 
 	// scenariosFellBackToDirect counts the scenarios whose fallback exit the cleanup had to set to
 	// direct because nothing usable was left.
 	scenariosFellBackToDirect int
+}
+
+// frontProxiesBefore records the front proxy (extra.detour, "" for none) of every line of lib, the
+// library about to be merged into, by the ID the line has after the merge. It must run after
+// remapLegacySourceIDs, which has already pointed the front proxies at the new IDs: an old line of
+// the source is recorded under the ID it continues as (remap.mappedLineID), and one that left while
+// another node took its ID (remap.replaced) is not recorded, since the line with that ID is new.
+func frontProxiesBefore(lib *model.Library, sourceID string, remap legacyRemap) map[string]string {
+	out := make(map[string]string, len(lib.Lines))
+	for _, ln := range lib.Lines {
+		id := ln.ID
+		if ln.SourceID == sourceID {
+			if remap.replaced[id] {
+				continue
+			}
+			id = remap.mappedLineID(id)
+		}
+		detour, _ := ln.Extra["detour"].(string)
+		out[id] = strings.TrimSpace(detour)
+	}
+	return out
 }
 
 func lineIDSet(lines []model.Line) map[string]bool {
@@ -617,6 +643,42 @@ func groupSelections(lib *model.Library) map[string]string {
 		out[g.ID] = g.Selected
 	}
 	return out
+}
+
+// frontProxyDroppedWarning tells the user that ln lost its front proxy (called targetName), which is
+// unusable for reason, and what that means for ln; restore says how the front proxy comes back
+// (restoreFrontProxyHint), "" when it does not by itself.
+func frontProxyDroppedWarning(ln model.Line, targetName, reason, restore string) string {
+	msg := fmt.Sprintf("线路「%s」的前置代理「%s」%s，已取消前置代理", ln.Name, targetName, reason)
+	switch {
+	case restore == "" && ln.IsEnabled():
+		return msg + "，该线路将直接连接"
+	case restore == "":
+		return msg + "，该线路当前已停用，重新启用后将直接连接"
+	case ln.IsEnabled():
+		return msg + "，该线路将直接连接；" + restore
+	default:
+		return msg + "（这条线路本身当前也已停用）；" + restore
+	}
+}
+
+// restoreFrontProxyHint says how the front proxy (called targetName) dropped from line lineID comes
+// back, or "" when it does not by itself. Only a line of the refreshed source gets it back: its
+// definition is the subscription's, which names the front proxy again on every refresh, and a later
+// refresh keeps it once the target, still in the library (exists), can be used again. A line of
+// another source lost it for good.
+func restoreFrontProxyHint(st *mergeState, lineID, targetName string, exists, byEngine, isGroup bool) string {
+	if !exists || !st.newLineIDs[lineID] {
+		return ""
+	}
+	switch {
+	case byEngine:
+		return fmt.Sprintf("订阅里的「%s」能被引擎加载后，下次刷新订阅会恢复前置代理", targetName)
+	case isGroup:
+		return fmt.Sprintf("线路组「%s」里有可用节点后，下次刷新订阅会恢复前置代理", targetName)
+	default:
+		return fmt.Sprintf("启用「%s」后，下次刷新订阅会恢复前置代理", targetName)
+	}
 }
 
 // allLinesDisabledSummary is the headline warning for a source this merge left without a usable
@@ -1197,20 +1259,24 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) (warnings, reselec
 			}
 		}
 	}
-	// A line that loses its front proxy connects to its server directly from then on. A disabled line
-	// is reported too: the user would otherwise only find out after enabling it again (when it no
-	// longer hides behind the front proxy). A detour that named nothing usable at all (target "") is
-	// dropped silently.
+	// A line that loses its front proxy connects to its server directly from then on. That is
+	// reported when it changes something: the line had a front proxy before the merge, or it is new.
+	// A subscription line whose front proxy was already gone before the merge gets it back from every
+	// parse and loses it again here; that changes nothing and is not reported again on every refresh.
+	// Disabled lines are reported too: the user would otherwise only find out after enabling one. A
+	// detour that named nothing usable at all (target "") is dropped silently.
 	dropDetour := func(i int, target string) {
-		delete(lib.Lines[i].Extra, "detour")
+		ln := &lib.Lines[i]
+		delete(ln.Extra, "detour")
 		if target == "" {
 			return
 		}
-		consequence := "该线路将直接连接"
-		if !lib.Lines[i].IsEnabled() {
-			consequence = "该线路当前已停用，重新启用后将直接连接"
+		if before, existed := st.detoursBefore[ln.ID]; existed && before == "" {
+			return
 		}
-		warnings = append(warnings, fmt.Sprintf("线路「%s」的前置代理「%s」%s，已取消前置代理，%s", lib.Lines[i].Name, names.target(target), unusableReason(target), consequence))
+		targetName := names.target(target)
+		restore := restoreFrontProxyHint(st, ln.ID, targetName, validTargets[target], engineDisabled[target], isGroupID[target])
+		warnings = append(warnings, frontProxyDroppedWarning(*ln, targetName, unusableReason(target), restore))
 	}
 
 	// Clean any line extra.detour pointing to direct, block, self, missing, or disabled targets
