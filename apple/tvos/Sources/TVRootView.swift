@@ -3076,7 +3076,7 @@ private func tvAdaptedProblems(_ problems: [XDialEditorProblem]) -> [XDialEditor
             let head = String(problem.message.dropLast(rewrite.suffix.count))
             return XDialEditorProblem(problem.field, head + rewrite.replacement)
         }
-        // 兜底：其余「请启用它……」（前置出口、规则集的下载出口已停用等）给的办法电视上都做不到
+        // 兜底：其余「请启用它……」（前置代理、规则集的下载出口已停用等）给的办法电视上都做不到
         //（不能启用线路，也不能改前置代理、下载出口），写明要去哪儿做。
         if let range = problem.message.range(of: "，请启用它") {
             var message = problem.message
@@ -4436,6 +4436,9 @@ private struct TVNewLineSheet: View {
     private struct LineSave {
         var edit: XDialLineEdit
         var inputProblems: [XDialEditorProblem]
+        /// 库里这条线路的类型（或 SSH 认证方式）在别处变了、用户没改类型：不能保存，先「载入最新值」。
+        /// 它也在 `inputProblems` 里（照常拦下保存）；单独留一份是为了不把它当成「电视端改不了」。
+        var typeChangedElsewhere: XDialEditorProblem? = nil
     }
 
     /// 表单上各输入项的取值（兜底出口开关、「不再使用」除外）。
@@ -4646,8 +4649,10 @@ private struct TVNewLineSheet: View {
 
     /// 正在编辑一条用私钥登录的 SSH 线路。电视端的单行键盘输不了多行私钥，所以它的凭据一概不动：
     /// 不显示密码框，线路类型也锁住（换了类型私钥就没了，而电视上填不回来）。
+    /// 只在表单仍是这条线路的协议时成立：用户已在本页换成别的协议，之后别处才把 SSH 改成私钥登录并被载入的，
+    /// 表单照常是用户选的协议（选择器和密码框都在）。
     private var editsPrivateKeySSH: Bool {
-        guard let editingLine else { return false }
+        guard let editingLine, editingLine.type == lineType else { return false }
         return TVLineTraits.sshUsesPrivateKey(editingLine, credentials: openedSecrets)
     }
 
@@ -4673,11 +4678,13 @@ private struct TVNewLineSheet: View {
         }
     }
 
-    /// `ref` 是原线路上的引用、钥匙串里已没有它的值、表单仍是原协议时返回它。换了协议的话旧协议的凭据
-    /// 保存时本来就会清掉，不需要说明。
+    /// `ref` 是原线路上的引用、打开（或载入）时和现在钥匙串里都没有它的值、表单仍是原协议时返回它。
+    /// 换了协议的话旧协议的凭据保存时本来就会清掉，不需要说明。编辑期间值又回到钥匙串里的（例如刷新写回），
+    /// 不再算丢失：「已没有」「不再使用」都不显示，保存时也保留它（共享的 `clearedReferencesForMerge`），与 iOS 一致。
     private func lostSecretRef(_ ref: String?) -> String? {
         guard let editingLine, editingLine.type == lineType, isTypeEditable,
-              let ref = ref?.tvTrimmed.tvNilIfEmpty, openedSecrets[ref] == nil else {
+              let ref = ref?.tvTrimmed.tvNilIfEmpty, openedSecrets[ref] == nil,
+              (store.credentials[ref] ?? "").isEmpty else {
             return nil
         }
         return ref
@@ -4975,11 +4982,11 @@ private struct TVNewLineSheet: View {
         XDialEditorInputs.tvLineFields(forType: lineType, sshUsesPrivateKey: editsPrivateKeySSH)
     }
 
-    /// 已经点过保存时，当前输入保存会遇到的全部问题（随输入实时更新）；还没点过保存时为空。
-    private var shownProblems: [XDialEditorProblem] {
+    /// 已经点过保存时，当前输入要保存的内容（问题随输入实时更新）；还没点过保存时为 nil。
+    private var shownSave: LineSave? {
         // 已经存下、正在收起：库里已有这条线路，不再校验（免得闪出「名称重复」之类的问题）。
-        guard showsProblems, !isClosing else { return [] }
-        return problems(for: makeSave())
+        guard showsProblems, !isClosing else { return nil }
+        return makeSave()
     }
 
     /// 这次保存要写什么。
@@ -5019,6 +5026,18 @@ private struct TVNewLineSheet: View {
             )
             return LineSave(edit: edit, inputProblems: draft.inputProblems)
         }
+        // 库里的类型（或 SSH 认证方式）在别处变了而用户没改类型：把用户的改动拼到另一种协议上会得到一条类型和
+        // 内容对不上的线路（例如带着用户服务器的 SOCKS 线路配 Trojan 的密码），不合并，拦下并请用户先「载入最新值」。
+        // 用户自己也改了类型的以用户为准；线路已被删除的走上面的另存。规则在共享层，三端一致。
+        // 电视上没有 SSH 登录方式的选项（密码框里粘进私钥也会被拦下），表单的登录方式就是起点的：传 nil。
+        let typeChanged = XDialEditorReload.typeChangedElsewhere(
+            original: original,
+            openedSecrets: openedSecrets,
+            current: current,
+            currentSecrets: XDialEditorReload.storedSecrets(of: current, in: store.credentials),
+            edited: draft.line,
+            editedUsesSSHPrivateKey: nil
+        )
         // 编辑期间从钥匙串里丢了值的凭据：框里还显示着旧值，按「重新输入」写回（表单显示什么就存什么）；
         // 点过「不再使用」、又被刷新写回了的凭据不再放弃。两条规则都在共享层（`XDialEditorReload`）。
         let edit = XDialEditorMerge.lineUpdate(
@@ -5033,7 +5052,11 @@ private struct TVNewLineSheet: View {
                 cleared: cleared, currentLine: current, credentials: store.credentials
             )
         )
-        return LineSave(edit: edit, inputProblems: draft.inputProblems)
+        return LineSave(
+            edit: edit,
+            inputProblems: (typeChanged.map { [$0] } ?? []) + draft.inputProblems,
+            typeChangedElsewhere: typeChanged
+        )
     }
 
     /// 这次保存会遇到的全部问题：输入层面的在前，其余全部来自共享校验（对合并后真正要存的线路和凭据），规则三端一致。
@@ -5094,7 +5117,10 @@ private struct TVNewLineSheet: View {
     // MARK: Body
 
     var body: some View {
-        let problems = shownProblems
+        let save = shownSave
+        let problems = save.map { self.problems(for: $0) } ?? []
+        // 「请先载入最新值」在电视上就能做到（横幅里的按钮），不算「电视端改不了、去 Mac 或 iPhone」。
+        let reloadFirst = save?.typeChangedElsewhere
         let editableFields = editableProblemFields
         return NavigationStack {
             ScrollViewReader { proxy in
@@ -5191,7 +5217,7 @@ private struct TVNewLineSheet: View {
                             ForEach(problems) { problem in
                                 TVFormFeedbackRow(message: problem.message)
                             }
-                            if let remedy = elsewhereRemedy(for: problems.filter { !editableFields.contains($0.field) }) {
+                            if let remedy = elsewhereRemedy(for: problems.filter { !editableFields.contains($0.field) && $0 != reloadFirst }) {
                                 TVFormFeedbackRow(message: remedy, style: .note)
                             }
                         }
@@ -5222,6 +5248,8 @@ private struct TVNewLineSheet: View {
                         isLoadingLatest = false
                         return
                     }
+                    // 用户自己换了协议：上一次「载入最新值」留下的「协议已在别处改为…」说的是之前的协议，收掉。
+                    reloadNotice = nil
                     handleTypeChange(from: previousType, to: nextType)
                 }
                 .tvInterceptsExit(when: hasUnsavedChanges) { showDiscardConfirm = true }

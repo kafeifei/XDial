@@ -1252,6 +1252,8 @@ struct LineEditorSheet: View {
                 return
             }
         }
+        // What the load said about the protocol it brought is past once the user picks another one.
+        reloadCredentialNotice = nil
         // "不再使用" was said about the old protocol's secrets; it must not drop a value typed for the new one.
         clearedSecretRefs.removeAll()
         if existingLine == nil {
@@ -1315,11 +1317,30 @@ struct LineEditorSheet: View {
     }
 
     /// A reference of the opened line, while the form still shows that protocol, whose secret the
-    /// keychain no longer has (a credential reset, a lost keychain item): its field showed empty.
-    /// Left empty, the saved line keeps the reference and the shared rules ask to type it again.
+    /// keychain no longer had when the form was filled (a credential reset, a lost keychain item): its
+    /// field showed empty. Left empty, the saved line keeps the reference and the shared rules ask to
+    /// type it again. Nothing once the keychain has a value for it again (written back elsewhere
+    /// meanwhile): it is no longer lost, saving keeps it (`XDialEditorReload.clearedReferencesForMerge`),
+    /// and "已在别处更新" offers to show it (as on iOS).
     private func lostSecretRef(_ ref: String?) -> String? {
+        guard let ref = openedWithoutSecret(ref), (store.credentials[ref] ?? "").isEmpty else {
+            return nil
+        }
+        return ref
+    }
+
+    /// A reference of the opened line, while the form still shows that protocol, whose secret the
+    /// keychain did not have when the form was filled but has again now (written back elsewhere).
+    private func restoredSecretRef(_ ref: String?) -> String? {
+        guard let ref = openedWithoutSecret(ref), !(store.credentials[ref] ?? "").isEmpty else {
+            return nil
+        }
+        return ref
+    }
+
+    private func openedWithoutSecret(_ ref: String?) -> String? {
         guard let existingLine, existingLine.type == type,
-              let ref = ref?.trimmed.nilIfEmpty, openedSecrets[ref] == nil else {
+              let ref = ref?.trimmed.nilIfEmpty, (openedSecrets[ref] ?? "").isEmpty else {
             return nil
         }
         return ref
@@ -1352,16 +1373,25 @@ struct LineEditorSheet: View {
     /// without (`optional`), offers to give it up ("不再使用", undoable), which saving turns into
     /// dropping the reference. A required one can only be typed again; `withoutIt` says how to do
     /// without the feature that needs it, where there is such a way. Typing a value supersedes all of
-    /// this. Nothing while the field holds text or the secret is still stored.
+    /// this. Nothing while the field holds text or the secret is stored (again). `saysRestored`: a
+    /// secret written back meanwhile is said to be kept, for a row the form keeps as it was filled until
+    /// "载入最新值" (the second and later peers).
     @ViewBuilder
     private func lostSecretNote(
         _ ref: String?,
         label: String,
         fieldText: String,
         optional: Bool = true,
-        withoutIt: String? = nil
+        withoutIt: String? = nil,
+        saysRestored: Bool = false
     ) -> some View {
-        if let ref = lostSecretRef(ref), fieldText.trimmed.isEmpty {
+        if saysRestored, restoredSecretRef(ref) != nil, fieldText.trimmed.isEmpty {
+            // Kept by saving also after a "不再使用" (`XDialEditorReload.clearedReferencesForMerge`).
+            Label("\(label)已在别处恢复，保存时保留", systemImage: "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if let ref = lostSecretRef(ref), fieldText.trimmed.isEmpty {
             HStack(spacing: 8) {
                 // Also when the secret became required after it was given up (a mode switched on
                 // since): the shared rules then say what is missing, and this undoes it.
@@ -1838,7 +1868,7 @@ struct LineEditorSheet: View {
             if type == XDialConstants.lineTypeAnyTLS {
                 EditorProblemCaption(problems, .extra)
             }
-            Picker("前置代理 (detour)", selection: $detourID) {
+            Picker("前置代理", selection: $detourID) {
                 Text("不使用").tag("")
                 if detourID == XDialConstants.lineDirect {
                     Text(XDialConstants.lineTypeDisplayName(XDialConstants.lineDirect)).tag(detourID)
@@ -2113,7 +2143,12 @@ struct LineEditorSheet: View {
                 )
                 // Given up by its reference name, so removing other peers in the same save cannot make
                 // it land on another peer.
-                lostSecretNote(entry.peer.preSharedKeyRef, label: "第 \(entry.number) 个 Peer 的预共享密钥", fieldText: input)
+                lostSecretNote(
+                    entry.peer.preSharedKeyRef,
+                    label: "第 \(entry.number) 个 Peer 的预共享密钥",
+                    fieldText: input,
+                    saysRestored: true
+                )
             }
         }
     }
@@ -2295,9 +2330,21 @@ struct LineEditorSheet: View {
     private func prepareSave(recreatingDeletedLine: Bool) -> PreparedSave {
         let built = makeDraft()
         var lineWasDeleted = false
+        var typeProblem: XDialEditorProblem?
         let edit: XDialLineEdit
         if let existingLine {
             if let current = store.library.lines.first(where: { $0.id == existingLine.id }) {
+                // The library changed the protocol (or the SSH login) since the form was filled and the
+                // user kept it: their edits merged onto it would make a line whose type and contents
+                // disagree. Not saved; "载入最新值" first (the shared rule).
+                typeProblem = XDialEditorReload.typeChangedElsewhere(
+                    original: existingLine,
+                    openedSecrets: openedSecrets,
+                    current: current,
+                    currentSecrets: XDialEditorReload.storedSecrets(of: current, in: store.credentials),
+                    edited: built.draft.line,
+                    editedUsesSSHPrivateKey: sshUsesPrivateKey
+                )
                 // Only what was changed here goes over the line as the library holds it now; a secret
                 // is written only when retyped, deleted only when a field that showed it was emptied
                 // (or a lost one was given up with "不再使用").
@@ -2353,7 +2400,11 @@ struct LineEditorSheet: View {
         )
         return PreparedSave(
             edit: edit,
-            problems: mergingInputProblems(built.inputProblems, with: shared, redundant: built.redundant),
+            problems: mergingInputProblems(
+                built.inputProblems,
+                with: (typeProblem.map { [$0] } ?? []) + shared,
+                redundant: built.redundant
+            ),
             lineWasDeleted: lineWasDeleted
         )
     }
@@ -3467,8 +3518,12 @@ struct GroupEditorSheet: View {
         let checked: XDialLineGroup
         let isNew: Bool
         var groupWasDeleted = false
+        var typeProblem: XDialEditorProblem?
         if let existingGroup,
            let current = store.library.groups.first(where: { $0.id == existingGroup.id }) {
+            // The library changed the mode since the form was filled and the user kept it: not saved,
+            // "载入最新值" first (the shared rule).
+            typeProblem = XDialEditorReload.typeChangedElsewhere(original: existingGroup, current: current, edited: group)
             // Only what was changed here goes over the group as the library holds it now, so a member
             // picked from the menu bar or the CLI in the meantime is not undone.
             var merged = XDialEditorMerge.mergingGroup(original: existingGroup, edited: group, current: current)
@@ -3495,7 +3550,7 @@ struct GroupEditorSheet: View {
         )
         return PreparedSave(
             write: write,
-            problems: shared,
+            problems: (typeProblem.map { [$0] } ?? []) + shared,
             groupWasDeleted: groupWasDeleted
         )
     }
@@ -3544,6 +3599,9 @@ struct RuleSetEditorSheet: View {
     private var existingRuleSet: XDialRuleSet? { baseRuleSet }
     /// Every field as it was filled in from `baseRuleSet` (see `libraryUpdate`).
     @State private var loadedFields: FormFields
+    /// Said by "载入最新值" when the rule set's type changed elsewhere and content the user had changed
+    /// was not carried over to it.
+    @State private var reloadKindNotice: String?
     /// Saved, or given up, and on the way out: "保存" and "取消" do nothing more, and the store change
     /// the save itself made is not reported as "已在别处更新" during the closing animation.
     @State private var isClosing = false
@@ -3690,15 +3748,52 @@ struct RuleSetEditorSheet: View {
         return fields == loadedFields ? nil : (current, fields)
     }
 
+    /// The content of either type (inline conditions, remote download settings) differs from what the
+    /// form was filled with.
+    private var contentWasEdited: Bool {
+        let loaded = loadedFields
+        return domainsText != loaded.domainsText || suffixesText != loaded.suffixesText
+            || keywordsText != loaded.keywordsText || regexesText != loaded.regexesText
+            || ipCIDRsText != loaded.ipCIDRsText || portsText != loaded.portsText
+            || portRangesText != loaded.portRangesText || remoteURL != loaded.remoteURL
+            || remoteFormat != loaded.remoteFormat || downloadDetour != loaded.downloadDetour
+            || updateInterval != loaded.updateInterval
+    }
+
     /// "载入最新值": the untouched fields show the library's values, the changed ones stay, and the
     /// rule set as the library holds it now becomes what saving merges against.
     private func loadLatestValues() {
         guard let update = libraryUpdate else {
             return
         }
+        let next = update.fields
+        // The type changed elsewhere and this load brings it into the form (the user had not switched
+        // it here): as with a line's protocol, nothing typed for the old type is carried over, every
+        // content field shows the library's value, and the form says so when something typed went.
+        // A type the user picked here themselves stays, with what they typed for it.
+        let kindFollowsLibrary = existingRuleSet.map { $0.kind != update.object.kind } == true
+            && kind == loadedFields.kind
+        if kindFollowsLibrary {
+            reloadKindNotice = contentWasEdited
+                ? "类型已在别处改为「\(XDialConstants.ruleSetKindDisplayName(update.object.kind))」，你之前填的内容没有带过去"
+                : nil
+            domainsText = next.domainsText
+            suffixesText = next.suffixesText
+            keywordsText = next.keywordsText
+            regexesText = next.regexesText
+            ipCIDRsText = next.ipCIDRsText
+            portsText = next.portsText
+            portRangesText = next.portRangesText
+            remoteURL = next.remoteURL
+            remoteFormat = next.remoteFormat
+            downloadDetour = next.downloadDetour
+            updateInterval = next.updateInterval
+        } else {
+            reloadKindNotice = nil
+        }
         baseRuleSet = update.object
-        takeUntouchedFields(from: update.fields, loaded: loadedFields)
-        loadedFields = update.fields
+        takeUntouchedFields(from: next, loaded: loadedFields)
+        loadedFields = next
     }
 
     var body: some View {
@@ -3707,6 +3802,14 @@ struct RuleSetEditorSheet: View {
             Form {
                 if !isClosing, libraryUpdate != nil {
                     EditorExternalUpdateNotice(objectNoun: "这个规则集", onLoadLatest: loadLatestValues)
+                }
+                if let reloadKindNotice {
+                    Section {
+                        Label(reloadKindNotice, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(XDialTheme.connecting)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Section("规则集基本信息") {
                     if existingRuleSet == nil {
@@ -3728,7 +3831,15 @@ struct RuleSetEditorSheet: View {
                             }
                         }
                     EditorProblemCaption(problems, .name)
-                    Picker("类型", selection: $kind) {
+                    // Set this way only by the user (a load sets `kind` directly): their own pick makes
+                    // what the load said about the type it brought past.
+                    Picker("类型", selection: Binding(
+                        get: { kind },
+                        set: { picked in
+                            kind = picked
+                            reloadKindNotice = nil
+                        }
+                    )) {
                         Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetInline))
                             .tag(XDialConstants.ruleSetInline)
                         Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetRemote))
@@ -3936,8 +4047,13 @@ struct RuleSetEditorSheet: View {
         let checked: XDialRuleSet
         let isNew: Bool
         var ruleSetWasDeleted = false
+        var typeProblem: XDialEditorProblem?
         if let existingRuleSet,
            let current = store.library.ruleSets.first(where: { $0.id == existingRuleSet.id }) {
+            // The library changed the type (inline / remote) since the form was filled and the user
+            // kept it: their content would land in a rule set that never reads it. Not saved,
+            // "载入最新值" first (the shared rule).
+            typeProblem = XDialEditorReload.typeChangedElsewhere(original: existingRuleSet, current: current, edited: rs)
             // Only what was changed here goes over the rule set as the library holds it now.
             let merged = XDialEditorMerge.mergingRuleSet(original: existingRuleSet, edited: rs, current: current)
             write = .update(merged)
@@ -3958,7 +4074,7 @@ struct RuleSetEditorSheet: View {
         let shared = XDialEditorValidation.problems(for: checked, in: store.library, isNew: isNew)
         return PreparedSave(
             write: write,
-            problems: mergingInputProblems(inputProblems, with: shared, redundant: redundant),
+            problems: mergingInputProblems(inputProblems, with: (typeProblem.map { [$0] } ?? []) + shared, redundant: redundant),
             ruleSetWasDeleted: ruleSetWasDeleted
         )
     }

@@ -2519,7 +2519,7 @@ private struct IOSLineEditorSheet: View {
                     errorMessage = nil
                 } else {
                     // The banner follows what is still wrong.
-                    errorMessage = editorProblemsBannerText(current)
+                    errorMessage = problemsBannerText(current)
                 }
             }
             .navigationTitle(existingLine == nil ? "新建线路" : "编辑线路")
@@ -2638,9 +2638,10 @@ private struct IOSLineEditorSheet: View {
             latestSecrets: latestSecrets,
             credentialsWereEdited: credentialsWereEdited
         )
-        // Only a change the load makes to the form: a protocol / login the user switched here is theirs.
-        let credentialsFollowLibrary = (outcome.protocolChanged && now.type == opened.type)
-            || (outcome.sshLoginChanged && now.sshUsesPrivateKey == opened.sshUsesPrivateKey)
+        // Only a change the load makes to the form: a protocol / login the user switched here is theirs (an SSH
+        // login changed elsewhere means nothing to a form the user already switched to another protocol).
+        let credentialsFollowLibrary = now.type == opened.type
+            && (outcome.protocolChanged || (outcome.sshLoginChanged && now.sshUsesPrivateKey == opened.sshUsesPrivateKey))
 
         var next = now
         for (field, _) in Self.textInputs where now[keyPath: field] == opened[keyPath: field] {
@@ -2986,20 +2987,33 @@ private struct IOSLineEditorSheet: View {
                 Text("还需要修改")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
+                    let subscription = refreshableSourceName
                     if !lost.isEmpty {
                         let device = Self.editDeviceText(XDialEditorInputs.place(for: lost, lineType: type, on: .iPhone))
-                        Text(hasPreSharedKey
-                            ? "本页没有输入框，请在 \(device) 上编辑这条线路：重新填写预共享密钥，或删除该 Peer。订阅来的线路刷新来源即可取回。"
-                            : "本页没有输入框，请在 \(device) 上编辑这条线路重新填写。订阅来的线路刷新来源即可取回。")
+                        Text((hasPreSharedKey
+                            ? "本页没有输入框，请在 \(device) 上编辑这条线路：重新填写预共享密钥，或删除该 Peer"
+                            : "本页没有输入框，请在 \(device) 上编辑这条线路重新填写")
+                            + (subscription.map { "；也可以更新订阅「\($0)」取回。" } ?? "。"))
                     }
                     if !rest.isEmpty {
                         let device = Self.editDeviceText(XDialEditorInputs.place(for: rest, lineType: type, on: .iPhone))
-                        Text((lost.isEmpty ? "这几项" : "其余几项")
-                            + "在本页没有对应的输入框（来自订阅或命令行）：请在 \(device) 上编辑这条线路，或用命令行修改、更新订阅。")
+                        Text((lost.isEmpty ? "这几项" : "其余几项") + "在本页没有对应的输入框：请在 \(device) 上修改这条线路"
+                            + (subscription.map { "，或更新订阅「\($0)」。" } ?? "。"))
                     }
                 }
             }
         }
+    }
+
+    /// The subscription this line came from, when updating it can bring the line's settings back: a source that
+    /// still exists and was imported from a link. A manual line, or one from pasted text / a file, has none.
+    private var refreshableSourceName: String? {
+        guard let sourceID = storedLine?.sourceID?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceID.isEmpty,
+              let source = store.library.sources.first(where: { $0.id == sourceID }),
+              source.url?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            return nil
+        }
+        return source.name
     }
 
     /// The device(s) `place` sends people to, for "请在 … 上编辑这条线路".
@@ -3130,9 +3144,12 @@ private struct IOSLineEditorSheet: View {
     /// shared verdict for the field (`XDialEditorInputs.place`).
     private var detourText: String? {
         guard let targetID = storedLine?.detourTargetID else { return nil }
-        let target = store.library.knownTargetName(targetID).map { "「\($0)」" } ?? IOSTargetCatalog.deletedExitName
         let place = XDialEditorInputs.place(for: XDialEditorProblem(.detour, ""), lineType: type, on: .iPhone)
-        return "前置代理：\(target)（在 \(Self.editDeviceText(place)) 上修改）"
+        let device = Self.editDeviceText(place)
+        guard let target = store.library.knownTargetName(targetID) else {
+            return "前置代理：已删除（在 \(device) 上重新选择或去掉）"
+        }
+        return "前置代理：「\(target)」（在 \(device) 上修改）"
     }
 
     /// VMess / VLESS have only the UUID; SSH has its own password / key inputs.
@@ -3439,6 +3456,12 @@ private struct IOSLineEditorSheet: View {
                 .autocorrectionDisabled()
             // Pre-shared keys have no input here: their problems are listed with `otherProblemsSection`.
             IOSFieldProblemRows(problems: problems.filter { !Self.isPreSharedKeyProblem($0) }, fields: [.wireGuardPeer])
+            if let replacedPeerNote {
+                Label(replacedPeerNote, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(XDialTheme.connecting)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } header: {
             Text("WireGuard 端点")
         } footer: {
@@ -3447,6 +3470,37 @@ private struct IOSLineEditorSheet: View {
                 ? "私钥、Peer 地址 / 公钥和 Allowed IPs 缺一不可。另有 \(extraPeers) 个 Peer 不在此显示，保存时原样保留。"
                 : "私钥、Peer 地址 / 公钥和 Allowed IPs 缺一不可；全部流量走隧道时 Allowed IPs 填 \(Self.defaultWireGuardAllowedIPs)。")
         }
+    }
+
+    /// The first peer as typed is not the peer the line had but one that replaced it: neither its public key nor its
+    /// server + port in common, which is how saving tells peers apart (`XDialEditorMerge.peerCounterparts`). Editing
+    /// only one of the two keeps it the same peer.
+    private static func isReplacement(of opened: XDialWireGuardPeer, server: String, port: UInt16, publicKey: String) -> Bool {
+        let typed = XDialWireGuardPeer(server: server, serverPort: port, publicKey: publicKey)
+        return XDialEditorMerge.peerCounterparts(of: [typed], in: [opened])[0] == nil
+    }
+
+    /// Said under the peer inputs while the first peer is being replaced and the old one had settings that have no
+    /// input here (`applyWireGuardFields` leaves them behind).
+    private var replacedPeerNote: String? {
+        guard type == XDialConstants.lineTypeWireGuard, let opened = existingLine, opened.type == type,
+              let openedPeer = opened.wireguard?.peers.first else {
+            return nil
+        }
+        let server = wgPeerServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = UInt16(wgPeerPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let publicKey = wgPeerPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isReplacement(of: openedPeer, server: server, port: port, publicKey: publicKey) else { return nil }
+        let hadPreSharedKey = openedPeer.preSharedKeyRef?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hadReserved = openedPeer.reserved?.isEmpty == false
+        let left: String
+        switch (hadPreSharedKey, hadReserved) {
+        case (true, true): left = "预共享密钥和 Reserved "
+        case (true, false): left = "预共享密钥"
+        case (false, true): left = " Reserved "
+        case (false, false): return nil
+        }
+        return "这是一个新的 Peer：原来的\(left)不会带过来，需要的话请在 Mac 上设置。"
     }
 
     // MARK: Save
@@ -3476,8 +3530,20 @@ private struct IOSLineEditorSheet: View {
 
         let edit: XDialLineEdit
         var isCopyOfDeletedLine = false
+        var typeProblem: XDialEditorProblem?
         if let opened = existingLine {
             if let current = currentLine {
+                // The library changed the protocol (or the SSH login) since the form was filled and the user kept it:
+                // their edits merged onto it would make a line whose type and contents disagree. Not saved;
+                // "载入最新值" first (the shared rule). Shown next to the protocol picker.
+                typeProblem = XDialEditorReload.typeChangedElsewhere(
+                    original: opened,
+                    openedSecrets: openedSecrets,
+                    current: current,
+                    currentSecrets: XDialEditorReload.storedSecrets(of: current, in: store.credentials),
+                    edited: edited,
+                    editedUsesSSHPrivateKey: sshUsesPrivateKey
+                )
                 edit = XDialEditorMerge.lineUpdate(
                     original: opened,
                     // Without secrets the keychain lost while the sheet was open: the value still in their field is
@@ -3524,10 +3590,19 @@ private struct IOSLineEditorSheet: View {
         )
         // A field whose text could not even be read says so itself; what the shared rules make of the stand-in value
         // ("请填写端口") would only contradict it.
-        let problems = inputProblems.map(\.problem) + shared.filter { problem in
+        let problems = (typeProblem.map { [$0] } ?? []) + inputProblems.map(\.problem) + shared.filter { problem in
             !inputProblems.contains { $0.replaces(problem) }
         }
         return CheckedDraft(edit: edit, problems: problems, isCopyOfDeletedLine: isCopyOfDeletedLine)
+    }
+
+    /// The banner for refused problems, saying where the form explains them (next to the inputs, or in "还需要修改"
+    /// for those this page cannot fix: `otherProblemsSection`).
+    private func problemsBannerText(_ problems: [XDialEditorProblem]) -> String? {
+        editorProblemsBannerText(
+            problems,
+            listedApart: problems.filter { !XDialEditorInputs.iPhoneCanFix($0, lineType: type) }.count
+        )
     }
 
     /// The "不再使用" list as a save applies it: without references whose secret is back in the keychain meanwhile
@@ -3543,7 +3618,7 @@ private struct IOSLineEditorSheet: View {
         let checked = checkedDraft()
         guard checked.problems.isEmpty else {
             showsProblems = true
-            errorMessage = editorProblemsBannerText(checked.problems)
+            errorMessage = problemsBannerText(checked.problems)
             return
         }
         do {
@@ -3931,7 +4006,21 @@ private struct IOSLineEditorSheet: View {
             nextCreds[privateKeyRef] = secretValue(wgPrivateKeyInput, ref: privateKeyRef)
         }
 
-        var firstPeer = wg.peers.first ?? XDialWireGuardPeer(server: peerServer, serverPort: peerPort, publicKey: peerPublicKey)
+        var firstPeer: XDialWireGuardPeer
+        if let openedPeer = wg.peers.first,
+           !Self.isReplacement(of: openedPeer, server: peerServer, port: peerPort, publicKey: peerPublicKey) {
+            firstPeer = openedPeer
+        } else {
+            // A new peer (or one that replaced the first: `replacedPeerNote`) inherits nothing that is the old peer's
+            // own: not its pre-shared key reference, not its Reserved. Only the keepalive, which is no part of who a
+            // peer is and has no input here either, stays.
+            firstPeer = XDialWireGuardPeer(
+                server: peerServer,
+                serverPort: peerPort,
+                publicKey: peerPublicKey,
+                persistentKeepalive: wg.peers.first?.persistentKeepalive
+            )
+        }
         firstPeer.server = peerServer
         firstPeer.serverPort = peerPort
         firstPeer.publicKey = peerPublicKey
@@ -4550,6 +4639,11 @@ private struct IOSGroupEditorSheet: View {
         }
 
         if let opened = existingGroup, let current = currentGroup {
+            // The library changed the mode since the form was filled and the user kept it: not saved, "载入最新值"
+            // first (the shared rule). Shown next to the mode picker.
+            if let typeProblem = XDialEditorReload.typeChangedElsewhere(original: opened, current: current, edited: group) {
+                problems.insert(typeProblem, at: 0)
+            }
             group = XDialEditorMerge.mergingGroup(original: opened, edited: group, current: current)
             // A `selected` the library set meanwhile would dangle on a group that is (now) url-test.
             if isURLTest, let selected = group.selected, modeChanged || !resolvedMembers.contains(selected) {
@@ -4961,6 +5055,11 @@ private struct IOSRuleSetEditorSheet: View {
         }
 
         if let opened = existingRuleSet, let current = currentRuleSet {
+            // The library changed inline ↔ remote since the form was filled and the user kept it: not saved,
+            // "载入最新值" first (the shared rule). Shown next to the type picker.
+            if let typeProblem = XDialEditorReload.typeChangedElsewhere(original: opened, current: current, edited: rs) {
+                problems.insert(typeProblem, at: 0)
+            }
             rs = XDialEditorMerge.mergingRuleSet(original: opened, edited: rs, current: current)
         }
         problems += XDialEditorValidation.problems(for: rs, in: store.library, isNew: existingRuleSet == nil)
@@ -5296,13 +5395,22 @@ private struct IOSFieldProblemRows: View {
     }
 }
 
-/// The banner text for a save the shared rules refused.
-private func editorProblemsBannerText(_ problems: [XDialEditorProblem]) -> String? {
+/// The banner text for a save the shared rules refused. `listedApart`: how many of `problems` the form lists in its
+/// "还需要修改" section (no input of their own on this page) rather than next to an input.
+private func editorProblemsBannerText(_ problems: [XDialEditorProblem], listedApart: Int = 0) -> String? {
     guard let first = problems.first else { return nil }
     if problems.count == 1 {
         return first.message
     }
-    return "有 \(problems.count) 处需要修改，说明标在对应的输入框下面。第一处：\(first.message)"
+    let place: String
+    if listedApart <= 0 {
+        place = "说明标在对应的输入框下面。"
+    } else if listedApart >= problems.count {
+        place = "都列在「还需要修改」里。"
+    } else {
+        place = "说明标在对应的输入框下面，本页改不了的 \(listedApart) 处列在「还需要修改」里。"
+    }
+    return "有 \(problems.count) 处需要修改，\(place)第一处：\(first.message)"
 }
 
 // MARK: - Deleted Elsewhere Notice
