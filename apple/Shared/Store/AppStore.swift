@@ -103,7 +103,13 @@ public final class AppStore {
     private let libraryStore: LibraryStore
     private let secretStore: any SecretStoring
     private let coreBridge: any CoreDriving
+    /// Downloads subscriptions and remote rule sets. Never the session handed to `init`, but a
+    /// private one built from its configuration (`privateDownloadConfiguration(basedOn:)`): a
+    /// subscription body carries node passwords and must not end up in a cache on disk, and a manual
+    /// refresh must reach the server.
     private let urlSession: URLSession
+    /// The session handed to `init` was the system's shared one (the default).
+    private let usesSystemDefaultSession: Bool
     private let now: @Sendable () -> Date
 
     private var wasTunnelActive = false
@@ -207,7 +213,8 @@ public final class AppStore {
         self.tunnelController = tunnelController ?? TunnelController()
         self.commandStreams = commandStreams ?? CommandStreamManager()
         self.recoveryCoordinator = recoveryCoordinator ?? NetworkRecoveryCoordinator()
-        self.urlSession = urlSession
+        self.urlSession = URLSession(configuration: Self.privateDownloadConfiguration(basedOn: urlSession.configuration))
+        self.usesSystemDefaultSession = urlSession === URLSession.shared
         self.now = now
         self.library = XDialLibrary.defaultLibrary()
         self.credentials = [:]
@@ -569,16 +576,46 @@ public final class AppStore {
         return library.scenarios.first { $0.id == appliedScenarioID }
     }
 
+    /// The name of the scenario the tunnel is running, for titles and banners: `nil` while not
+    /// connected. Never an internal ID: the name in the library; for a scenario deleted (by itself or
+    /// with its source) while it runs, the name it had in the configuration that runs, marked
+    /// "（已删除）"; "已删除的场景" when even that is not known.
+    ///
+    /// Usage: a title showing what runs, else what is selected:
+    /// `store.runningScenarioDisplayName ?? store.activeScenario?.name ?? "未选择场景"`.
+    public var runningScenarioDisplayName: String? {
+        guard connectionPhase.isConnected, let appliedScenarioID, !appliedScenarioID.isEmpty else {
+            return nil
+        }
+        return scenarioDisplayName(forID: appliedScenarioID)
+    }
+
+    /// The name people see for a scenario ID (see `runningScenarioDisplayName`).
+    func scenarioDisplayName(forID scenarioID: String) -> String {
+        if let scenario = library.scenarios.first(where: { $0.id == scenarioID }) {
+            return scenario.name
+        }
+        if let applied = appliedConfiguration?.library.scenarios.first(where: { $0.id == scenarioID }),
+           !applied.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "\(applied.name)（已删除）"
+        }
+        return Self.deletedScenarioName
+    }
+
+    /// What stands for a scenario that is gone and whose name is not known any more.
+    public nonisolated static let deletedScenarioName = "已删除的场景"
+
     /// Non-nil while connected with a different scenario selected than the one running: the names to
-    /// show as "running A, applying switches to B".
+    /// show as "running A, applying switches to B" (never internal IDs, see
+    /// `runningScenarioDisplayName`).
     public var pendingScenarioSwitch: (running: String, target: String)? {
         guard connectionPhase.isConnected,
               let appliedScenarioID,
               appliedScenarioID != activeScenarioID else {
             return nil
         }
-        let runningName = library.scenarios.first { $0.id == appliedScenarioID }?.name ?? appliedScenarioID
-        let targetName = activeScenario?.name ?? activeScenarioID
+        let runningName = scenarioDisplayName(forID: appliedScenarioID)
+        let targetName = activeScenario?.name ?? Self.deletedScenarioName
         return (runningName, targetName)
     }
 
@@ -668,6 +705,7 @@ public final class AppStore {
     /// library is loaded, and concurrent callers share a single run. After a failure
     /// (`bootstrapFailure`) calling it again retries.
     public func bootstrap() async {
+        Self.purgeLegacyDownloadCacheIfNeeded()
         if isBootstrapped {
             // A reload may have loaded the library before bootstrap got to it; what follows loading
             // is still part of bootstrapping.
@@ -1694,12 +1732,56 @@ public final class AppStore {
     /// Downloads a subscription body. A non-2xx answer is an error: an HTML error page must never be
     /// handed to the parser (it would wipe the source's lines on refresh).
     private func downloadSubscription(from url: URL) async throws -> Data {
-        let (data, response) = try await urlSession.data(from: url)
+        // The session keeps no cache already; asked per request as well, so a cached copy can never
+        // stand in for the server (a refresh that reports "已刷新" must have fetched).
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        let (data, response) = try await urlSession.data(for: request)
         if let httpResponse = response as? HTTPURLResponse,
            !(200..<300).contains(httpResponse.statusCode) {
             throw CoreBridgeError.coreFailure("订阅下载失败：服务器返回 HTTP \(httpResponse.statusCode)")
         }
         return data
+    }
+
+    /// The configuration of the store's download session: `base` (its protocol classes, timeouts,
+    /// headers and proxy settings, so tests and hosts keep theirs) as an ephemeral session that
+    /// keeps nothing: no URL cache in memory or on disk, cached data never used, no cookies, no
+    /// stored credentials.
+    nonisolated static func privateDownloadConfiguration(basedOn base: URLSessionConfiguration) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = base.protocolClasses
+        configuration.timeoutIntervalForRequest = base.timeoutIntervalForRequest
+        configuration.timeoutIntervalForResource = base.timeoutIntervalForResource
+        configuration.httpAdditionalHeaders = base.httpAdditionalHeaders
+        configuration.connectionProxyDictionary = base.connectionProxyDictionary
+        configuration.waitsForConnectivity = base.waitsForConnectivity
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCredentialStorage = nil
+        return configuration
+    }
+
+    /// Set once the responses older builds left in the shared URL cache are gone.
+    nonisolated static let legacyDownloadCachePurgedKey = "xdial.privacy.legacyDownloadCachePurged"
+
+    /// Builds before this one downloaded subscriptions through the shared session, whose cache keeps
+    /// response bodies (node passwords included) in `Library/Caches/<bundle>/Cache.db`, also after
+    /// the source is deleted. Empties that cache once, the first time a build with private downloads
+    /// starts. Returns whether it did.
+    @discardableResult
+    nonisolated static func purgeLegacyDownloadCacheIfNeeded(
+        userDefaults: UserDefaults = .standard,
+        cache: URLCache = .shared
+    ) -> Bool {
+        guard !userDefaults.bool(forKey: legacyDownloadCachePurgedKey) else {
+            return false
+        }
+        cache.removeAllCachedResponses()
+        userDefaults.set(true, forKey: legacyDownloadCachePurgedKey)
+        return true
     }
 
     private func computeImportSubscriptionWithLatestLibrary(
@@ -1790,10 +1872,9 @@ public final class AppStore {
             // Not switched to on the user's behalf: say that it exists and where to pick it.
             notice += "，已创建场景「\(scenario.name)」，可在场景列表中切换"
         }
-        if let summary = WarningListFormatter.summary(applied.warnings) {
-            notice += "（\(summary)）"
-        }
-        notice += WarningListFormatter.notesSuffix(applied.notes)
+        // The result only: the warnings and notes have banners of their own on every platform
+        // (`lastSubscriptionWarningReport`, `lastSubscriptionNotes`); repeated here they would say
+        // the same thing two or three times.
         lastNotice = notice
 
         let importedLines = targetLibrary.lines.filter { $0.sourceID == sourceID }
@@ -1964,12 +2045,8 @@ public final class AppStore {
             operation: isAutomatic ? .autoUpdated : .refreshed,
             clearsWhenEmpty: !isAutomatic
         )
-        var notice = isAutomatic ? "订阅「\(sourceName)」已自动更新" : "已刷新订阅「\(sourceName)」"
-        if let summary = WarningListFormatter.summary(refreshed.warnings) {
-            notice += "（\(summary)）"
-        }
-        notice += WarningListFormatter.notesSuffix(refreshed.notes)
-        lastNotice = notice
+        // The result only, as for imports: warnings and notes are in their own banners.
+        lastNotice = isAutomatic ? "订阅「\(sourceName)」已自动更新" : "已刷新订阅「\(sourceName)」"
         return refreshed
     }
 
@@ -2404,8 +2481,8 @@ public final class AppStore {
         let explainedID = scenarioID ?? activeScenarioID
         let base = "按已保存的配置计算，尚未应用到当前连接，实际流量可能不同"
         if let runningID = appliedScenarioID, !runningID.isEmpty, runningID != explainedID {
-            let running = library.scenarios.first(where: { $0.id == runningID })?.name ?? runningID
-            let explained = library.scenarios.first(where: { $0.id == explainedID })?.name ?? explainedID
+            let running = scenarioDisplayName(forID: runningID)
+            let explained = scenarioDisplayName(forID: explainedID)
             return "\(base)（当前连接运行的是「\(running)」，这里按「\(explained)」计算）"
         }
         return hasPendingRuntimeChanges ? base : nil
@@ -3406,7 +3483,7 @@ public final class AppStore {
     }
 
     private func prefetchRemoteRuleSets(for scenarioID: String, in candidateLib: XDialLibrary) async {
-        if tunnelController.usingSimulatedBackend && urlSession === URLSession.shared {
+        if tunnelController.usingSimulatedBackend && usesSystemDefaultSession {
             return
         }
         guard let scenario = candidateLib.scenarios.first(where: { $0.id == scenarioID }) else {
@@ -3450,8 +3527,8 @@ public final class AppStore {
         await withTaskGroup(of: Void.self) { group in
             for target in targets {
                 group.addTask {
-                    var request = URLRequest(url: target.url, timeoutInterval: 4.0)
-                    request.timeoutInterval = 4.0
+                    // Rule-set URLs from a subscription may carry its token: no cache either.
+                    let request = URLRequest(url: target.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
                     guard let (data, response) = try? await session.data(for: request) else {
                         return
                     }

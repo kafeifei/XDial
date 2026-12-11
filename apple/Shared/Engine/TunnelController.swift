@@ -417,6 +417,13 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         didSet {
             if oldValue != phase {
                 onPhaseChanged?(phase)
+                // The session went down (also because its configuration was removed in System
+                // Settings while it ran): a change of the configurations seen meanwhile is checked now.
+                if cachedManagerNeedsCheck, !phase.isActive, phase != .disconnecting {
+                    Task { @MainActor [weak self] in
+                        await self?.forgetRemovedConfigurationIfIdle()
+                    }
+                }
             }
         }
     }
@@ -438,9 +445,25 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
     nonisolated(unsafe) private var configurationObserver: NSObjectProtocol?
     /// Set when the system reports a change of VPN configurations (`NEVPNConfigurationChange`):
-    /// the cached `manager` may stand for a configuration that was removed in System Settings. The
-    /// next connect then checks it before saving it as an "update" (see `ensureManager`).
-    private var cachedManagerNeedsCheck = false
+    /// the cached `manager` may stand for a configuration that was removed in System Settings. It
+    /// is checked as soon as nothing runs (right away, or when the session goes down), and at the
+    /// latest by the next connect before it saves the configuration as an "update" (see
+    /// `ensureManager`).
+    private(set) var cachedManagerNeedsCheck = false
+    /// Counts the changes of the configurations, so a check only clears the mark of the changes it
+    /// has seen.
+    private var configurationChangeCount = 0
+
+    // Test seams (the system's VPN preferences cannot be used from unit tests).
+    /// Answers "does the system still hold this app's VPN configuration?" instead of the system.
+    var configurationPresenceOverride: (@MainActor () async -> Bool?)?
+    /// Replaces saving the cached configuration in `persistConfigurationSnapshot`.
+    var snapshotSaveOverride: (@MainActor (NETunnelProviderManager, String) async -> Void)?
+
+    /// Puts `manager` in the cache as if it had been loaded from the system preferences (tests).
+    func cacheManagerForTesting(_ manager: NETunnelProviderManager?) {
+        self.manager = manager
+    }
 
     public init() {}
 
@@ -506,7 +529,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             // judge the failure as a creation (and forget the cached manager) when it is not.
             var stillExists: Bool?
             if !isCreatingConfiguration, TunnelControllerError.isPreferencesError(error) {
-                stillExists = await cachedConfigurationStillExists()
+                stillExists = await configurationPresence()
                 if stillExists == false {
                     self.manager = nil
                     self.cachedManagerNeedsCheck = false
@@ -679,8 +702,28 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             scenarioID: scenarioID,
             runtimeFingerprint: runtimeFingerprint
         )
-        guard let manager else { return }
-        _ = try? await updateAndSaveManager(manager, scenarioID: scenarioID)
+        guard let cached = manager else { return }
+        // A write in the background must never create the VPN configuration: saving a configuration
+        // the user removed in System Settings would show the "add VPN configuration" dialog or
+        // silently bring it back. Only a configuration the system still holds is updated; when it
+        // is gone the cache is dropped (the next connect creates it, as a creation), and when that
+        // cannot be told nothing is written (the next connect saves it anyway).
+        let changesSeen = configurationChangeCount
+        guard let stillExists = await configurationPresence(), manager === cached else {
+            return
+        }
+        guard stillExists else {
+            forgetCachedManager()
+            return
+        }
+        if configurationChangeCount == changesSeen {
+            cachedManagerNeedsCheck = false
+        }
+        if let snapshotSaveOverride {
+            await snapshotSaveOverride(cached, scenarioID)
+            return
+        }
+        _ = try? await updateAndSaveManager(cached, scenarioID: scenarioID, recreatingMissing: false)
     }
 
     private func persistStartEnvelopeIfSupported(
@@ -831,9 +874,13 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         return (created, true)
     }
 
+    /// `recreatingMissing`: when the system reports the cached configuration stale and no longer
+    /// holds one, save the cached one again (a connect: it is a creation, the dialog the user
+    /// expects) or give up and drop the cache (a background write).
     private func updateAndSaveManager(
         _ manager: NETunnelProviderManager,
-        scenarioID: String
+        scenarioID: String,
+        recreatingMissing: Bool = true
     ) async throws -> NETunnelProviderManager {
         try await loadPreferences(manager)
         applyConfiguration(to: manager, scenarioID: scenarioID)
@@ -847,7 +894,11 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 throw error
             }
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            let target = managers.first(where: { managerMatchesIdentity($0) }) ?? manager
+            guard let target = managers.first(where: { managerMatchesIdentity($0) })
+                    ?? (recreatingMissing ? manager : nil) else {
+                forgetCachedManager()
+                throw TunnelControllerError.managerUnavailable
+            }
             self.manager = target
             try await loadPreferences(target)
             applyConfiguration(to: target, scenarioID: scenarioID)
@@ -902,17 +953,24 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
 
     /// Whether the system preferences still hold this app's VPN configuration. `nil` when they could
     /// not be read.
-    private func cachedConfigurationStillExists() async -> Bool? {
+    private func configurationPresence() async -> Bool? {
+        if let configurationPresenceOverride {
+            return await configurationPresenceOverride()
+        }
         guard let managers = try? await NETunnelProviderManager.loadAllFromPreferences() else {
             return nil
         }
         return managers.contains(where: { managerMatchesIdentity($0) })
     }
 
+    private func forgetCachedManager() {
+        manager = nil
+        cachedManagerNeedsCheck = false
+    }
+
     /// `NEVPNConfigurationChange`: VPN configurations were added, changed or removed (by this app's
-    /// own saves too). Marks the cached manager for a check at the next connect and, while nothing
-    /// is running or being started / stopped, forgets it right away when its configuration is gone
-    /// (`hasConfiguredProfile` then says so).
+    /// own saves too). Marks the cached manager for a check (see `cachedManagerNeedsCheck`) and
+    /// makes it right away when nothing runs.
     private func registerConfigurationObserverIfNeeded() {
         guard configurationObserver == nil else { return }
         configurationObserver = NotificationCenter.default.addObserver(
@@ -921,17 +979,35 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.manager != nil else { return }
-                self.cachedManagerNeedsCheck = true
-                guard self.isIdleForConfigurationCheck,
-                      let stillExists = await self.cachedConfigurationStillExists(),
-                      !stillExists,
-                      self.isIdleForConfigurationCheck else {
-                    return
-                }
-                self.manager = nil
-                self.cachedManagerNeedsCheck = false
+                await self?.configurationsDidChange()
             }
+        }
+    }
+
+    /// What `NEVPNConfigurationChange` does.
+    func configurationsDidChange() async {
+        guard manager != nil else { return }
+        cachedManagerNeedsCheck = true
+        configurationChangeCount &+= 1
+        await forgetRemovedConfigurationIfIdle()
+    }
+
+    /// While nothing runs or is being started / stopped and the configurations changed since the
+    /// manager was cached: forgets it when its configuration is gone (`hasConfiguredProfile` then
+    /// says so, and the next connect creates it as a creation), clears the mark when it is still
+    /// there. Called when the configurations change and when the session goes down.
+    func forgetRemovedConfigurationIfIdle() async {
+        guard manager != nil, cachedManagerNeedsCheck, isIdleForConfigurationCheck else { return }
+        let changesSeen = configurationChangeCount
+        guard let stillExists = await configurationPresence(),
+              manager != nil,
+              isIdleForConfigurationCheck else {
+            return
+        }
+        if !stillExists {
+            forgetCachedManager()
+        } else if configurationChangeCount == changesSeen {
+            cachedManagerNeedsCheck = false
         }
     }
 
@@ -1002,7 +1078,8 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
     }
 
-    private func syncPhase(from status: NEVPNStatus) {
+    /// Internal (not private) so tests can drive the phase as the session's status would.
+    func syncPhase(from status: NEVPNStatus) {
         switch status {
         case .invalid, .disconnected:
             if case .failed = phase {

@@ -2972,7 +2972,8 @@ final class XDialSharedFixPackTests: XCTestCase {
         await h.store.bootstrap()
 
         let imported = try h.store.importSubscription(content: Data("nodes".utf8), sourceName: "带警告")
-        XCTAssertEqual(h.store.lastNotice, "已导入 1 条线路（警告1；警告2 等共 5 条警告）")
+        // Round 5: the notice tells the result only; the warnings are in their own report.
+        XCTAssertEqual(h.store.lastNotice, "已导入 1 条线路")
         let report = try XCTUnwrap(h.store.lastSubscriptionWarningReport)
         XCTAssertEqual(report.warnings, importWarnings)
         XCTAssertEqual(report.sourceID, imported.source.id)
@@ -2984,7 +2985,7 @@ final class XDialSharedFixPackTests: XCTestCase {
         _ = try await h.store.refreshSubscription(sourceID: imported.source.id, content: Data("nodes".utf8))
         XCTAssertEqual(h.store.lastSubscriptionWarningReport?.operation, .refreshed)
         XCTAssertEqual(h.store.lastSubscriptionWarningReport?.warnings.count, 3)
-        XCTAssertTrue(h.store.lastNotice?.hasSuffix("（刷新警告1；刷新警告2 等共 3 条警告）") == true)
+        XCTAssertEqual(h.store.lastNotice, "已刷新订阅「带警告」")
 
         // A clean refresh replaces the stale report; it can also be dismissed by hand.
         bridge.update { $0.refreshWarnings = [] }

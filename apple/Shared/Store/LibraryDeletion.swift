@@ -816,6 +816,8 @@ extension XDialLibrary {
         }
         let sourceID = plan.impact.objectID
         let removedTargets = plan.removedTargetIDs
+        let sourceName = sources.first(where: { $0.id == sourceID })?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let defaultScenario = XDialLibrary.defaultLibrary().scenarios[0]
         var next = self
 
         next.sources.removeAll { $0.id == sourceID }
@@ -844,6 +846,14 @@ extension XDialLibrary {
             }
             if removedTargets.contains(next.scenarios[index].finalLineID) {
                 next.scenarios[index].finalLineID = XDialConstants.lineDirect
+                // The default scenario a lines-only first import named after this source
+                // (`activateImportedSubscription`) is the plain default scenario again: its name back.
+                if next.scenarios[index].id == defaultScenario.id,
+                   !sourceName.isEmpty,
+                   next.scenarios[index].name == sourceName,
+                   next.scenarios[index].rules.isEmpty {
+                    next.scenarios[index].name = defaultScenario.name
+                }
             }
         }
 

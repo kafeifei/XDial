@@ -242,8 +242,9 @@ public struct SubscriptionNotesReport: Sendable, Hashable {
 }
 
 public enum WarningListFormatter {
-    /// "；另有 M 条提示" for the notes of an import / refresh, appended to its notice after the
-    /// warnings (never counted with them). Empty when there are none.
+    /// "；另有 M 条提示" for the notes of an import / refresh (never counted with the warnings). Empty
+    /// when there are none. The store's own completion notices no longer use it (they tell the
+    /// result only, the notes have a banner of their own); kept for hosts that word notes this way.
     public static func notesSuffix(_ notes: [String]) -> String {
         notes.isEmpty ? "" : "；另有 \(notes.count) 条提示"
     }
@@ -391,7 +392,8 @@ public extension XDialLibrary {
     /// `importedScenarioID` (the `scenario_id` the bridge returned) when given, else the one found by
     /// `ownedScenario(forSourceID:)`. Otherwise (lines-only import) the default scenario's fallback
     /// exit is pointed at the source's selector group (else its first group, else its first enabled
-    /// line).
+    /// line), and the scenario takes the source's name: it now is the source's scenario, as a full
+    /// import's own scenario would be, and keeping "默认直连" would say the opposite of what it does.
     ///
     /// In every other case nothing is touched and `nil` is returned: someone who already has
     /// scenarios of their own does not get the selection moved (and, while connected, a "switch
@@ -422,6 +424,10 @@ public extension XDialLibrary {
             return nil
         }
         scenarios[index].finalLineID = targetID
+        if let sourceName = sources.first(where: { $0.id == sourceID })?.name
+            .trimmingCharacters(in: .whitespacesAndNewlines), !sourceName.isEmpty {
+            scenarios[index].name = sourceName
+        }
         settings.activeScenarioID = scenarios[index].id
         return scenarios[index].id
     }

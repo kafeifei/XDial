@@ -145,10 +145,12 @@ public enum XDialEditorMerge {
     ///     which the user typed a new value is never cleared: the new value wins (e.g. "不再使用",
     ///     then a protocol switch and a password typed for the new protocol).
     ///
-    /// WireGuard peers are matched by who they are, not by position: public key + server + port.
-    /// Deleting a peer does not hand its pre-shared key reference to the peer that moves into its
-    /// place. Peers without such an identity (empty public key, or two identical peers) are matched
-    /// by position, and only with a peer that has no identity either.
+    /// WireGuard peers are matched by who they are, not only by position: by public key (unique),
+    /// else public key + server + port (see `peerCounterparts`). Deleting a peer does not hand its
+    /// pre-shared key reference to the peer that moves into its place; editing a peer's server,
+    /// port or public key keeps it the same peer (a lost key stays asked for). Without peers added
+    /// or deleted, a peer nothing else identifies is the one at the same position; with peers added
+    /// or deleted, only peers without a public key are paired by position, with each other.
     ///
     /// TUIC: a line with its UUID on the line and its password in the keychain whose password the
     /// keychain lost, saved from a form whose password field is still empty, stays a UUID + lost
@@ -426,47 +428,65 @@ public enum XDialEditorMerge {
         return aligned
     }
 
-    /// For each of `targets`, the index of the same peer in `peers`, or `nil`. A peer is identified by
-    /// public key + server + port when that is non-empty and unique on both sides; the others are
-    /// paired by position, and only with a peer that has no identity either (never with a peer of
-    /// its own that went elsewhere or was deleted).
+    /// For each of `targets`, the index of the same peer in `peers`, or `nil`. In this order, each
+    /// step only among the peers the steps before left unpaired:
+    /// 1. the public key, when it is unique on both sides (editing a peer's server or port, or
+    ///    moving it, keeps it the same peer);
+    /// 2. public key + server + port, when that is unique on both sides (several peers sharing one
+    ///    public key);
+    /// 3. with as many peers on both sides (none added or deleted, so a position still means the
+    ///    same peer): the peer at the same position, e.g. one whose public key was edited as well;
+    ///    with peers added or deleted: the same position only between peers without a public key
+    ///    (never a peer of its own that went elsewhere or was deleted).
     static func peerCounterparts(of targets: [XDialWireGuardPeer], in peers: [XDialWireGuardPeer]) -> [Int?] {
-        struct Identity: Hashable {
+        struct Endpoint: Hashable {
             let publicKey: String
             let server: String
             let port: UInt16
         }
-        func identity(_ peer: XDialWireGuardPeer) -> Identity? {
+        func publicKey(_ peer: XDialWireGuardPeer) -> String? {
             let key = peer.publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else {
-                return nil
-            }
-            return Identity(publicKey: key, server: peer.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), port: peer.serverPort)
+            return key.isEmpty ? nil : key
         }
-        func uniqueIdentities(_ list: [XDialWireGuardPeer]) -> [Identity?] {
-            let identities = list.map(identity)
-            var counts: [Identity: Int] = [:]
-            for case let id? in identities {
-                counts[id, default: 0] += 1
-            }
-            return identities.map { id in id.flatMap { counts[$0] == 1 ? $0 : nil } }
-        }
-        let targetIDs = uniqueIdentities(targets)
-        let ownIDs = uniqueIdentities(peers)
-        var indexByID: [Identity: Int] = [:]
-        for (index, id) in ownIDs.enumerated() {
-            if let id {
-                indexByID[id] = index
+        func endpoint(_ peer: XDialWireGuardPeer) -> Endpoint? {
+            publicKey(peer).map {
+                Endpoint(publicKey: $0, server: peer.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), port: peer.serverPort)
             }
         }
         var result = [Int?](repeating: nil, count: targets.count)
-        for (index, id) in targetIDs.enumerated() {
-            if let id, let match = indexByID[id] {
+        var claimed = Set<Int>()
+        // Pairs the unpaired peers whose identity is unique among the unpaired ones on both sides.
+        func pair<Identity: Hashable>(by identity: (XDialWireGuardPeer) -> Identity?) {
+            var targetCounts: [Identity: Int] = [:]
+            var peerCounts: [Identity: Int] = [:]
+            var peerIndex: [Identity: Int] = [:]
+            for (index, target) in targets.enumerated() where result[index] == nil {
+                if let id = identity(target) {
+                    targetCounts[id, default: 0] += 1
+                }
+            }
+            for (index, peer) in peers.enumerated() where !claimed.contains(index) {
+                if let id = identity(peer) {
+                    peerCounts[id, default: 0] += 1
+                    peerIndex[id] = index
+                }
+            }
+            for (index, target) in targets.enumerated() where result[index] == nil {
+                guard let id = identity(target), targetCounts[id] == 1, peerCounts[id] == 1, let match = peerIndex[id] else {
+                    continue
+                }
                 result[index] = match
+                claimed.insert(match)
             }
         }
-        for (index, id) in targetIDs.enumerated() where id == nil && index < peers.count && ownIDs[index] == nil {
-            result[index] = index
+        pair(by: publicKey)
+        pair(by: endpoint)
+        let sameCount = targets.count == peers.count
+        for index in targets.indices where result[index] == nil && index < peers.count && !claimed.contains(index) {
+            if sameCount || (publicKey(targets[index]) == nil && publicKey(peers[index]) == nil) {
+                result[index] = index
+                claimed.insert(index)
+            }
         }
         return result
     }

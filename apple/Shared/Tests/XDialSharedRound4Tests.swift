@@ -534,7 +534,8 @@ final class XDialSharedRound4Tests: XCTestCase {
         XCTAssertEqual(store.lastSubscriptionWarningReport?.warnings, ["节点「x」已停用：不支持"])
         XCTAssertEqual(store.lastSubscriptionNotes?.notes, ["线路组「组」已加入 1 个新节点", "来源已存在"])
         XCTAssertEqual(store.lastSubscriptionNotes?.operation, .imported)
-        XCTAssertEqual(store.lastNotice, "已导入 1 条线路（节点「x」已停用：不支持）；另有 2 条提示")
+        // Round 5: the notice tells the result only; warnings and notes have their own banners.
+        XCTAssertEqual(store.lastNotice, "已导入 1 条线路")
 
         // Notes only: no warnings anywhere, nothing counted as one.
         bridge.set(warnings: [], notes: ["来源已存在"])
@@ -542,7 +543,7 @@ final class XDialSharedRound4Tests: XCTestCase {
                                          sourceURL: "https://sub.example.com/a", linesOnly: true)
         XCTAssertNil(store.lastSubscriptionWarningReport)
         XCTAssertEqual(store.lastSubscriptionNotes?.notes, ["来源已存在"])
-        XCTAssertEqual(store.lastNotice, "已导入 1 条线路；另有 1 条提示")
+        XCTAssertEqual(store.lastNotice, "已导入 1 条线路")
         XCTAssertFalse(store.lastNotice?.contains("警告") ?? true)
 
         // A manual refresh without any clears both; with notes it reports them.
@@ -555,7 +556,7 @@ final class XDialSharedRound4Tests: XCTestCase {
         let refreshed = try await store.refreshSubscription(sourceID: sourceID, content: Data(subscription.utf8))
         XCTAssertEqual(refreshed.notes, ["从旧版迁移来的 1 个节点已对应到订阅里的节点"])
         XCTAssertEqual(store.lastSubscriptionNotes?.operation, .refreshed)
-        XCTAssertEqual(store.lastNotice, "已刷新订阅「机场」；另有 1 条提示")
+        XCTAssertEqual(store.lastNotice, "已刷新订阅「机场」")
         store.clearSubscriptionNotes()
         XCTAssertNil(store.lastSubscriptionNotes)
     }
