@@ -51,41 +51,48 @@ public struct TVRootView: View {
     }
 
     private var mainTabs: some View {
-        TabView(selection: $selectedTab) {
-            TVDashboardTabView(
-                store: store,
-                activeSheet: $activeSheet,
-                pendingDialog: $pendingDialog,
-                actionError: $actionError,
-                credentialReset: $credentialReset
-            )
-            .tabItem {
-                Label("连接", systemImage: "dial.high.fill")
-            }
-            .tag(TVTab.dashboard)
+        // 编辑器（场景、线路）整页推入这个导航栈，不用 `.sheet`：tvOS 27 上在弹窗里按返回键会直接关掉整个弹窗，
+        // SwiftUI 收不到（`onExitCommand`、`interactiveDismissDisabled` 都不起作用），选择页退不回表单，「放弃修改？」也拦不住。
+        NavigationStack {
+            TabView(selection: $selectedTab) {
+                TVDashboardTabView(
+                    store: store,
+                    activeSheet: $activeSheet,
+                    pendingDialog: $pendingDialog,
+                    actionError: $actionError,
+                    credentialReset: $credentialReset
+                )
+                .tabItem {
+                    Label("连接", systemImage: "dial.high.fill")
+                }
+                .tag(TVTab.dashboard)
 
-            TVSubscriptionsTabView(
-                store: store,
-                activeSheet: $activeSheet,
-                pendingDialog: $pendingDialog,
-                actionError: $actionError,
-                credentialReset: $credentialReset
-            )
-            .tabItem {
-                Label("订阅与配置", systemImage: "square.and.arrow.down")
-            }
-            .tag(TVTab.subscriptions)
+                TVSubscriptionsTabView(
+                    store: store,
+                    activeSheet: $activeSheet,
+                    pendingDialog: $pendingDialog,
+                    actionError: $actionError,
+                    credentialReset: $credentialReset
+                )
+                .tabItem {
+                    Label("订阅与配置", systemImage: "square.and.arrow.down")
+                }
+                .tag(TVTab.subscriptions)
 
-            TVDiagnosticsTabView(
-                store: store,
-                activeSheet: $activeSheet,
-                actionError: $actionError,
-                credentialReset: $credentialReset
-            )
-            .tabItem {
-                Label("诊断与设置", systemImage: "stethoscope")
+                TVDiagnosticsTabView(
+                    store: store,
+                    activeSheet: $activeSheet,
+                    actionError: $actionError,
+                    credentialReset: $credentialReset
+                )
+                .tabItem {
+                    Label("诊断与设置", systemImage: "stethoscope")
+                }
+                .tag(TVTab.diagnostics)
             }
-            .tag(TVTab.diagnostics)
+            .navigationDestination(item: editorPageBinding) { page in
+                sheetContent(for: page.sheet)
+            }
         }
         .onAppear {
             presentPendingOpenConnectChallengeIfNeeded()
@@ -122,6 +129,7 @@ public struct TVRootView: View {
         }
         .sheet(item: sheetBinding, onDismiss: sheetDismissed) { sheet in
             sheetContent(for: sheet)
+                .tvSheetFrame()
         }
         .alert(
             pendingDialog.map { dialogTitle(for: $0) } ?? lastDialogTitle,
@@ -139,17 +147,29 @@ public struct TVRootView: View {
 
     // MARK: Sheets
 
-    /// `.sheet` 用的绑定。只有表单「自己被关掉」（遥控器返回键 / Menu 键，或表单内部调用 dismiss）时，
-    /// SwiftUI 才会经由它写入 nil；代码里直接给 `activeSheet` 赋值不走这里。
+    /// `.sheet` 用的绑定（编辑器不在这里，见 `editorPageBinding`）。只有表单「自己被关掉」（遥控器返回键 / Menu 键，
+    /// 或表单内部调用 dismiss）时，SwiftUI 才会经由它写入 nil；代码里直接给 `activeSheet` 赋值不走这里。
     /// 借此认出「用户把认证表单直接关掉了」。
     private var sheetBinding: Binding<TVRootSheet?> {
         Binding(
-            get: { activeSheet },
+            get: { activeSheet.flatMap { $0.isEditor ? nil : $0 } },
             set: { newValue in
                 if newValue == nil, case .openConnectAuth(let preferredTag) = activeSheet {
                     openConnectAuthSheetClosedByUser(preferredTag: preferredTag)
                 }
                 activeSheet = newValue
+            }
+        )
+    }
+
+    /// 整页推入的编辑器。按返回键退出、或编辑器自己 `dismiss()` 时，SwiftUI 经由它写入 nil。
+    private var editorPageBinding: Binding<TVEditorPage?> {
+        Binding(
+            get: { activeSheet.flatMap { $0.isEditor ? TVEditorPage(sheet: $0) : nil } },
+            set: { newValue in
+                guard newValue == nil, activeSheet?.isEditor == true else { return }
+                activeSheet = nil
+                sheetDismissed()
             }
         )
     }
@@ -821,6 +841,29 @@ private enum TVRootSheet: Identifiable {
             return "warnings-\(list.id)"
         }
     }
+
+    /// 编辑器整页推入根层的导航栈，其余的用 `.sheet`。
+    var isEditor: Bool {
+        switch self {
+        case .editScenario, .newScenario, .line:
+            return true
+        case .openConnectAuth, .tailscale, .warnings:
+            return false
+        }
+    }
+}
+
+/// `navigationDestination(item:)` 要的 Hashable 包装：同一个 `id` 就是同一页。
+private struct TVEditorPage: Hashable {
+    let sheet: TVRootSheet
+
+    static func == (lhs: TVEditorPage, rhs: TVEditorPage) -> Bool {
+        lhs.sheet.id == rhs.sheet.id
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(sheet.id)
+    }
 }
 
 private enum TVRootDialog {
@@ -879,12 +922,12 @@ private struct TVWarningList {
         )
     }
 
-    static func subscriptionReport(_ report: SubscriptionWarningReport) -> TVWarningList {
+    static func subscriptionReport(_ report: SubscriptionWarningReport, in library: XDialLibrary) -> TVWarningList {
         let operation = tvSubscriptionOperationName(report.operation)
         return TVWarningList(
             id: "subscription-\(report.sourceID)",
             origin: .subscriptionReport(report),
-            title: "订阅警告 · \(report.sourceName)",
+            title: "\(tvSourceKindWord(sourceID: report.sourceID, operation: report.operation, in: library))警告 · \(report.sourceName)",
             summary: "来源「\(report.sourceName)」最近一次\(operation)产生了 \(report.warnings.count) 条警告。"
                 + "有警告的条目通常是被跳过或降级处理的线路、线路组或规则。",
             warnings: report.warnings
@@ -892,12 +935,12 @@ private struct TVWarningList {
     }
 
     /// 提示与警告分开列：不计入「N 条警告」，摘要里写明不需要处理。
-    static func subscriptionNotes(_ report: SubscriptionNotesReport) -> TVWarningList {
+    static func subscriptionNotes(_ report: SubscriptionNotesReport, in library: XDialLibrary) -> TVWarningList {
         let operation = tvSubscriptionOperationName(report.operation)
         return TVWarningList(
             id: "subscription-notes-\(report.sourceID)",
             origin: .subscriptionNotes(report),
-            title: "订阅提示 · \(report.sourceName)",
+            title: "\(tvSourceKindWord(sourceID: report.sourceID, operation: report.operation, in: library))提示 · \(report.sourceName)",
             summary: "来源「\(report.sourceName)」最近一次\(operation)的 \(report.notes.count) 条提示。"
                 + "提示只是说明这次做了什么（比如保留了你改过的内容、新节点加进了哪个线路组），不是警告，不需要处理。",
             warnings: report.notes,
@@ -907,11 +950,12 @@ private struct TVWarningList {
     }
 
     static func sourceImport(_ source: XDialSource, warnings: [String]) -> TVWarningList {
-        TVWarningList(
+        let isSubscription = !(source.url ?? "").tvTrimmed.isEmpty
+        return TVWarningList(
             id: "source-\(source.id)",
             origin: .sourceImport,
-            title: "订阅警告 · \(source.name)",
-            summary: "来源「\(source.name)」最近一次导入 / 刷新时记录的 \(warnings.count) 条警告。",
+            title: "\(isSubscription ? "订阅" : "导入")警告 · \(source.name)",
+            summary: "来源「\(source.name)」最近一次\(isSubscription ? "导入 / 刷新" : "导入")时记录的 \(warnings.count) 条警告。",
             warnings: warnings
         )
     }
@@ -1282,7 +1326,7 @@ private struct TVSharedBannersView: View {
                         symbol: "exclamationmark.bubble.fill",
                         tint: XDialTheme.connecting,
                         actionTitle: "查看全部 \(report.warnings.count) 条警告",
-                        onAction: { activeSheet = .warnings(.subscriptionReport(report)) },
+                        onAction: { activeSheet = .warnings(.subscriptionReport(report, in: store.library)) },
                         onClose: { store.clearSubscriptionWarningReport(report) }
                     )
                     .focusSection()
@@ -1294,7 +1338,7 @@ private struct TVSharedBannersView: View {
                         symbol: "text.bubble",
                         tint: .secondary,
                         actionTitle: "查看 \(notes.notes.count) 条提示",
-                        onAction: { activeSheet = .warnings(.subscriptionNotes(notes)) },
+                        onAction: { activeSheet = .warnings(.subscriptionNotes(notes, in: store.library)) },
                         onClose: { store.clearSubscriptionNotes() }
                     )
                     .focusSection()
@@ -1371,18 +1415,19 @@ private struct TVSharedBannersView: View {
                             .foregroundStyle(.secondary)
                     }
                     if !notHere.isEmpty {
-                        Text("\(fillable.isEmpty ? "" : "另有")手动添加的 \(Self.lineList(notHere)) 缺的密钥电视上没有输入框（如 WireGuard 密钥、Hysteria2 混淆密码）。"
-                            + tvRemedyText(for: notHere, in: store.library))
+                        Text("\(fillable.isEmpty ? "" : "另有")手动添加的 \(Self.lineList(notHere)) 缺的密钥电视上没有输入框（如 WireGuard 密钥、Hysteria2 混淆密码）："
+                            + tvRemedyText(for: notHere, in: store.library) + "。")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
                     if !sourced.isEmpty {
-                        Text("来自订阅或导入来源的 \(Self.lineList(sourced))电视上不能编辑，来源在「订阅与配置」页。"
-                            + tvRemedyText(for: sourced, in: store.library))
+                        Text(tvSourcedCredentialText(for: sourced, in: store.library))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
                 }
+                // 几段都出现时按完整高度排，不截掉末句。
+                .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
             HStack(spacing: 14) {
@@ -1473,10 +1518,10 @@ private func tvSubscriptionWarningBannerText(_ report: SubscriptionWarningReport
 /// 这次导入真正交给 store 的来源名称和订阅地址。「导入」按钮和名称框下方的提示用同一份，提示说的就是导入会做的。
 /// - 订阅地址（URL 导入）：去掉首尾空白、过了共享的格式检查才算；空的或格式不对时导入不会发生，返回 nil。
 ///   文本导入没有地址（去向只看名称）。
-/// - 名称：填了就用填的（去掉首尾空白）；没填时 URL 导入用地址的主机名，其余自动起一个没有来源用过的名字
-///  （共享的 `XDialImportCopy.unusedSourceName`：「导入订阅」「导入订阅 2」…）。不能按来源个数编号：删过来源后
-///   会和已有来源同名，导入就落进那个来源、整批替换它的线路。主机名照用：同一订阅地址本来就是更新原来源，
-///   会落进已有来源的情况由名称框下方的提示说明（`XDialImportCopy.existingSource`）。
+/// - 名称：填了就用填的（去掉首尾空白）。没填时 URL 导入若会更新已有来源（同一订阅地址等，共享的
+///   `XDialImportCopy.existingSource` 判定），沿用它的名称、不改名；否则用地址的主机名，和已有来源重名时由名称框下方的
+///   提示说明。文本导入自动起一个没有来源用过的名字（共享的 `XDialImportCopy.unusedSourceName`：「导入订阅」
+///  「导入订阅 2」…）。不能按来源个数编号：删过来源后会和已有来源同名，导入就落进那个来源、整批替换它的线路。
 private func tvImportTarget(
     isURLImport: Bool,
     typedName: String,
@@ -1494,10 +1539,23 @@ private func tvImportTarget(
     if !name.isEmpty {
         return (name, url)
     }
+    // 名称留空、链接落到已有来源（同一订阅地址等）：沿用它的名称，不改名。
+    if let existing = XDialImportCopy.existingSource(forImportNamed: "", url: url, in: library), existing.updatesSource {
+        return (existing.source.name, url)
+    }
     if let host = URL(string: url)?.host, !host.isEmpty {
         return (host, url)
     }
     return (XDialImportCopy.unusedSourceName(base: "导入订阅", in: library), url)
+}
+
+/// 警告 / 提示清单标题里怎么称呼这个来源：有订阅地址的叫「订阅」，文本、文件导入的叫「导入」。
+/// 来源已经不在库里时按这次操作算：刷新、自动更新只有订阅才有。
+private func tvSourceKindWord(sourceID: String, operation: SubscriptionWarningReport.Operation, in library: XDialLibrary) -> String {
+    if let source = library.sources.first(where: { $0.id == sourceID }) {
+        return (source.url ?? "").tvTrimmed.isEmpty ? "导入" : "订阅"
+    }
+    return operation == .imported ? "导入" : "订阅"
 }
 
 private func tvSubscriptionOperationName(_ operation: SubscriptionWarningReport.Operation) -> String {
@@ -2306,6 +2364,7 @@ private struct TVSubscriptionsTabView: View {
             }
 
             TextField("来源名称（例如 公司 / 机场，留空自动命名）", text: $subscriptionName)
+                .tvInputFont()
             // 这次导入会落进已有来源（同名、同一订阅地址等）时，导入前说清楚：会整批替换那个来源的线路。
             // 名称和地址就是「导入」会交出去的那份（`tvImportTarget`）：留空时按自动起的名字或主机名算。
             if let existing = tvImportTarget(
@@ -2319,6 +2378,7 @@ private struct TVSubscriptionsTabView: View {
 
             if importMode == .url {
                 TextField("订阅 URL（http:// 或 https://）", text: $subscriptionURL)
+                    .tvInputFont()
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .onChange(of: subscriptionURL) { _, _ in
@@ -2329,6 +2389,7 @@ private struct TVSubscriptionsTabView: View {
                 }
             } else {
                 TextField("单行内容：线路 URI（vless://、ss:// 等）或 Base64 订阅", text: $subscriptionText)
+                    .tvInputFont()
                     .autocorrectionDisabled()
                 Text("电视键盘只能输入单行，可用 iPhone 连续互通键盘粘贴；多条 URI 用空格隔开。Clash YAML、Surge 这类多行配置请改用「远程订阅链接」导入。")
                     .font(.callout)
@@ -2461,7 +2522,7 @@ private struct TVSubscriptionsTabView: View {
 
                                 if let notes = recentNotes(for: source), notes.notes.count > Self.inlineWarningCount {
                                     Button("查看全部 \(notes.notes.count) 条提示") {
-                                        activeSheet = .warnings(.subscriptionNotes(notes))
+                                        activeSheet = .warnings(.subscriptionNotes(notes, in: store.library))
                                     }
                                     .buttonStyle(.bordered)
                                 }
@@ -2605,7 +2666,7 @@ private struct TVSubscriptionsTabView: View {
     private var quickEndpointsAndLinesSection: some View {
         // 来源已被删除、线路还在的，电视上当手动线路（`tvTreatsAsManual`）：列出来，也给「编辑」「删除」。
         let manualOrEndpointLines = store.library.lines.filter { tvTreatsAsManual($0, in: store.library) || $0.isEndpoint }
-        let subscriptionLineCount = store.library.lines.count - manualOrEndpointLines.count
+        let importedLineCount = store.library.lines.count - manualOrEndpointLines.count
         let missingCredentialIDs = Set(store.linesMissingCredentials.map(\.id))
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -2678,8 +2739,8 @@ private struct TVSubscriptionsTabView: View {
                 }
             }
 
-            if subscriptionLineCount > 0 {
-                Text("另有 \(subscriptionLineCount) 条来自外部订阅的线路（可在上方「已导入来源」刷新或删除）。")
+            if importedLineCount > 0 {
+                Text("另有 \(importedLineCount) 条线路来自导入的来源，见上方「已导入来源」。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2893,12 +2954,14 @@ private struct TVDiagnosticsTabView: View {
 
                     VStack(alignment: .leading, spacing: 14) {
                         TextField("服务器：主机名、IP 或 https:// 地址，如 dns.google（留空使用默认 \(Self.defaultDNSServer)）", text: $remoteDNSServer)
+                            .tvInputFont()
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
                         if let remoteDNSProblem, remoteDNSProblem.field == .remoteDNSServer {
                             TVFormFeedbackRow(message: remoteDNSProblem.message)
                         }
                         TextField("DoH 路径（留空使用默认 \(Self.defaultDNSPath)）", text: $remoteDNSPath)
+                            .tvInputFont()
                             .autocorrectionDisabled()
                         if let remoteDNSProblem, remoteDNSProblem.field != .remoteDNSServer {
                             TVFormFeedbackRow(message: remoteDNSProblem.message)
@@ -3285,10 +3348,10 @@ private func tvTreatsAsManual(_ line: XDialLine, in library: XDialLibrary) -> Bo
     return sourceID.isEmpty || !library.sources.contains { $0.id == sourceID }
 }
 
-/// 电视上补不上的那些线路，本机能做什么（共享的 `XDialEditorInputs.remedy(on: .tv)`：刷新订阅 / 用同一个来源名称
-/// 重新导入 / 删除来源（连同其中的线路）后重新添加或导入 / 删除这条线路后重新添加或导入），连同这样做还会带来什么
-///（`caveat`：刷新或重新导入会恢复这个来源里各条线路的本机修改）。办法相同的线路合在一起说（「这些线路」），
-/// 只有一种办法时不列线路名；办法不同时分组写，每组列出线路名。
+/// 电视上补不上的那些线路，本机能做什么（共享的 `XDialEditorInputs.remedy(on: .tv)`），连同这样做还会带来什么
+///（`caveat`）。办法相同的线路合在一起说（「这些线路」），只有一种办法时不列线路名；办法不同时分组写，每组列出线路名。
+/// 前面的话已经说了电视上为什么补不上，这里不再说「本机改不了」。凭据卡片里只用于电视上当手动线路的那些；
+/// 带来源的按来源说，见 `tvSourcedCredentialText`。
 private func tvRemedyText(for lines: [XDialLine], in library: XDialLibrary) -> String {
     var groups: [(remedy: XDialEditorInputs.LineRemedy, lines: [XDialLine])] = []
     for line in lines {
@@ -3304,28 +3367,71 @@ private func tvRemedyText(for lines: [XDialLine], in library: XDialLibrary) -> S
     }
     guard let first = groups.first else { return "" }
     if groups.count == 1 {
-        return "本机改不了，可以\(action(first.remedy, count: first.lines.count))" + (first.remedy.caveat.map { "；\($0)" } ?? "")
+        return "可以\(action(first.remedy, count: first.lines.count))" + (first.remedy.caveat.map { "；\($0)" } ?? "")
     }
-    return "本机改不了：" + groups.map { group in
+    return groups.map { group in
         let names = group.lines.prefix(3).map { "「\($0.name)」" }.joined(separator: "、")
             + (group.lines.count > 3 ? "等 \(group.lines.count) 条" : "")
         return "\(names)可以\(action(group.remedy, count: group.lines.count))" + (group.remedy.caveat.map { "（\($0)）" } ?? "")
     }.joined(separator: "；")
 }
 
-/// 来源这一行「N 条线路需重新填写密码」的整句。同一来源的线路办法都一样（共享 `remedy(on: .tv)` 只看来源），按来源
-/// 说一次：有订阅地址的点旁边的「刷新」；没有的按 `XDialLineRefresh.overwriter`：能同名重新导入的说怎么导，否则删除
-/// 来源（连同其中的线路）后重新添加或导入。刷新 / 重新导入会恢复来源里各条线路的本机修改，照共享的 `caveat` 写上。
+/// 来源这一行「N 条线路缺密码或密钥」的整句，和凭据卡片同一个说法（`tvSourcedRemedyClause`），只是不再说去哪一页。
+/// 同一来源的线路办法都一样（共享 `remedy(on: .tv)` 只看来源），按来源说一次。
 private func tvSourceMissingCredentialText(missing: [XDialLine], in library: XDialLibrary) -> String {
-    let these = missing.count == 1 ? "这条线路" : "这些线路"
-    let head = "\(missing.count) 条线路需重新填写密码："
+    let head = "\(missing.count) 条线路缺密码或密钥："
     guard let first = missing.first else { return head }
-    let remedy = XDialEditorInputs.remedy(for: first, in: library, on: .tv)
-    let caveat = remedy.caveat.map { "；\($0)" } ?? ""
-    if case .updateSubscription = remedy {
-        return head + "点「刷新」，按订阅当前内容更新\(these)\(caveat)"
+    return head + tvSourcedRemedyClause(XDialEditorInputs.remedy(for: first, in: library, on: .tv), onSourceRow: true)
+}
+
+/// 带来源的线路缺了凭据，电视上怎么取回：做法由共享的 `remedy(on: .tv)` 定（刷新订阅 / 按名称重新导入 / 删除来源后
+/// 重新添加或导入），这里是电视上的说法：去哪里、怎么做、会恢复什么。`onSourceRow`：写在「订阅与配置」页来源那一行上，
+/// 不再说去哪一页（导入区就在那一页上方）。
+private func tvSourcedRemedyClause(_ remedy: XDialEditorInputs.LineRemedy, onSourceRow: Bool) -> String {
+    switch remedy {
+    case .updateSubscription:
+        return (onSourceRow ? "点「刷新」" : "到「订阅与配置」刷新它") + "即可取回；刷新会恢复本机对这个订阅里线路的修改"
+    case .reimportSource(_, let sourceName, let nameLeftEmpty):
+        return (onSourceRow ? "在上方" : "在「订阅与配置」")
+            + (nameLeftEmpty ? "把来源名称留空" : "把来源名称填为「\(sourceName)」")
+            + "、重新导入同一份内容即可取回；这会恢复本机对其中线路的修改"
+    case .deleteSourceAndAddAgain:
+        return (onSourceRow ? "" : "在「订阅与配置」") + "删除这个来源（连同其中的线路）后重新添加或导入"
+    case .deleteAndAddAgain:
+        return remedy.action
     }
-    return head + "这个来源没有订阅地址，刷新不了；可以\(remedy.action.replacingOccurrences(of: "这条线路", with: these))\(caveat)"
+}
+
+/// 凭据卡片里带来源的那段：按来源分开说，每个来源一句、各占一行——哪几条、来自哪种来源（有订阅地址的叫「订阅」，文本、文件
+/// 导入的叫「导入的」）、电视上不能直接改、怎么取回（`tvSourcedRemedyClause`）。来源超过 3 个时其余只说个数：
+/// 「订阅与配置」页每个来源那一行上都写着做法。
+private func tvSourcedCredentialText(for lines: [XDialLine], in library: XDialLibrary) -> String {
+    var groups: [(source: XDialSource, lines: [XDialLine])] = []
+    for line in lines {
+        guard let source = library.sources.first(where: { $0.id == line.sourceID }) else { continue }
+        if let index = groups.firstIndex(where: { $0.source.id == source.id }) {
+            groups[index].lines.append(line)
+        } else {
+            groups.append((source, [line]))
+        }
+    }
+    let sentences = groups.prefix(3).map { group -> String in
+        let names = group.lines.prefix(3).map { "「\($0.name)」" }.joined(separator: "、")
+            + (group.lines.count > 3 ? "等 \(group.lines.count) 条" : "")
+        let kind: String
+        if !(group.source.url ?? "").tvTrimmed.isEmpty {
+            kind = "订阅"
+        } else if group.source.kind == XDialConstants.sourceImported {
+            kind = "导入的"
+        } else {
+            kind = ""
+        }
+        let remedy = XDialEditorInputs.remedy(for: group.lines[0], in: library, on: .tv)
+        return "\(names)来自\(kind)「\(group.source.name)」，电视上不能直接改：\(tvSourcedRemedyClause(remedy, onSourceRow: false))。"
+    }
+    let others = groups.count - sentences.count
+    return (sentences + (others > 0 ? ["另有 \(others) 个来源的线路，做法写在「订阅与配置」页各来源下。"] : []))
+        .joined(separator: "\n")
 }
 
 /// 这条线路缺的凭据（引用在、钥匙串里没有值）电视上的编辑器能不能补：共享校验对它报的「之前保存的值已经不在
@@ -3511,6 +3617,52 @@ private struct TVExitPickerPage: View {
     }
 }
 
+/// 表单里的一行单选：显示当前选项，点进去是选项页（选中后返回）。
+/// 不用系统 `Picker(.navigationLink)`：tvOS 27 上它推入的选项页是空白的。
+private struct TVOptionPickerRow: View {
+    let title: String
+    let options: [(id: String, name: String)]
+    @Binding var selection: String
+
+    var body: some View {
+        NavigationLink {
+            TVOptionPickerPage(title: title, options: options, selection: $selection)
+        } label: {
+            LabeledContent(title, value: options.first(where: { $0.id == selection })?.name ?? "")
+        }
+    }
+}
+
+private struct TVOptionPickerPage: View {
+    let title: String
+    let options: [(id: String, name: String)]
+    @Binding var selection: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List {
+            ForEach(options, id: \.id) { option in
+                Button {
+                    if option.id != selection {
+                        selection = option.id
+                    }
+                    dismiss()
+                } label: {
+                    HStack(spacing: 16) {
+                        Text(option.name)
+                        Spacer()
+                        if option.id == selection {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(XDialTheme.accent)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle(title)
+    }
+}
+
 // MARK: - Form Helpers
 
 /// 表单里紧挨着操作按钮显示的一行反馈：报错、保存成功，或一句提醒。
@@ -3571,10 +3723,28 @@ private func tvProblemRows(_ problems: [XDialEditorProblem], excluding fields: S
 
 private extension View {
     /// 表单里有未保存的改动时拦住遥控器的返回键 / Menu 键：不直接关表单，交给调用方弹「放弃修改？」。
-    /// 没有改动时不拦，系统照常关闭。要挂在表单页自己的内容上（NavigationStack 里面）：
+    /// 没有改动时不拦，系统照常退回上一页。要挂在表单页自己的内容上：
     /// 这样在「协议」「兜底出口」这类选择页按返回键仍然是回到表单，不会被拦。
+    /// 只对整页推入的编辑器有效（见 `TVRootView.mainTabs`）：tvOS 27 的 `.sheet` 里收不到返回键。
     func tvInterceptsExit(when hasUnsavedChanges: Bool, perform action: @escaping () -> Void) -> some View {
         onExitCommand(perform: hasUnsavedChanges ? action : nil)
+    }
+
+    /// 输入框一律显式给字号。tvOS 27 上不给的话，用全屏键盘输入过的框回到表单时字号会乱（多数缩成很小，个别变大）；
+    /// 只在外层给也不行，得挂在输入框自己身上。
+    func tvInputFont() -> some View {
+        font(.body)
+    }
+
+    /// tvOS 27 上 `.sheet` 是按内容收窄的小卡片（约 620 宽，标题、长句都被截断），`presentationSizing` 不起作用：
+    /// 给内容定个尺寸。更早的版本不动。
+    @ViewBuilder
+    func tvSheetFrame() -> some View {
+        if #available(tvOS 26.0, *) {
+            frame(width: 1600, height: 880)
+        } else {
+            self
+        }
     }
 
     /// 「放弃修改？」确认。按返回键等同「继续编辑」。
@@ -3632,10 +3802,12 @@ private struct TVNewScenarioSheet: View {
     var body: some View {
         // 建好之后、收起之前，库里已经有了这个场景：不再校验，免得闪出「名称重复」之类的问题。
         let shownProblems = showsProblems && !isClosing ? problems(for: draftScenario()) : []
-        return NavigationStack {
+        // 整页推入根层的导航栈（见 `TVRootView.mainTabs`），这里不再套 NavigationStack。
+        return Group {
             Form {
                 Section("新建网络场景") {
                     TextField("场景名称（例如 公司内网 / 客厅默认）", text: $name)
+                        .tvInputFont()
                     tvProblemRows(shownProblems, fields: [.name, .objectID])
                     TVExitPickerRow(title: "兜底出口", store: store, selection: $finalLineID)
                     tvProblemRows(shownProblems, fields: [.finalTarget])
@@ -3665,7 +3837,6 @@ private struct TVNewScenarioSheet: View {
             }
             .tvInterceptsExit(when: hasUnsavedChanges) { showDiscardConfirm = true }
         }
-        .interactiveDismissDisabled(hasUnsavedChanges)
         .tvDiscardChangesAlert(
             isPresented: $showDiscardConfirm,
             message: "这个场景还没有创建，关闭后已填写的内容会丢失。"
@@ -3892,7 +4063,8 @@ private struct TVScenarioEditorSheet: View {
         let ruleSetNames = store.library.ruleSetNameMap()
         let targetNames = store.library.targetDisplayNameMap()
         let conflicts = unresolvedConflicts
-        return NavigationStack {
+        // 整页推入根层的导航栈（见 `TVRootView.mainTabs`），这里不再套 NavigationStack。
+        return Group {
             Form {
                 if !conflicts.isEmpty {
                     Section {
@@ -3912,6 +4084,7 @@ private struct TVScenarioEditorSheet: View {
 
                 Section {
                     TextField("场景名称", text: $draftName)
+                        .tvInputFont()
                     TVExitPickerRow(title: "兜底出口", store: store, selection: $draftFinalLineID)
                     // 反馈紧贴在「保存场景设置」上方。
                     if let feedback, feedback.place == .settings {
@@ -3964,12 +4137,11 @@ private struct TVScenarioEditorSheet: View {
 
                 Section("添加规则") {
                     if !store.library.ruleSets.isEmpty {
-                        Picker("规则集", selection: $newRuleSetID) {
-                            ForEach(store.library.ruleSets) { rs in
-                                Text(rs.name).tag(rs.id)
-                            }
-                        }
-                        .pickerStyle(.navigationLink)
+                        TVOptionPickerRow(
+                            title: "规则集",
+                            options: store.library.ruleSets.map { ($0.id, $0.name) },
+                            selection: $newRuleSetID
+                        )
                         TVExitPickerRow(title: "目标出口", store: store, selection: $newRuleTargetID)
                         if let feedback, feedback.place == .addRule {
                             TVFormFeedbackRow(message: tvAdaptedCoreErrorText(feedback.message, library: store.library), style: feedback.style)
@@ -4057,7 +4229,6 @@ private struct TVScenarioEditorSheet: View {
             }
             .tvInterceptsExit(when: hasUnsavedSettings) { showDiscardConfirm = true }
         }
-        .interactiveDismissDisabled(hasUnsavedSettings)
         .alert("确认删除场景？", isPresented: $showDeleteConfirm) {
             Button("删除", role: .destructive) {
                 do {
@@ -5412,7 +5583,8 @@ private struct TVNewLineSheet: View {
         let problems = save.map { self.problems(for: $0) } ?? []
         // 「请先载入最新值」在电视上就能做到（横幅里的按钮），不算「本机改不了」。
         let reloadFirst = save?.typeChangedElsewhere
-        return NavigationStack {
+        // 整页推入根层的导航栈（见 `TVRootView.mainTabs`），这里不再套 NavigationStack。
+        return Group {
             ScrollViewReader { proxy in
                 Form {
                     if isClosing {
@@ -5449,12 +5621,11 @@ private struct TVNewLineSheet: View {
                     }
                     Section {
                         if isTypeEditable && !editsPrivateKeySSH {
-                            Picker("协议", selection: $lineType) {
-                                ForEach(TVLineTraits.editableTypes, id: \.self) { type in
-                                    Text(XDialConstants.lineTypeDisplayName(type)).tag(type)
-                                }
-                            }
-                            .pickerStyle(.navigationLink)
+                            TVOptionPickerRow(
+                                title: "协议",
+                                options: TVLineTraits.editableTypes.map { ($0, XDialConstants.lineTypeDisplayName($0)) },
+                                selection: $lineType
+                            )
                         } else {
                             LabeledContent("协议", value: XDialConstants.lineTypeDisplayName(lineType))
                             Text(editsPrivateKeySSH
@@ -5464,6 +5635,7 @@ private struct TVNewLineSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         TextField("线路名称", text: $name)
+                            .tvInputFont()
                         tvProblemRows(problems, fields: [.name, .objectID, .type])
                     } header: {
                         Text("协议与名称")
@@ -5545,7 +5717,6 @@ private struct TVNewLineSheet: View {
                 .tvInterceptsExit(when: hasUnsavedChanges) { showDiscardConfirm = true }
             }
         }
-        .interactiveDismissDisabled(hasUnsavedChanges)
         .tvDiscardChangesAlert(
             isPresented: $showDiscardConfirm,
             message: editingLine != nil
@@ -5626,12 +5797,15 @@ private struct TVNewLineSheet: View {
     private func tailscaleSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("Tailscale 配置") {
             TextField("主机名（可选，如 apple-tv）", text: $tailscaleHostname)
+                .tvInputFont()
                 .autocorrectionDisabled()
             TextField("Control URL（可选，留空用官方）", text: $tailscaleControlURL)
+                .tvInputFont()
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
             tvProblemRows(problems, fields: [.tailscaleControlURL])
             SecureField("Auth Key（可选，留空则在电视扫码登录）", text: $tailscaleAuthKey)
+                .tvInputFont()
             lostSecretRows(lostTailscaleAuthKey)
             tvProblemRows(fieldProblems(problems, lost: lostTailscaleAuthKey), fields: [.tailscaleAuthKey])
             Toggle("接受子网路由 (accept_routes)", isOn: $tailscaleAcceptRoutes)
@@ -5644,6 +5818,7 @@ private struct TVNewLineSheet: View {
                 isOpenConnect ? "网关地址（主机名、主机名:端口，或 https:// 地址）" : "服务器地址（主机名或 IP；端口填在下一栏）",
                 text: $server
             )
+            .tvInputFont()
             .autocorrectionDisabled()
             .onSubmit { splitPortOutOfServer() }
             if let note = serverSplitNote, note.server == server {
@@ -5654,6 +5829,7 @@ private struct TVNewLineSheet: View {
                 isOpenConnect ? "端口（可选；留空用网关地址里写的端口，没有则 443）" : "端口（必填，1–65535）",
                 text: $portText
             )
+            .tvInputFont()
             .keyboardType(.numberPad)
             if let hopping = portHopping {
                 TVFormFeedbackRow(message: hopping.summary, style: .note)
@@ -5662,25 +5838,24 @@ private struct TVNewLineSheet: View {
 
             if lineType == XDialConstants.lineTypeShadowsocks {
                 // 可选的加密方式就是共享层认的那张表（引擎支持的全部）。
-                Picker("加密方式", selection: $ssMethod) {
-                    if !XDialEditorValidation.shadowsocksMethods.contains(ssMethod) {
-                        Text(ssMethod).tag(ssMethod)
-                    }
-                    ForEach(XDialEditorValidation.shadowsocksMethods, id: \.self) { method in
-                        Text(method).tag(method)
-                    }
-                }
-                .pickerStyle(.navigationLink)
+                TVOptionPickerRow(
+                    title: "加密方式",
+                    options: ((XDialEditorValidation.shadowsocksMethods.contains(ssMethod) ? [] : [ssMethod])
+                        + XDialEditorValidation.shadowsocksMethods).map { ($0, $0) },
+                    selection: $ssMethod
+                )
                 tvProblemRows(problems, fields: [.method])
             }
 
             if TVLineTraits.usesUsername(lineType) {
                 TextField("用户名（可选）", text: $username)
+                    .tvInputFont()
                     .autocorrectionDisabled()
             }
 
             if TVLineTraits.usesUUID(lineType) {
                 TextField(uuidTitle, text: $uuid)
+                    .tvInputFont()
                     .autocorrectionDisabled()
                 lostSecretRows(lostUUID)
                 tvProblemRows(fieldProblems(problems, lost: lostUUID), fields: [.uuid])
@@ -5689,16 +5864,19 @@ private struct TVNewLineSheet: View {
             // 用私钥登录的 SSH 线路不给密码框：它的凭据电视端不动。
             if TVLineTraits.usesPassword(lineType) && !editsPrivateKeySSH {
                 SecureField(passwordTitle, text: $secret)
+                    .tvInputFont()
                 lostSecretRows(lostPassword)
                 tvProblemRows(fieldProblems(problems, lost: lostPassword), fields: [.secret])
             }
 
             if isOpenConnect {
                 SecureField("TOTP 密钥（可选，用于自动填动态码）", text: $ocTOTPInput)
+                    .tvInputFont()
                     .autocorrectionDisabled()
                 lostSecretRows(lostOpenConnectTOTP)
                 tvProblemRows(fieldProblems(problems, lost: lostOpenConnectTOTP), fields: [.openConnectToken])
                 SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
+                    .tvInputFont()
                     .autocorrectionDisabled()
                 lostSecretRows(lostOpenConnectCookie)
                 tvProblemRows(fieldProblems(problems, lost: lostOpenConnectCookie), fields: [.openConnectCookie])
@@ -5730,6 +5908,7 @@ private struct TVNewLineSheet: View {
             Section {
                 Toggle("跳过证书校验", isOn: $tlsInsecure)
                 TextField("SNI（可选，留空使用网关地址）", text: $tlsServerName)
+                    .tvInputFont()
                     .autocorrectionDisabled()
             } header: {
                 Text("网关证书")
@@ -5742,6 +5921,7 @@ private struct TVNewLineSheet: View {
     @ViewBuilder
     private var tlsDetailFields: some View {
         TextField("SNI（可选，留空使用服务器地址）", text: $tlsServerName)
+            .tvInputFont()
             .autocorrectionDisabled()
         Toggle("跳过证书校验", isOn: $tlsInsecure)
     }

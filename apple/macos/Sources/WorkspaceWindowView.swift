@@ -487,9 +487,11 @@ public struct WorkspaceWindowView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(followUp.title)
                     .font(.callout.weight(.semibold))
+                // No `fixedSize(vertical:)`: the split view sizes its columns with a near-zero width, where
+                // a fixed-height text stands one character per line and pushed the window's content
+                // ~1,300 points tall (sidebar blank, everything shifted up).
                 Text(followUp.detail)
                     .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
                 Text(followUp.backupNote)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -573,7 +575,7 @@ public struct WorkspaceWindowView: View {
         return HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(XDialTheme.connecting)
-            Text("订阅「\(report.sourceName)」\(Self.operationLabel(report.operation))时有 \(report.warnings.count) 条警告")
+            Text("\(sourceNoun(report.sourceID))「\(report.sourceName)」\(Self.operationLabel(report.operation))时有 \(report.warnings.count) 条警告")
                 .font(.callout)
                 .lineLimit(1)
             if otherSources > 0 {
@@ -586,7 +588,7 @@ public struct WorkspaceWindowView: View {
             Spacer(minLength: 8)
             Button("查看全部 \(report.warnings.count) 条警告") {
                 presentedWarningList = WarningListContent(
-                    title: "订阅警告",
+                    title: "\(sourceNoun(report.sourceID))警告",
                     subtitle: "「\(report.sourceName)」\(Self.operationLabel(report.operation))时产生，共 \(report.warnings.count) 条",
                     warnings: report.warnings,
                     clearsOnClose: .subscriptionWarnings(report)
@@ -607,7 +609,7 @@ public struct WorkspaceWindowView: View {
         HStack(spacing: 10) {
             Image(systemName: "info.circle")
                 .foregroundStyle(.secondary)
-            Text("订阅「\(report.sourceName)」\(Self.operationLabel(report.operation))时有 \(report.notes.count) 条提示")
+            Text("\(sourceNoun(report.sourceID))「\(report.sourceName)」\(Self.operationLabel(report.operation))时有 \(report.notes.count) 条提示")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -627,11 +629,16 @@ public struct WorkspaceWindowView: View {
 
     private func presentSubscriptionNotes(_ report: SubscriptionNotesReport) {
         presentedWarningList = WarningListContent(
-            title: "订阅提示",
+            title: "\(sourceNoun(report.sourceID))提示",
             subtitle: "「\(report.sourceName)」\(Self.operationLabel(report.operation))时记录，共 \(report.notes.count) 条。只是说明这次做了什么，不需要处理。",
             warnings: report.notes,
             clearsOnClose: .subscriptionNotes
         )
+    }
+
+    /// "订阅" for a source with a link; "来源" for one imported from a file or text, which no refresh reaches.
+    private func sourceNoun(_ sourceID: String) -> String {
+        store.library.sources.first(where: { $0.id == sourceID })?.url?.isEmpty == false ? "订阅" : "来源"
     }
 
     private static func operationLabel(_ operation: SubscriptionWarningReport.Operation) -> String {
@@ -675,6 +682,10 @@ public struct WorkspaceWindowView: View {
                 if let sel = selectedScenarioID, !scenarios.contains(where: { $0.id == sel }) {
                     selectedScenarioID = store.activeScenarioID
                 }
+            }
+            // A scenario chosen elsewhere (the first import, the menu bar) is the one the page shows.
+            .onChange(of: store.activeScenarioID) { _, activeID in
+                selectedScenarioID = activeID
             }
             .onChange(of: store.library.ruleSets) { _, ruleSets in
                 if newRuleSetID.isEmpty || !ruleSets.contains(where: { $0.id == newRuleSetID }) {
@@ -944,7 +955,8 @@ public struct WorkspaceWindowView: View {
                     pendingFileImport = nil
                 }
             } message: { collision in
-                Text(collision.existing.note)
+                // The dialog offers "另建为…" itself: no advice to rename here.
+                Text(collision.existing.consequence)
             }
     }
 
@@ -1086,8 +1098,19 @@ public struct WorkspaceWindowView: View {
                         Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
                             .foregroundStyle(scenario.id == store.activeScenarioID ? XDialTheme.accent : .secondary)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(scenario.name)
-                                .font(.body.weight(scenario.id == store.activeScenarioID ? .semibold : .regular))
+                            HStack(spacing: 6) {
+                                Text(scenario.name)
+                                    .font(.body.weight(scenario.id == store.activeScenarioID ? .semibold : .regular))
+                                // Connected, the dot on the right tells it; as on the menu bar's cards.
+                                if scenario.id == store.activeScenarioID && !store.connectionPhase.isConnected {
+                                    Text("当前")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(XDialTheme.accent.opacity(0.15), in: Capsule())
+                                        .foregroundStyle(XDialTheme.accent)
+                                }
+                            }
                             Text("兜底出口：\(targetNames[scenario.finalLineID] ?? "已删除的出口")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -1286,17 +1309,18 @@ public struct WorkspaceWindowView: View {
                             }
                         }
 
-                        HStack(spacing: 10) {
-                            Picker("规则集", selection: $newRuleSetID) {
-                                if filteredRuleSetsForScenarioPicker.isEmpty {
-                                    Text("无匹配规则集").tag("")
-                                }
-                                ForEach(filteredRuleSetsForScenarioPicker) { rs in
-                                    Text(rs.name).tag(rs.id)
-                                }
+                        let newRuleSetPicker = Picker("规则集", selection: $newRuleSetID) {
+                            if filteredRuleSetsForScenarioPicker.isEmpty {
+                                Text("无匹配规则集").tag("")
                             }
-                            .frame(maxWidth: 200)
+                            ForEach(filteredRuleSetsForScenarioPicker) { rs in
+                                Text(rs.name).tag(rs.id)
+                            }
+                        }
+                        .help(ruleSetNames[newRuleSetID] ?? "")
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
+                        let newRuleExit = HStack(spacing: 10) {
                             // Same place as in the rows above: it says how the rule set is matched.
                             Toggle("反选", isOn: $newRuleInvert)
                                 .toggleStyle(.checkbox)
@@ -1315,17 +1339,31 @@ public struct WorkspaceWindowView: View {
                             )) {
                                 targetOptions(exits: exits, selected: newRuleTargetID, query: addRuleTargetSearchText)
                             }
-                            .frame(maxWidth: 200)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             staleExitBadge(newRuleTargetID, exits: exits)
+                        }
 
-                            Spacer()
+                        let addRuleButton = Button("添加规则") {
+                            addRule(to: scenario)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(newRuleSetID.isEmpty || exits.reason(for: newRuleTargetID) != nil)
 
-                            Button("添加规则") {
-                                addRule(to: scenario)
+                        // Wraps like the rule rows above when the names do not fit on one line.
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                newRuleSetPicker
+                                newRuleExit
+                                addRuleButton
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(newRuleSetID.isEmpty || exits.reason(for: newRuleTargetID) != nil)
+                            VStack(alignment: .leading, spacing: 6) {
+                                newRuleSetPicker
+                                HStack(spacing: 10) {
+                                    newRuleExit
+                                    addRuleButton
+                                }
+                            }
                         }
                     }
                     .padding(6)
@@ -1405,81 +1443,81 @@ public struct WorkspaceWindowView: View {
         exits: ExitAvailabilityTable
     ) -> some View {
         let ruleSetIsMissing = ruleSetNames[rule.ruleSetID] == nil
-        return HStack(spacing: 10) {
-            Text("#\(index + 1)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 26, alignment: .leading)
+        let number = Text("#\(index + 1)")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .frame(width: 26, alignment: .leading)
 
-            Toggle("启用", isOn: Binding(
-                get: { rule.isEnabled },
-                set: { isOn in
-                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
-                        rules[at].enabled = isOn
-                    }
-                }
-            ))
-            .labelsHidden()
-            .help("启用或停用这条规则")
-
-            // Changed in place: the rule keeps its position, its exit and both switches.
-            Picker("规则集", selection: Binding(
-                get: { rule.ruleSetID },
-                set: { nextRuleSetID in
-                    guard nextRuleSetID != rule.ruleSetID else { return }
-                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
-                        rules[at].ruleSetID = nextRuleSetID
-                    }
-                }
-            )) {
-                if ruleSetIsMissing {
-                    Text("已删除的规则集").tag(rule.ruleSetID)
-                }
-                ForEach(store.library.ruleSets) { ruleSet in
-                    Text(ruleSet.name).tag(ruleSet.id)
+        let enabledToggle = Toggle("启用", isOn: Binding(
+            get: { rule.isEnabled },
+            set: { isOn in
+                editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                    rules[at].enabled = isOn
                 }
             }
-            .labelsHidden()
-            .frame(maxWidth: 200)
+        ))
+        .labelsHidden()
+        .help("启用或停用这条规则")
 
+        // Changed in place: the rule keeps its position, its exit and both switches.
+        let ruleSetPicker = Picker("规则集", selection: Binding(
+            get: { rule.ruleSetID },
+            set: { nextRuleSetID in
+                guard nextRuleSetID != rule.ruleSetID else { return }
+                editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                    rules[at].ruleSetID = nextRuleSetID
+                }
+            }
+        )) {
+            if ruleSetIsMissing {
+                Text("已删除的规则集").tag(rule.ruleSetID)
+            }
+            ForEach(store.library.ruleSets) { ruleSet in
+                Text(ruleSet.name).tag(ruleSet.id)
+            }
+        }
+        .labelsHidden()
+        .help(ruleSetNames[rule.ruleSetID] ?? "已删除的规则集")
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        let missingRuleSetBadge = Group {
             if ruleSetIsMissing {
                 staleBadge(help: "这个规则集已删除，这条规则不会生效。请换一个规则集，或删除这条规则。")
             }
+        }
 
-            Toggle("反选", isOn: Binding(
-                get: { rule.invert == true },
-                set: { isOn in
-                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
-                        rules[at].invert = isOn ? true : nil
-                    }
+        let invertToggle = Toggle("反选", isOn: Binding(
+            get: { rule.invert == true },
+            set: { isOn in
+                editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                    rules[at].invert = isOn ? true : nil
                 }
-            ))
-            .toggleStyle(.checkbox)
-            .help(Self.invertHelp)
-
-            Image(systemName: "arrow.right")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Picker("出口", selection: Binding(
-                get: { rule.lineID },
-                set: { newLineID in
-                    guard newLineID != rule.lineID,
-                          !rejectsUnavailableExit(newLineID, exits: exits) else { return }
-                    editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
-                        rules[at].lineID = newLineID
-                    }
-                }
-            )) {
-                targetOptions(exits: exits, selected: rule.lineID)
             }
-            .labelsHidden()
-            .frame(maxWidth: 180)
+        ))
+        .toggleStyle(.checkbox)
+        .help(Self.invertHelp)
 
-            staleExitBadge(rule.lineID, exits: exits)
+        let arrow = Image(systemName: "arrow.right")
+            .font(.caption)
+            .foregroundStyle(.secondary)
 
-            Spacer()
+        let exitPicker = Picker("出口", selection: Binding(
+            get: { rule.lineID },
+            set: { newLineID in
+                guard newLineID != rule.lineID,
+                      !rejectsUnavailableExit(newLineID, exits: exits) else { return }
+                editScenarioRule(scenario.id, rule: rule, renderedAt: index) { rules, at in
+                    rules[at].lineID = newLineID
+                }
+            }
+        )) {
+            targetOptions(exits: exits, selected: rule.lineID)
+        }
+        .labelsHidden()
+        .help(exitTitle(rule.lineID))
+        .frame(maxWidth: .infinity, alignment: .leading)
 
+        let moveAndDelete = HStack(spacing: 10) {
             Button {
                 moveRule(rule, renderedAt: index, inScenario: scenario.id, direction: -1)
             } label: {
@@ -1505,6 +1543,39 @@ public struct WorkspaceWindowView: View {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
+        }
+
+        // One line when the pickers can show their whole names. Otherwise (imported rule sets share a long
+        // prefix, "订阅规则 -> …", and narrow pickers all read "订阅规则 -…") the exit goes to a second line
+        // and the rule set picker has the first to itself.
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                number
+                enabledToggle
+                ruleSetPicker
+                missingRuleSetBadge
+                invertToggle
+                arrow
+                exitPicker
+                staleExitBadge(rule.lineID, exits: exits)
+                moveAndDelete
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    number
+                    enabledToggle
+                    ruleSetPicker
+                    missingRuleSetBadge
+                    moveAndDelete
+                }
+                HStack(spacing: 10) {
+                    invertToggle
+                    arrow
+                    exitPicker
+                    staleExitBadge(rule.lineID, exits: exits)
+                }
+                .padding(.leading, 36)
+            }
         }
         .padding(.vertical, 4)
     }
@@ -1576,6 +1647,20 @@ public struct WorkspaceWindowView: View {
         }) { line in
             exitOption("线：\(line.name)", id: line.id, exits: exits, selectedID: selectedID)
         }
+    }
+
+    /// An exit as the pickers list it, for their hover text.
+    private func exitTitle(_ id: String) -> String {
+        if id == XDialConstants.lineDirect || id == XDialConstants.lineBlock {
+            return XDialConstants.lineTypeDisplayName(id)
+        }
+        if let group = store.library.groups.first(where: { $0.id == id }) {
+            return "组：\(group.name)"
+        }
+        if let line = store.library.lines.first(where: { $0.id == id }) {
+            return "线：\(line.name)"
+        }
+        return "已删除的出口"
     }
 
     /// One exit; whether it can be picked is the shared `exitAvailability`.
@@ -1768,6 +1853,8 @@ public struct WorkspaceWindowView: View {
                 // Lines whose password, key or token is not in the keychain (after the saved credentials
                 // were reset, or removed behind the app's back): they cannot connect until it is entered.
                 let missingCredentialLineIDs = Set(store.linesMissingCredentials.map(\.id))
+                // Rows of lines sharing a name say where each comes from.
+                let sharedLineNames = Set(Dictionary(grouping: store.library.lines, by: \.name).filter { $0.value.count > 1 }.keys)
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
@@ -1821,6 +1908,11 @@ public struct WorkspaceWindowView: View {
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 2)
                                                     .background(Color.secondary.opacity(0.12), in: Capsule())
+                                                if sharedLineNames.contains(line.name) {
+                                                    Text(store.library.sources.first(where: { $0.id == line.sourceID })?.name ?? "手动创建")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
                                                 if !line.isEnabled {
                                                     Text("已停用")
                                                         .font(.caption2)
@@ -2697,7 +2789,8 @@ public struct WorkspaceWindowView: View {
 
     /// Dialog text for a delete, built from the store's preview. When the delete has to be forced it names
     /// what still references the object and lists what forcing rewrites.
-    fileprivate nonisolated static func deletionConsequences(_ impact: DeletionImpact) -> String {
+    /// `irreversible: false` for a line its source adds back (`withLineRefreshNote` says so instead).
+    fileprivate nonisolated static func deletionConsequences(_ impact: DeletionImpact, irreversible: Bool = true) -> String {
         var paragraphs: [String] = []
         if impact.requiresForce {
             let references = impact.blockingReferences.joined(separator: "、")
@@ -2709,7 +2802,9 @@ public struct WorkspaceWindowView: View {
         } else if !impact.requiresForce {
             paragraphs.append("只删除它本身，不影响其它配置。")
         }
-        paragraphs.append("删除后无法恢复。")
+        if irreversible {
+            paragraphs.append("删除后无法恢复。")
+        }
         return paragraphs.joined(separator: "\n\n")
     }
 
@@ -2717,15 +2812,16 @@ public struct WorkspaceWindowView: View {
         Set(impact.removedScenarios.map(\.id))
     }
 
-    /// `message` plus, for a line its source's next refresh (or same-name import) adds back while the
-    /// subscription still has it, a sentence saying so (`XDialLineRefresh.deletionNote`).
+    /// `message`; for a line its source's next refresh (or same-name import) adds back while the
+    /// subscription still has it, the consequences without "删除后无法恢复" and a sentence saying it comes
+    /// back (`XDialLineRefresh.deletionNote`).
     private func withLineRefreshNote(_ message: String, for target: PendingDeleteTarget) -> String {
         guard case .object(let impact) = target, impact.kind == .line,
               let line = store.library.lines.first(where: { $0.id == impact.objectID }),
               let note = XDialLineRefresh.deletionNote(for: line, in: store.library) else {
             return message
         }
-        return message + "\n\n" + note + "。"
+        return Self.deletionConsequences(impact, irreversible: false) + "\n\n" + note + "。"
     }
 
     /// `message` plus a sentence when the delete takes away the scenario the tunnel is running. Deleting
@@ -2784,8 +2880,8 @@ public struct WorkspaceWindowView: View {
             if warnings.count > 2 {
                 Button("查看全部 \(warnings.count) 条") {
                     presentedWarningList = WarningListContent(
-                        title: "订阅警告",
-                        subtitle: "「\(source.name)」最近一次导入或刷新时记录，共 \(warnings.count) 条",
+                        title: "\(sourceNoun(source.id))警告",
+                        subtitle: "「\(source.name)」最近一次\(source.url?.isEmpty == false ? "导入或刷新" : "导入")时记录，共 \(warnings.count) 条",
                         warnings: warnings,
                         clearsOnClose: .none
                     )
@@ -3333,14 +3429,28 @@ public struct WorkspaceWindowView: View {
     }
 
     /// Imports a file's content under `importName`, unless that name lands in a source the library already
-    /// has (`XDialImportCopy.existingSource`, checked against the library as it is now): the import would
-    /// replace that source's lines, so the user is asked first (`pendingFileImport`). `updatingExisting`:
+    /// has (`XDialImportCopy.existingSource`, checked against the library as it is now): when the import
+    /// would update that source (replace its lines) the user is asked first (`pendingFileImport`); when it
+    /// would make another source of the same name, it takes an unused name instead. `updatingExisting`:
     /// the user chose to update it.
     private func importFileContent(_ data: Data, fileName: String, as importName: String, updatingExisting: Bool = false) {
         actionError = nil
         if !updatingExisting,
-           let collision = Self.fileImportCollision(data: data, fileName: fileName, importName: importName, in: store.library) {
-            pendingFileImport = collision
+           let existing = XDialImportCopy.existingSource(forImportNamed: importName, url: nil, in: store.library) {
+            let separateName = XDialImportCopy.unusedSourceName(base: importName, in: store.library)
+            guard existing.updatesSource else {
+                // It would make a second source of that name (one with a link has it): an automatic name
+                // keeps clear of every source's.
+                importFileContent(data, fileName: fileName, as: separateName)
+                return
+            }
+            pendingFileImport = FileImportCollision(
+                data: data,
+                fileName: fileName,
+                importName: importName,
+                existing: existing,
+                separateName: separateName
+            )
             return
         }
         Task { @MainActor in
@@ -3364,27 +3474,8 @@ public struct WorkspaceWindowView: View {
         return name.isEmpty ? "本地导入" : name
     }
 
-    /// What to ask before importing a file under `importName`, `nil` when that makes a new source. The
-    /// way to a new source is a name no source has and whose ID none has (`unusedSourceName`).
-    fileprivate nonisolated static func fileImportCollision(
-        data: Data,
-        fileName: String,
-        importName: String,
-        in library: XDialLibrary
-    ) -> FileImportCollision? {
-        guard let existing = XDialImportCopy.existingSource(forImportNamed: importName, url: nil, in: library) else {
-            return nil
-        }
-        return FileImportCollision(
-            data: data,
-            fileName: fileName,
-            importName: importName,
-            existing: existing,
-            separateName: XDialImportCopy.unusedSourceName(base: importName, in: library)
-        )
-    }
-
-    /// A file "导入文件" read whose import name lands in an existing source, and the two ways on.
+    /// A file "导入文件" read whose import name lands in an existing source, and the two ways on. The way
+    /// to a new source is a name no source has and whose ID none has (`unusedSourceName`).
     fileprivate struct FileImportCollision {
         let data: Data
         /// The file's name as picked ("config.yaml"), for the dialog's title.

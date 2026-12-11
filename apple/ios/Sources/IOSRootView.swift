@@ -815,14 +815,14 @@ private struct IOSGlobalStatusBar: View {
             switch presentation.content {
             case .warnings(let report):
                 IOSWarningListSheet(
-                    title: "订阅警告",
-                    summary: Self.warningHeadline(report),
+                    title: isSubscription(report.sourceID) ? "订阅警告" : "导入警告",
+                    summary: warningHeadline(report),
                     warnings: report.warnings
                 )
             case .notes(let report):
                 IOSWarningListSheet(
-                    title: "订阅提示",
-                    summary: Self.notesHeadline(report),
+                    title: isSubscription(report.sourceID) ? "订阅提示" : "导入提示",
+                    summary: notesHeadline(report),
                     warnings: report.notes
                 )
             }
@@ -837,12 +837,24 @@ private struct IOSGlobalStatusBar: View {
         }
     }
 
-    private static func warningHeadline(_ report: SubscriptionWarningReport) -> String {
-        "订阅「\(report.sourceName)」\(operationName(report.operation))时有 \(report.warnings.count) 条警告"
+    /// The source has a subscription link: only then is it a "订阅" (refreshed, updated automatically). A text or file
+    /// import is a "来源", as everywhere else; one gone from the library meanwhile too.
+    private func isSubscription(_ sourceID: String) -> Bool {
+        guard let source = store.library.sources.first(where: { $0.id == sourceID }) else { return false }
+        return !(source.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private static func notesHeadline(_ report: SubscriptionNotesReport) -> String {
-        "订阅「\(report.sourceName)」\(operationName(report.operation))时有 \(report.notes.count) 条提示"
+    /// "订阅「X」" / "来源「X」".
+    private func sourceTitle(_ sourceID: String, _ sourceName: String) -> String {
+        (isSubscription(sourceID) ? "订阅" : "来源") + "「\(sourceName)」"
+    }
+
+    private func warningHeadline(_ report: SubscriptionWarningReport) -> String {
+        "\(sourceTitle(report.sourceID, report.sourceName))\(Self.operationName(report.operation))时有 \(report.warnings.count) 条警告"
+    }
+
+    private func notesHeadline(_ report: SubscriptionNotesReport) -> String {
+        "\(sourceTitle(report.sourceID, report.sourceName))\(Self.operationName(report.operation))时有 \(report.notes.count) 条提示"
     }
 
     /// The notes of the last import / refresh: neutral (nothing to fix), until looked at or dismissed.
@@ -852,7 +864,7 @@ private struct IOSGlobalStatusBar: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(Self.notesHeadline(report))
+                Text(notesHeadline(report))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -869,7 +881,7 @@ private struct IOSGlobalStatusBar: View {
             }
             .font(.caption.weight(.semibold))
             .buttonStyle(.borderless)
-            .accessibilityLabel("关闭订阅提示")
+            .accessibilityLabel("关闭\(sourceTitle(report.sourceID, report.sourceName))的提示")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -886,7 +898,7 @@ private struct IOSGlobalStatusBar: View {
                 .font(.caption)
                 .foregroundStyle(XDialTheme.connecting)
             VStack(alignment: .leading, spacing: 2) {
-                Text(Self.warningHeadline(report))
+                Text(warningHeadline(report))
                     .font(.caption)
                     .lineLimit(2)
                 if otherSources > 0 {
@@ -907,7 +919,7 @@ private struct IOSGlobalStatusBar: View {
             }
             .font(.caption.weight(.semibold))
             .buttonStyle(.borderless)
-            .accessibilityLabel("关闭订阅「\(report.sourceName)」的警告")
+            .accessibilityLabel("关闭\(sourceTitle(report.sourceID, report.sourceName))的警告")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -1349,7 +1361,7 @@ private struct IOSHomeTabView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if fromSubscriptions > 0 {
-                        Text("来自订阅的 \(fromSubscriptions) 条：在「配置」的订阅来源里刷新\(subscriptionNames.joined(separator: "、"))，即可从订阅里重新取回；除名称和启用状态外，本机对这些订阅里线路的修改也会恢复。")
+                        Text("来自订阅的 \(fromSubscriptions) 条：在「配置」的「来源」里刷新\(subscriptionNames.joined(separator: "、"))，即可从订阅里重新取回；除名称和启用状态外，本机对这些订阅里线路的修改也会恢复。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

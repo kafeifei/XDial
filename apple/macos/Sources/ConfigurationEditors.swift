@@ -49,6 +49,8 @@ struct SubscriptionImportSheet: View {
                             Label(existing.note, systemImage: "arrow.triangle.2.circlepath")
                                 .font(.caption)
                                 .foregroundStyle(XDialTheme.connecting)
+                                // The form right-aligns what sits beside a label; wrapped lines start on the left.
+                                .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -126,7 +128,7 @@ struct SubscriptionImportSheet: View {
                 }
             }
         }
-        .frame(width: 520, height: mode == .url ? 430 : 560)
+        .xdialSheetFrame(width: 520, height: mode == .url ? 430 : 560)
         .xdialOpaqueSheetSurface()
         .interactiveDismissDisabled(isImporting)
     }
@@ -367,6 +369,9 @@ struct LineEditorSheet: View {
     @State private var hasAttemptedSave = false
     /// The line was deleted from the library while this sheet was open; asks what to do with the edit.
     @State private var showDeletedPrompt = false
+    /// The form as a line when the sheet opened: "取消" with anything changed since asks first.
+    @State private var openedDraft: Draft?
+    @State private var showDiscardPrompt = false
     /// What the front-proxy picker may offer; rebuilt when the library changes.
     @State private var exits: ExitAvailabilityTable
 
@@ -1082,6 +1087,13 @@ struct LineEditorSheet: View {
         guard let update = libraryUpdate else {
             return
         }
+        let wasEdited = hasUnsavedChanges
+        defer {
+            // An untouched form stays untouched: "取消" then closes without asking.
+            if !wasEdited {
+                openedDraft = makeDraft().draft
+            }
+        }
         let base = existingLine
         let latest = update.line
         let next = update.fields
@@ -1162,7 +1174,7 @@ struct LineEditorSheet: View {
         lineOverwrittenByRefresh.flatMap { XDialLineRefresh.overwriteNote(for: $0, in: store.library) }
     }
 
-    /// Below that, live: "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容". The form is compared
+    /// Pinned to the bottom of the sheet, live: "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容". The form is compared
     /// with the line it was filled from (`baseLine`, which "载入最新值" moves) as saving would write it
     /// over that line (`XDialEditorMerge.lineUpdate` with `current` the same line): an untouched empty
     /// field of a secret the keychain lost, or a plain VMess / VLESS UUID, is no change, and every
@@ -1221,12 +1233,6 @@ struct LineEditorSheet: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        if let revertNotice = refreshRevertNotice {
-                            Label(revertNotice, systemImage: "arrow.uturn.backward")
-                                .font(.callout)
-                                .foregroundStyle(XDialTheme.connecting)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
                     }
                 }
                 basicSection(problems)
@@ -1263,18 +1269,42 @@ struct LineEditorSheet: View {
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                EditorSaveProblemsBar(
-                    problems: prepared.map { problemsForBar($0.problems, savedLine: $0.edit.line) } ?? [],
-                    errorMessage: errorMessage
-                )
+                VStack(spacing: 0) {
+                    // Live, at the bottom: shown at the top it pushed every field down while typing.
+                    if let revertNotice = refreshRevertNotice {
+                        Label(revertNotice, systemImage: "arrow.uturn.backward")
+                            .font(.callout)
+                            .foregroundStyle(XDialTheme.connecting)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(XDialTheme.elevatedSurface)
+                            .overlay(alignment: .top) {
+                                Divider()
+                            }
+                    }
+                    EditorSaveProblemsBar(
+                        problems: prepared.map { problemsForBar($0.problems, savedLine: $0.edit.line) } ?? [],
+                        errorMessage: errorMessage
+                    )
+                }
             }
             .onChange(of: store.library) { _, library in
                 exits = ExitAvailabilityTable(library: library)
             }
+            .onAppear {
+                if openedDraft == nil {
+                    openedDraft = makeDraft().draft
+                }
+            }
             .navigationTitle(existingLine == nil ? "新建线路" : "编辑线路")
+            // Esc typed in a field would close the sheet without going through "取消".
+            .onExitCommand { cancel() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { close() }
+                    // Also Esc. Changes are not dropped without asking.
+                    Button("取消") { cancel() }
                         .keyboardShortcut(.cancelAction)
                         .disabled(isClosing)
                 }
@@ -1285,7 +1315,7 @@ struct LineEditorSheet: View {
                 }
             }
         }
-        .frame(width: 580, height: 640)
+        .xdialSheetFrame(width: 580, height: 640)
         .xdialOpaqueSheetSurface()
         .deletedWhileEditingPrompt(
             isPresented: $showDeletedPrompt,
@@ -1295,6 +1325,24 @@ struct LineEditorSheet: View {
             onSaveAsNew: { save(recreatingDeletedLine: true) },
             onDiscard: { close() }
         )
+        .confirmationDialog("放弃未保存的修改？", isPresented: $showDiscardPrompt) {
+            Button("放弃修改", role: .destructive) { close() }
+            Button("继续编辑", role: .cancel) {}
+        }
+    }
+
+    private func cancel() {
+        guard !isClosing else { return }
+        if hasUnsavedChanges {
+            showDiscardPrompt = true
+        } else {
+            close()
+        }
+    }
+
+    /// The form differs from how it opened (or from what "载入最新值" brought into an untouched form).
+    private var hasUnsavedChanges: Bool {
+        credentialFieldsWereEdited || openedDraft.map { makeDraft().draft != $0 } ?? false
     }
 
     @ViewBuilder
@@ -2372,7 +2420,7 @@ struct LineEditorSheet: View {
 
     /// The form as a line, and what its secret fields hold keyed by that line's references (the
     /// `edited` / `editedSecrets` of `XDialEditorMerge.lineUpdate`; for a new line, what is written).
-    private struct Draft {
+    private struct Draft: Equatable {
         var line: XDialLine
         var credentials: [String: String]
     }
@@ -3378,7 +3426,7 @@ struct GroupEditorSheet: View {
                 }
             }
         }
-        .frame(width: 540, height: 600)
+        .xdialSheetFrame(width: 540, height: 600)
         .xdialOpaqueSheetSurface()
         .deletedWhileEditingPrompt(
             isPresented: $showDeletedPrompt,
@@ -4035,7 +4083,7 @@ struct RuleSetEditorSheet: View {
                 }
             }
         }
-        .frame(width: 540, height: 560)
+        .xdialSheetFrame(width: 540, height: 560)
         .xdialOpaqueSheetSurface()
         .deletedWhileEditingPrompt(
             isPresented: $showDeletedPrompt,
@@ -4397,7 +4445,7 @@ struct SourceEditorSheet: View {
                 }
             }
         }
-        .frame(width: 500, height: 440)
+        .xdialSheetFrame(width: 500, height: 440)
         .xdialOpaqueSheetSurface()
         .deletedWhileEditingPrompt(
             isPresented: $showDeletedPrompt,
@@ -4903,4 +4951,127 @@ private func parseLineList(_ raw: String) -> [String]? {
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     return items.isEmpty ? nil : items
+}
+
+// MARK: - Sheet Height on Short Screens
+
+extension View {
+    /// A `width` × `height` sheet that gets shorter when the screen below its window has less room (a
+    /// 768-point-high display, a window placed low), so that its buttons stay on screen; its form scrolls.
+    func xdialSheetFrame(width: CGFloat, height: CGFloat) -> some View {
+        modifier(ScreenFittedSheetFrame(width: width, height: height))
+    }
+}
+
+private struct ScreenFittedSheetFrame: ViewModifier {
+    let width: CGFloat
+    let height: CGFloat
+    @State private var room: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: width, height: min(height, room ?? Self.firstRoom()))
+            .background(SheetRoomReader { room = $0 })
+    }
+
+    /// The room before the sheet is there to be measured, below the window it is about to hang from. The
+    /// sheet has to fit from the start: one first shown past the bottom of the usable area has AppKit move
+    /// its window down by as much when it closes. What the sheet adds is taken a little high (it is 65
+    /// points on macOS 26) and measured right after.
+    private static func firstRoom() -> CGFloat {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return .infinity }
+        return SheetRoomReader.room(below: window.sheetParent ?? window, chrome: 72) ?? .infinity
+    }
+}
+
+/// Reports how tall the content of the sheet it sits in can be: from where a sheet hangs (the top of its
+/// parent's content area, or centred on the parent) down to the bottom of the screen's usable area, less
+/// what the sheet adds around its content (its title and button bars).
+private struct SheetRoomReader: NSViewRepresentable {
+    let onChange: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ nsView: ReaderView, context: Context) {
+        nsView.onChange = onChange
+    }
+
+    final class ReaderView: NSView {
+        var onChange: ((CGFloat) -> Void)?
+        private var observers: [NSObjectProtocol] = []
+        private var watchesParent = false
+        /// What the sheet adds around its content.
+        private var chrome: CGFloat?
+        private var pendingMeasure: Task<Void, Never>?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers = []
+            watchesParent = false
+            chrome = nil
+            pendingMeasure?.cancel()
+            guard let sheet = window else { return }
+            // A sheet is attached to its parent only after this view is in it; shown, it is key. Its own
+            // resizes are measured again (see `measure`).
+            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResizeNotification] {
+                watch(name, of: sheet)
+            }
+            scheduleMeasure()
+        }
+
+        private func watch(_ name: Notification.Name, of window: NSWindow) {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleMeasure()
+                }
+            })
+        }
+
+        /// A sheet and its content take a new height a moment apart; they are compared once both have.
+        private func scheduleMeasure() {
+            pendingMeasure?.cancel()
+            pendingMeasure = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                self?.measure()
+            }
+        }
+
+        private func measure() {
+            guard let sheet = window, let parent = sheet.sheetParent, let screen = parent.screen else { return }
+            if !watchesParent {
+                watchesParent = true
+                for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification] {
+                    watch(name, of: parent)
+                }
+            }
+            let visible = screen.visibleFrame
+            // AppKit cuts a sheet taller than the usable area down to it, which hides part of what the sheet
+            // adds: that gives only a first guess, and the next, shorter sheet the real figure.
+            if chrome == nil || sheet.frame.height < visible.height {
+                chrome = max(0, sheet.frame.height - bounds.height)
+            }
+            if let chrome, let room = SheetRoomReader.room(below: parent, chrome: chrome) {
+                onChange?(room)
+            }
+        }
+    }
+
+    /// How tall the content of a sheet of `parent` can be, given what the sheet adds around it.
+    @MainActor
+    static func room(below parent: NSWindow, chrome: CGFloat) -> CGFloat? {
+        guard let screen = parent.screen else { return nil }
+        // A sheet is centred on its window, and moved down to start below the toolbar when that would put
+        // its top higher. It has to end above the bottom of the screen's usable area.
+        let top = parent.frame.minY + parent.contentLayoutRect.maxY
+        let bottom = screen.visibleFrame.minY + 8
+        let centred = 2 * (parent.frame.midY - bottom)
+        let fits = centred >= 2 * (top - parent.frame.midY) ? top - bottom : centred
+        return max(240, (fits - chrome).rounded(.down))
+    }
 }

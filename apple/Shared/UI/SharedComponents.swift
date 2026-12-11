@@ -935,6 +935,11 @@ public struct OpenConnectAuthSheet: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
+                // tvOS 27：输入框不显式给字号的话，用全屏键盘编辑过之后回到表单时字号会乱（多数缩成很小）；
+                // 只在外层给也不行，得挂在输入框自己身上（tvOS 端的 `tvInputFont` 同一做法）。
+                #if os(tvOS)
+                .font(.body)
+                #endif
                 .autocorrectionDisabled()
         case .cookies:
             Text("登录完成后，从浏览器里取出下列 Cookie 的值填入。")
@@ -944,6 +949,9 @@ public struct OpenConnectAuthSheet: View {
                 SecureField("Cookie：\(name)", text: manualPairBinding($manualCookieValues, name: name))
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
+                    #endif
+                    #if os(tvOS)
+                    .font(.body)
                     #endif
                     .autocorrectionDisabled()
             }
@@ -955,6 +963,9 @@ public struct OpenConnectAuthSheet: View {
                 SecureField("响应头：\(name)", text: manualPairBinding($manualHeaderValues, name: name))
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
+                    #endif
+                    #if os(tvOS)
+                    .font(.body)
                     #endif
                     .autocorrectionDisabled()
             }
@@ -989,10 +1000,16 @@ public struct OpenConnectAuthSheet: View {
             }
         } else if field.kind.lowercased() == "password" {
             SecureField(title, text: binding)
+                #if os(tvOS)
+                .font(.body)
+                #endif
         } else {
             TextField(title, text: binding)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
+                #endif
+                #if os(tvOS)
+                .font(.body)
                 #endif
                 .autocorrectionDisabled()
         }
@@ -1750,6 +1767,10 @@ public struct ExplainInspectorView: View {
                 TextField("输入域名或 IP，例如 api.github.com", text: $targetInput)
                     #if !os(tvOS)
                     .textFieldStyle(.roundedBorder)
+                    #endif
+                    // tvOS 27 编辑后字号会乱，见 OpenConnectAuthSheet 里「回调地址」处的说明。
+                    #if os(tvOS)
+                    .font(.body)
                     #endif
                     #if os(iOS)
                     .textInputAutocapitalization(.never)

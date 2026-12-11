@@ -20,6 +20,10 @@ public struct MenuBarView: View {
     @State private var isTestingGroup: String?
     @State private var localActionError: String?
     @State private var isCheckingExtension = false
+    /// How far the popover would reach past the screen's usable height with its scrolling lists at full
+    /// height (a 768-point display with the credential card showing). The lists give that up, scenarios
+    /// first and each down to 76 points, so the footer stays on screen.
+    @State private var listOverflow: CGFloat = 0
 
     public init(
         store: AppStore,
@@ -59,7 +63,24 @@ public struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 340)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            let limit = (NSScreen.main?.visibleFrame.height ?? 800) - 12
+            let cuts = listCuts(listOverflow)
+            listOverflow = max(0, height + cuts.scenarios + cuts.groups - limit)
+        }
         .xdialOpaquePopoverSurface()
+    }
+
+    /// What the scenario and group lists give up for `overflow`. Only lists that scroll can.
+    private func listCuts(_ overflow: CGFloat) -> (scenarios: CGFloat, groups: CGFloat) {
+        guard store.isBootstrapped else { return (0, 0) }
+        let scenarioGroups = store.activeScenarioReferencedGroups
+        let scenarios = store.library.scenarios.count > 3 ? min(overflow, 210 - 76) : 0
+        let groupsScroll = groupsExpanded
+            && (!store.runtimeGroups.isEmpty || !scenarioGroups.isEmpty)
+            && needsGroupScroll(scenarioGroups: scenarioGroups)
+        let groups = groupsScroll ? min(overflow - scenarios, 216 - 76) : 0
+        return (scenarios, groups)
     }
 
     /// Everything that reads the library. Only built once the library is really loaded.
@@ -306,7 +327,7 @@ public struct MenuBarView: View {
                         scenarioCards(targetNames: targetNames)
                     }
                 }
-                .frame(height: 210)
+                .frame(height: 210 - listCuts(listOverflow).scenarios)
             }
         }
     }
@@ -332,13 +353,6 @@ public struct MenuBarView: View {
     private func groupsSection(targetNames: [String: String], scenarioGroups: [XDialLineGroup]) -> some View {
         // When there is only 1 runtime group, `runtimeGroupRow` manages its own member scroll view
         // so we never nest two competing vertical ScrollViews inside the popover.
-        let needsGroupScroll: Bool = {
-            if !store.runtimeGroups.isEmpty {
-                return store.runtimeGroups.count > 1
-            }
-            return scenarioGroups.count > 2
-        }()
-
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 groupsExpanded.toggle()
@@ -358,16 +372,23 @@ public struct MenuBarView: View {
             .buttonStyle(.plain)
 
             if groupsExpanded {
-                if needsGroupScroll {
+                if needsGroupScroll(scenarioGroups: scenarioGroups) {
                     ScrollView {
                         groupRowsContent(targetNames: targetNames, scenarioGroups: scenarioGroups)
                     }
-                    .frame(height: 216)
+                    .frame(height: 216 - listCuts(listOverflow).groups)
                 } else {
                     groupRowsContent(targetNames: targetNames, scenarioGroups: scenarioGroups)
                 }
             }
         }
+    }
+
+    private func needsGroupScroll(scenarioGroups: [XDialLineGroup]) -> Bool {
+        if !store.runtimeGroups.isEmpty {
+            return store.runtimeGroups.count > 1
+        }
+        return scenarioGroups.count > 2
     }
 
     @ViewBuilder
@@ -583,7 +604,7 @@ public struct MenuBarView: View {
                 Text(extensionInstaller.statusDetail)
                     .font(.caption2)
                     .foregroundStyle(extensionInstaller.needsApprovalHint ? XDialTheme.connecting : .secondary)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .help(extensionInstaller.statusDetail)
             }

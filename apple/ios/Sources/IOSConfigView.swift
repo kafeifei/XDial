@@ -272,7 +272,7 @@ struct IOSConfigView: View {
                 .modifier(IOSConfirmedDeleteSwipe { requestDeleteSource(source) })
             }
         } header: {
-            Text("订阅来源 (\(store.library.sources.count))")
+            Text("来源 (\(store.library.sources.count))")
         }
     }
 
@@ -318,11 +318,27 @@ struct IOSConfigView: View {
         }
     }
 
+    /// Where a line comes from, to tell lines of one name apart: "来自订阅「X」" / "来自来源「X」" (a text or file
+    /// import) / "手动添加".
+    private func lineOrigin(_ line: XDialLine) -> String {
+        guard let sourceID = line.sourceID, let source = store.library.sources.first(where: { $0.id == sourceID }) else {
+            return "手动添加"
+        }
+        let isSubscription = !(source.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return "来自\(isSubscription ? "订阅" : "来源")「\(source.name)」"
+    }
+
     private var linesSection: some View {
         // Lines that reference a password / key the keychain no longer holds (after "清除已保存的密码并继续").
         let missingCredentialIDs = Set(store.linesMissingCredentials.map(\.id))
         let showsOnlyMissing = linesMissingCredentialsOnly && !missingCredentialIDs.isEmpty
         let linesToShow = visibleLines(missingCredentialIDs: missingCredentialIDs)
+        // Names more than one line has (two sources with the same node, or a manual copy): those rows also say where
+        // the line comes from, or they look the same.
+        var nameCounts: [String: Int] = [:]
+        for line in store.library.lines {
+            nameCounts[line.name, default: 0] += 1
+        }
         return Section {
             if !missingCredentialIDs.isEmpty {
                 HStack(spacing: 8) {
@@ -430,6 +446,12 @@ struct IOSConfigView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                            if nameCounts[line.name, default: 0] > 1 {
+                                Text(lineOrigin(line))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
@@ -680,9 +702,12 @@ struct IOSConfigView: View {
             paragraphs.append(impact.summaryLines.map { "· \($0)" }.joined(separator: "\n"))
         }
         if let extraNote {
+            // How the object comes back (a line its source puts back on the next refresh / import): "无法撤销" after
+            // it would contradict it.
             paragraphs.append(extraNote)
+        } else {
+            paragraphs.append("此操作无法撤销。")
         }
-        paragraphs.append("此操作无法撤销。")
 
         slot.wrappedValue = IOSPendingDeletion(
             title: needsForce ? "强制删除\(kindName)" : "删除\(kindName)",
@@ -1700,7 +1725,7 @@ private struct IOSSourceEditorSheet: View {
                     errorMessage = editorProblemsBannerText(current)
                 }
             }
-            .navigationTitle("编辑订阅来源")
+            .navigationTitle("编辑来源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1878,16 +1903,18 @@ private struct IOSSubscriptionImportSheet: View {
     /// hand over: such an import UPDATES that source (its lines replaced by the new ones) instead of making a new
     /// one, said under the name field before it happens. Nothing while the import could not run anyway (no name;
     /// no link yet when importing by link: the name alone does not decide then).
-    private var existingSourceNote: String? {
+    /// Also when the import makes a NEW source named like one already there (`updatesSource` false: text named like
+    /// a subscription, a second link under a name in use): two sources of one name, which the lists cannot tell apart.
+    private var existingSource: XDialImportCopy.ExistingSourceImport? {
         guard !importName.isEmpty else { return nil }
         if let link = importLink, link.isEmpty { return nil }
-        return XDialImportCopy.existingSource(forImportNamed: importName, url: importLink, in: store.library)?.note
+        return XDialImportCopy.existingSource(forImportNamed: importName, url: importLink, in: store.library)
     }
 
     @ViewBuilder
     private var existingSourceRow: some View {
-        if let note = existingSourceNote {
-            Label(note + "。", systemImage: "arrow.triangle.2.circlepath")
+        if let existing = existingSource {
+            Label(existing.note + "。", systemImage: existing.updatesSource ? "arrow.triangle.2.circlepath" : "square.on.square")
                 .font(.caption)
                 .foregroundStyle(XDialTheme.connecting)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1910,7 +1937,7 @@ private struct IOSSubscriptionImportSheet: View {
                 } footer: {
                     Text(linesOnly
                         ? XDialImportCopy.linesOnlyNote(sourceName: name)
-                        : "除了线路，还会导入订阅自带的线路组和分流规则（规则集），并创建一个可直接使用的同名场景。")
+                        : "除了线路，还会导入内容里自带的线路组和分流规则（规则集），并创建一个可直接使用的同名场景。")
                 }
 
                 if isImporting {
@@ -2008,7 +2035,7 @@ private struct IOSSubscriptionImportSheet: View {
     private func runImport() async {
         defer { isImporting = false }
         errorMessage = nil
-        // The very values `existingSourceNote` was worked out from.
+        // The very values `existingSource` was worked out from.
         let cleanName = importName
         // Only the input of the selected way in is used; the others never leak into the source.
         var content: Data?
@@ -2507,7 +2534,7 @@ private struct IOSLineEditorSheet: View {
                 if existingLine != nil, currentLine == nil {
                     IOSDeletedElsewhereNotice(
                         kindName: "线路",
-                        message: "这条线路已经不在配置库里了（被订阅刷新移除，或在别处删掉了）。保存时将另存为一条新的手动线路：换一个新的 ID，不再属于原来的订阅，填写的内容和密码都会带过去。"
+                        message: "这条线路已经不在配置库里了（被订阅刷新或重新导入移除，或在别处删掉了）。保存时将另存为一条新的手动线路：换一个新的 ID，不再属于原来的来源，填写的内容和密码都会带过去。"
                             + (openedWithLostSecrets ? "钥匙串里已经丢失的密码或密钥带不过去，仍要重新填写（可选的也可以点「不再使用」）。" : "")
                     )
                 } else if hasLibraryUpdate {
@@ -3186,24 +3213,33 @@ private struct IOSLineEditorSheet: View {
         .disabled(store.isBusy || refreshingSourceName != nil || isClosing)
     }
 
-    /// The rows at the top of the form about what the line's source does to it later (`XDialLineRefresh`): always the
-    /// note that a refresh (or a same-name import) puts back everything but the name and the enabled state, and, live,
-    /// which of the changes made here that would be (`revertNotice`). Nothing for a line nothing overwrites (added by
-    /// hand, or gone from the library: a save makes a manual copy).
+    /// The row at the top of the form about what the line's source does to it later (`XDialLineRefresh`): the note
+    /// that a refresh (or an import under the source's name) puts back everything but the name and the enabled state,
+    /// in its place, live, which of the changes made here that would be (`revertNotice`) while there are such. Nothing
+    /// for a line nothing overwrites (added by hand, or gone from the library: a save makes a manual copy).
+    ///
+    /// One row whose height does not follow the typing: both texts are laid out, the one not shown invisibly, so the
+    /// row is as tall as the taller one. A row of its own appearing with the first keystroke pushed every input below
+    /// it down, the field being typed in under the keyboard (measured: 64 pt). Only a revert notice naming so many
+    /// fields that it is longer than the note still makes the row grow.
     @ViewBuilder
     private var refreshNotesSection: some View {
         if let current = currentLine, let note = XDialLineRefresh.overwriteNote(for: current, in: store.library) {
+            let noteLabel = Label(note + "。", systemImage: "arrow.triangle.2.circlepath")
+                .foregroundStyle(.secondary)
             Section {
-                Label(note + "。", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let revert = revertNotice {
-                    Label(revert + "。", systemImage: "exclamationmark.arrow.triangle.2.circlepath")
-                        .font(.footnote)
-                        .foregroundStyle(XDialTheme.connecting)
-                        .fixedSize(horizontal: false, vertical: true)
+                ZStack(alignment: .topLeading) {
+                    if let revert = revertNotice {
+                        // Takes the room, not shown nor read out.
+                        noteLabel.hidden()
+                        Label(revert + "。", systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                            .foregroundStyle(XDialTheme.connecting)
+                    } else {
+                        noteLabel
+                    }
                 }
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -4737,6 +4773,8 @@ private struct IOSGroupEditorSheet: View {
         hasMemberProblem: Bool
     ) -> some View {
         let autoCollected = effectiveMembers.count - members.count
+        let followsSubscription = store.library.sources.first { $0.id == followSourceID }
+            .map { !($0.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
         return Section {
             IOSFieldProblemRows(problems: problems, fields: [.members])
             if members.isEmpty {
@@ -4761,7 +4799,8 @@ private struct IOSGroupEditorSheet: View {
             Text("成员（按顺序，共 \(members.count) 个）")
         } footer: {
             if autoCollected > 0 {
-                Text("另有 \(autoCollected) 条来自「自动收录来源」的线路排在这些成员之后，随订阅变化。")
+                Text("另有 \(autoCollected) 条来自「自动收录来源」的线路排在这些成员之后，"
+                    + (followsSubscription ? "随订阅变化。" : "随这个来源重新导入的内容变化。"))
             } else {
                 Text("顺序就是引擎里的顺序：手动选择组默认用第一个成员。")
             }
