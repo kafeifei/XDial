@@ -1205,16 +1205,10 @@ private struct IOSHomeTabView: View {
         return VStack(spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    // While connected this is the scenario the tunnel really runs; a different selection is
-                    // spelled out by the pending banner ("应用后切到…"). `pendingScenarioSwitch.running` comes
-                    // first so the title matches that banner even when the running scenario was deleted
-                    // meanwhile (it is no longer in the library, so `appliedScenario` is nil).
-                    Text(
-                        store.pendingScenarioSwitch?.running
-                            ?? store.appliedScenario?.name
-                            ?? store.activeScenario?.name
-                            ?? "默认直连"
-                    )
+                    // While connected this is the scenario the tunnel really runs, by the same name the pending
+                    // banner uses ("应用后切到…"), also once it was deleted meanwhile ("…（已删除）"); never an
+                    // internal ID. Otherwise the selected one.
+                    Text(store.runningScenarioDisplayName ?? store.activeScenario?.name ?? "未选择场景")
                         .font(.title2.bold())
                     HStack(spacing: 6) {
                         Circle()
@@ -1873,7 +1867,8 @@ private struct IOSDiagnosticsTabView: View {
 
                 Section("路由与 DNS 归因分析 (Explain)") {
                     ExplainInspectorView(
-                        scenarioName: store.activeScenario?.name ?? "默认",
+                        // Explain answers for the selected scenario (`explainAsync`).
+                        scenarioName: store.activeScenario?.name ?? "未选择场景",
                         onExplainAsync: { target in
                             try await store.explainAsync(target: target)
                         }

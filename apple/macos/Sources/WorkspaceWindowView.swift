@@ -147,6 +147,16 @@ public struct WorkspaceWindowView: View {
                 return WorkspaceWindowView.deletionConfirmTitle(impact)
             }
         }
+
+        /// The scenarios that go away with this delete (a source takes the scenario its import created).
+        var removedScenarioIDs: Set<String> {
+            switch self {
+            case .scenario(let scenario):
+                return [scenario.id]
+            case .object(let impact):
+                return WorkspaceWindowView.removedScenarioIDs(impact)
+            }
+        }
     }
 
     /// A complete warning list shown in a sheet ("查看全部 N 条警告"), or the notes of an import
@@ -847,7 +857,7 @@ public struct WorkspaceWindowView: View {
                     performDeletion(impact, force: true)
                 }
             } message: { impact in
-                Text(Self.deletionConsequences(impact))
+                Text(withRunningScenarioNote(Self.deletionConsequences(impact), removing: Self.removedScenarioIDs(impact)))
             }
             .confirmationDialog(
                 pendingDeleteTarget?.title ?? "确认删除？",
@@ -872,7 +882,7 @@ public struct WorkspaceWindowView: View {
                     pendingDeleteTarget = nil
                 }
             } message: { target in
-                Text(target.message)
+                Text(withRunningScenarioNote(target.message, removing: target.removedScenarioIDs))
             }
             .confirmationDialog(
                 "确认停用系统扩展？",
@@ -925,8 +935,9 @@ public struct WorkspaceWindowView: View {
                     .help("实时状态暂不可用（流量、线路组状态与认证提示可能不更新）")
             }
             if store.isBootstrapped {
-                // While connected the tunnel may still be running another scenario than the selected one.
-                Text(store.appliedScenario?.name ?? store.activeScenario?.name ?? "未选择场景")
+                // While connected the tunnel may still be running another scenario than the selected one,
+                // possibly one deleted since (the shared name then says "（已删除）").
+                Text(store.runningScenarioDisplayName ?? store.activeScenario?.name ?? "未选择场景")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1777,9 +1788,17 @@ public struct WorkspaceWindowView: View {
                                                 }
                                             }
                                             if let server = line.server {
-                                                Text(line.serverPort.map { "\(server):\($0)" } ?? server)
-                                                    .font(.caption.monospaced())
-                                                    .foregroundStyle(.secondary)
+                                                if let hopping = line.hysteria2PortHopping {
+                                                    // The line's own port takes no part in connecting.
+                                                    Text("\(server) · 跳跃端口 \(hopping.portsText)")
+                                                        .font(.caption.monospaced())
+                                                        .foregroundStyle(.secondary)
+                                                        .help(hopping.summary)
+                                                } else {
+                                                    Text(line.serverPort.map { "\(server):\($0)" } ?? server)
+                                                        .font(.caption.monospaced())
+                                                        .foregroundStyle(.secondary)
+                                                }
                                             }
                                         }
                                         Spacer()
@@ -2646,6 +2665,27 @@ public struct WorkspaceWindowView: View {
         }
         paragraphs.append("删除后无法恢复。")
         return paragraphs.joined(separator: "\n\n")
+    }
+
+    fileprivate nonisolated static func removedScenarioIDs(_ impact: DeletionImpact) -> Set<String> {
+        Set(impact.removedScenarios.map(\.id))
+    }
+
+    /// `message` plus a sentence when the delete takes away the scenario the tunnel is running. Deleting
+    /// it neither stops nor switches the tunnel: it keeps running that scenario (an automatic reload
+    /// re-applies it as well) until "立即应用" switches to the scenario selected after the delete (the
+    /// first remaining one, when the selected one goes too), or until the next connect.
+    private func withRunningScenarioNote(_ message: String, removing scenarioIDs: Set<String>) -> String {
+        guard store.connectionPhase.isConnected,
+              let runningID = store.appliedScenarioID,
+              scenarioIDs.contains(runningID) else {
+            return message
+        }
+        let next = scenarioIDs.contains(store.activeScenarioID)
+            ? store.library.scenarios.first(where: { !scenarioIDs.contains($0.id) })
+            : store.activeScenario
+        let target = next.map { "「\($0.name)」" } ?? "另一个场景"
+        return message + "\n\n这是正在运行的场景：删除后隧道仍按它运行，点「立即应用」（或重新连接）才会切到\(target)。"
     }
 
     fileprivate nonisolated static func deletionConfirmTitle(_ impact: DeletionImpact) -> String {

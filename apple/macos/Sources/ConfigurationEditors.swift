@@ -14,6 +14,9 @@ struct SubscriptionImportSheet: View {
     @State private var errorMessage: String?
     /// Set by the first press of "导入": from then on the problems follow what is typed.
     @State private var hasAttemptedImport = false
+    /// This sheet's import is running. It cannot be cancelled (the store finishes it whether or not
+    /// the sheet is still there), so the sheet cannot be closed meanwhile either.
+    @State private var isImporting = false
 
     enum ImportMode: String, CaseIterable, Identifiable {
         case url = "订阅链接"
@@ -75,6 +78,16 @@ struct SubscriptionImportSheet: View {
                     }
                 }
 
+                if isImporting {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在导入…完成前不能取消。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 if let errorMessage {
                     Text(errorMessage)
                         .foregroundStyle(XDialTheme.failed)
@@ -82,25 +95,31 @@ struct SubscriptionImportSheet: View {
                         .textSelection(.enabled)
                 }
             }
+            .disabled(isImporting)
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
             .navigationTitle("导入订阅")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
+                    // Closing would not stop the import: it is not offered while one runs.
                     Button("取消") { dismiss() }
                         .keyboardShortcut(.cancelAction)
+                        .disabled(isImporting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(store.isBusy ? "导入中..." : "导入") {
+                    Button(isImporting ? "正在导入…" : "导入") {
                         Task { await performImport() }
                     }
-                    .disabled(store.isBusy)
+                    // Another import or refresh of the store's may be running as well.
+                    .disabled(isImporting || store.isBusy)
+                    .help(store.isBusy && !isImporting ? "正在进行别的导入或刷新，完成后再导入" : "")
                 }
             }
         }
-        .frame(width: 520, height: mode == .url ? 370 : 500)
+        .frame(width: 520, height: mode == .url ? 400 : 530)
         .xdialOpaqueSheetSurface()
+        .interactiveDismissDisabled(isImporting)
     }
 
     /// The source this import creates, checked with the same rules as the source editor; an import by
@@ -126,9 +145,12 @@ struct SubscriptionImportSheet: View {
     }
 
     private func performImport() async {
+        guard !isImporting else { return }
         errorMessage = nil
         hasAttemptedImport = true
         guard currentProblems.isEmpty else { return }
+        isImporting = true
+        defer { isImporting = false }
         let cleanName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             // `activateAfterImport` only takes effect while the library still holds nothing but the untouched
@@ -163,13 +185,21 @@ struct SubscriptionImportSheet: View {
 
 struct LineEditorSheet: View {
     @Bindable var store: AppStore
-    let existingLine: XDialLine?
-    /// The line's secrets as they were when the sheet opened, keyed by credential reference (only
-    /// those the keychain had). A value still equal to this was not edited, and saving leaves the
-    /// stored one alone (`XDialEditorMerge.lineUpdate`).
-    private let openedSecrets: [String: String]
+    /// The line as the sheet opened it, or as last brought up to date with "载入最新值": what the form
+    /// was filled from and what saving merges against (`original` of `XDialEditorMerge.lineUpdate`).
+    /// `nil` for a new line. Kept as state, like the two below: the workspace re-creates this view
+    /// whenever the library changes, and the baseline must not move with it.
+    @State private var baseLine: XDialLine?
+    private var existingLine: XDialLine? { baseLine }
+    /// The line's secrets as they were when the sheet opened (or was brought up to date), keyed by
+    /// credential reference (only those the keychain had). A value still equal to this was not edited,
+    /// and saving leaves the stored one alone (`XDialEditorMerge.lineUpdate`).
+    @State private var openedSecrets: [String: String]
     /// What `secretInput` was pre-filled with; put back when the protocol returns to the stored one.
-    private let openedSecretInput: String
+    @State private var openedSecretInput: String
+    /// Every field as it was filled in from `baseLine`: a field still equal to it is untouched, and
+    /// the library differing from it in some field is what "已在别处更新" reports.
+    @State private var loadedFields: FormFields
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -468,21 +498,191 @@ struct LineEditorSheet: View {
 
     init(store: AppStore, existingLine: XDialLine?) {
         self.store = store
-        self.existingLine = existingLine
-        let line = existingLine
-
+        _baseLine = State(initialValue: existingLine)
         // What `XDialEditorMerge.lineUpdate` compares the fields against: a reference whose secret
         // the keychain no longer has is left out (its field shows empty).
-        var opened: [String: String] = [:]
+        let opened = Self.storedSecrets(of: existingLine, in: store.credentials)
+        _openedSecrets = State(initialValue: opened)
+        let fields = Self.formFields(for: existingLine, secrets: opened)
+        _loadedFields = State(initialValue: fields)
+        _openedSecretInput = State(initialValue: fields.secretInput)
+        _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
+        // A new line starts without an ID: it follows the name as that is typed, and one left empty is
+        // generated when saving. The store rejects a taken ID again when the line is created.
+        _id = State(initialValue: existingLine?.id ?? "")
+        _idFollowsName = State(initialValue: existingLine == nil)
+        _name = State(initialValue: fields.name)
+        _type = State(initialValue: fields.type)
+        _enabled = State(initialValue: fields.enabled)
+        _server = State(initialValue: fields.server)
+        _serverPortText = State(initialValue: fields.serverPortText)
+        _username = State(initialValue: fields.username)
+        _secretInput = State(initialValue: fields.secretInput)
+        _uuid = State(initialValue: fields.uuid)
+        _method = State(initialValue: fields.method)
+        _flow = State(initialValue: fields.flow)
+        _ssPlugin = State(initialValue: fields.ssPlugin)
+        _ssPluginOpts = State(initialValue: fields.ssPluginOpts)
+        _vmessSecurity = State(initialValue: fields.vmessSecurity)
+        _vmessAlterIDText = State(initialValue: fields.vmessAlterIDText)
+        _obfsType = State(initialValue: fields.obfsType)
+        _obfsPasswordInput = State(initialValue: fields.obfsPasswordInput)
+        _upMbpsText = State(initialValue: fields.upMbpsText)
+        _downMbpsText = State(initialValue: fields.downMbpsText)
+        _tuicCongestionControl = State(initialValue: fields.tuicCongestionControl)
+        _tuicUDPRelayMode = State(initialValue: fields.tuicUDPRelayMode)
+        _tuicZeroRTT = State(initialValue: fields.tuicZeroRTT)
+        _network = State(initialValue: fields.network)
+        _udpOverTCP = State(initialValue: fields.udpOverTCP)
+        _muxEnabled = State(initialValue: fields.muxEnabled)
+        _muxProtocol = State(initialValue: fields.muxProtocol)
+        _muxMaxConnectionsText = State(initialValue: fields.muxMaxConnectionsText)
+        _muxPadding = State(initialValue: fields.muxPadding)
+        _detourID = State(initialValue: fields.detourID)
+        _tlsEnabled = State(initialValue: fields.tlsEnabled)
+        _tlsServerName = State(initialValue: fields.tlsServerName)
+        _tlsInsecure = State(initialValue: fields.tlsInsecure)
+        _utlsFingerprint = State(initialValue: fields.utlsFingerprint)
+        _alpnText = State(initialValue: fields.alpnText)
+        _certificatePEMText = State(initialValue: fields.certificatePEMText)
+        _ocTLSServerName = State(initialValue: fields.ocTLSServerName)
+        _ocTLSInsecure = State(initialValue: fields.ocTLSInsecure)
+        _ocCACertificatePEMText = State(initialValue: fields.ocCACertificatePEMText)
+        _realityEnabled = State(initialValue: fields.realityEnabled)
+        _realityPublicKey = State(initialValue: fields.realityPublicKey)
+        _realityShortID = State(initialValue: fields.realityShortID)
+        _transportType = State(initialValue: fields.transportType)
+        _transportPath = State(initialValue: fields.transportPath)
+        _transportHostText = State(initialValue: fields.transportHostText)
+        _transportHeadersText = State(initialValue: fields.transportHeadersText)
+        _transportServiceName = State(initialValue: fields.transportServiceName)
+        _wsMaxEarlyDataText = State(initialValue: fields.wsMaxEarlyDataText)
+        _wsEarlyDataHeaderName = State(initialValue: fields.wsEarlyDataHeaderName)
+        _ocFlavor = State(initialValue: fields.ocFlavor)
+        _ocAuthGroup = State(initialValue: fields.ocAuthGroup)
+        _ocTokenMode = State(initialValue: fields.ocTokenMode)
+        _ocNoUDP = State(initialValue: fields.ocNoUDP)
+        _ocDomainsText = State(initialValue: fields.ocDomainsText)
+        _ocReportedOS = State(initialValue: fields.ocReportedOS)
+        _ocUserAgent = State(initialValue: fields.ocUserAgent)
+        _ocDPDInterval = State(initialValue: fields.ocDPDInterval)
+        _totpSecretInput = State(initialValue: fields.totpSecretInput)
+        _ocCookieInput = State(initialValue: fields.ocCookieInput)
+        _tsControlURL = State(initialValue: fields.tsControlURL)
+        _tsHostname = State(initialValue: fields.tsHostname)
+        _tsAcceptRoutes = State(initialValue: fields.tsAcceptRoutes)
+        _tsExitNode = State(initialValue: fields.tsExitNode)
+        _tsExitNodeAllowLAN = State(initialValue: fields.tsExitNodeAllowLAN)
+        _tsEphemeral = State(initialValue: fields.tsEphemeral)
+        _tsDomainsText = State(initialValue: fields.tsDomainsText)
+        _wgLocalAddressText = State(initialValue: fields.wgLocalAddressText)
+        _wgPrivateKeyInput = State(initialValue: fields.wgPrivateKeyInput)
+        _wgMTUText = State(initialValue: fields.wgMTUText)
+        _wgPeerServer = State(initialValue: fields.wgPeerServer)
+        _wgPeerPortText = State(initialValue: fields.wgPeerPortText)
+        _wgPeerPublicKey = State(initialValue: fields.wgPeerPublicKey)
+        _wgPeerAllowedIPsText = State(initialValue: fields.wgPeerAllowedIPsText)
+        _wgPeerKeepaliveText = State(initialValue: fields.wgPeerKeepaliveText)
+        _wgPeerReservedText = State(initialValue: fields.wgPeerReservedText)
+        _wgPeerPSKInput = State(initialValue: fields.wgPeerPSKInput)
+        _sshUsesPrivateKey = State(initialValue: fields.sshUsesPrivateKey)
+    }
+
+    /// The secrets of `line` the keychain has, keyed by reference (empty values left out).
+    private static func storedSecrets(of line: XDialLine?, in credentials: [String: String]) -> [String: String] {
+        var stored: [String: String] = [:]
         for ref in line?.credentialRefs ?? [] {
-            if let value = store.credentials[ref], !value.isEmpty {
-                opened[ref] = value
+            if let value = credentials[ref], !value.isEmpty {
+                stored[ref] = value
             }
         }
-        self.openedSecrets = opened
+        return stored
+    }
 
+    /// What the form shows for a line: every field the sheet has, as filled in when it opens.
+    private struct FormFields: Equatable {
+        var name: String
+        var type: String
+        var enabled: Bool
+        var server: String
+        var serverPortText: String
+        var username: String
+        var secretInput: String
+        var uuid: String
+        var method: String
+        var flow: String
+        var ssPlugin: String
+        var ssPluginOpts: String
+        var vmessSecurity: String
+        var vmessAlterIDText: String
+        var obfsType: String
+        var obfsPasswordInput: String
+        var upMbpsText: String
+        var downMbpsText: String
+        var tuicCongestionControl: String
+        var tuicUDPRelayMode: String
+        var tuicZeroRTT: Bool
+        var network: String
+        var udpOverTCP: Bool
+        var muxEnabled: Bool
+        var muxProtocol: String
+        var muxMaxConnectionsText: String
+        var muxPadding: Bool
+        var detourID: String
+        var tlsEnabled: Bool
+        var tlsServerName: String
+        var tlsInsecure: Bool
+        var utlsFingerprint: String
+        var alpnText: String
+        var certificatePEMText: String
+        var ocTLSServerName: String
+        var ocTLSInsecure: Bool
+        var ocCACertificatePEMText: String
+        var realityEnabled: Bool
+        var realityPublicKey: String
+        var realityShortID: String
+        var transportType: String
+        var transportPath: String
+        var transportHostText: String
+        var transportHeadersText: String
+        var transportServiceName: String
+        var wsMaxEarlyDataText: String
+        var wsEarlyDataHeaderName: String
+        var ocFlavor: String
+        var ocAuthGroup: String
+        var ocTokenMode: String
+        var ocNoUDP: Bool
+        var ocDomainsText: String
+        var ocReportedOS: String
+        var ocUserAgent: String
+        var ocDPDInterval: String
+        var totpSecretInput: String
+        var ocCookieInput: String
+        var tsControlURL: String
+        var tsHostname: String
+        var tsAcceptRoutes: Bool
+        var tsExitNode: String
+        var tsExitNodeAllowLAN: Bool
+        var tsEphemeral: Bool
+        var tsDomainsText: String
+        var wgLocalAddressText: String
+        var wgPrivateKeyInput: String
+        var wgMTUText: String
+        var wgPeerServer: String
+        var wgPeerPortText: String
+        var wgPeerPublicKey: String
+        var wgPeerAllowedIPsText: String
+        var wgPeerKeepaliveText: String
+        var wgPeerReservedText: String
+        var wgPeerPSKInput: String
+        var sshUsesPrivateKey: Bool
+    }
+
+    /// The form filled in from `line` (`nil`: a new line, with the new-line defaults) and its stored
+    /// `secrets` (`storedSecrets`).
+    private static func formFields(for line: XDialLine?, secrets: [String: String]) -> FormFields {
         let lineType = line?.type ?? XDialConstants.lineTypeVLESS
-        let storedSecret = line?.credentialRef.flatMap { store.credentials[$0] } ?? ""
+        let storedSecret = line?.credentialRef.flatMap { secrets[$0] } ?? ""
         let storedUUID = line?.uuid ?? ""
 
         let initialUUID: String
@@ -503,7 +703,7 @@ struct LineEditorSheet: View {
             }
         case XDialConstants.lineTypeTailscale:
             initialUUID = ""
-            initialSecret = line?.tailscale?.authKeyRef.flatMap { store.credentials[$0] } ?? ""
+            initialSecret = line?.tailscale?.authKeyRef.flatMap { secrets[$0] } ?? ""
         case XDialConstants.lineTypeWireGuard:
             initialUUID = ""
             initialSecret = ""
@@ -515,53 +715,6 @@ struct LineEditorSheet: View {
             initialUUID = ""
             initialSecret = storedSecret
         }
-        self.openedSecretInput = initialSecret
-        _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
-
-        _sshUsesPrivateKey = State(
-            initialValue: lineType == XDialConstants.lineTypeSSH && XDialEditorValidation.looksLikeSSHPrivateKey(storedSecret)
-        )
-
-        // A new line starts without an ID: it follows the name as that is typed, and one left empty is
-        // generated when saving. The store rejects a taken ID again when the line is created.
-        _id = State(initialValue: line?.id ?? "")
-        _idFollowsName = State(initialValue: line == nil)
-        _name = State(initialValue: line?.name ?? "")
-        _type = State(initialValue: lineType)
-        _enabled = State(initialValue: line?.enabled ?? true)
-        _server = State(initialValue: line?.server ?? "")
-        // Existing lines show what is stored (OpenConnect may legitimately have no port); a new line is
-        // pre-filled with its protocol's well-known port, where it has one. Only a pre-fill: an empty port
-        // is reported when saving, never filled in silently.
-        _serverPortText = State(
-            initialValue: line.map { $0.serverPort.map(String.init) ?? "" }
-                ?? XDialEditorValidation.defaultPortText(forLineType: lineType)
-        )
-        _username = State(initialValue: line?.username ?? "")
-        _secretInput = State(initialValue: initialSecret)
-        _uuid = State(initialValue: initialUUID)
-        _method = State(initialValue: line?.method ?? "aes-256-gcm")
-        _flow = State(initialValue: line?.flow ?? "")
-
-        _ssPlugin = State(initialValue: line?.plugin ?? "")
-        _ssPluginOpts = State(initialValue: line?.pluginOpts ?? "")
-        _vmessSecurity = State(initialValue: line?.security ?? "")
-        _vmessAlterIDText = State(initialValue: line?.alterID.map(String.init) ?? "")
-        _obfsType = State(initialValue: line?.obfsType ?? "")
-        _obfsPasswordInput = State(initialValue: line?.obfsPasswordRef.flatMap { store.credentials[$0] } ?? "")
-        _upMbpsText = State(initialValue: line?.upMbps.map(String.init) ?? "")
-        _downMbpsText = State(initialValue: line?.downMbps.map(String.init) ?? "")
-        _tuicCongestionControl = State(initialValue: line?.congestionControl ?? "")
-        _tuicUDPRelayMode = State(initialValue: line?.udpRelayMode ?? "")
-        _tuicZeroRTT = State(initialValue: line?.zeroRTTHandshake ?? false)
-
-        _network = State(initialValue: line?.network ?? "")
-        _udpOverTCP = State(initialValue: line?.udpOverTCP ?? false)
-        _muxEnabled = State(initialValue: line?.multiplex?.enabled ?? false)
-        _muxProtocol = State(initialValue: line?.multiplex?.protocolName ?? "")
-        _muxMaxConnectionsText = State(initialValue: line?.multiplex?.maxConnections.map(String.init) ?? "")
-        _muxPadding = State(initialValue: line?.multiplex?.padding ?? false)
-        _detourID = State(initialValue: line?.detourTargetID ?? "")
 
         let initialTLSEnabled: Bool
         if let line {
@@ -569,66 +722,379 @@ struct LineEditorSheet: View {
         } else {
             initialTLSEnabled = Self.defaultTLSEnabled(for: lineType)
         }
-        _tlsEnabled = State(initialValue: initialTLSEnabled)
         // `tls` of an OpenConnect line is about the gateway; of any other line, about the proxy.
         let openedOpenConnectTLS = lineType == XDialConstants.lineTypeOpenConnect ? line?.tls : nil
         let openedProxyTLS = lineType == XDialConstants.lineTypeOpenConnect ? nil : line?.tls
-        _tlsServerName = State(initialValue: openedProxyTLS?.serverName ?? "")
-        _tlsInsecure = State(initialValue: openedProxyTLS?.insecure ?? false)
-        _utlsFingerprint = State(initialValue: line?.tls?.utlsFingerprint ?? "")
-        _alpnText = State(initialValue: (line?.tls?.alpn ?? []).joined(separator: ", "))
-        _certificatePEMText = State(initialValue: openedProxyTLS?.certificatePEM ?? "")
-        _ocTLSServerName = State(initialValue: openedOpenConnectTLS?.serverName ?? "")
-        _ocTLSInsecure = State(initialValue: openedOpenConnectTLS?.insecure ?? false)
-        _ocCACertificatePEMText = State(initialValue: openedOpenConnectTLS?.certificatePEM ?? "")
-        _realityEnabled = State(initialValue: line?.tls?.reality?.enabled ?? false)
-        _realityPublicKey = State(initialValue: line?.tls?.reality?.publicKey ?? "")
-        _realityShortID = State(initialValue: line?.tls?.reality?.shortID ?? "")
-        _transportType = State(initialValue: line?.transport?.type ?? "")
-        _transportPath = State(initialValue: line?.transport?.path ?? "")
-        _transportHostText = State(initialValue: (line?.transport?.host ?? []).joined(separator: ", "))
-        _transportHeadersText = State(initialValue: Self.headersText(line?.transport?.headers))
-        _transportServiceName = State(initialValue: line?.transport?.serviceName ?? "")
-        _wsMaxEarlyDataText = State(initialValue: line?.transport?.maxEarlyData.map(String.init) ?? "")
-        _wsEarlyDataHeaderName = State(initialValue: line?.transport?.earlyDataHeaderName ?? "")
-
-        _ocFlavor = State(initialValue: line?.openconnect?.flavor ?? "")
-        _ocAuthGroup = State(initialValue: line?.openconnect?.authGroup ?? "")
-        _ocTokenMode = State(initialValue: line?.openconnect?.tokenMode ?? "")
-        _ocNoUDP = State(initialValue: line?.openconnect?.noUDP ?? false)
-        _ocDomainsText = State(initialValue: (line?.openconnect?.domains ?? []).joined(separator: ", "))
-        _ocReportedOS = State(initialValue: line?.openconnect?.reportedOS ?? "")
-        _ocUserAgent = State(initialValue: line?.openconnect?.userAgent ?? "")
-        _ocDPDInterval = State(initialValue: line?.openconnect?.dpdInterval ?? "")
-        _totpSecretInput = State(initialValue: line?.openconnect?.totpCredentialRef.flatMap { store.credentials[$0] } ?? "")
-        _ocCookieInput = State(initialValue: line?.openconnect?.cookieRef.flatMap { store.credentials[$0] } ?? "")
-
-        // The compiler treats a missing flag as false, so an existing line must open with what it really runs with;
-        // only brand-new lines get the friendlier "on" defaults.
+        // The compiler treats a missing flag as false, so an existing line must open with what it really
+        // runs with; only brand-new lines get the friendlier "on" defaults.
         let newLineDefault = line == nil
-        _tsControlURL = State(initialValue: line?.tailscale?.controlURL ?? "")
-        _tsHostname = State(initialValue: line?.tailscale?.hostname ?? "")
-        _tsAcceptRoutes = State(initialValue: line?.tailscale?.acceptRoutes ?? newLineDefault)
-        _tsExitNode = State(initialValue: line?.tailscale?.exitNode ?? "")
-        _tsExitNodeAllowLAN = State(initialValue: line?.tailscale?.exitNodeAllowLAN ?? newLineDefault)
-        _tsEphemeral = State(initialValue: line?.tailscale?.ephemeral ?? false)
-        _tsDomainsText = State(initialValue: (line?.tailscale?.domains ?? []).joined(separator: ", "))
-
-        // The tunnel address comes from the server's configuration; a made-up default would save a line
-        // that cannot work, so a new one starts empty (the field's prompt shows the format).
-        _wgLocalAddressText = State(initialValue: (line?.wireguard?.localAddress ?? []).joined(separator: ", "))
-        _wgPrivateKeyInput = State(initialValue: line?.wireguard.flatMap { store.credentials[$0.privateKeyRef] } ?? "")
-        _wgMTUText = State(initialValue: line?.wireguard?.mtu.map(String.init) ?? "")
         let firstPeer = line?.wireguard?.peers.first
-        _wgPeerServer = State(initialValue: firstPeer?.server ?? "")
-        _wgPeerPortText = State(initialValue: firstPeer.map { String($0.serverPort) } ?? "51820")
-        _wgPeerPublicKey = State(initialValue: firstPeer?.publicKey ?? "")
         // A new peer routes everything through the tunnel unless told otherwise.
         let initialAllowedIPs = firstPeer.map { $0.allowedIPs ?? [] } ?? ["0.0.0.0/0", "::/0"]
-        _wgPeerAllowedIPsText = State(initialValue: initialAllowedIPs.joined(separator: ", "))
-        _wgPeerKeepaliveText = State(initialValue: firstPeer?.persistentKeepalive.map(String.init) ?? "")
-        _wgPeerReservedText = State(initialValue: (firstPeer?.reserved ?? []).map(String.init).joined(separator: ", "))
-        _wgPeerPSKInput = State(initialValue: firstPeer?.preSharedKeyRef.flatMap { store.credentials[$0] } ?? "")
+
+        return FormFields(
+            name: line?.name ?? "",
+            type: lineType,
+            enabled: line?.enabled ?? true,
+            server: line?.server ?? "",
+            // Existing lines show what is stored (OpenConnect may legitimately have no port); a new line
+            // is pre-filled with its protocol's well-known port, where it has one. Only a pre-fill: an
+            // empty port is reported when saving, never filled in silently.
+            serverPortText: line.map { $0.serverPort.map(String.init) ?? "" }
+                ?? XDialEditorValidation.defaultPortText(forLineType: lineType),
+            username: line?.username ?? "",
+            secretInput: initialSecret,
+            uuid: initialUUID,
+            method: line?.method ?? "aes-256-gcm",
+            flow: line?.flow ?? "",
+            ssPlugin: line?.plugin ?? "",
+            ssPluginOpts: line?.pluginOpts ?? "",
+            vmessSecurity: line?.security ?? "",
+            vmessAlterIDText: line?.alterID.map(String.init) ?? "",
+            obfsType: line?.obfsType ?? "",
+            obfsPasswordInput: line?.obfsPasswordRef.flatMap { secrets[$0] } ?? "",
+            upMbpsText: line?.upMbps.map(String.init) ?? "",
+            downMbpsText: line?.downMbps.map(String.init) ?? "",
+            tuicCongestionControl: line?.congestionControl ?? "",
+            tuicUDPRelayMode: line?.udpRelayMode ?? "",
+            tuicZeroRTT: line?.zeroRTTHandshake ?? false,
+            network: line?.network ?? "",
+            udpOverTCP: line?.udpOverTCP ?? false,
+            muxEnabled: line?.multiplex?.enabled ?? false,
+            muxProtocol: line?.multiplex?.protocolName ?? "",
+            muxMaxConnectionsText: line?.multiplex?.maxConnections.map(String.init) ?? "",
+            muxPadding: line?.multiplex?.padding ?? false,
+            detourID: line?.detourTargetID ?? "",
+            tlsEnabled: initialTLSEnabled,
+            tlsServerName: openedProxyTLS?.serverName ?? "",
+            tlsInsecure: openedProxyTLS?.insecure ?? false,
+            utlsFingerprint: line?.tls?.utlsFingerprint ?? "",
+            alpnText: (line?.tls?.alpn ?? []).joined(separator: ", "),
+            certificatePEMText: openedProxyTLS?.certificatePEM ?? "",
+            ocTLSServerName: openedOpenConnectTLS?.serverName ?? "",
+            ocTLSInsecure: openedOpenConnectTLS?.insecure ?? false,
+            ocCACertificatePEMText: openedOpenConnectTLS?.certificatePEM ?? "",
+            realityEnabled: line?.tls?.reality?.enabled ?? false,
+            realityPublicKey: line?.tls?.reality?.publicKey ?? "",
+            realityShortID: line?.tls?.reality?.shortID ?? "",
+            transportType: line?.transport?.type ?? "",
+            transportPath: line?.transport?.path ?? "",
+            transportHostText: (line?.transport?.host ?? []).joined(separator: ", "),
+            transportHeadersText: Self.headersText(line?.transport?.headers),
+            transportServiceName: line?.transport?.serviceName ?? "",
+            wsMaxEarlyDataText: line?.transport?.maxEarlyData.map(String.init) ?? "",
+            wsEarlyDataHeaderName: line?.transport?.earlyDataHeaderName ?? "",
+            ocFlavor: line?.openconnect?.flavor ?? "",
+            ocAuthGroup: line?.openconnect?.authGroup ?? "",
+            ocTokenMode: line?.openconnect?.tokenMode ?? "",
+            ocNoUDP: line?.openconnect?.noUDP ?? false,
+            ocDomainsText: (line?.openconnect?.domains ?? []).joined(separator: ", "),
+            ocReportedOS: line?.openconnect?.reportedOS ?? "",
+            ocUserAgent: line?.openconnect?.userAgent ?? "",
+            ocDPDInterval: line?.openconnect?.dpdInterval ?? "",
+            totpSecretInput: line?.openconnect?.totpCredentialRef.flatMap { secrets[$0] } ?? "",
+            ocCookieInput: line?.openconnect?.cookieRef.flatMap { secrets[$0] } ?? "",
+            tsControlURL: line?.tailscale?.controlURL ?? "",
+            tsHostname: line?.tailscale?.hostname ?? "",
+            tsAcceptRoutes: line?.tailscale?.acceptRoutes ?? newLineDefault,
+            tsExitNode: line?.tailscale?.exitNode ?? "",
+            tsExitNodeAllowLAN: line?.tailscale?.exitNodeAllowLAN ?? newLineDefault,
+            tsEphemeral: line?.tailscale?.ephemeral ?? false,
+            tsDomainsText: (line?.tailscale?.domains ?? []).joined(separator: ", "),
+            // The tunnel address comes from the server's configuration; a made-up default would save a
+            // line that cannot work, so a new one starts empty (the field's prompt shows the format).
+            wgLocalAddressText: (line?.wireguard?.localAddress ?? []).joined(separator: ", "),
+            wgPrivateKeyInput: line?.wireguard.flatMap { secrets[$0.privateKeyRef] } ?? "",
+            wgMTUText: line?.wireguard?.mtu.map(String.init) ?? "",
+            wgPeerServer: firstPeer?.server ?? "",
+            wgPeerPortText: firstPeer.map { String($0.serverPort) } ?? "51820",
+            wgPeerPublicKey: firstPeer?.publicKey ?? "",
+            wgPeerAllowedIPsText: initialAllowedIPs.joined(separator: ", "),
+            wgPeerKeepaliveText: firstPeer?.persistentKeepalive.map(String.init) ?? "",
+            wgPeerReservedText: (firstPeer?.reserved ?? []).map(String.init).joined(separator: ", "),
+            wgPeerPSKInput: firstPeer?.preSharedKeyRef.flatMap { secrets[$0] } ?? "",
+            sshUsesPrivateKey: lineType == XDialConstants.lineTypeSSH && XDialEditorValidation.looksLikeSSHPrivateKey(storedSecret)
+        )
+    }
+
+    /// Every field still showing what it was loaded with (`loaded`) takes its value from `next`; a
+    /// field the user changed keeps what they typed.
+    private func takeUntouchedFields(from next: FormFields, loaded: FormFields) {
+        if name == loaded.name {
+            name = next.name
+        }
+        if type == loaded.type {
+            type = next.type
+        }
+        if enabled == loaded.enabled {
+            enabled = next.enabled
+        }
+        if server == loaded.server {
+            server = next.server
+        }
+        if serverPortText == loaded.serverPortText {
+            serverPortText = next.serverPortText
+        }
+        if username == loaded.username {
+            username = next.username
+        }
+        if secretInput == loaded.secretInput {
+            secretInput = next.secretInput
+        }
+        if uuid == loaded.uuid {
+            uuid = next.uuid
+        }
+        if method == loaded.method {
+            method = next.method
+        }
+        if flow == loaded.flow {
+            flow = next.flow
+        }
+        if ssPlugin == loaded.ssPlugin {
+            ssPlugin = next.ssPlugin
+        }
+        if ssPluginOpts == loaded.ssPluginOpts {
+            ssPluginOpts = next.ssPluginOpts
+        }
+        if vmessSecurity == loaded.vmessSecurity {
+            vmessSecurity = next.vmessSecurity
+        }
+        if vmessAlterIDText == loaded.vmessAlterIDText {
+            vmessAlterIDText = next.vmessAlterIDText
+        }
+        if obfsType == loaded.obfsType {
+            obfsType = next.obfsType
+        }
+        if obfsPasswordInput == loaded.obfsPasswordInput {
+            obfsPasswordInput = next.obfsPasswordInput
+        }
+        if upMbpsText == loaded.upMbpsText {
+            upMbpsText = next.upMbpsText
+        }
+        if downMbpsText == loaded.downMbpsText {
+            downMbpsText = next.downMbpsText
+        }
+        if tuicCongestionControl == loaded.tuicCongestionControl {
+            tuicCongestionControl = next.tuicCongestionControl
+        }
+        if tuicUDPRelayMode == loaded.tuicUDPRelayMode {
+            tuicUDPRelayMode = next.tuicUDPRelayMode
+        }
+        if tuicZeroRTT == loaded.tuicZeroRTT {
+            tuicZeroRTT = next.tuicZeroRTT
+        }
+        if network == loaded.network {
+            network = next.network
+        }
+        if udpOverTCP == loaded.udpOverTCP {
+            udpOverTCP = next.udpOverTCP
+        }
+        if muxEnabled == loaded.muxEnabled {
+            muxEnabled = next.muxEnabled
+        }
+        if muxProtocol == loaded.muxProtocol {
+            muxProtocol = next.muxProtocol
+        }
+        if muxMaxConnectionsText == loaded.muxMaxConnectionsText {
+            muxMaxConnectionsText = next.muxMaxConnectionsText
+        }
+        if muxPadding == loaded.muxPadding {
+            muxPadding = next.muxPadding
+        }
+        if detourID == loaded.detourID {
+            detourID = next.detourID
+        }
+        if tlsEnabled == loaded.tlsEnabled {
+            tlsEnabled = next.tlsEnabled
+        }
+        if tlsServerName == loaded.tlsServerName {
+            tlsServerName = next.tlsServerName
+        }
+        if tlsInsecure == loaded.tlsInsecure {
+            tlsInsecure = next.tlsInsecure
+        }
+        if utlsFingerprint == loaded.utlsFingerprint {
+            utlsFingerprint = next.utlsFingerprint
+        }
+        if alpnText == loaded.alpnText {
+            alpnText = next.alpnText
+        }
+        if certificatePEMText == loaded.certificatePEMText {
+            certificatePEMText = next.certificatePEMText
+        }
+        if ocTLSServerName == loaded.ocTLSServerName {
+            ocTLSServerName = next.ocTLSServerName
+        }
+        if ocTLSInsecure == loaded.ocTLSInsecure {
+            ocTLSInsecure = next.ocTLSInsecure
+        }
+        if ocCACertificatePEMText == loaded.ocCACertificatePEMText {
+            ocCACertificatePEMText = next.ocCACertificatePEMText
+        }
+        if realityEnabled == loaded.realityEnabled {
+            realityEnabled = next.realityEnabled
+        }
+        if realityPublicKey == loaded.realityPublicKey {
+            realityPublicKey = next.realityPublicKey
+        }
+        if realityShortID == loaded.realityShortID {
+            realityShortID = next.realityShortID
+        }
+        if transportType == loaded.transportType {
+            transportType = next.transportType
+        }
+        if transportPath == loaded.transportPath {
+            transportPath = next.transportPath
+        }
+        if transportHostText == loaded.transportHostText {
+            transportHostText = next.transportHostText
+        }
+        if transportHeadersText == loaded.transportHeadersText {
+            transportHeadersText = next.transportHeadersText
+        }
+        if transportServiceName == loaded.transportServiceName {
+            transportServiceName = next.transportServiceName
+        }
+        if wsMaxEarlyDataText == loaded.wsMaxEarlyDataText {
+            wsMaxEarlyDataText = next.wsMaxEarlyDataText
+        }
+        if wsEarlyDataHeaderName == loaded.wsEarlyDataHeaderName {
+            wsEarlyDataHeaderName = next.wsEarlyDataHeaderName
+        }
+        if ocFlavor == loaded.ocFlavor {
+            ocFlavor = next.ocFlavor
+        }
+        if ocAuthGroup == loaded.ocAuthGroup {
+            ocAuthGroup = next.ocAuthGroup
+        }
+        if ocTokenMode == loaded.ocTokenMode {
+            ocTokenMode = next.ocTokenMode
+        }
+        if ocNoUDP == loaded.ocNoUDP {
+            ocNoUDP = next.ocNoUDP
+        }
+        if ocDomainsText == loaded.ocDomainsText {
+            ocDomainsText = next.ocDomainsText
+        }
+        if ocReportedOS == loaded.ocReportedOS {
+            ocReportedOS = next.ocReportedOS
+        }
+        if ocUserAgent == loaded.ocUserAgent {
+            ocUserAgent = next.ocUserAgent
+        }
+        if ocDPDInterval == loaded.ocDPDInterval {
+            ocDPDInterval = next.ocDPDInterval
+        }
+        if totpSecretInput == loaded.totpSecretInput {
+            totpSecretInput = next.totpSecretInput
+        }
+        if ocCookieInput == loaded.ocCookieInput {
+            ocCookieInput = next.ocCookieInput
+        }
+        if tsControlURL == loaded.tsControlURL {
+            tsControlURL = next.tsControlURL
+        }
+        if tsHostname == loaded.tsHostname {
+            tsHostname = next.tsHostname
+        }
+        if tsAcceptRoutes == loaded.tsAcceptRoutes {
+            tsAcceptRoutes = next.tsAcceptRoutes
+        }
+        if tsExitNode == loaded.tsExitNode {
+            tsExitNode = next.tsExitNode
+        }
+        if tsExitNodeAllowLAN == loaded.tsExitNodeAllowLAN {
+            tsExitNodeAllowLAN = next.tsExitNodeAllowLAN
+        }
+        if tsEphemeral == loaded.tsEphemeral {
+            tsEphemeral = next.tsEphemeral
+        }
+        if tsDomainsText == loaded.tsDomainsText {
+            tsDomainsText = next.tsDomainsText
+        }
+        if wgLocalAddressText == loaded.wgLocalAddressText {
+            wgLocalAddressText = next.wgLocalAddressText
+        }
+        if wgPrivateKeyInput == loaded.wgPrivateKeyInput {
+            wgPrivateKeyInput = next.wgPrivateKeyInput
+        }
+        if wgMTUText == loaded.wgMTUText {
+            wgMTUText = next.wgMTUText
+        }
+        if wgPeerServer == loaded.wgPeerServer {
+            wgPeerServer = next.wgPeerServer
+        }
+        if wgPeerPortText == loaded.wgPeerPortText {
+            wgPeerPortText = next.wgPeerPortText
+        }
+        if wgPeerPublicKey == loaded.wgPeerPublicKey {
+            wgPeerPublicKey = next.wgPeerPublicKey
+        }
+        if wgPeerAllowedIPsText == loaded.wgPeerAllowedIPsText {
+            wgPeerAllowedIPsText = next.wgPeerAllowedIPsText
+        }
+        if wgPeerKeepaliveText == loaded.wgPeerKeepaliveText {
+            wgPeerKeepaliveText = next.wgPeerKeepaliveText
+        }
+        if wgPeerReservedText == loaded.wgPeerReservedText {
+            wgPeerReservedText = next.wgPeerReservedText
+        }
+        if wgPeerPSKInput == loaded.wgPeerPSKInput {
+            wgPeerPSKInput = next.wgPeerPSKInput
+        }
+        if sshUsesPrivateKey == loaded.sshUsesPrivateKey {
+            sshUsesPrivateKey = next.sshUsesPrivateKey
+        }
+    }
+
+    // MARK: Updated elsewhere
+
+    /// The line as the library holds it now, when it differs from what the form was loaded with in a
+    /// field the form shows (a subscription refresh, an edit elsewhere). `nil` otherwise, and for a new
+    /// or deleted line.
+    private var libraryUpdate: (line: XDialLine, secrets: [String: String], fields: FormFields)? {
+        guard let existingLine,
+              let current = store.library.lines.first(where: { $0.id == existingLine.id }) else {
+            return nil
+        }
+        let secrets = Self.storedSecrets(of: current, in: store.credentials)
+        let fields = Self.formFields(for: current, secrets: secrets)
+        return fields == loadedFields ? nil : (current, secrets, fields)
+    }
+
+    /// "载入最新值": the untouched fields show the library's values, the changed ones stay, and the
+    /// line as the library holds it now becomes what saving merges against.
+    private func loadLatestValues() {
+        guard let update = libraryUpdate else {
+            return
+        }
+        // Second and later peers are kept by position; follow them to where they are now.
+        let previousPeers = existingLine?.wireguard?.peers ?? []
+        let nextPeers = update.line.wireguard?.peers ?? []
+        func movedIndex(_ index: Int) -> Int? {
+            guard previousPeers.indices.contains(index) else {
+                return nil
+            }
+            let identity = Self.peerIdentity(previousPeers[index])
+            let matches = nextPeers.indices.dropFirst().filter { Self.peerIdentity(nextPeers[$0]) == identity }
+            return matches.count == 1 ? matches[0] : nil
+        }
+        wgRemovedExtraPeers = Set(wgRemovedExtraPeers.compactMap(movedIndex))
+        wgExtraPeerPSKInputs = Dictionary(
+            wgExtraPeerPSKInputs.compactMap { index, typed in movedIndex(index).map { ($0, typed) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        baseLine = update.line
+        openedSecrets = update.secrets
+        openedSecretInput = update.fields.secretInput
+        takeUntouchedFields(from: update.fields, loaded: loadedFields)
+        loadedFields = update.fields
+    }
+
+    /// The same peer in two versions of a line: its server, port and public key.
+    private static func peerIdentity(_ peer: XDialWireGuardPeer) -> String {
+        "\(peer.server.trimmed)|\(peer.serverPort)|\(peer.publicKey.trimmed)"
     }
 
     var body: some View {
@@ -636,6 +1102,9 @@ struct LineEditorSheet: View {
         let problems = hasAttemptedSave ? prepareSave(recreatingDeletedLine: false).problems : []
         return NavigationStack {
             Form {
+                if libraryUpdate != nil {
+                    EditorExternalUpdateNotice(objectNoun: "这条线路", onLoadLatest: loadLatestValues)
+                }
                 basicSection(problems)
 
                 if type == XDialConstants.lineTypeOpenConnect {
@@ -933,6 +1402,12 @@ struct LineEditorSheet: View {
             EditorProblemCaption(problems, .server)
             TextField("端口", text: $serverPortText)
             EditorProblemCaption(problems, .port)
+            if let hopping = portHopping {
+                Label(hopping.summary, systemImage: "arrow.left.arrow.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if usesUUIDField {
                 TextField("UUID", text: $uuid)
                     .autocorrectionDisabled()
@@ -1596,17 +2071,21 @@ struct LineEditorSheet: View {
         }
     }
 
-    /// Keys of `extra` other than the front proxy, which has its own picker.
-    private static func passthroughExtraKeys(of line: XDialLine) -> [String] {
-        (line.extra ?? [:]).keys.filter { $0 != "detour" }.sorted()
+    /// The port hopping of the line as stored (kept by saving, `extra` goes over as it is), while the
+    /// form still shows Hysteria2. Set only by imports; there is no field for it.
+    private var portHopping: XDialPortHopping? {
+        guard let existingLine, existingLine.type == type else { return nil }
+        return existingLine.hysteria2PortHopping
     }
 
-    /// `extra` is merged verbatim into the engine configuration and has no form of its own here.
+    /// `extra` is merged verbatim into the engine configuration and has no form of its own here. Port
+    /// hopping is said next to the port field instead; the front proxy has its own picker.
     private var preservedSettingsNote: String? {
         guard let existingLine, existingLine.type == type else { return nil }
-        let keys = Self.passthroughExtraKeys(of: existingLine)
-        guard !keys.isEmpty else { return nil }
-        return "此线路还带有编辑器没有提供入口的附加参数（\(keys.joined(separator: "、"))），保存时原样保留；这类参数需通过分享链接/订阅导入。"
+        let excluded = portHopping == nil ? ["detour"] : XDialLine.portHoppingExtraKeys.union(["detour"])
+        let names = existingLine.extraDisplayNames(excluding: excluded)
+        guard !names.isEmpty else { return nil }
+        return "此线路还带有编辑器没有提供入口的附加参数（\(names.joined(separator: "、"))），保存时原样保留；这类参数需通过分享链接/订阅导入。"
     }
 
     /// Settings the selected protocol never reads and that saving therefore drops; surfaced so the cleanup is not silent.
@@ -1628,9 +2107,9 @@ struct LineEditorSheet: View {
             notes.append("当前协议不使用\(dropped.joined(separator: "、"))设置，此线路原有的相关设置会在保存后清除。")
         }
         if existingLine.type != type {
-            let keys = Self.passthroughExtraKeys(of: existingLine)
-            if !keys.isEmpty {
-                notes.append("原协议的附加参数（\(keys.joined(separator: "、"))）不适用于新协议，保存后会清除。")
+            let names = existingLine.extraDisplayNames()
+            if !names.isEmpty {
+                notes.append("原协议的附加参数（\(names.joined(separator: "、"))）不适用于新协议，保存后会清除。")
             }
         }
         return notes.isEmpty ? nil : notes.joined(separator: "\n")
@@ -2277,7 +2756,13 @@ struct LineEditorSheet: View {
 
 struct GroupEditorSheet: View {
     @Bindable var store: AppStore
-    let existingGroup: XDialLineGroup?
+    /// The group as the sheet opened it, or as last brought up to date with "载入最新值": what the form
+    /// was filled from and what saving merges against. `nil` for a new group. Kept as state: the
+    /// workspace re-creates this view whenever the library changes, and the baseline must not move.
+    @State private var baseGroup: XDialLineGroup?
+    private var existingGroup: XDialLineGroup? { baseGroup }
+    /// Every field as it was filled in from `baseGroup` (see `libraryUpdate`).
+    @State private var loadedFields: FormFields
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -2324,32 +2809,111 @@ struct GroupEditorSheet: View {
 
     init(store: AppStore, existingGroup: XDialLineGroup?) {
         self.store = store
-        self.existingGroup = existingGroup
-        var seenMembers: Set<String> = []
-        let orderedMembers = (existingGroup?.members ?? []).filter { seenMembers.insert($0).inserted }
-        let initialMode = existingGroup?.mode ?? XDialConstants.groupModeSelector
+        _baseGroup = State(initialValue: existingGroup)
+        let fields = Self.formFields(for: existingGroup)
+        _loadedFields = State(initialValue: fields)
 
         // A new group starts without an ID: it follows the name, and one left empty is generated on save.
         _id = State(initialValue: existingGroup?.id ?? "")
         _idFollowsName = State(initialValue: existingGroup == nil)
-        _name = State(initialValue: existingGroup?.name ?? "")
-        _mode = State(initialValue: initialMode)
-        _memberOrder = State(initialValue: orderedMembers)
-        _followSourceID = State(initialValue: existingGroup?.followSourceID ?? "")
-        _defaultSelected = State(initialValue: existingGroup?.selected ?? "")
-        // An existing group shows what is stored (empty = engine default); only new groups are pre-filled.
-        let isNew = existingGroup == nil
-        _testURL = State(initialValue: existingGroup?.testURL ?? (isNew ? "https://www.gstatic.com/generate_204" : ""))
-        _interval = State(initialValue: existingGroup?.interval ?? (isNew ? "5m" : ""))
-        // Empty means the default (50 ms), for a new group as well.
-        _toleranceText = State(initialValue: existingGroup?.toleranceMS.map(String.init) ?? "")
+        _name = State(initialValue: fields.name)
+        _mode = State(initialValue: fields.mode)
+        _memberOrder = State(initialValue: fields.memberOrder)
+        _followSourceID = State(initialValue: fields.followSourceID)
+        _defaultSelected = State(initialValue: fields.defaultSelected)
+        _testURL = State(initialValue: fields.testURL)
+        _interval = State(initialValue: fields.interval)
+        _toleranceText = State(initialValue: fields.toleranceText)
         _memberRuleProblems = State(initialValue: Self.memberRuleProblems(
             groupID: existingGroup?.id,
-            mode: initialMode,
-            members: orderedMembers,
+            mode: fields.mode,
+            members: fields.memberOrder,
             library: store.library
         ))
         _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
+    }
+
+    /// The form filled in from `group` (`nil`: a new group, with the new-group defaults).
+    private static func formFields(for group: XDialLineGroup?) -> FormFields {
+        var seenMembers: Set<String> = []
+        let orderedMembers = (group?.members ?? []).filter { seenMembers.insert($0).inserted }
+        // An existing group shows what is stored (empty = engine default); only new groups are pre-filled.
+        let isNew = group == nil
+        return FormFields(
+            name: group?.name ?? "",
+            mode: group?.mode ?? XDialConstants.groupModeSelector,
+            memberOrder: orderedMembers,
+            followSourceID: group?.followSourceID ?? "",
+            defaultSelected: group?.selected ?? "",
+            testURL: group?.testURL ?? (isNew ? "https://www.gstatic.com/generate_204" : ""),
+            interval: group?.interval ?? (isNew ? "5m" : ""),
+            // Empty means the default (50 ms), for a new group as well.
+            toleranceText: group?.toleranceMS.map(String.init) ?? ""
+        )
+    }
+
+    /// What the form shows for the object: every field the sheet has, as filled in when it opens.
+    private struct FormFields: Equatable {
+        var name: String
+        var mode: String
+        var memberOrder: [String]
+        var followSourceID: String
+        var defaultSelected: String
+        var testURL: String
+        var interval: String
+        var toleranceText: String
+    }
+
+    /// Every field still showing what it was loaded with (`loaded`) takes its value from `next`; a
+    /// field the user changed keeps what they typed.
+    private func takeUntouchedFields(from next: FormFields, loaded: FormFields) {
+        if name == loaded.name {
+            name = next.name
+        }
+        if mode == loaded.mode {
+            mode = next.mode
+        }
+        if memberOrder == loaded.memberOrder {
+            memberOrder = next.memberOrder
+        }
+        if followSourceID == loaded.followSourceID {
+            followSourceID = next.followSourceID
+        }
+        if defaultSelected == loaded.defaultSelected {
+            defaultSelected = next.defaultSelected
+        }
+        if testURL == loaded.testURL {
+            testURL = next.testURL
+        }
+        if interval == loaded.interval {
+            interval = next.interval
+        }
+        if toleranceText == loaded.toleranceText {
+            toleranceText = next.toleranceText
+        }
+    }
+
+    /// The group as the library holds it now, when it differs from what the form was loaded with in
+    /// a field the form shows (a subscription refresh, an edit elsewhere). `nil` otherwise, and for a new
+    /// or deleted one.
+    private var libraryUpdate: (object: XDialLineGroup, fields: FormFields)? {
+        guard let existingGroup, let current = store.library.groups.first(where: { $0.id == existingGroup.id }) else {
+            return nil
+        }
+        let fields = Self.formFields(for: current)
+        return fields == loadedFields ? nil : (current, fields)
+    }
+
+    /// "载入最新值": the untouched fields show the library's values, the changed ones stay, and the
+    /// group as the library holds it now becomes what saving merges against.
+    private func loadLatestValues() {
+        guard let update = libraryUpdate else {
+            return
+        }
+        baseGroup = update.object
+        takeUntouchedFields(from: update.fields, loaded: loadedFields)
+        loadedFields = update.fields
+        refreshMemberRuleProblems()
     }
 
     // MARK: Member model
@@ -2482,6 +3046,9 @@ struct GroupEditorSheet: View {
         let problems = hasAttemptedSave ? prepareSave(recreatingDeletedGroup: false).problems : []
         return NavigationStack {
             Form {
+                if libraryUpdate != nil {
+                    EditorExternalUpdateNotice(objectNoun: "这个线路组", onLoadLatest: loadLatestValues)
+                }
                 infoSection(problems)
                 if mode == XDialConstants.groupModeURLTest {
                     testSection(problems)
@@ -2857,7 +3424,13 @@ struct GroupEditorSheet: View {
 
 struct RuleSetEditorSheet: View {
     @Bindable var store: AppStore
-    let existingRuleSet: XDialRuleSet?
+    /// The rule set as the sheet opened it, or as last brought up to date with "载入最新值": what the
+    /// form was filled from and what saving merges against. `nil` for a new rule set. Kept as state:
+    /// the workspace re-creates this view whenever the library changes, and the baseline must not move.
+    @State private var baseRuleSet: XDialRuleSet?
+    private var existingRuleSet: XDialRuleSet? { baseRuleSet }
+    /// Every field as it was filled in from `baseRuleSet` (see `libraryUpdate`).
+    @State private var loadedFields: FormFields
     @Environment(\.dismiss) private var dismiss
 
     @State private var id: String
@@ -2887,31 +3460,138 @@ struct RuleSetEditorSheet: View {
 
     init(store: AppStore, existingRuleSet: XDialRuleSet?) {
         self.store = store
-        self.existingRuleSet = existingRuleSet
+        _baseRuleSet = State(initialValue: existingRuleSet)
+        let fields = Self.formFields(for: existingRuleSet)
+        _loadedFields = State(initialValue: fields)
         // A new rule set starts without an ID: it follows the name, and one left empty is generated on save.
         _id = State(initialValue: existingRuleSet?.id ?? "")
         _idFollowsName = State(initialValue: existingRuleSet == nil)
-        _name = State(initialValue: existingRuleSet?.name ?? "")
-        _kind = State(initialValue: existingRuleSet?.kind ?? XDialConstants.ruleSetInline)
-        _domainsText = State(initialValue: (existingRuleSet?.domains ?? []).joined(separator: "\n"))
-        _suffixesText = State(initialValue: (existingRuleSet?.domainSuffixes ?? []).joined(separator: "\n"))
-        _keywordsText = State(initialValue: (existingRuleSet?.domainKeywords ?? []).joined(separator: "\n"))
-        _regexesText = State(initialValue: (existingRuleSet?.domainRegexes ?? []).joined(separator: "\n"))
-        _ipCIDRsText = State(initialValue: (existingRuleSet?.ipCIDRs ?? []).joined(separator: "\n"))
-        _portsText = State(initialValue: (existingRuleSet?.ports ?? []).map(String.init).joined(separator: ", "))
-        _portRangesText = State(initialValue: (existingRuleSet?.portRanges ?? []).joined(separator: ", "))
-        _remoteURL = State(initialValue: existingRuleSet?.url ?? "")
-        // Empty format = let the engine decide from the URL extension (the model and compiler both allow it).
-        _remoteFormat = State(initialValue: existingRuleSet?.format ?? "")
-        _downloadDetour = State(initialValue: existingRuleSet?.downloadDetour ?? "")
-        _updateInterval = State(initialValue: existingRuleSet?.updateInterval ?? (existingRuleSet == nil ? "1d" : ""))
+        _name = State(initialValue: fields.name)
+        _kind = State(initialValue: fields.kind)
+        _domainsText = State(initialValue: fields.domainsText)
+        _suffixesText = State(initialValue: fields.suffixesText)
+        _keywordsText = State(initialValue: fields.keywordsText)
+        _regexesText = State(initialValue: fields.regexesText)
+        _ipCIDRsText = State(initialValue: fields.ipCIDRsText)
+        _portsText = State(initialValue: fields.portsText)
+        _portRangesText = State(initialValue: fields.portRangesText)
+        _remoteURL = State(initialValue: fields.remoteURL)
+        _remoteFormat = State(initialValue: fields.remoteFormat)
+        _downloadDetour = State(initialValue: fields.downloadDetour)
+        _updateInterval = State(initialValue: fields.updateInterval)
         _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
+    }
+
+    /// The form filled in from `ruleSet` (`nil`: a new rule set, with the new-rule-set defaults).
+    private static func formFields(for ruleSet: XDialRuleSet?) -> FormFields {
+        FormFields(
+            name: ruleSet?.name ?? "",
+            kind: ruleSet?.kind ?? XDialConstants.ruleSetInline,
+            domainsText: (ruleSet?.domains ?? []).joined(separator: "\n"),
+            suffixesText: (ruleSet?.domainSuffixes ?? []).joined(separator: "\n"),
+            keywordsText: (ruleSet?.domainKeywords ?? []).joined(separator: "\n"),
+            regexesText: (ruleSet?.domainRegexes ?? []).joined(separator: "\n"),
+            ipCIDRsText: (ruleSet?.ipCIDRs ?? []).joined(separator: "\n"),
+            portsText: (ruleSet?.ports ?? []).map(String.init).joined(separator: ", "),
+            portRangesText: (ruleSet?.portRanges ?? []).joined(separator: ", "),
+            remoteURL: ruleSet?.url ?? "",
+            // Empty format = let the engine decide from the URL extension (the model and compiler both allow it).
+            remoteFormat: ruleSet?.format ?? "",
+            downloadDetour: ruleSet?.downloadDetour ?? "",
+            updateInterval: ruleSet?.updateInterval ?? (ruleSet == nil ? "1d" : "")
+        )
+    }
+
+    /// What the form shows for the object: every field the sheet has, as filled in when it opens.
+    private struct FormFields: Equatable {
+        var name: String
+        var kind: String
+        var domainsText: String
+        var suffixesText: String
+        var keywordsText: String
+        var regexesText: String
+        var ipCIDRsText: String
+        var portsText: String
+        var portRangesText: String
+        var remoteURL: String
+        var remoteFormat: String
+        var downloadDetour: String
+        var updateInterval: String
+    }
+
+    /// Every field still showing what it was loaded with (`loaded`) takes its value from `next`; a
+    /// field the user changed keeps what they typed.
+    private func takeUntouchedFields(from next: FormFields, loaded: FormFields) {
+        if name == loaded.name {
+            name = next.name
+        }
+        if kind == loaded.kind {
+            kind = next.kind
+        }
+        if domainsText == loaded.domainsText {
+            domainsText = next.domainsText
+        }
+        if suffixesText == loaded.suffixesText {
+            suffixesText = next.suffixesText
+        }
+        if keywordsText == loaded.keywordsText {
+            keywordsText = next.keywordsText
+        }
+        if regexesText == loaded.regexesText {
+            regexesText = next.regexesText
+        }
+        if ipCIDRsText == loaded.ipCIDRsText {
+            ipCIDRsText = next.ipCIDRsText
+        }
+        if portsText == loaded.portsText {
+            portsText = next.portsText
+        }
+        if portRangesText == loaded.portRangesText {
+            portRangesText = next.portRangesText
+        }
+        if remoteURL == loaded.remoteURL {
+            remoteURL = next.remoteURL
+        }
+        if remoteFormat == loaded.remoteFormat {
+            remoteFormat = next.remoteFormat
+        }
+        if downloadDetour == loaded.downloadDetour {
+            downloadDetour = next.downloadDetour
+        }
+        if updateInterval == loaded.updateInterval {
+            updateInterval = next.updateInterval
+        }
+    }
+
+    /// The rule set as the library holds it now, when it differs from what the form was loaded with in
+    /// a field the form shows (a subscription refresh, an edit elsewhere). `nil` otherwise, and for a new
+    /// or deleted one.
+    private var libraryUpdate: (object: XDialRuleSet, fields: FormFields)? {
+        guard let existingRuleSet, let current = store.library.ruleSets.first(where: { $0.id == existingRuleSet.id }) else {
+            return nil
+        }
+        let fields = Self.formFields(for: current)
+        return fields == loadedFields ? nil : (current, fields)
+    }
+
+    /// "载入最新值": the untouched fields show the library's values, the changed ones stay, and the
+    /// rule set as the library holds it now becomes what saving merges against.
+    private func loadLatestValues() {
+        guard let update = libraryUpdate else {
+            return
+        }
+        baseRuleSet = update.object
+        takeUntouchedFields(from: update.fields, loaded: loadedFields)
+        loadedFields = update.fields
     }
 
     var body: some View {
         let problems = hasAttemptedSave ? prepareSave(recreatingDeletedRuleSet: false).problems : []
         return NavigationStack {
             Form {
+                if libraryUpdate != nil {
+                    EditorExternalUpdateNotice(objectNoun: "这个规则集", onLoadLatest: loadLatestValues)
+                }
                 Section("规则集基本信息") {
                     if existingRuleSet == nil {
                         TextField(
@@ -3193,7 +3873,13 @@ struct RuleSetEditorSheet: View {
 
 struct SourceEditorSheet: View {
     @Bindable var store: AppStore
-    let existingSource: XDialSource
+    /// The source as the sheet opened it, or as last brought up to date with "载入最新值": what the form
+    /// was filled from and what saving merges against. Kept as state: the workspace re-creates this
+    /// view whenever the library changes, and the baseline must not move with it.
+    @State private var baseSource: XDialSource
+    private var existingSource: XDialSource { baseSource }
+    /// Every field as it was filled in from `baseSource` (see `libraryUpdate`).
+    @State private var loadedFields: FormFields
     @Environment(\.dismiss) private var dismiss
 
     @State private var name: String
@@ -3208,18 +3894,74 @@ struct SourceEditorSheet: View {
 
     init(store: AppStore, existingSource: XDialSource) {
         self.store = store
-        self.existingSource = existingSource
-        _name = State(initialValue: existingSource.name)
-        _urlString = State(initialValue: existingSource.url ?? "")
-        _autoUpdateMinutesText = State(
-            initialValue: existingSource.autoUpdateIntervalMinutes.map(String.init) ?? ""
+        _baseSource = State(initialValue: existingSource)
+        let fields = Self.formFields(for: existingSource)
+        _loadedFields = State(initialValue: fields)
+        _name = State(initialValue: fields.name)
+        _urlString = State(initialValue: fields.urlString)
+        _autoUpdateMinutesText = State(initialValue: fields.autoUpdateMinutesText)
+    }
+
+    /// The form filled in from `source`. Its update time and warnings are not fields: a refresh that
+    /// only changes those is not "updated elsewhere".
+    private static func formFields(for source: XDialSource) -> FormFields {
+        FormFields(
+            name: source.name,
+            urlString: source.url ?? "",
+            autoUpdateMinutesText: source.autoUpdateIntervalMinutes.map(String.init) ?? ""
         )
+    }
+
+    /// What the form shows for the object: every field the sheet has, as filled in when it opens.
+    private struct FormFields: Equatable {
+        var name: String
+        var urlString: String
+        var autoUpdateMinutesText: String
+    }
+
+    /// Every field still showing what it was loaded with (`loaded`) takes its value from `next`; a
+    /// field the user changed keeps what they typed.
+    private func takeUntouchedFields(from next: FormFields, loaded: FormFields) {
+        if name == loaded.name {
+            name = next.name
+        }
+        if urlString == loaded.urlString {
+            urlString = next.urlString
+        }
+        if autoUpdateMinutesText == loaded.autoUpdateMinutesText {
+            autoUpdateMinutesText = next.autoUpdateMinutesText
+        }
+    }
+
+    /// The source as the library holds it now, when it differs from what the form was loaded with in
+    /// a field the form shows (a subscription refresh, an edit elsewhere). `nil` otherwise (also when it
+    /// was deleted).
+    private var libraryUpdate: (object: XDialSource, fields: FormFields)? {
+        guard let current = store.library.sources.first(where: { $0.id == existingSource.id }) else {
+            return nil
+        }
+        let fields = Self.formFields(for: current)
+        return fields == loadedFields ? nil : (current, fields)
+    }
+
+    /// "载入最新值": the untouched fields show the library's values, the changed ones stay, and the
+    /// source as the library holds it now becomes what saving merges against.
+    private func loadLatestValues() {
+        guard let update = libraryUpdate else {
+            return
+        }
+        baseSource = update.object
+        takeUntouchedFields(from: update.fields, loaded: loadedFields)
+        loadedFields = update.fields
     }
 
     var body: some View {
         let problems = hasAttemptedSave ? prepareSave(recreatingDeletedSource: false).problems : []
         return NavigationStack {
             Form {
+                if libraryUpdate != nil {
+                    EditorExternalUpdateNotice(objectNoun: "这个来源", onLoadLatest: loadLatestValues)
+                }
                 Section("来源配置") {
                     LabeledContent("来源 ID", value: existingSource.id)
                     TextField("显示名称", text: $name)
@@ -3489,6 +4231,30 @@ struct ExitAvailabilityTable {
 // MARK: - Showing Validation Problems
 
 /// The messages of the shared editor validation that belong to `fields`, shown right below their input.
+/// Top of an editor whose object changed in the library since the sheet opened it (or since it was last
+/// brought up to date), in a field the editor shows: a subscription refresh, an edit from the menu bar or
+/// the command line. Saving already takes the latest value for every field left alone; this says so, and
+/// "载入最新值" shows those values in the form (fields the user changed keep what they typed).
+struct EditorExternalUpdateNotice: View {
+    /// "这条线路", "这个线路组"...
+    let objectNoun: String
+    let onLoadLatest: () -> Void
+
+    var body: some View {
+        Section {
+            HStack(alignment: .top, spacing: 10) {
+                Label("\(objectNoun)已在别处更新（例如订阅刷新）。你没改动的项保存时会采用最新值", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.callout)
+                    .foregroundStyle(XDialTheme.connecting)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("载入最新值", action: onLoadLatest)
+                    .help("把你没改动的项换成最新值显示出来；你改过的项保持不变")
+            }
+        }
+    }
+}
+
 struct EditorProblemCaption: View {
     let problems: [XDialEditorProblem]
     let fields: Set<XDialEditorProblem.Field>
