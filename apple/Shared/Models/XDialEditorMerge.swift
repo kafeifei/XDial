@@ -45,8 +45,9 @@ public struct XDialLineEdit: Sendable, Hashable {
 ///   a field is a change, so the field ends up empty;
 /// - a field the user left alone takes the value `current` has;
 /// - objects are compared field by field, nested objects too (TLS, transport, the OpenConnect
-///   options...); a list (group members, rule-set domains, scenario rules, WireGuard peers) is one
-///   value: changed lists replace the current one entirely, untouched lists follow `current`;
+///   options...); a list (group members, rule-set domains, scenario rules) is one value: changed
+///   lists replace the current one entirely, untouched lists follow `current`. WireGuard peers
+///   are the exception: merged peer by peer (`mergingPeers`);
 /// - when the kind of the object changes (a line's protocol, a group's mode, a rule set's kind),
 ///   what `current` has that neither the opened nor the edited object had is NOT carried over:
 ///   it belongs to the old kind (an outbound field of the old protocol would be rejected by the
@@ -71,9 +72,20 @@ public enum XDialEditorMerge {
 
     /// A line. Switching the protocol drops what only `current` has (see the type comment), except
     /// the bookkeeping fields in `lineBookkeepingKeys`.
+    ///
+    /// WireGuard peers are merged peer by peer (`mergingPeers`), not as one list: a peer changed
+    /// elsewhere keeps that change when the user edited another peer.
     public static func mergingLine(original: XDialLine, edited: XDialLine, current: XDialLine) -> XDialLine {
-        merging(original: original, edited: edited, current: current,
-                dropsCurrentOnlyFields: original.type != edited.type, bookkeepingKeys: lineBookkeepingKeys)
+        var merged = merging(original: original, edited: edited, current: current,
+                             dropsCurrentOnlyFields: original.type != edited.type, bookkeepingKeys: lineBookkeepingKeys)
+        if original.type == edited.type,
+           let originalPeers = original.wireguard?.peers,
+           let editedPeers = edited.wireguard?.peers,
+           let currentPeers = current.wireguard?.peers,
+           merged.wireguard != nil {
+            merged.wireguard?.peers = mergingPeers(original: originalPeers, edited: editedPeers, current: currentPeers)
+        }
+        return merged
     }
 
     /// A line group. Switching between manual selection and auto test drops what only `current` has,
@@ -147,10 +159,10 @@ public enum XDialEditorMerge {
     ///
     /// WireGuard peers are matched by who they are, not only by position: by public key (unique),
     /// else public key + server + port (see `peerCounterparts`). Deleting a peer does not hand its
-    /// pre-shared key reference to the peer that moves into its place; editing a peer's server,
-    /// port or public key keeps it the same peer (a lost key stays asked for). Without peers added
-    /// or deleted, a peer nothing else identifies is the one at the same position; with peers added
-    /// or deleted, only peers without a public key are paired by position, with each other.
+    /// pre-shared key reference to the peer that moves into its place; editing a peer's server and
+    /// port, or its public key, keeps it the same peer (a lost key stays asked for); a peer that
+    /// replaced another (neither its public key nor its server + port in common) is a new peer and
+    /// inherits nothing.
     ///
     /// TUIC: a line with its UUID on the line and its password in the keychain whose password the
     /// keychain lost, saved from a form whose password field is still empty, stays a UUID + lost
@@ -406,6 +418,124 @@ public enum XDialEditorMerge {
 
     // MARK: WireGuard peers
 
+    /// The peers of a WireGuard line saved from an editor, merged PEER BY PEER: each peer of
+    /// `original` is looked up in `edited` and in `current` (`peerCounterparts`), then
+    /// - a peer on all three sides is merged field by field: what the user changed of it wins, what
+    ///   the user left alone takes `current`'s value (its server moved by a refresh, say);
+    /// - a peer the user deleted is gone, also when `current` changed it;
+    /// - a peer the user added is kept;
+    /// - a peer added in `current` (by a refresh, say) is kept, after the peer that precedes it there;
+    /// - a peer deleted in `current` is gone when the user left it alone, and kept as the user
+    ///   edited it otherwise (as a line deleted while open is created again).
+    ///
+    /// The order: the user's when the user reordered peers, `current`'s otherwise. A peer only the
+    /// other side has goes after the peer that precedes it on that side, behind the peers that
+    /// follow that same peer in the order used (a peer the user added at the end stays at the end).
+    /// When the user changed nothing the result is `current`; when nothing changed elsewhere it
+    /// is `edited`. Pre-shared key REFERENCES are merged as any other field here; `lineUpdate`
+    /// then decides about the secrets behind them.
+    public static func mergingPeers(
+        original: [XDialWireGuardPeer],
+        edited: [XDialWireGuardPeer],
+        current: [XDialWireGuardPeer]
+    ) -> [XDialWireGuardPeer] {
+        if edited == original {
+            return current
+        }
+        if current == original {
+            return edited
+        }
+        let editedToOriginal = peerCounterparts(of: edited, in: original)
+        let currentToOriginal = peerCounterparts(of: current, in: original)
+        var originalToCurrent: [Int: Int] = [:]
+        for (currentIndex, originalIndex) in currentToOriginal.enumerated() {
+            if let originalIndex {
+                originalToCurrent[originalIndex] = currentIndex
+            }
+        }
+        var originalToEdited: [Int: Int] = [:]
+        for (editedIndex, originalIndex) in editedToOriginal.enumerated() {
+            if let originalIndex {
+                originalToEdited[originalIndex] = editedIndex
+            }
+        }
+        // Each edited peer as saved; nil: deleted in `current` and left alone by the user.
+        let saved: [XDialWireGuardPeer?] = edited.indices.map { editedIndex in
+            guard let originalIndex = editedToOriginal[editedIndex] else {
+                return edited[editedIndex] // added by the user
+            }
+            guard let currentIndex = originalToCurrent[originalIndex] else {
+                return edited[editedIndex] == original[originalIndex] ? nil : edited[editedIndex]
+            }
+            return merging(original: original[originalIndex], edited: edited[editedIndex],
+                           current: current[currentIndex], dropsCurrentOnlyFields: false)
+        }
+        // The edited peer standing for each current peer (nil: added in `current`, or deleted by the user).
+        let currentToEdited: [Int?] = current.indices.map { currentIndex in
+            currentToOriginal[currentIndex].flatMap { originalToEdited[$0] }
+        }
+        let editedToCurrent: [Int?] = edited.indices.map { editedIndex in
+            editedToOriginal[editedIndex].flatMap { originalToCurrent[$0] }
+        }
+
+        let originalOrder = edited.indices.compactMap { editedToOriginal[$0] }
+        var result: [XDialWireGuardPeer] = []
+        if originalOrder != originalOrder.sorted() {
+            // The user reordered: their order, with the peers added in `current` after the peer
+            // that precedes them there.
+            var addedAfter: [Int: [XDialWireGuardPeer]] = [:] // key: edited index, -1 for the front
+            var previous = -1
+            for currentIndex in current.indices {
+                if let editedIndex = currentToEdited[currentIndex] {
+                    previous = editedIndex
+                } else if currentToOriginal[currentIndex] == nil {
+                    addedAfter[previous, default: []].append(current[currentIndex])
+                }
+            }
+            result += addedAfter[-1] ?? []
+            var pending: [XDialWireGuardPeer] = []
+            for editedIndex in edited.indices {
+                guard let peer = saved[editedIndex] else {
+                    continue
+                }
+                if editedToCurrent[editedIndex] != nil {
+                    result += pending
+                    pending = addedAfter[editedIndex] ?? []
+                }
+                result.append(peer)
+            }
+            result += pending
+        } else {
+            // `current`'s order, with the user's own peers (added, or kept although deleted in
+            // `current`) after the peer that precedes them in the editor.
+            var ownAfter: [Int: [XDialWireGuardPeer]] = [:] // key: current index, -1 for the front
+            var previous = -1
+            for editedIndex in edited.indices {
+                guard let peer = saved[editedIndex] else {
+                    continue
+                }
+                if let currentIndex = editedToCurrent[editedIndex] {
+                    previous = currentIndex
+                } else {
+                    ownAfter[previous, default: []].append(peer)
+                }
+            }
+            result += ownAfter[-1] ?? []
+            var pending: [XDialWireGuardPeer] = []
+            for currentIndex in current.indices {
+                if let editedIndex = currentToEdited[currentIndex], let peer = saved[editedIndex] {
+                    result += pending
+                    result.append(peer)
+                    pending = ownAfter[currentIndex] ?? []
+                } else if currentToOriginal[currentIndex] == nil {
+                    result.append(current[currentIndex])
+                }
+            }
+            result += pending
+        }
+        return result
+    }
+
     /// `line` with its WireGuard peers lined up with the peers of `target`: peer `i` of the result is
     /// the counterpart of `target`'s peer `i` (a copy of that peer without a pre-shared key when
     /// `line` has none). Used only to read the pre-shared key references slot by slot.
@@ -434,10 +564,21 @@ public enum XDialEditorMerge {
     ///    moving it, keeps it the same peer);
     /// 2. public key + server + port, when that is unique on both sides (several peers sharing one
     ///    public key);
-    /// 3. with as many peers on both sides (none added or deleted, so a position still means the
-    ///    same peer): the peer at the same position, e.g. one whose public key was edited as well;
-    ///    with peers added or deleted: the same position only between peers without a public key
-    ///    (never a peer of its own that went elsewhere or was deleted).
+    /// 3. the peer at the same position, when the two are still RELATED: the same public key (one
+    ///    that several peers share), or the same server + port (the public key was rotated).
+    ///    Peers without a public key on both sides count as related here (nothing to tell them
+    ///    apart but their position);
+    /// 4. a peer with a public key that is related (as in 3) to exactly one of the peers left, which
+    ///    is related to it alone, wherever the two sit (a peer moved AND edited, e.g. two peers
+    ///    swapped and one of them got a new key).
+    ///
+    /// A peer that shares neither its public key nor its server + port with a peer of the other side
+    /// is a new peer, even in the same position or as the only one left: one that REPLACED another
+    /// (deleted, then a different one added) must not inherit the reference of the one it replaced
+    /// (a "lost key" note for a key it never had, or a stored key that is not its own). Step 4 asks
+    /// for the same relation as step 3 for that reason: "one left on each side" is just as much
+    /// the shape of a replacement as of an edit, only a shared identity part tells them apart.
+    /// Peers without a public key are only ever paired in place (step 3), never across positions.
     static func peerCounterparts(of targets: [XDialWireGuardPeer], in peers: [XDialWireGuardPeer]) -> [Int?] {
         struct Endpoint: Hashable {
             let publicKey: String
@@ -481,12 +622,34 @@ public enum XDialEditorMerge {
         }
         pair(by: publicKey)
         pair(by: endpoint)
-        let sameCount = targets.count == peers.count
+        // Still the same peer although its identity was edited: one part of it is unchanged.
+        func related(_ target: XDialWireGuardPeer, _ peer: XDialWireGuardPeer) -> Bool {
+            let targetKey = publicKey(target)
+            let peerKey = publicKey(peer)
+            if targetKey == peerKey {
+                return true // the same public key, or no public key on either side
+            }
+            let server = target.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !server.isEmpty
+                && server == peer.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                && target.serverPort == peer.serverPort
+        }
         for index in targets.indices where result[index] == nil && index < peers.count && !claimed.contains(index) {
-            if sameCount || (publicKey(targets[index]) == nil && publicKey(peers[index]) == nil) {
+            if related(targets[index], peers[index]) {
                 result[index] = index
                 claimed.insert(index)
             }
+        }
+        let leftTargets = targets.indices.filter { result[$0] == nil && publicKey(targets[$0]) != nil }
+        let leftPeers = peers.indices.filter { !claimed.contains($0) && publicKey(peers[$0]) != nil }
+        for index in leftTargets {
+            let candidates = leftPeers.filter { !claimed.contains($0) && related(targets[index], peers[$0]) }
+            guard candidates.count == 1, let match = candidates.first,
+                  leftTargets.filter({ result[$0] == nil && related(targets[$0], peers[match]) }).count == 1 else {
+                continue
+            }
+            result[index] = match
+            claimed.insert(match)
         }
         return result
     }

@@ -376,12 +376,16 @@ enum CompiledConfigComparator {
 // MARK: - Post-import activation
 
 public extension XDialLibrary {
-    /// Only the untouched built-in scenario exists: `default`, without rules, exiting direct.
+    /// Only the untouched built-in scenario exists: `default`, still named as built in ("默认直连"),
+    /// without rules, exiting direct. A default scenario the user touched in any of these (renamed it,
+    /// gave it rules or another exit) is the user's own: imports never change it on their behalf.
     var hasOnlyPristineDefaultScenario: Bool {
         guard scenarios.count == 1, let scenario = scenarios.first else {
             return false
         }
-        return scenario.id == "default"
+        let builtIn = XDialLibrary.defaultLibrary().scenarios[0]
+        return scenario.id == builtIn.id
+            && scenario.name == builtIn.name
             && scenario.rules.isEmpty
             && scenario.finalLineID == XDialConstants.lineDirect
     }

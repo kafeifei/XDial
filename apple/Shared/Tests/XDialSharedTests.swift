@@ -2907,8 +2907,9 @@ final class XDialSharedFixPackTests: XCTestCase {
         XCTAssertEqual(h.store.activeScenarioID, "default")
         XCTAssertTrue(h.store.lastNotice?.contains("已创建场景") == true)
 
-        // A lines-only import created no scenario: nothing to point at.
-        _ = try h.store.importSubscription(
+        // A lines-only import created no scenario and changes none: the notice claims no scenario
+        // (round 6: it says where the new group is instead).
+        let fourth = try h.store.importSubscription(
             content: Data("nodes".utf8),
             sourceName: "机场四",
             linesOnly: true,
@@ -2916,7 +2917,10 @@ final class XDialSharedFixPackTests: XCTestCase {
         )
         XCTAssertEqual(h.store.activeScenarioID, "default")
         XCTAssertEqual(h.store.activeScenario?.finalLineID, "\(firstSourceID)-select")
-        XCTAssertFalse(h.store.lastNotice?.contains("场景") == true)
+        XCTAssertFalse(h.store.lastNotice?.contains("已选用场景") == true)
+        XCTAssertFalse(h.store.lastNotice?.contains("已创建场景") == true)
+        let fourthGroup = try XCTUnwrap(AppStore.preferredGroup(ofSourceID: fourth.source.id, in: h.store.library))
+        XCTAssertTrue(h.store.lastNotice?.hasSuffix("线路组「\(fourthGroup.name)」已建好，可在场景里选用") == true)
 
         // Two-step variant: same rule, decided by the state captured before the import.
         XCTAssertNil(try h.store.activateImportedSubscription(

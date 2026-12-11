@@ -22,18 +22,24 @@ public struct XDialPortHopping: Sendable, Hashable {
         self.intervalMax = intervalMax
     }
 
-    /// The ports for people: `"20000–30000、443"`.
+    /// The ports for people: `"20000–30000、443"`. A single port is stored as a range of one
+    /// (`"443:443"`, as `core/subscription` writes it) and shown as that port; a comma list in one
+    /// entry (`"443,8443"`, hand-edited) is shown entry by entry.
     public var portsText: String {
-        ports.map { range in
-            let trimmed = range.trimmingCharacters(in: .whitespacesAndNewlines)
-            for separator in [":", "-"] {
-                let bounds = trimmed.components(separatedBy: separator)
-                if bounds.count == 2 {
-                    return "\(bounds[0].trimmingCharacters(in: .whitespaces))–\(bounds[1].trimmingCharacters(in: .whitespaces))"
+        ports
+            .flatMap { $0.components(separatedBy: ",") }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { range in
+                for separator in [":", "-"] {
+                    let bounds = range.components(separatedBy: separator).map { $0.trimmingCharacters(in: .whitespaces) }
+                    if bounds.count == 2 {
+                        return bounds[0] == bounds[1] ? bounds[0] : "\(bounds[0])–\(bounds[1])"
+                    }
                 }
+                return range
             }
-            return trimmed
-        }.joined(separator: "、")
+            .joined(separator: "、")
     }
 
     /// How often it hops, for people: `"每 30 秒换一次"`, `"每 30–60 秒换一次"`,
@@ -137,7 +143,9 @@ extension XDialLine {
         case nil:
             ports = []
         }
-        let cleanPorts = ports.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let cleanPorts = ports.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { entry in
+            entry.split(separator: ",").contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        }
         guard !cleanPorts.isEmpty else {
             return nil
         }

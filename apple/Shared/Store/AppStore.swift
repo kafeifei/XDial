@@ -1735,7 +1735,20 @@ public final class AppStore {
         // The session keeps no cache already; asked per request as well, so a cached copy can never
         // stand in for the server (a refresh that reports "已刷新" must have fetched).
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
-        let (data, response) = try await urlSession.data(for: request)
+        let started = Date()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await urlSession.data(for: request)
+        } catch let error as URLError where error.code == .timedOut {
+            // Two timeouts end as `.timedOut`: 60 s without any data (the request's), and the whole
+            // download taking longer than the session allows (`subscriptionDownloadTimeLimit`).
+            let limit = urlSession.configuration.timeoutIntervalForResource
+            guard Date().timeIntervalSince(started) >= limit * 0.9 else {
+                throw error
+            }
+            throw CoreBridgeError.coreFailure(Self.downloadTimeLimitMessage(limit))
+        }
         if let httpResponse = response as? HTTPURLResponse,
            !(200..<300).contains(httpResponse.statusCode) {
             throw CoreBridgeError.coreFailure("订阅下载失败：服务器返回 HTTP \(httpResponse.statusCode)")
@@ -1743,15 +1756,33 @@ public final class AppStore {
         return data
     }
 
+    /// The longest a subscription download may take in all (the download session's resource
+    /// timeout). The system default is 7 days: a server that keeps the connection open, trickling
+    /// data, would hold an import, whose sheet cannot be cancelled meanwhile, for that long. Rule-set
+    /// prefetches keep their own 4 s request timeout.
+    nonisolated static let subscriptionDownloadTimeLimit: TimeInterval = 120
+
+    /// "订阅下载超过 2 分钟仍未完成，已停止" for a download stopped at `limit`.
+    nonisolated static func downloadTimeLimitMessage(_ limit: TimeInterval) -> String {
+        let duration: String
+        if limit >= 60, limit.truncatingRemainder(dividingBy: 60) == 0 {
+            duration = "\(Int(limit / 60)) 分钟"
+        } else {
+            duration = "\(String(format: "%g", limit)) 秒"
+        }
+        return "订阅下载超过 \(duration)仍未完成，已停止"
+    }
+
     /// The configuration of the store's download session: `base` (its protocol classes, timeouts,
     /// headers and proxy settings, so tests and hosts keep theirs) as an ephemeral session that
     /// keeps nothing: no URL cache in memory or on disk, cached data never used, no cookies, no
-    /// stored credentials.
+    /// stored credentials. A download takes at most `subscriptionDownloadTimeLimit` in all (or the
+    /// shorter limit `base` has).
     nonisolated static func privateDownloadConfiguration(basedOn base: URLSessionConfiguration) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = base.protocolClasses
         configuration.timeoutIntervalForRequest = base.timeoutIntervalForRequest
-        configuration.timeoutIntervalForResource = base.timeoutIntervalForResource
+        configuration.timeoutIntervalForResource = min(base.timeoutIntervalForResource, subscriptionDownloadTimeLimit)
         configuration.httpAdditionalHeaders = base.httpAdditionalHeaders
         configuration.connectionProxyDictionary = base.connectionProxyDictionary
         configuration.waitsForConnectivity = base.waitsForConnectivity
@@ -1871,6 +1902,12 @@ public final class AppStore {
             !previousScenarioIDs.contains(scenario.id) {
             // Not switched to on the user's behalf: say that it exists and where to pick it.
             notice += "，已创建场景「\(scenario.name)」，可在场景列表中切换"
+        } else if activateAfterImport, isNewSource,
+                  let group = Self.preferredGroup(ofSourceID: sourceID, in: targetLibrary) {
+            // Asked to put the import to use, but it brought no scenario and the user's scenarios
+            // are their own (a default scenario renamed, given rules or another exit included):
+            // nothing was changed on their behalf. Say where the new lines are and how to use them.
+            notice += "，线路组「\(group.name)」已建好，可在场景里选用"
         }
         // The result only: the warnings and notes have banners of their own on every platform
         // (`lastSubscriptionWarningReport`, `lastSubscriptionNotes`); repeated here they would say
@@ -1895,8 +1932,15 @@ public final class AppStore {
         )
     }
 
-    /// True while the library still is the untouched built-in one (single `default` scenario without
-    /// rules that exits direct). Capture it BEFORE an import when activating in a separate step.
+    /// The group of a source that stands for it in a scenario: its selector group, else its first.
+    static func preferredGroup(ofSourceID sourceID: String, in library: XDialLibrary) -> XDialLineGroup? {
+        let groups = library.groupsOwned(bySourceID: sourceID)
+        return groups.first(where: { $0.mode == XDialConstants.groupModeSelector }) ?? groups.first
+    }
+
+    /// True while the library still is the untouched built-in one (single `default` scenario, still
+    /// named "默认直连", without rules, exiting direct). Capture it BEFORE an import when activating in
+    /// a separate step.
     public var hasOnlyPristineDefaultScenario: Bool {
         library.hasOnlyPristineDefaultScenario
     }

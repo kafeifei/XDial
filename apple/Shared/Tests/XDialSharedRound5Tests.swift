@@ -77,14 +77,23 @@ final class XDialSharedRound5Tests: XCTestCase {
     func testAPeerWhosePublicKeyChangedIsPairedByPositionWhenNoPeerWasAddedOrDeleted() {
         let original = wireGuard([peer("a", psk: "r-a"), peer("b", psk: "r-b", publicKey: otherKey)])
         let stored = ["cred:wg": key, "r-b": key] // r-a lost
-        // Peer a: new public key AND new server; peer b untouched.
-        let edited = wireGuard([peer("a2", psk: nil, publicKey: thirdKey), peer("b", psk: "r-b", publicKey: otherKey)])
+        // Peer a: new public key, same server; peer b untouched.
+        let edited = wireGuard([peer("a", psk: nil, publicKey: thirdKey), peer("b", psk: "r-b", publicKey: otherKey)])
         let edit = M.lineUpdate(original: original, openedSecrets: stored, edited: edited,
                                 editedSecrets: ["cred:wg": key, "r-b": key], current: original)
-        XCTAssertEqual(psks(edit.line), ["a2.example.com:51820:r-a", "b.example.com:51820:r-b"])
+        XCTAssertEqual(psks(edit.line), ["a.example.com:51820:r-a", "b.example.com:51820:r-b"])
         XCTAssertEqual(edit.credentials, [:])
         XCTAssertEqual(messages(edit, stored: stored, in: library([original])),
                        ["请重新填写第 1 个 Peer 的预共享密钥：之前保存的值已经不在钥匙串里"])
+
+        // Round 6 (R3): public key AND server both new is a peer that REPLACED the old one, even in
+        // place with as many peers: it inherits nothing, the old reference goes.
+        let replaced = wireGuard([peer("a2", psk: nil, publicKey: thirdKey), peer("b", psk: "r-b", publicKey: otherKey)])
+        let replacing = M.lineUpdate(original: original, openedSecrets: stored, edited: replaced,
+                                     editedSecrets: ["cred:wg": key, "r-b": key], current: original)
+        XCTAssertEqual(psks(replacing.line), ["a2.example.com:51820:-", "b.example.com:51820:r-b"])
+        XCTAssertEqual(replacing.credentials, ["r-a": ""])
+        XCTAssertEqual(messages(replacing, stored: stored, in: library([original])), [])
     }
 
     func testPeerDeletionProtectionStillHoldsTogetherWithEditedPeers() {
@@ -133,11 +142,12 @@ final class XDialSharedRound5Tests: XCTestCase {
                                in: [peer("a", psk: nil), peer("b", psk: nil, publicKey: otherKey)]),
             [1, 0]
         )
-        // Shared public key: by endpoint; an edited endpoint with a peer deleted pairs with nothing.
+        // Shared public key: by endpoint; then (round 6, R5/R6) in place, since the shared key is
+        // unchanged: an edited endpoint with a peer deleted still pairs with the peer in its place.
         XCTAssertEqual(
             M.peerCounterparts(of: [peer("c", psk: nil), peer("a9", psk: nil)],
                                in: [peer("a", psk: nil), peer("b", psk: nil), peer("c", psk: nil)]),
-            [2, nil]
+            [2, 1]
         )
         // Same count: position for what is left.
         XCTAssertEqual(
