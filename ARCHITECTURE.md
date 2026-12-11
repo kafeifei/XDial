@@ -8,10 +8,10 @@
 |---|---|---|
 | `core/model` | 定义来源（Source）、线路（Line）、线路组（LineGroup）、规则集（RuleSet）、场景（Scenario）与全局设置；检查引用完整性与无环约束 | 不直接暴露裸 `sing-box` 结构体给界面，不手写 `sing-box` 反射白名单 |
 | `core/compiler` | 按活动场景求最小有效依赖闭包，注入凭据后同源生成 `sing-box` v1.14+ 标准 JSON 配置，并提供 `explain` 归因与 `sing-box` 实例级校验 | 不自建运行时状态机、不手写 `.srs` 二进制解析器 |
-| `core/subscription` & `core/legacy` | 解析 Clash / Surge / URI 订阅并支持保序保选择刷新；只读解密迁移旧 `~/.xdial/configuration/profiles.enc` | 不回写或删除旧版配置文件与旧钥匙串项 |
+| `core/subscription` & `core/legacy` | 解析 Clash / Surge / URI 订阅并支持保序保选择刷新（保留用户停用的节点；新节点增量追加进订阅自带的静态组；重复导入同一来源只补缺、不覆盖用户改过的组与场景）；导入时用 `sing-box` 引擎实例探测，把引擎不接受的节点停用并给出原因，不让单个坏节点拖垮整个场景；只读解密迁移旧 `~/.xdial/configuration/profiles.enc`，编译不过的线路/规则/场景逐级降级并记入迁移报告 | 不回写或删除旧版配置文件与旧钥匙串项；不导入引擎无法表达的传输方式（跳过并警告） |
 | `apple/TunnelExtension` | 三端共用一份 `NEPacketTunnelProvider`，桥接 `NEPacketTunnelNetworkSettings`、`NWPathMonitor` 与 `LibboxCommandServer` | 不使用 `NETransparentProxyProvider`、不调 `scutil`、不拆分子进程 |
-| `apple/Shared` & 各端 App | 管理配置库与钥匙串凭据，经 `NETunnelProviderManager` 控制连接，经 `LibboxCommandClient` 订阅实时流量、组选线、测速、Tailscale 与 OpenConnect 认证挑战 | 不在 Swift 侧重复实现路由匹配、配置指纹或自动恢复预算账本 |
-| `cmd/xdial` | 离线直接调用 `core/*`（校验、编译、解释、订阅预览、旧库迁移），在线经宿主控制 socket 查询状态、切换场景/节点、触发测速与输出结构化日志 | 不引入独立 root 守护进程 |
+| `apple/Shared` & 各端 App | 管理配置库与钥匙串凭据，经 `NETunnelProviderManager` 控制连接，经 `LibboxCommandClient` 订阅实时流量、组选线、测速、Tailscale 与 OpenConnect 认证挑战；`AppStore` 负责“已保存 / 已应用”对账、订阅自动更新调度与加载失败恢复，`NetworkRecoveryCoordinator` 负责掉线后的有限退避重连、睡眠唤醒与物理 IPv6 变化 | 不在 Swift 侧重复实现路由匹配与配置编译；运行指纹由 Go 编译器产出，Swift 只做比对 |
+| `cmd/xdial` | 离线直接调用 `core/*`（校验、编译、解释、订阅预览、旧库迁移），只读写用户指定的明文 JSON 文件；在线经宿主控制 socket 查询状态、切换场景/节点、触发测速、输出结构化日志，并通过 `library export / import` 与宿主的加密配置库互通 | 不引入独立 root 守护进程；不直接读写宿主的 `library.enc` |
 
 ---
 
@@ -23,7 +23,7 @@
 - **`lines`**：具体出口定义。内置保留 ID 为 `direct`（直连）和 `block`（阻断）。支持：
   - 代理出站：`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`、`tuic`、`anytls`、`socks`、`http`、`ssh`（含完整 TLS / uTLS / Reality 与 `ws` / `grpc` / `http` / `httpupgrade` / `quic` 传输层选项，以及 `extra` 透传扩展）。
   - 隧道端点（Endpoints）：`openconnect`（默认 `flavor: "anyconnect"`，支持密码、TOTP 及 `libbox` 原生表单/SSO 浏览器认证）、`tailscale`（支持登录链接、Auth Key、Exit Node、子网路由与 MagicDNS 搜索域）、`wireguard`。
-- **`groups`**：线路组（`selector` 手动选择或 `urltest` 自动测速选优），支持嵌套引用与按来源自动收录节点，禁止循环引用，禁止将 `openconnect` / `tailscale` / `block` 放入测速组。
+- **`groups`**：线路组（`selector` 手动选择或 `urltest` 自动测速选优），支持嵌套引用与按来源自动收录节点，禁止循环引用；任何线路组都不能包含 `block`，测速组（`urltest`）另外不能包含 `direct`、`openconnect` 与 `tailscale`。成员顺序有语义（`selector` 的首个成员是默认选中项），编辑器保存时保序。
 - **`rule_sets`**：纯匹配条件，不含出口。支持 `inline`（域名、后缀、关键词、正则、IP CIDR、端口）与 `remote`（远程 `.srs` / `.json`，可指定 `download_detour`）。
 - **`scenarios`**：用户流量的唯一绑定点。包含有序的 `rules`（`rule_set_id` → `line_id`）与兜底 `final_line_id`。单个场景的有效依赖闭包内最多包含 1 条 `openconnect` 线路和 1 条 `tailscale` 线路；未被引用的线路和规则集不进入编译结果。
 
@@ -32,9 +32,9 @@
 ## 3. 数据面与三层 DNS 铁律
 
 ### 3.1 统一虚拟网卡（Packet Tunnel）
-- 编译配置生成标准 `tun` 入站：IPv4 使用 `198.18.0.1/30`（RFC 2544 基准测试网段，避免与企业 OpenConnect 常见的 `172.16.0.0/12` 内网路由冲突）；仅当宿主物理网卡存在全局公网 IPv6（`2000::/3`）且 `ipv6_mode != "ipv4_only"` 时附加 `fd00::1/126`；不硬编码 `mtu: 9000`，由 `sing-box` 在 Apple `NetworkExtension` 下自动选择适配 `utun` 的 MTU（`4064`）；启用 `auto_route: true`、`strict_route: false`、`stack: "mixed"`。
+- 编译配置生成标准 `tun` 入站：IPv4 使用 `198.18.0.1/30`（RFC 2544 基准测试网段，避免与企业 OpenConnect 常见的 `172.16.0.0/12` 内网路由冲突）；仅当宿主物理网卡存在全局公网 IPv6（`2000::/3`）且 `ipv6_mode != "ipv4_only"` 时附加 `fd00::1/126`（`ipv6_mode` 实际只有两档：`auto` 与 `ipv4_only`；旧值 `prefer_ipv4` 与 `auto` 编译结果完全相同，界面统一显示为“自动”）；不硬编码 `mtu: 9000`，由 `sing-box` 在 Apple `NetworkExtension` 下自动选择适配 `utun` 的 MTU（`4064`）；启用 `auto_route: true`、`strict_route: false`、`stack: "mixed"`。
 - macOS 可选开启 `127.0.0.1:<port>` 的 `mixed`（HTTP + SOCKS5）本地入站。
-- `ExtensionPlatformInterface.openTun` 根据 `TunOptions` 设置 `NEPacketTunnelNetworkSettings`（若物理网卡无公网 IPv6 则跳过下发 `ipv6Settings`）与 `NEDNSSettings`（`matchDomains = [""]`，DNS 地址未指定时回落为 `198.18.0.2`），所有系统流量与 DNS 请求原样进入 `sing-box`；扩展停止或异常退出时，系统内核自动回收虚拟网卡、路由与 DNS 设置，零残留。
+- `ExtensionPlatformInterface.openTun` 根据 `TunOptions` 设置 `NEPacketTunnelNetworkSettings` 与 `NEDNSSettings`。IPv6 分三种情况：配置带 IPv6 地址且物理网卡有公网 IPv6 时正常下发并接管 `::/0`；配置带 IPv6 地址但物理网卡没有公网 IPv6 时只分配 ULA 地址、不接管默认路由；配置不带 IPv6（即“仅 IPv4”，或冷启动时网络还没有 IPv6）而物理网卡有公网 IPv6 时，扩展自行分配 `fd00::1/126` 并接管 `::/0`，把 IPv6 流量收进隧道而不是放任它从物理网卡绕过（此时引擎未启用 IPv6，这些连接不会成功，应用自行回落到 IPv4）——所以“仅 IPv4”的实际效果是**屏蔽 IPv6**。`NEDNSSettings`（`matchDomains = [""]`，DNS 地址未指定时回落为 `198.18.0.2`），所有系统流量与 DNS 请求原样进入 `sing-box`；扩展停止或异常退出时，系统内核自动回收虚拟网卡、路由与 DNS 设置，零残留。
 
 ### 3.2 同源三层 DNS 与路由裁决
 路由规则头固定为 `{"action": "sniff"}` 与 `{"protocol": "dns", "action": "hijack-dns"}`（开启本地 `mixed` 端口时紧接自环阻断规则）；`dns.servers` 固定包含 `dns-direct`（`type: "local"`）与 `dns-bootstrap`（`1.1.1.1:443/dns-query` DoH，供域名形态的远端 DoH 服务器引导解析），`route.default_domain_resolver` 设为 `dns-direct` 以确保出口节点与企业网关自身域名在任意网络下优先经物理网卡本地解析。DNS 规则与路由规则从同一场景按以下三层严格生成，彻底杜绝 DNS 泄漏与规则倒置：
@@ -58,17 +58,23 @@
 ## 4. 跨端进程与控制协议
 
 ### 4.1 扩展与宿主通信及冷启动信封
-- **冷启动加密信封（`TunnelEnvelopeStore`）**：`PacketTunnelProvider` 与宿主 App 共享 `TunnelStartEnvelope`（AES-256-GCM 加密，AAD 为 `"XDial Tunnel Start Envelope v3"`）。iOS / tvOS 宿主在启动隧道前将配置写入 App Group 容器内的 `tunnel-envelope.enc`（密钥存于钥匙串 `com.kafeifei.xdial.v3.tunnel-envelope`）；三端扩展启动或重载成功后均在扩展私有工作目录保存一份本地密封快照 `last_envelope.enc`（密钥 `.tunnel-local.key`），从而支持按需拉起或系统触发 `serviceReload` 时的安全冷启动。
+- **冷启动加密信封（`TunnelEnvelopeStore`）**：`PacketTunnelProvider` 与宿主 App 共享 `TunnelStartEnvelope`（AES-256-GCM 加密，AAD 为 `"XDial Tunnel Start Envelope v3"`）。iOS / tvOS 宿主在启动隧道前将配置写入 App Group 容器内的 `tunnel-envelope.enc`（密钥存于钥匙串 `com.kafeifei.xdial.v3.tunnel-envelope`）；三端扩展启动或重载成功后均在扩展私有工作目录保存一份本地密封快照 `last_envelope.enc`（密钥 `.tunnel-local.key`），供用户从系统设置里直接开启 VPN、或系统重新拉起扩展时冷启动使用（XDial 不配置 On-Demand 规则）。扩展按“启动参数 → 共享信封与本地快照取较新者（macOS 只有本地快照）”取配置。断开状态下配置库有变化时，iOS / tvOS 宿主会刷新共享信封；若新配置编译不过，则撤回共享信封并在界面上报原因，不让系统用过期的配置和凭据起隧道。
 - **统一环回控制通道（`LibboxCommandServer`）**：扩展启动时优先通过 `LibboxAvailablePort` 在 `127.0.0.1` 分配临时端口并生成 32 位随机密钥 `LibboxRandomHex(32)`（macOS 强制要求环回端口分配成功；iOS / tvOS 若端口分配不可用则回落监听 App Group `BasePath/command.sock`）。宿主 App 通过内核鉴权的 `sendProviderMessage(.handshake)` 获取端口与密钥后，由 `LibboxCommandClient` 订阅实时流量、组状态、日志、Tailscale 状态与 OpenConnect 认证挑战。
-- **切换语义**：组内切换节点直接调用 `LibboxCommandClient.selectOutbound`，连接不断流；切换场景直接编译新配置并经 `sendProviderMessage(.reloadConfig)` 调用 `StartOrReloadService` 重载，简洁可靠。
+- **切换语义**：
+  - **组内选节点 / 改 Tailscale 出口节点（不断流）**：直接调用 `LibboxCommandClient` 热切换，随后宿主把包含这次选择的新配置经 `sendProviderMessage(.updateEnvelope)` 交给扩展，只更新扩展持有的指纹与本地快照、不重载服务，使握手对账与冷启动都和实际运行一致；同步失败则保留“待应用”。Tailscale 出口节点运行时按 StableID 切换，配置库里存的是该节点的 Tailscale IP / 主机名（引擎配置的 `exit_node` 只认这两种）。
+  - **切换场景 / 应用已保存的改动（整条隧道重载，现有连接会短暂中断）**：编译新配置并经 `sendProviderMessage(.reloadConfig)` 调用 `StartOrReloadService`。扩展重载失败会用本地快照回滚。宿主只有在扩展握手返回的场景 ID 与运行指纹和本次请求一致时才把它记为“已应用”；重载超时或无应答时重新握手核对，对不上即报“重载未确认”并以握手值为基线，绝不把未确认的状态当成功。
+  - **已保存 ≠ 已生效**：已连接时保存配置库只置“待应用”，不动隧道；界面横幅与 `status.has_pending_changes` 如实反映，用户点“应用”或重新连接后才生效。没人点的自动重载（物理 IPv6 变化、唤醒后 OpenConnect 异常）使用上次已应用的配置快照，不会把还没点“应用”的改动带上去。
 
 ### 4.2 CLI 与 AI 契约（`cmd/xdial`）
 - **子命令全集**：
   - 离线命令：`version`、`schema`、`init`、`config check`、`config compile`、`explain`、`sub preview`、`sub import`、`import-legacy`
-  - 在线 / 混合命令：`status`、`connect`、`disconnect`、`switch`、`select`、`urltest`、`logs`、`doctor`（宿主未启动时 `doctor` 亦离线返回环境检查项与提示）
+  - 在线 / 混合命令：`status`、`connect`、`disconnect`、`switch`、`select`、`urltest`、`logs`、`reload`、`library export`、`library import`、`doctor`（宿主未启动时 `doctor` 亦离线返回环境检查项与提示）
+- **两套存储，一条通道**：离线命令只读写用户指定的明文 JSON 文件；宿主 App 用的是加密的 `library.enc` 加钥匙串。两者经控制 socket 的 `library_export`（导出配置库，不含凭据明文，只列出凭据键名）与 `library_import`（必须显式 `replace: true`，整体替换；可同时带入凭据明文）互通；`reload` 让宿主从磁盘与钥匙串重新加载。
 - **结构化 JSON 契约**：所有子命令均支持 `--json`，输出包含固定 `schema_version: 1` 与 `"command"` 字段：
   - 成功：`{"schema_version": 1, "ok": true, "command": "<cmd>", "data": ...}`
   - 失败：`{"schema_version": 1, "ok": false, "command": "<cmd>", "error": {"code": "...", "message": "...", "hint": "...", "details": ...}}`（并按错误类型返回约定退出码）。
+  - 在线命令的三类失败严格区分：宿主未运行为 `ERR_HOST_UNAVAILABLE`（退出码 4）；宿主在运行但超时未响应为 `ERR_HOST_TIMEOUT`（退出码 5；CLI 等待 35 秒，长于宿主单请求 30 秒的处理上限）；宿主返回的业务错误统一为 `ERR_REMOTE_ERROR`（退出码 5），宿主原始错误码在 `error.details.remote_code`。
+  - `status` 区分“选中”与“已生效”：`active_scenario_id` 是用户选中的场景，`applied_scenario_id` 是隧道里正在运行的场景（未连接为 `null`），两者不同时 `has_pending_changes` 为 `true`；`groups` 是运行时线路组（未连接为空），`library_groups` 是配置库里保存的线路组（随时可查，`select` 的参数取自这里）。
 - `xdial schema --json` 输出完整命令树、参数说明、返回字段与控制协议文档，供 AI 代理零文档自发现。
 - 在线命令通过当前用户专属（权限 `0600` + UID 校验）的 `~/.xdial/v3/run/<release|debug>/control.sock`（支持环境变量 `XDIAL_SOCKET` 与全局参数 `--identity`）调用宿主控制服务。
 
@@ -77,4 +83,12 @@
   - **macOS**：正式版 `com.kafeifei.xdial.app`（隧道扩展 `com.kafeifei.xdial.app.transparent-proxy`）与 Debug `com.kafeifei.xdial.debug`（隧道扩展 `com.kafeifei.xdial.debug.transparent-proxy`），两者运行目录与钥匙串严格隔离；正式版由更新源清单区分 `stable` 与 `beta`。
   - **iOS**：`com.kafeifei.xdial.ios`（隧道扩展 `com.kafeifei.xdial.ios.tunnel`，App Group `group.com.kafeifei.xdial.ios`）。
   - **tvOS**：`com.kafeifei.xdialtv`（隧道扩展 `com.kafeifei.xdialtv.tunnel`，App Group `group.com.kafeifei.xdialtv`）。
-- **旧库只读迁移**：首次启动若新配置库不存在且检测到 `~/.xdial/configuration/profiles.enc`，从用户钥匙串读取 `com.kafeifei.xdial.configuration`（account `profile-library-key-v1`）以 AES-256-GCM（AAD `"XDial Profile Library v1"`）只读解密并转换为新配置库与凭据项；旧文件与旧钥匙串项保持原样不写回、不删除。
+- **旧库只读迁移**：首次启动若新配置库不存在且检测到 `~/.xdial/configuration/profiles.enc`，从用户钥匙串读取 `com.kafeifei.xdial.configuration`（account `profile-library-key-v1`）以 AES-256-GCM（AAD `"XDial Profile Library v1"`）只读解密并转换为新配置库与凭据项；旧文件与旧钥匙串项保持原样不写回、不删除。迁移报告（计数与全部警告 / 跳过项，不含密钥）落盘在配置库旁，每次启动都能查看，直到用户确认关闭。
+- **存储位置**：macOS 在 `~/.xdial/v3/`；iOS 在 App Group 容器根目录；tvOS 真机上容器根目录不可写，统一放在 `<App Group 容器>/Library/Caches`（与上游 `sing-box-for-apple` 一致）。tvOS 的缓存目录可能在存储紧张时被系统清理，因此每次保存后把加密的配置库压缩镜像到钥匙串（上限 1 MiB，写失败不影响保存但会在界面提示），启动时发现库文件不在而镜像在就自动恢复；扩展工作目录（规则集缓存、Tailscale 登录状态）同在缓存目录下，被清理后需要重新下载 / 重新登录，这是平台限制。tvOS 的命令通道只用环回 TCP 端口（缓存目录下的 unix socket 路径超出系统长度上限）。
+
+### 4.4 宿主生命周期、恢复与后台任务
+- **配置库加载失败不是死胡同**：加载失败时宿主进入明确的“未加载”状态（`bootstrapFailure`，区分旧库迁移失败 / 库文件读不了 / 钥匙串读不了 / 其它），此时拒绝连接与一切写入（内存里只是占位的默认库，绝不拿它起隧道），三端界面给出对应出路：重试、跳过旧库迁移并从全新配置开始（旧库不动）、备份损坏的库文件并重置。钥匙串类的瞬时失败在应用回到前台时自动重试。
+- **保存的原子性**：配置库与凭据一次保存；钥匙串写失败时回滚库文件，保证磁盘与内存一致。新建对象走独立入口，ID 已被占用即报错，不会静默覆盖已有对象；删除前可预览连带影响，被引用时必须显式强制。
+- **掉线自动恢复**：`NetworkRecoveryCoordinator` 对瞬时错误按 1 / 2 / 5 / 10 秒有限重试，遇到终态错误（校验失败、需要交互认证、系统扩展待批准等）或重试用尽即停止，并在界面写明“已停止自动重连”及原因；睡眠期间掉线或被取消的重试在唤醒后补上。用户主动断开会持久化，下次启动不自动连；应用没运行时用户在系统设置里关掉 VPN（同一次开机、同一登录会话、同一构建、系统报告为干净停止）同样视为主动断开。15 秒启动超时属于宿主自己发起的停止，不会被误记成用户断开。
+- **实时状态通道**：命令流断开后按封顶 30 秒的退避持续重连（隧道在线就一直试），连续失败时界面提示“实时状态暂不可用”。应用进后台时只挂起命令流并保留待处理的 OpenConnect 认证挑战，回前台后继续；用户取消过认证的端点不再自动弹窗，直到用户手动点“去认证”、认证成功或隧道断开。
+- **订阅自动更新**：来源的 `auto_update_interval_minutes`（下限 15 分钟）由宿主调度：启动后、回到前台以及定时到期时检查；失败按 5 分钟起翻倍、封顶 6 小时退避，原因记在来源上而不是弹错误。只在应用运行期间检查（macOS 菜单栏常驻；iOS / tvOS 为打开或回到前台时）。已连接时自动更新同样只置“待应用”，不擅自重载隧道。下载订阅时非 2xx 响应直接报 HTTP 状态码，不把错误页送进解析器。
