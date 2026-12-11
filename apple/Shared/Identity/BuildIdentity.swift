@@ -127,6 +127,20 @@ public enum BuildIdentity: Sendable {
         return base
     }
 
+    /// Keychain copy of the (encrypted) library, written where the library file itself lives in
+    /// storage the system may purge (tvOS: `Library/Caches`). Separate from the library key item.
+    public static var libraryMirrorKeychainService: String {
+        "com.kafeifei.xdial.v3.library-mirror"
+    }
+
+    public static var libraryMirrorKeychainAccount: String {
+        let base = isDevelopmentIdentity ? "library-mirror-v3-debug" : "library-mirror-v3"
+        if let tag = customHomeTag {
+            return "\(base)-\(tag)"
+        }
+        return base
+    }
+
     public static var legacyProfilesPath: URL? {
         if let customHome = ProcessInfo.processInfo.environment["XDIAL_HOME"], !customHome.isEmpty {
             return URL(fileURLWithPath: customHome, isDirectory: true)
@@ -156,10 +170,24 @@ public enum BuildIdentity: Sendable {
         #else
         if let groupID = appGroupID,
            let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
+            #if os(tvOS)
+            // tvOS only allows writes under Library/Caches of the group container (the root is
+            // read-only on a real Apple TV); upstream sing-box-for-apple uses the same layout.
+            // The system may purge this directory when storage runs low.
             return container
+                .appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent("Caches", isDirectory: true)
+            #else
+            return container
+            #endif
         }
+        #if os(tvOS)
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        #else
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
+        #endif
         #endif
     }
 

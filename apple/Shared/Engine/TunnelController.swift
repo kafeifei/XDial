@@ -8,6 +8,11 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
     case invalidIPCResponse
     case reloadFailed(String)
     case startFailed(String)
+    /// The reload request timed out or returned nothing, and a follow-up handshake shows the
+    /// extension is NOT running the requested configuration (or could not be reached at all).
+    case reloadUnconfirmed(String)
+    /// The extension refused or failed to persist a hot-switch configuration envelope.
+    case envelopeUpdateFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -21,8 +26,22 @@ public enum TunnelControllerError: Error, LocalizedError, Sendable {
             return "切换场景重载失败：\(message)"
         case .startFailed(let message):
             return "启动隧道失败：\(message)"
+        case .reloadUnconfirmed(let message):
+            return "重载未确认：\(message)"
+        case .envelopeUpdateFailed(let message):
+            return "同步运行配置快照失败：\(message)"
         }
     }
+}
+
+/// Outcome of asking the system why the tunnel session last went down.
+public enum TunnelLastDisconnectProbe: Sendable, Hashable {
+    /// The backend cannot tell (no VPN profile / session, or a simulated backend).
+    case unavailable
+    /// The session stopped without an error, i.e. a deliberate stop (System Settings toggle, app, or API).
+    case cleanStop
+    /// The session went down with an error (crash, provider failure, network loss).
+    case error(String)
 }
 
 /// Abstract tunnel backend allowing unit tests and unsigned simulators to exercise full UI state transitions.
@@ -41,6 +60,10 @@ public protocol TunnelBackendControlling: AnyObject {
     func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async
     func stopTunnel() async
     func sendMessage(_ message: TunnelIPCMessage) async throws -> Data?
+    func probeLastDisconnect() async -> TunnelLastDisconnectProbe
+    /// Withdraws a start snapshot the host wrote for system-initiated starts (iOS / tvOS shared
+    /// envelope), because the configuration it was compiled from is no longer valid.
+    func clearPendingStartSnapshot() async
 }
 
 public extension TunnelBackendControlling {
@@ -59,6 +82,12 @@ public extension TunnelBackendControlling {
         _ = runtimeFingerprint
         await persistConfigurationSnapshot(singBoxJSON: singBoxJSON, scenarioID: scenarioID)
     }
+
+    func probeLastDisconnect() async -> TunnelLastDisconnectProbe {
+        .unavailable
+    }
+
+    func clearPendingStartSnapshot() async {}
 }
 
 @MainActor
@@ -74,9 +103,37 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
     public var onExternalUserDisconnect: (@MainActor () -> Void)?
 
+    // Deterministic fault / state injection for unit tests.
+    /// When set, `.updateEnvelope` is answered with a failure carrying this message.
+    public var envelopeUpdateError: String?
+    /// When true, `.reloadConfig` is answered with `nil` (as if the IPC timed out) and nothing is applied.
+    public var dropsReloadResponses = false
+    /// Answer returned by `probeLastDisconnect()`.
+    public var simulatedLastDisconnect: TunnelLastDisconnectProbe = .unavailable
+    public private(set) var reloadRequestCount = 0
+    public private(set) var envelopeUpdateCount = 0
+    public private(set) var clearedStartSnapshotCount = 0
+
     public init() {}
 
     public func prepare() async {}
+
+    public func probeLastDisconnect() async -> TunnelLastDisconnectProbe {
+        simulatedLastDisconnect
+    }
+
+    public func clearPendingStartSnapshot() async {
+        clearedStartSnapshotCount += 1
+    }
+
+    /// Simulates the system (or the user in System Settings) tearing the tunnel down.
+    public func simulateExternalStop(userInitiated: Bool) {
+        activeRuntimeFingerprint = nil
+        if userInitiated {
+            onExternalUserDisconnect?()
+        }
+        phase = .disconnected
+    }
 
     public func startTunnel(singBoxJSON: String, scenarioID: String) async throws {
         try await startTunnel(singBoxJSON: singBoxJSON, scenarioID: scenarioID, runtimeFingerprint: nil)
@@ -120,6 +177,10 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
             )
             return try JSONEncoder().encode(response)
         case .reloadConfig(let singBoxJSON, let scenarioID, let runtimeFingerprint):
+            reloadRequestCount += 1
+            if dropsReloadResponses {
+                return nil
+            }
             lastSingBoxJSON = singBoxJSON
             activeScenarioID = scenarioID
             activeRuntimeFingerprint = runtimeFingerprint
@@ -134,6 +195,21 @@ public final class SimulatedTunnelBackend: TunnelBackendControlling {
             return try JSONEncoder().encode(response)
         case .wake:
             return Data("{\"ok\":true}".utf8)
+        case .updateEnvelope(let singBoxJSON, let scenarioID, let runtimeFingerprint):
+            envelopeUpdateCount += 1
+            if let envelopeUpdateError {
+                let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: envelopeUpdateError)
+                return try JSONEncoder().encode(response)
+            }
+            guard phase.isConnected else {
+                let response = TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "隧道服务未启动")
+                return try JSONEncoder().encode(response)
+            }
+            lastSingBoxJSON = singBoxJSON
+            activeScenarioID = scenarioID
+            activeRuntimeFingerprint = runtimeFingerprint
+            let response = TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
+            return try JSONEncoder().encode(response)
         }
     }
 }
@@ -181,6 +257,12 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     private var startAttemptID: UInt64 = 0
     private var isStartingInternally = false
     private var isStoppingInternally = false
+    /// Uptime deadline until which the next `.disconnected` status is attributed to a stop this backend
+    /// issued itself (start timeout). `session.stopTunnel()` returns immediately and the status change
+    /// arrives asynchronously, so a flag reset right after the call would let that notification be
+    /// misread as the user switching the VPN off.
+    private var internalStopExpectedUntil: TimeInterval?
+    private static let internalStopGraceSeconds: TimeInterval = 20
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
 
     public init() {}
@@ -298,7 +380,14 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
                 phase = .failed(fallbackMsg)
                 throw TunnelControllerError.startFailed(fallbackMsg)
             }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                // The awaiting task was cancelled (superseded reconnect, lid close, user action).
+                // That is neither a timeout nor a failure: leave the session alone so we never stop a
+                // connection somebody else just started, and let status notifications drive the phase.
+                throw CancellationError()
+            }
             if self.startAttemptID != attemptID {
                 return
             }
@@ -307,12 +396,40 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             return
         }
 
-        isStoppingInternally = true
-        session.stopTunnel()
-        isStoppingInternally = false
         let timeoutMsg = "等待隧道连接就绪超时（15 秒）"
+        let statusBeforeStop = session.status
+        if statusBeforeStop != .disconnected && statusBeforeStop != .invalid {
+            // Keep the internal-stop marker until the status really reaches `.disconnected`.
+            internalStopExpectedUntil = ProcessInfo.processInfo.systemUptime + Self.internalStopGraceSeconds
+        }
         phase = .failed(timeoutMsg)
+        session.stopTunnel()
         throw TunnelControllerError.startFailed(timeoutMsg)
+    }
+
+    public func clearPendingStartSnapshot() async {
+        #if !os(macOS)
+        TunnelEnvelopeStore.clearSharedEnvelope()
+        #endif
+    }
+
+    public func probeLastDisconnect() async -> TunnelLastDisconnectProbe {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            return .unavailable
+        }
+        if let error = await fetchDisconnectError(from: session) {
+            return .error(error.localizedDescription)
+        }
+        return .cleanStop
+    }
+
+    private var isInternalStopPending: Bool {
+        guard let deadline = internalStopExpectedUntil else { return false }
+        if ProcessInfo.processInfo.systemUptime < deadline {
+            return true
+        }
+        internalStopExpectedUntil = nil
+        return false
     }
 
     public func persistConfigurationSnapshot(singBoxJSON: String, scenarioID: String) async {
@@ -380,7 +497,11 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         session.stopTunnel()
 
         for _ in 0..<50 {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                break
+            }
             guard self.startAttemptID == stopAttemptID else { return }
             let st = session.status
             if st == .disconnected || st == .invalid {
@@ -410,7 +531,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         switch message {
         case .reloadConfig:
             timeoutSeconds = 15.0
-        case .handshake, .status, .wake:
+        case .handshake, .status, .wake, .updateEnvelope:
             timeoutSeconds = 5.0
         }
         return try await withCheckedThrowingContinuation { continuation in
@@ -539,6 +660,22 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             let status = connection.status
             Task { @MainActor [weak self] in
                 guard let self, let current = self.manager?.connection, ObjectIdentifier(current) == connectionID else { return }
+                if status == .connected {
+                    self.internalStopExpectedUntil = nil
+                } else if self.isInternalStopPending {
+                    // Teardown we issued ourselves after a start timeout: keep the `.failed` phase
+                    // (and its message) instead of flapping through `.disconnecting`, and never
+                    // report it as a user disconnect.
+                    if status == .disconnected || status == .invalid {
+                        self.internalStopExpectedUntil = nil
+                        self.syncPhase(from: status)
+                    } else if status == .disconnecting, case .failed = self.phase {
+                        // Swallow: the failure is already on screen.
+                    } else {
+                        self.syncPhase(from: status)
+                    }
+                    return
+                }
                 if status == .disconnected,
                    !self.isStartingInternally,
                    !self.isStoppingInternally,
@@ -631,6 +768,7 @@ public final class TunnelController {
         runtimeFingerprint: String? = nil
     ) async throws -> TunnelHandshakeResponse? {
         if backend.phase.isConnected {
+            var unconfirmedReason = "隧道扩展未返回重载结果"
             do {
                 if let data = try await backend.sendMessage(
                     .reloadConfig(
@@ -655,10 +793,34 @@ public final class TunnelController {
                 if case .reloadFailed = error {
                     throw error
                 }
-                // Transport / IPC timeout (.invalidIPCResponse / .invalidProviderSession) -> fall through to startTunnel.
+                // Transport / IPC timeout (.invalidIPCResponse / .invalidProviderSession).
+                unconfirmedReason = error.localizedDescription
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                // If IPC failed because the extension stopped, fall through to fresh start.
+                unconfirmedReason = error.localizedDescription
             }
+
+            // The reload outcome is unknown. While the session is still connected a fresh
+            // `startTunnel` would return immediately ("already connected") and report a success that
+            // never happened, so ask the extension what it is actually running instead.
+            if backend.phase.isConnected {
+                let confirmed = try? await requestHandshake()
+                if let confirmed,
+                   Self.handshake(confirmed, confirmsScenarioID: scenarioID, runtimeFingerprint: runtimeFingerprint) {
+                    activeScenarioID = scenarioID
+                    await backend.persistConfigurationSnapshot(
+                        singBoxJSON: singBoxJSON,
+                        scenarioID: scenarioID,
+                        runtimeFingerprint: runtimeFingerprint
+                    )
+                    return confirmed
+                }
+                if backend.phase.isConnected {
+                    throw TunnelControllerError.reloadUnconfirmed(unconfirmedReason)
+                }
+            }
+            // The session went away in the meantime -> fall through to a fresh start.
         }
 
         do {
@@ -725,6 +887,76 @@ public final class TunnelController {
         if phase.isConnected {
             _ = try? await backend.sendMessage(.wake)
         }
+    }
+
+    /// True when `handshake` reports exactly the requested scenario and (when both sides carry one)
+    /// runtime fingerprint. A handshake without a fingerprint can only confirm the scenario.
+    public nonisolated static func handshake(
+        _ handshake: TunnelHandshakeResponse,
+        confirmsScenarioID scenarioID: String,
+        runtimeFingerprint: String?
+    ) -> Bool {
+        let runningScenario = handshake.scenarioID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !runningScenario.isEmpty, runningScenario != scenarioID {
+            return false
+        }
+        let runningFingerprint = handshake.runtimeFingerprint ?? ""
+        let expectedFingerprint = runtimeFingerprint ?? ""
+        if !expectedFingerprint.isEmpty {
+            // A reload we cannot positively confirm must not be reported as applied.
+            return runningFingerprint == expectedFingerprint
+        }
+        return !runningScenario.isEmpty
+    }
+
+    /// After a live hot switch, hands the freshly compiled configuration to the running extension so
+    /// its handshake fingerprint and sealed cold-start snapshot match what is running, WITHOUT
+    /// reloading the service. Also refreshes the iOS / tvOS shared start envelope.
+    @discardableResult
+    public func updateRuntimeEnvelope(
+        singBoxJSON: String,
+        scenarioID: String,
+        runtimeFingerprint: String?
+    ) async throws -> TunnelHandshakeResponse? {
+        guard backend.phase.isConnected else {
+            throw TunnelControllerError.envelopeUpdateFailed("隧道未连接")
+        }
+        let data: Data?
+        do {
+            data = try await backend.sendMessage(
+                .updateEnvelope(
+                    singBoxJSON: singBoxJSON,
+                    scenarioID: scenarioID,
+                    runtimeFingerprint: runtimeFingerprint
+                )
+            )
+        } catch {
+            throw TunnelControllerError.envelopeUpdateFailed(error.localizedDescription)
+        }
+        guard let data,
+              let response = try? JSONDecoder().decode(TunnelReloadResponse.self, from: data) else {
+            // Includes extensions that predate this message and answer with nil.
+            throw TunnelControllerError.envelopeUpdateFailed("隧道扩展未确认")
+        }
+        guard response.ok else {
+            throw TunnelControllerError.envelopeUpdateFailed(response.error ?? "未知错误")
+        }
+        await backend.persistConfigurationSnapshot(
+            singBoxJSON: singBoxJSON,
+            scenarioID: scenarioID,
+            runtimeFingerprint: runtimeFingerprint
+        )
+        return try? await requestHandshake()
+    }
+
+    /// Asks the system why the tunnel session last stopped. See `TunnelLastDisconnectProbe`.
+    public func probeLastDisconnect() async -> TunnelLastDisconnectProbe {
+        await backend.probeLastDisconnect()
+    }
+
+    /// See `TunnelBackendControlling.clearPendingStartSnapshot()`.
+    public func clearPendingStartSnapshot() async {
+        await backend.clearPendingStartSnapshot()
     }
 
     public func persistConfigurationSnapshot(

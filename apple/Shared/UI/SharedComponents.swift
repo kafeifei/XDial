@@ -211,16 +211,39 @@ public enum XDialTheme {
 public struct PendingRuntimeChangesBanner: View {
     public let compact: Bool
     public let isApplying: Bool
+    /// Names to spell out when applying also switches scenarios (`AppStore.pendingScenarioSwitch`).
+    public let scenarioSwitch: (running: String, target: String)?
+    /// Why the saved configuration cannot be applied (`AppStore.pendingRuntimeChangesError`).
+    public let errorMessage: String?
     public let onApply: () -> Void
 
     public init(
         compact: Bool = false,
         isApplying: Bool = false,
+        scenarioSwitch: (running: String, target: String)? = nil,
+        errorMessage: String? = nil,
         onApply: @escaping () -> Void
     ) {
         self.compact = compact
         self.isApplying = isApplying
+        self.scenarioSwitch = scenarioSwitch
+        self.errorMessage = errorMessage
         self.onApply = onApply
+    }
+
+    private var trimmedErrorMessage: String? {
+        let trimmed = (errorMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var title: String {
+        if trimmedErrorMessage != nil {
+            return "配置已保存，但当前无法应用"
+        }
+        if let scenarioSwitch {
+            return "当前运行的是「\(scenarioSwitch.running)」，应用后切到「\(scenarioSwitch.target)」"
+        }
+        return "配置已保存，运行中的隧道还在用旧配置"
     }
 
     public var body: some View {
@@ -230,16 +253,27 @@ public struct PendingRuntimeChangesBanner: View {
                 .foregroundStyle(XDialTheme.connecting)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("配置已保存，当前连接尚未生效")
+                Text(title)
                     .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(compact ? 2 : nil)
 
-                if !compact {
-                    Text("点击立即重编译并热重载至运行中的隧道")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if let trimmedErrorMessage {
+                    Text(trimmedErrorMessage)
+                        .font(compact ? .caption2 : .caption)
+                        .foregroundStyle(XDialTheme.failed)
+                        .lineLimit(compact ? 3 : nil)
                 }
+
+                // Applying is a full engine reload, not a seamless switch: say what it costs.
+                Text(
+                    trimmedErrorMessage == nil
+                        ? "应用会重载整条隧道，现有连接会短暂中断"
+                        : "隧道仍按旧配置运行；修正上面的问题后再应用"
+                )
+                    .font(compact ? .caption2 : .caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(compact ? 2 : nil)
             }
 
             Spacer(minLength: 8)
@@ -529,7 +563,10 @@ public struct OpenConnectAuthSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var fieldValues: [String: String] = [:]
     @State private var browserCallbackURL: String = ""
-    @State private var manualWebvpnCookie: String = ""
+    /// Manually entered cookie values, keyed by the exact cookie name the server asked for.
+    @State private var manualCookieValues: [String: String] = [:]
+    /// Manually entered response-header values, keyed by the header name the server asked for.
+    @State private var manualHeaderValues: [String: String] = [:]
     @State private var isSubmitting = false
     @State private var submittedChallengeID: String?
     @State private var errorMessage: String?
@@ -578,22 +615,72 @@ public struct OpenConnectAuthSheet: View {
         browserCallbackURL.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var normalizedWebvpnCookie: String {
-        var raw = manualWebvpnCookie.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.lowercased().hasPrefix("webvpn=") {
-            raw = String(raw.dropFirst("webvpn=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return raw
-    }
-
     private var isAwaitingNextStep: Bool {
         submittedChallengeID == challenge.id
+    }
+
+    /// Accepts a bare value as well as a pasted `name=value; Path=/` fragment.
+    private static func normalizedPairValue(_ raw: String, name: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerPrefixes = ["\(name.lowercased())=", "\(name.lowercased()):"]
+        for prefix in lowerPrefixes where value.lowercased().hasPrefix(prefix) {
+            value = String(value.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let semicolon = value.firstIndex(of: ";") {
+                value = String(value[..<semicolon]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            break
+        }
+        return value
+    }
+
+    private func manualCookieEntries(for browser: OpenConnectBrowserRequestSnapshot) -> [(name: String, value: String)] {
+        browser.cookieNames.compactMap { name in
+            let value = Self.normalizedPairValue(manualCookieValues[name] ?? "", name: name)
+            return value.isEmpty ? nil : (name, value)
+        }
+    }
+
+    private func manualHeaderEntries(for browser: OpenConnectBrowserRequestSnapshot) -> [(name: String, value: String)] {
+        browser.headerNames.compactMap { name in
+            let value = Self.normalizedPairValue(manualHeaderValues[name] ?? "", name: name)
+            return value.isEmpty ? nil : (name, value)
+        }
+    }
+
+    private var hasManualBrowserInput: Bool {
+        guard let browser = challenge.browserRequest else {
+            return false
+        }
+        switch browser.completionMode {
+        case .callback:
+            return !trimmedBrowserCallbackURL.isEmpty
+        case .cookies:
+            return !manualCookieEntries(for: browser).isEmpty
+        case .headers:
+            return !manualHeaderEntries(for: browser).isEmpty
+        case .unsupported:
+            return false
+        }
+    }
+
+    /// Shapes the manual input exactly the way upstream validates the request's completion mode.
+    private func manualBrowserResult(for browser: OpenConnectBrowserRequestSnapshot) throws -> OpenConnectBrowserAuthResult {
+        switch browser.completionMode {
+        case .callback:
+            return try browser.callbackResult(redirectURL: trimmedBrowserCallbackURL)
+        case .cookies:
+            return try browser.cookieResult(cookies: manualCookieEntries(for: browser))
+        case .headers:
+            return try browser.headerResult(headers: manualHeaderEntries(for: browser))
+        case .unsupported:
+            throw OpenConnectBrowserAuthError.unsupportedRequest
+        }
     }
 
     private var canSubmit: Bool {
         if isSubmitting || isAwaitingNextStep { return false }
         if isBrowserOnlyChallenge {
-            return !trimmedBrowserCallbackURL.isEmpty || !normalizedWebvpnCookie.isEmpty
+            return hasManualBrowserInput
         }
         return true
     }
@@ -626,7 +713,7 @@ public struct OpenConnectAuthSheet: View {
                 if let browser = challenge.browserRequest {
                     Section("SSO 浏览器认证") {
                         #if os(tvOS)
-                        Text("Apple TV 无内置浏览器，请用手机扫码查看认证地址，或在电脑/手机端完成获取 Cookie 后填入配置")
+                        Text("Apple TV 没有浏览器：请用手机扫码打开认证地址完成登录，再把下面要求的内容填回这里。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
 
@@ -647,13 +734,8 @@ public struct OpenConnectAuthSheet: View {
                         Text(browser.url)
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
-
-                        TextField("回调 Final URL", text: $browserCallbackURL)
-                            .autocorrectionDisabled()
-                        SecureField("webvpn Cookie（可选）", text: $manualWebvpnCookie)
-                            .autocorrectionDisabled()
                         #else
-                        Text("推荐使用内置安全网页完成 SSO 登录，系统将自动捕获 Cookie 与回调地址；也可使用系统浏览器并粘贴回调地址或 webvpn Cookie。")
+                        Text("推荐使用内置安全网页完成 SSO 登录，登录结果会被自动提交；也可以在系统浏览器里完成后，手动填写下面的内容。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
 
@@ -662,7 +744,7 @@ public struct OpenConnectAuthSheet: View {
                             Button {
                                 showEmbeddedWebAuth = true
                             } label: {
-                                Label("内置安全网页登录（自动捕获 Cookie 与回调）", systemImage: "lock.shield")
+                                Label("内置安全网页登录（自动提交登录结果）", systemImage: "lock.shield")
                             }
                             .buttonStyle(.borderedProminent)
                             #endif
@@ -673,18 +755,9 @@ public struct OpenConnectAuthSheet: View {
                                 Label("在系统浏览器中打开", systemImage: "safari")
                             }
                         }
-
-                        TextField("回调 Final URL", text: $browserCallbackURL)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
-                        SecureField("webvpn Cookie（外部浏览器可选）", text: $manualWebvpnCookie)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .autocorrectionDisabled()
                         #endif
+
+                        manualBrowserEntry(for: browser)
                     }
                 }
 
@@ -740,10 +813,10 @@ public struct OpenConnectAuthSheet: View {
                     OpenConnectEmbeddedWebAuthSheet(
                         authURL: authURL,
                         browserRequest: browser,
-                        onCaptured: { finalURL, cookies in
+                        onCaptured: { result in
                             showEmbeddedWebAuth = false
                             Task {
-                                await submitCapturedBrowserAuth(finalURL: finalURL, cookies: cookies)
+                                await submitCapturedBrowserAuth(result)
                             }
                         }
                     )
@@ -755,6 +828,56 @@ public struct OpenConnectAuthSheet: View {
         .frame(minWidth: 440, minHeight: 380)
         #endif
         .xdialOpaqueSheetSurface()
+    }
+
+    /// Manual completion fields. What the server accepts depends on the request's completion mode,
+    /// so only the inputs that mode can use are offered, under the names the server asked for.
+    @ViewBuilder
+    private func manualBrowserEntry(for browser: OpenConnectBrowserRequestSnapshot) -> some View {
+        switch browser.completionMode {
+        case .callback:
+            Text("登录完成后浏览器会跳转到以 \(browser.callbackURLPrefixes.joined(separator: " 或 ")) 开头的地址，把完整地址粘贴到这里。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("回调地址", text: $browserCallbackURL)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .autocorrectionDisabled()
+        case .cookies:
+            Text("登录完成后，从浏览器里取出下列 Cookie 的值填入。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(browser.cookieNames, id: \.self) { name in
+                SecureField("Cookie：\(name)", text: manualPairBinding($manualCookieValues, name: name))
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+            }
+        case .headers:
+            Text("登录完成后，从最终页面的响应头里取出下列任意一项的值填入（至少一项）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(browser.headerNames, id: \.self) { name in
+                SecureField("响应头：\(name)", text: manualPairBinding($manualHeaderValues, name: name))
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+            }
+        case .unsupported:
+            Text("服务端下发的浏览器认证请求不完整，无法手动完成；请取消后重新连接。")
+                .font(.caption)
+                .foregroundStyle(XDialTheme.failed)
+        }
+    }
+
+    private func manualPairBinding(_ storage: Binding<[String: String]>, name: String) -> Binding<String> {
+        Binding<String>(
+            get: { storage.wrappedValue[name] ?? "" },
+            set: { storage.wrappedValue[name] = $0 }
+        )
     }
 
     @ViewBuilder
@@ -787,7 +910,8 @@ public struct OpenConnectAuthSheet: View {
         if resetExisting {
             fieldValues = [:]
             browserCallbackURL = ""
-            manualWebvpnCookie = ""
+            manualCookieValues = [:]
+            manualHeaderValues = [:]
             errorMessage = nil
             #if canImport(WebKit) && !os(tvOS)
             didAutoPresentWebAuth = false
@@ -814,6 +938,7 @@ public struct OpenConnectAuthSheet: View {
         if !didAutoPresentWebAuth,
            isBrowserOnlyChallenge,
            let browser = challenge.browserRequest,
+           browser.completionMode != .unsupported,
            URL(string: browser.url) != nil
         {
             didAutoPresentWebAuth = true
@@ -838,17 +963,11 @@ public struct OpenConnectAuthSheet: View {
         defer { isSubmitting = false }
         errorMessage = nil
         do {
-            if let browser = challenge.browserRequest,
-               (!trimmedBrowserCallbackURL.isEmpty || !normalizedWebvpnCookie.isEmpty) {
-                let resolvedFinalURL = !trimmedBrowserCallbackURL.isEmpty
-                    ? trimmedBrowserCallbackURL
-                    : (browser.finalURL.isEmpty ? browser.url : browser.finalURL)
-                let cookies: [(String, String)] = normalizedWebvpnCookie.isEmpty
-                    ? []
-                    : [("webvpn", normalizedWebvpnCookie)]
-                try await onSubmitBrowserAuth(resolvedFinalURL, cookies, [])
+            if let browser = challenge.browserRequest, hasManualBrowserInput {
+                let result = try manualBrowserResult(for: browser)
+                try await onSubmitBrowserAuth(result.finalURL, result.cookieTuples, result.headerTuples)
             } else if isBrowserOnlyChallenge {
-                errorMessage = "请先完成 SSO 登录，或输入回调 Final URL / webvpn Cookie"
+                errorMessage = "请先完成 SSO 登录，或按上面的说明手动填写登录结果"
                 return
             } else {
                 try await onSubmitForm(fieldValues)
@@ -861,14 +980,13 @@ public struct OpenConnectAuthSheet: View {
     }
 
     #if canImport(WebKit) && !os(tvOS)
-    private func submitCapturedBrowserAuth(finalURL: String, cookies: [(String, String)]) async {
+    private func submitCapturedBrowserAuth(_ result: OpenConnectBrowserAuthResult) async {
         let activeChallengeID = challenge.id
-        browserCallbackURL = finalURL
         isSubmitting = true
         defer { isSubmitting = false }
         errorMessage = nil
         do {
-            try await onSubmitBrowserAuth(finalURL, cookies, [])
+            try await onSubmitBrowserAuth(result.finalURL, result.cookieTuples, result.headerTuples)
             markSubmittedAndScheduleUnlockFallback(for: activeChallengeID)
         } catch {
             submittedChallengeID = nil
@@ -882,7 +1000,7 @@ public struct OpenConnectAuthSheet: View {
 private struct OpenConnectEmbeddedWebAuthSheet: View {
     let authURL: URL
     let browserRequest: OpenConnectBrowserRequestSnapshot
-    let onCaptured: (String, [(String, String)]) -> Void
+    let onCaptured: (OpenConnectBrowserAuthResult) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var isLoading = true
@@ -970,7 +1088,7 @@ private struct OpenConnectWebView: NSViewRepresentable {
     let onLoadingChanged: (Bool) -> Void
     let onURLChanged: (String) -> Void
     let onNavigationError: (String?) -> Void
-    let onCaptured: (String, [(String, String)]) -> Void
+    let onCaptured: (OpenConnectBrowserAuthResult) -> Void
 
     func makeCoordinator() -> OpenConnectWebViewCoordinator {
         OpenConnectWebViewCoordinator(
@@ -1005,7 +1123,7 @@ private struct OpenConnectWebView: UIViewRepresentable {
     let onLoadingChanged: (Bool) -> Void
     let onURLChanged: (String) -> Void
     let onNavigationError: (String?) -> Void
-    let onCaptured: (String, [(String, String)]) -> Void
+    let onCaptured: (OpenConnectBrowserAuthResult) -> Void
 
     func makeCoordinator() -> OpenConnectWebViewCoordinator {
         OpenConnectWebViewCoordinator(
@@ -1034,19 +1152,23 @@ private struct OpenConnectWebView: UIViewRepresentable {
 }
 #endif
 
+/// Drives the embedded login page and reports a result shaped for the request's completion mode
+/// (see `OpenConnectBrowserRequestSnapshot.completionMode`): upstream rejects anything else.
 @MainActor
 private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
     private let authURL: URL
     private let browserRequest: OpenConnectBrowserRequestSnapshot
+    private let completionMode: OpenConnectBrowserCompletionMode
     private let onLoadingChanged: (Bool) -> Void
     private let onURLChanged: (String) -> Void
     private let onNavigationError: (String?) -> Void
-    private let onCaptured: (String, [(String, String)]) -> Void
+    private let onCaptured: (OpenConnectBrowserAuthResult) -> Void
 
     private weak var webView: WKWebView?
     private weak var cookieStore: WKHTTPCookieStore?
     private var lastReloadToken: UUID?
     private var hasCompleted = false
+    private var capturedHeaders: [String: String] = [:]
 
     init(
         authURL: URL,
@@ -1054,10 +1176,11 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
         onLoadingChanged: @escaping (Bool) -> Void,
         onURLChanged: @escaping (String) -> Void,
         onNavigationError: @escaping (String?) -> Void,
-        onCaptured: @escaping (String, [(String, String)]) -> Void
+        onCaptured: @escaping (OpenConnectBrowserAuthResult) -> Void
     ) {
         self.authURL = authURL
         self.browserRequest = browserRequest
+        self.completionMode = browserRequest.completionMode
         self.onLoadingChanged = onLoadingChanged
         self.onURLChanged = onURLChanged
         self.onNavigationError = onNavigationError
@@ -1109,9 +1232,7 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
         guard let urlString = webView.url?.absoluteString else { return }
         onURLChanged(urlString)
-        if matchesCallbackPrefix(urlString) {
-            triggerCompletion(finalURLString: urlString)
-        }
+        completeWithCallbackIfMatching(urlString)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -1120,12 +1241,11 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
         let urlString = webView.url?.absoluteString ?? ""
         if !urlString.isEmpty {
             onURLChanged(urlString)
-            if matchesCallbackPrefix(urlString) {
-                triggerCompletion(finalURLString: urlString)
+            if completeWithCallbackIfMatching(urlString) {
                 return
             }
         }
-        evaluateCurrentCookies(currentURLString: urlString)
+        evaluateCurrentCookies()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1159,9 +1279,33 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
             return .allow
         }
         onURLChanged(urlString)
-        if matchesCallbackPrefix(urlString) {
-            triggerCompletion(finalURLString: urlString)
+        if completeWithCallbackIfMatching(urlString) {
+            // The callback target (often a loopback address nobody listens on) is never loaded.
             return .cancel
+        }
+        return .allow
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse
+    ) async -> WKNavigationResponsePolicy {
+        if completionMode == .headers,
+           !hasCompleted,
+           let httpResponse = navigationResponse.response as? HTTPURLResponse {
+            var foundRequestedHeader = false
+            for requested in browserRequest.headerNames {
+                if let value = httpResponse.value(forHTTPHeaderField: requested), !value.isEmpty {
+                    capturedHeaders[requested] = value
+                    foundRequestedHeader = true
+                }
+            }
+            if foundRequestedHeader,
+               let result = try? browserRequest.headerResult(
+                   headers: capturedHeaders.map { (name: $0.key, value: $0.value) }
+               ) {
+                finish(result)
+            }
         }
         return .allow
     }
@@ -1169,105 +1313,57 @@ private final class OpenConnectWebViewCoordinator: NSObject, WKNavigationDelegat
     nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
         Task { @MainActor [weak self] in
             guard let self, !self.hasCompleted else { return }
-            let urlString = self.webView?.url?.absoluteString ?? ""
-            self.evaluateCurrentCookies(currentURLString: urlString)
+            self.evaluateCurrentCookies()
         }
     }
 
-    private func matchesCallbackPrefix(_ urlString: String) -> Bool {
-        let lower = urlString.lowercased()
-        return browserRequest.callbackURLPrefixes.contains { prefix in
-            !prefix.isEmpty && lower.hasPrefix(prefix.lowercased())
+    /// Callback mode: the redirect target alone is the result. Cookies and headers are not sent
+    /// (upstream rejects a callback response that carries any).
+    @discardableResult
+    private func completeWithCallbackIfMatching(_ urlString: String) -> Bool {
+        guard completionMode == .callback, !hasCompleted,
+              let result = try? browserRequest.callbackResult(redirectURL: urlString) else {
+            return false
         }
+        finish(result)
+        return true
     }
 
-    private func evaluateCurrentCookies(currentURLString: String) {
-        guard !hasCompleted, let cookieStore else { return }
+    /// Cookie mode: an "early" cookie (the SSO error cookie) ends the flow at once with an empty
+    /// final URL; otherwise the flow completes once every requested cookie is present, and reports
+    /// the server-mandated final URL verbatim together with exactly those cookies.
+    private func evaluateCurrentCookies() {
+        guard completionMode == .cookies, !hasCompleted, let cookieStore else { return }
         Task { @MainActor [weak self] in
             guard let self, !self.hasCompleted else { return }
-            let cookies = await cookieStore.allCookies()
-            if self.shouldCompleteWithCookies(cookies) {
-                let resolvedURL = currentURLString.isEmpty
-                    ? (self.browserRequest.finalURL.isEmpty ? self.authURL.absoluteString : self.browserRequest.finalURL)
-                    : currentURLString
-                self.finish(finalURLString: resolvedURL, cookies: cookies)
+            let supplied = self.prioritizedCookiePairs(await cookieStore.allCookies())
+            guard !self.hasCompleted else { return }
+            if let early = self.browserRequest.earlyCookieResult(cookies: supplied) {
+                self.finish(early)
+            } else if let result = try? self.browserRequest.cookieResult(cookies: supplied) {
+                self.finish(result)
             }
         }
     }
 
-    private func triggerCompletion(finalURLString: String) {
-        guard !hasCompleted else { return }
-        guard let cookieStore else {
-            finish(finalURLString: finalURLString, cookies: [])
-            return
+    /// Non-empty cookies, those scoped to the gateway (final URL host, else the login host) first, so
+    /// a same-named cookie of an identity provider never shadows the gateway's own.
+    private func prioritizedCookiePairs(_ cookies: [HTTPCookie]) -> [(name: String, value: String)] {
+        let gatewayHost = (URL(string: browserRequest.finalURL)?.host ?? authURL.host)?.lowercased()
+        func matchesGateway(_ cookie: HTTPCookie) -> Bool {
+            guard let gatewayHost else { return false }
+            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            return !domain.isEmpty && (gatewayHost == domain || gatewayHost.hasSuffix("." + domain))
         }
-        Task { @MainActor [weak self] in
-            guard let self, !self.hasCompleted else { return }
-            let cookies = await cookieStore.allCookies()
-            self.finish(finalURLString: finalURLString, cookies: cookies)
-        }
+        let nonEmpty = cookies.filter { !$0.value.isEmpty }
+        let ordered = nonEmpty.filter(matchesGateway) + nonEmpty.filter { !matchesGateway($0) }
+        return ordered.map { (name: $0.name, value: $0.value) }
     }
 
-    private func shouldCompleteWithCookies(_ cookies: [HTTPCookie]) -> Bool {
-        let presentNames = Set(
-            cookies
-                .filter { !$0.value.isEmpty }
-                .map { $0.name.lowercased() }
-        )
-        guard !presentNames.isEmpty else { return false }
-
-        let earlyNames = Set(browserRequest.earlyCookieNames.map { $0.lowercased() }.filter { !$0.isEmpty })
-        if !earlyNames.isEmpty && !earlyNames.isDisjoint(with: presentNames) {
-            return true
-        }
-
-        if browserRequest.callbackURLPrefixes.isEmpty {
-            let requiredNames = Set(browserRequest.cookieNames.map { $0.lowercased() }.filter { !$0.isEmpty })
-            if !requiredNames.isEmpty && requiredNames.isSubset(of: presentNames) {
-                return true
-            }
-            if presentNames.contains("webvpn") {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    private func finish(finalURLString: String, cookies: [HTTPCookie]) {
+    private func finish(_ result: OpenConnectBrowserAuthResult) {
         guard !hasCompleted else { return }
         hasCompleted = true
-        let captured = extractCapturedCookies(from: cookies, finalURLString: finalURLString)
-        onCaptured(finalURLString, captured)
-    }
-
-    private func extractCapturedCookies(from cookies: [HTTPCookie], finalURLString: String) -> [(String, String)] {
-        let allowedNames = Set(
-            (browserRequest.cookieNames + browserRequest.earlyCookieNames)
-                .map { $0.lowercased() }
-                .filter { !$0.isEmpty }
-        )
-        let targetHost = (URL(string: finalURLString)?.host ?? authURL.host)?.lowercased()
-
-        let filtered = cookies.filter { cookie in
-            guard !cookie.value.isEmpty else { return false }
-            if !allowedNames.isEmpty {
-                return allowedNames.contains(cookie.name.lowercased())
-            }
-            guard let targetHost else { return true }
-            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            guard !domain.isEmpty else { return true }
-            return targetHost == domain || targetHost.hasSuffix("." + domain)
-        }
-
-        var seen = Set<String>()
-        var deduplicated: [(String, String)] = []
-        for cookie in filtered {
-            if seen.insert(cookie.name).inserted {
-                deduplicated.append((cookie.name, cookie.value))
-            }
-        }
-        return deduplicated
+        onCaptured(result)
     }
 }
 #endif
@@ -1312,6 +1408,15 @@ public struct TailscaleStatusSheet: View {
         liveSnapshotProvider?() ?? initialSnapshot
     }
 
+    /// False when a live provider was supplied and it has nothing any more (tunnel down, command
+    /// stream gone). What is shown then is the last known state and every action would fail.
+    private var hasLiveSnapshot: Bool {
+        guard let liveSnapshotProvider else {
+            return true
+        }
+        return liveSnapshotProvider() != nil
+    }
+
     private var exitNodeOptions: [TailscalePeerSnapshot] {
         currentSnapshot.peers.filter(\.isExitNodeOption)
     }
@@ -1319,6 +1424,17 @@ public struct TailscaleStatusSheet: View {
     public var body: some View {
         NavigationStack {
             List {
+                if !hasLiveSnapshot {
+                    Section {
+                        Label(
+                            "隧道未连接或状态流已断开：下面是最后一次获取到的状态，出口节点切换与退出登录暂不可用。",
+                            systemImage: "wifi.exclamationmark"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
                 Section("节点状态") {
                     LabeledContent("端点", value: currentSnapshot.endpointTag)
                     LabeledContent("状态", value: currentSnapshot.stateText.isEmpty ? currentSnapshot.backendState : currentSnapshot.stateText)
@@ -1387,6 +1503,7 @@ public struct TailscaleStatusSheet: View {
                                 }
                             }
                         }
+                        .disabled(!hasLiveSnapshot)
 
                         ForEach(exitNodeOptions) { peer in
                             Button {
@@ -1408,6 +1525,7 @@ public struct TailscaleStatusSheet: View {
                                     }
                                 }
                             }
+                            .disabled(!hasLiveSnapshot)
                         }
                     }
                 }
@@ -1418,6 +1536,7 @@ public struct TailscaleStatusSheet: View {
                     } label: {
                         Text("退出当前 Tailscale 登录")
                     }
+                    .disabled(!hasLiveSnapshot)
                 }
 
                 if let actionError {
@@ -1461,6 +1580,10 @@ public struct TailscaleStatusSheet: View {
 
     private func selectExitNode(_ stableID: String) async {
         actionError = nil
+        guard hasLiveSnapshot else {
+            actionError = "隧道未连接，无法切换出口节点"
+            return
+        }
         do {
             try await onSelectExitNode(stableID)
         } catch {

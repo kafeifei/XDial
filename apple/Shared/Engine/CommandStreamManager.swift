@@ -39,6 +39,8 @@ public final class CommandStreamManager {
     public private(set) var lastError: String?
     public var onConnected: (@MainActor () -> Void)?
     public var onUnexpectedDisconnect: (@MainActor () -> Void)?
+    /// Called with the new list whenever `openConnectEndpoints` changes (status update, teardown).
+    public var onOpenConnectEndpointsChanged: (@MainActor ([OpenConnectRuntimeSnapshot]) -> Void)?
 
     private static let setupLock = NSLock()
 
@@ -62,9 +64,10 @@ public final class CommandStreamManager {
     public func connectAndAwaitReadiness(
         handshake: TunnelHandshakeResponse,
         expectsGroups: Bool = false,
-        timeout: TimeInterval = 1.2
+        timeout: TimeInterval = 1.2,
+        preservingPendingAuthentication: Bool = false
     ) async {
-        connect(handshake: handshake)
+        connect(handshake: handshake, preservingPendingAuthentication: preservingPendingAuthentication)
         #if canImport(Libbox)
         guard commandClient != nil, !isManuallyDisconnecting else {
             return
@@ -87,14 +90,43 @@ public final class CommandStreamManager {
         #endif
     }
 
-    public func connect(handshake: TunnelHandshakeResponse) {
-        disconnect()
-        #if os(macOS)
-        let hasValidEndpoint = handshake.commandPort > 0 && !handshake.commandSecret.isEmpty
+    /// Port 0 means "unix socket at `<base path>/command.sock`" to libbox. Only iOS can use that:
+    /// on macOS host and system extension do not share the directory, and on tvOS the base path
+    /// (`<group container>/Library/Caches`) makes the socket path longer than `sun_path` allows.
+    /// The tunnel extension applies the same rule when it allocates the port.
+    nonisolated static var platformAllowsUnixSocketFallback: Bool {
+        #if os(iOS)
+        return true
         #else
-        let hasValidEndpoint = handshake.commandPort >= 0 && !handshake.commandSecret.isEmpty
+        return false
         #endif
-        guard hasValidEndpoint else {
+    }
+
+    /// Whether a handshake describes a command server this host can attach to.
+    nonisolated static func isUsableCommandEndpoint(
+        port: Int,
+        secret: String,
+        allowsUnixSocketFallback: Bool
+    ) -> Bool {
+        guard !secret.isEmpty else {
+            return false
+        }
+        return allowsUnixSocketFallback ? port >= 0 : port > 0
+    }
+
+    /// - Parameter preservingPendingAuthentication: pass `true` when re-attaching to the SAME running
+    ///   service (stream dropped, app returned to the foreground). Re-subscribing makes upstream
+    ///   resend the current endpoint status including the very same pending challenge (sing-box
+    ///   `subscribeEndpointStatus`), so an on-screen auth challenge is kept until the first fresh
+    ///   snapshot replaces it. Pass `false` after a start or reload: the service was rebuilt and every
+    ///   earlier challenge is void.
+    public func connect(handshake: TunnelHandshakeResponse, preservingPendingAuthentication: Bool = false) {
+        teardown(preservingPendingAuthentication: preservingPendingAuthentication)
+        guard Self.isUsableCommandEndpoint(
+            port: handshake.commandPort,
+            secret: handshake.commandSecret,
+            allowsUnixSocketFallback: Self.platformAllowsUnixSocketFallback
+        ) else {
             return
         }
         isManuallyDisconnecting = false
@@ -177,7 +209,42 @@ public final class CommandStreamManager {
         #endif
     }
 
+    /// Tears the command streams down and clears every runtime snapshot. Use when the tunnel itself
+    /// is going away.
     public func disconnect() {
+        teardown(preservingPendingAuthentication: false)
+    }
+
+    /// Tears the command streams down because the host is going to the background or the stream is
+    /// being re-established, while the tunnel keeps running. OpenConnect endpoints that are waiting
+    /// for interactive authentication keep their snapshot so the auth sheet (and whatever the user
+    /// already typed) survives a trip to an authenticator app.
+    public func suspendPreservingPendingAuthentication() {
+        teardown(preservingPendingAuthentication: true)
+    }
+
+    /// True while at least one retained or live OpenConnect endpoint is waiting for authentication.
+    public var hasPendingOpenConnectChallenge: Bool {
+        openConnectEndpoints.contains { $0.authChallenge != nil }
+    }
+
+    func replaceOpenConnectSnapshotsForTesting(_ snapshots: [OpenConnectRuntimeSnapshot]) {
+        setOpenConnectEndpoints(snapshots)
+    }
+
+    private func setOpenConnectEndpoints(_ snapshots: [OpenConnectRuntimeSnapshot]) {
+        guard openConnectEndpoints != snapshots else {
+            return
+        }
+        openConnectEndpoints = snapshots
+        onOpenConnectEndpointsChanged?(snapshots)
+    }
+
+    func replaceTailscaleSnapshotsForTesting(_ snapshots: [TailscaleRuntimeSnapshot]) {
+        tailscaleEndpoints = snapshots
+    }
+
+    private func teardown(preservingPendingAuthentication: Bool) {
         isManuallyDisconnecting = true
         activeConnectionID = UUID()
 
@@ -210,7 +277,11 @@ public final class CommandStreamManager {
         traffic = RuntimeTrafficSnapshot()
         groups = []
         tailscaleEndpoints = []
-        openConnectEndpoints = []
+        if preservingPendingAuthentication {
+            setOpenConnectEndpoints(openConnectEndpoints.filter { $0.authChallenge != nil })
+        } else {
+            setOpenConnectEndpoints([])
+        }
         flushAllReadinessWaiters()
     }
 
@@ -439,8 +510,8 @@ public final class CommandStreamManager {
     }
 
     fileprivate func updateOpenConnect(_ snapshots: [OpenConnectRuntimeSnapshot], connectionID: UUID) {
-        guard connectionID == activeConnectionID, !isManuallyDisconnecting, openConnectEndpoints != snapshots else { return }
-        openConnectEndpoints = snapshots
+        guard connectionID == activeConnectionID, !isManuallyDisconnecting else { return }
+        setOpenConnectEndpoints(snapshots)
     }
 
     fileprivate func recordStreamError(_ message: String, connectionID: UUID) {

@@ -96,15 +96,45 @@ public final class HostSingleInstanceLock: @unchecked Sendable {
     }
 }
 
+/// What macOS currently reports for the main-app login item (`SMAppService.Status` without the framework dependency).
+public enum LaunchAtLoginStatus: Sendable, Equatable {
+    case notRegistered
+    case enabled
+    /// Registered, but the user still has to allow it under System Settings → Login Items.
+    case requiresApproval
+    case notFound
+}
+
 /// Manages macOS Login Item registration via `SMAppService.mainApp`.
 @MainActor
 public enum LaunchAtLoginController {
+    /// The live system state; the user can change it in System Settings at any time, so never cache it across activations.
+    public static var status: LaunchAtLoginStatus {
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            return .enabled
+        case .requiresApproval:
+            return .requiresApproval
+        case .notFound:
+            return .notFound
+        case .notRegistered:
+            return .notRegistered
+        @unknown default:
+            return .notRegistered
+        }
+    }
+
     public static var isEnabled: Bool {
         SMAppService.mainApp.status == .enabled
     }
 
     public static var requiresApproval: Bool {
         SMAppService.mainApp.status == .requiresApproval
+    }
+
+    /// Opens System Settings → General → Login Items so the user can approve or review the login item.
+    public static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     public static func setEnabled(_ enabled: Bool) throws {

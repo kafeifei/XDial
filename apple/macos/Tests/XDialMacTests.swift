@@ -1108,6 +1108,116 @@ final class LibboxCommandStreamE2ETests: XCTestCase {
 }
 
 final class RealLibboxCoreBridgeContractTests: XCTestCase {
+    /// Reproduces the "delete a source whose groups are nested in the user's own groups" failure
+    /// against the real Go validator: the library the old cascade produced is rejected, the one the
+    /// current cascade produces is accepted (`saveLibrary` validates with the real core).
+    @MainActor
+    func testRealGoValidationAcceptsSourceDeleteWithNestedGroupReferences() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xdial-real-delete-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bridge = LibboxCoreBridge()
+        let secretStore = InMemorySecretStore()
+        let store = AppStore(
+            libraryStore: LibraryStore(
+                fileURL: tempDir.appendingPathComponent("library.enc"),
+                legacyProfilesURL: nil,
+                secretStore: secretStore,
+                keychainAccessGroup: nil
+            ),
+            secretStore: secretStore,
+            coreBridge: bridge,
+            tunnelController: TunnelController(backend: SimulatedTunnelBackend())
+        )
+        await store.bootstrap()
+        XCTAssertTrue(store.isBootstrapped)
+
+        func socks(_ id: String, sourceID: String? = nil) -> XDialLine {
+            XDialLine(
+                id: id,
+                name: id,
+                sourceID: sourceID,
+                type: XDialConstants.lineTypeSOCKS,
+                server: "198.51.100.10",
+                serverPort: 1080
+            )
+        }
+        try store.upsertSource(XDialSource(
+            id: "src-a",
+            name: "机场 A",
+            kind: XDialConstants.sourceSubscription,
+            url: "https://sub.example.com/a"
+        ))
+        try store.upsertLine(socks("a1", sourceID: "src-a"))
+        try store.upsertLine(socks("mine"))
+        try store.upsertGroup(XDialLineGroup(
+            id: "src-a-auto",
+            name: "A 自动",
+            mode: XDialConstants.groupModeURLTest,
+            followSourceID: "src-a"
+        ))
+        try store.upsertGroup(XDialLineGroup(
+            id: "nested",
+            name: "嵌套",
+            mode: XDialConstants.groupModeSelector,
+            members: ["src-a-auto", "mine"],
+            selected: "src-a-auto"
+        ))
+        try store.upsertGroup(XDialLineGroup(
+            id: "only-source",
+            name: "只含机场",
+            mode: XDialConstants.groupModeSelector,
+            members: ["src-a-auto"]
+        ))
+        try store.upsertScenario(XDialScenario(id: "main", name: "主场景", finalLineID: "nested"))
+        try store.upsertScenario(XDialScenario(id: "side", name: "副场景", finalLineID: "only-source"))
+
+        // What the old cascade left behind: the source's groups are gone but still listed as members.
+        var oldOutcome = store.library
+        oldOutcome.sources.removeAll { $0.id == "src-a" }
+        oldOutcome.lines.removeAll { $0.sourceID == "src-a" }
+        oldOutcome.groups.removeAll { $0.followSourceID == "src-a" }
+        for index in oldOutcome.groups.indices {
+            oldOutcome.groups[index].members?.removeAll { $0 == "a1" }
+        }
+        XCTAssertThrowsError(try bridge.validateLibrary(oldOutcome)) { error in
+            XCTAssertTrue(
+                error.localizedDescription.contains("不存在的成员"),
+                "Unexpected validation error: \(error.localizedDescription)"
+            )
+        }
+
+        // A plain delete would have to remove a group of the user's own: it asks for force.
+        XCTAssertThrowsError(try store.deleteSource(id: "src-a")) { error in
+            XCTAssertTrue(AppStoreError.isDeletionRequiringForce(error))
+        }
+        XCTAssertTrue(store.library.sources.contains { $0.id == "src-a" })
+
+        try store.deleteSource(id: "src-a", forceCascade: true)
+        XCTAssertNoThrow(try bridge.validateLibrary(store.library))
+        XCTAssertEqual(store.library.groups.map(\.id), ["nested"])
+        XCTAssertEqual(store.library.groups.first?.members, ["mine"])
+        XCTAssertEqual(store.library.groups.first?.selected, "mine")
+        XCTAssertEqual(store.library.scenarios.first { $0.id == "main" }?.finalLineID, "nested")
+        XCTAssertEqual(store.library.scenarios.first { $0.id == "side" }?.finalLineID, XDialConstants.lineDirect)
+
+        // Deleting a line whose group membership carried the selection passes real validation too.
+        try store.upsertLine(socks("other"))
+        try store.upsertGroup(XDialLineGroup(
+            id: "nested",
+            name: "嵌套",
+            mode: XDialConstants.groupModeSelector,
+            members: ["mine", "other"],
+            selected: "other"
+        ))
+        try store.deleteLine(id: "other")
+        XCTAssertEqual(store.library.groups.first?.members, ["mine"])
+        XCTAssertEqual(store.library.groups.first?.selected, "mine")
+        XCTAssertNoThrow(try bridge.validateLibrary(store.library))
+    }
+
     @MainActor
     func testRealGoCoreBridgeExplainCompileImportAndCacheContracts() async throws {
         let tempDir = FileManager.default.temporaryDirectory

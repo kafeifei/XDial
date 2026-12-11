@@ -117,12 +117,278 @@ final class MenuBarPresenceController {
     }
 }
 
+/// Runs the recovery actions offered while `AppStore.bootstrapFailure` is set. One instance is shared by
+/// the menu bar popover and the workspace window, so progress, failures and the backup location are the
+/// same in both, and the backup path stays visible after the store has switched to the fresh library.
+@MainActor
+@Observable
+public final class LibraryRecoveryModel {
+    public enum Action: Equatable, Sendable {
+        case retry
+        case skipLegacyMigration
+        case backupAndReset
+    }
+
+    @ObservationIgnored private let store: AppStore
+    private(set) var runningAction: Action?
+    private(set) var errorMessage: String?
+    /// Where the unreadable library file was moved to. Kept until the user dismisses the notice.
+    private(set) var backupURL: URL?
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    var isRunning: Bool {
+        runningAction != nil
+    }
+
+    func perform(_ action: Action) async {
+        guard runningAction == nil else { return }
+        runningAction = action
+        errorMessage = nil
+        defer { runningAction = nil }
+        do {
+            switch action {
+            case .retry:
+                // A failed retry simply leaves `bootstrapFailure` set (possibly with a new reason).
+                await store.retryBootstrap()
+            case .skipLegacyMigration:
+                try await store.skipLegacyMigrationAndStartFresh()
+            case .backupAndReset:
+                if let url = try await store.backupUnreadableLibraryAndReset() {
+                    backupURL = url
+                    // The standing notice built from `backupURL` shows the full path; the store's
+                    // one-line notice (file name only) would just say the same thing twice.
+                    store.clearNotice()
+                }
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func dismissBackupNotice() {
+        backupURL = nil
+    }
+
+    func revealBackupInFinder() {
+        guard let backupURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([backupURL])
+    }
+}
+
+/// Decides which OpenConnect authentication sheet the workspace window shows, and gets that window on
+/// screen when a challenge needs the user. It lives with the app rather than in the window: the workspace
+/// window of a menu bar app is usually closed, and a challenge must not sit there unseen while the
+/// connection keeps spinning.
+///
+/// Endpoints are handled one at a time, in the order the engine reports them. A challenge presents by
+/// itself only while `AppStore.shouldAutoPresentOpenConnectAuth` says so, which leaves out every endpoint
+/// whose authentication the user put off.
+@MainActor
+@Observable
+public final class OpenConnectAuthPresenter {
+    public struct Target: Identifiable, Equatable, Sendable {
+        public let endpointTag: String
+        public var id: String { endpointTag }
+    }
+
+    public enum ManualRequestOutcome: Equatable, Sendable {
+        /// The sheet is on screen, or follows as soon as the one that is up closes.
+        case presenting
+        /// The postponement was lifted but the gateway is not asking at this moment; its next
+        /// challenge presents by itself.
+        case waitingForChallenge
+        /// No OpenConnect endpoint wants authentication.
+        case nothingPending
+    }
+
+    /// Long enough for a sheet to finish closing before the next one may come up.
+    private static let sheetTurnaround: Duration = .milliseconds(500)
+
+    @ObservationIgnored private let store: AppStore
+    /// Opens the workspace window, or brings it forward, and activates the app.
+    @ObservationIgnored var revealWorkspace: (@MainActor () -> Void)?
+    /// Whether the workspace window is on screen (neither closed nor minimized).
+    @ObservationIgnored var isWorkspaceOnScreen: (@MainActor () -> Bool)?
+    /// The endpoint whose authentication sheet is on screen. The workspace window binds its sheet to this.
+    public private(set) var target: Target?
+    /// Endpoints the user asked to authenticate while the gateway had no challenge pending.
+    public private(set) var awaitingChallengeEndpointTags: Set<String> = []
+    @ObservationIgnored private var isObserving = false
+    /// Running while a sheet that just closed is still on its way out.
+    @ObservationIgnored private var turnaroundTask: Task<Void, Never>?
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    func start() {
+        guard !isObserving else { return }
+        isObserving = true
+        observe()
+        reconcile()
+    }
+
+    func stop() {
+        isObserving = false
+        turnaroundTask?.cancel()
+        turnaroundTask = nil
+    }
+
+    /// For `.sheet(item:)`. SwiftUI writes `nil` through it when the sheet is closed from the inside (Esc,
+    /// the sheet's own "取消", any `dismiss()`); the presenter taking a sheet down itself never goes
+    /// through here. That is how "the user closed it" is told apart from "there was nothing left to show".
+    public var sheetBinding: Binding<Target?> {
+        Binding(
+            get: { self.target },
+            set: { next in
+                guard next == nil, let closed = self.target else { return }
+                self.target = nil
+                // Closed without an answer: not now. Without this the gateway's next challenge, a few
+                // seconds later, would bring the sheet straight back. (Idempotent after "取消".)
+                self.store.deferOpenConnectAuth(endpointTag: closed.endpointTag)
+                self.reconcileAfterTurnaround()
+            }
+        )
+    }
+
+    public func isAwaitingChallenge(endpointTag: String) -> Bool {
+        awaitingChallengeEndpointTags.contains(endpointTag)
+    }
+
+    /// The manual "去认证": ends the postponement and shows the sheet even if it was shown before.
+    /// `endpointTag == nil` means whichever endpoint is waiting.
+    @discardableResult
+    public func presentManually(endpointTag requestedTag: String? = nil) -> ManualRequestOutcome {
+        let pending = store.openConnectEndpoints.first { endpoint in
+            endpoint.authChallenge != nil && (requestedTag == nil || endpoint.endpointTag == requestedTag)
+        }
+        if let pending, let challenge = pending.authChallenge {
+            store.clearOpenConnectAuthPresentation(endpointTag: pending.endpointTag)
+            if target == nil, turnaroundTask == nil {
+                present(endpointTag: pending.endpointTag, challengeID: challenge.id, requestedByUser: true)
+            } else {
+                // A sheet is up or just closing. This endpoint is no longer postponed, so it comes up in
+                // its turn; if it is the one already showing, it only needs to be in front.
+                if target?.endpointTag == pending.endpointTag {
+                    store.markOpenConnectAuthPresented(endpointTag: pending.endpointTag, challengeID: challenge.id)
+                }
+                revealWorkspace?()
+            }
+            return .presenting
+        }
+
+        // Nothing to show right now. A postponed endpoint is asked again by its gateway within a minute;
+        // with the postponement lifted that challenge presents itself.
+        let postponed = requestedTag.map { [$0] } ?? Array(store.deferredOpenConnectAuthEndpointTags)
+        let resumed = postponed.filter { store.isOpenConnectAuthDeferred(endpointTag: $0) }
+        guard !resumed.isEmpty else {
+            return .nothingPending
+        }
+        for tag in resumed {
+            store.clearOpenConnectAuthPresentation(endpointTag: tag)
+            awaitingChallengeEndpointTags.insert(tag)
+        }
+        return .waitingForChallenge
+    }
+
+    private func present(endpointTag: String, challengeID: String, requestedByUser: Bool) {
+        store.markOpenConnectAuthPresented(endpointTag: endpointTag, challengeID: challengeID)
+        target = Target(endpointTag: endpointTag)
+        // A challenge that arrives by itself opens the window (and takes the foreground) only when the
+        // window is not there to show it; a window that is already on screen is not pulled in front of
+        // whatever the user is doing.
+        if requestedByUser || isWorkspaceOnScreen?() != true {
+            revealWorkspace?()
+        }
+    }
+
+    private func observe() {
+        withObservationTracking {
+            // Everything `reconcile()` decides on: pending challenges and postponed endpoints.
+            _ = store.openConnectEndpoints
+            _ = store.deferredOpenConnectAuthEndpointTags
+        } onChange: { [weak self] in
+            // Fires before the change lands; look at the new state on the next turn.
+            Task { @MainActor [weak self] in
+                guard let self, self.isObserving else { return }
+                self.observe()
+                self.reconcile()
+            }
+        }
+    }
+
+    private func reconcile() {
+        let endpoints = store.openConnectEndpoints
+        pruneAwaitingChallenge(endpoints)
+
+        if let target {
+            let challenge = endpoints.first { $0.endpointTag == target.endpointTag }?.authChallenge
+            if let challenge {
+                // The next step of a multi-step login replaces the challenge inside the open sheet.
+                store.markOpenConnectAuthPresented(endpointTag: target.endpointTag, challengeID: challenge.id)
+            } else {
+                // Answered, cancelled, or gone with the tunnel: nothing left to show for this endpoint.
+                self.target = nil
+                reconcileAfterTurnaround()
+            }
+            return
+        }
+        guard turnaroundTask == nil else { return }
+
+        for endpoint in endpoints {
+            guard let challenge = endpoint.authChallenge,
+                  store.shouldAutoPresentOpenConnectAuth(
+                      endpointTag: endpoint.endpointTag,
+                      challengeID: challenge.id
+                  ) else {
+                continue
+            }
+            present(endpointTag: endpoint.endpointTag, challengeID: challenge.id, requestedByUser: false)
+            return
+        }
+    }
+
+    /// The next endpoint gets its turn once the sheet that just closed is really gone. Presenting it
+    /// right away would let the old sheet's teardown be mistaken for the user closing the new one.
+    private func reconcileAfterTurnaround() {
+        turnaroundTask?.cancel()
+        turnaroundTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.sheetTurnaround)
+            guard let self, !Task.isCancelled else { return }
+            self.turnaroundTask = nil
+            if self.isObserving {
+                self.reconcile()
+            }
+        }
+    }
+
+    private func pruneAwaitingChallenge(_ endpoints: [OpenConnectRuntimeSnapshot]) {
+        guard !awaitingChallengeEndpointTags.isEmpty else { return }
+        let stillWaiting = awaitingChallengeEndpointTags.filter { tag in
+            guard let endpoint = endpoints.first(where: { $0.endpointTag == tag }) else {
+                return false
+            }
+            return endpoint.authChallenge == nil
+                && endpoint.state.lowercased() != "connected"
+                && !store.isOpenConnectAuthDeferred(endpointTag: tag)
+        }
+        if stillWaiting != awaitingChallengeEndpointTags {
+            awaitingChallengeEndpointTags = stillWaiting
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class MacAppRuntimeCoordinator {
     @ObservationIgnored let store: AppStore
     @ObservationIgnored let extensionInstaller: SystemExtensionInstaller
     @ObservationIgnored let updateManager: UpdateReleaseManager
+    @ObservationIgnored let libraryRecovery: LibraryRecoveryModel
+    @ObservationIgnored let openConnectAuth: OpenConnectAuthPresenter
     @ObservationIgnored let controlServer: ControlSocketServer
     @ObservationIgnored let singleInstanceLock = HostSingleInstanceLock()
     @ObservationIgnored let windowLifecycle = WorkspaceWindowLifecycleController()
@@ -130,6 +396,7 @@ final class MacAppRuntimeCoordinator {
     var pendingDeepLink: WorkspaceDeepLink?
     @ObservationIgnored private var didStart = false
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
+    @ObservationIgnored private var autoUpdateCheckTask: Task<Void, Never>?
 
     init() {
         ProcessInfo.processInfo.disableAutomaticTermination("XDial menu bar host")
@@ -145,6 +412,8 @@ final class MacAppRuntimeCoordinator {
         self.store = store
         self.extensionInstaller = installer
         self.updateManager = UpdateReleaseManager(currentBuildNumber: Int(BuildIdentity.appBuildNumber))
+        self.libraryRecovery = LibraryRecoveryModel(store: store)
+        self.openConnectAuth = OpenConnectAuthPresenter(store: store)
         self.controlServer = ControlSocketServer(store: store, extensionStatusProvider: installer)
     }
 
@@ -163,6 +432,13 @@ final class MacAppRuntimeCoordinator {
         didStart = true
         windowLifecycle.start()
         menuBarPresence.start()
+        openConnectAuth.revealWorkspace = { [weak self] in
+            self?.requestOpenWorkspaceWindow()
+        }
+        openConnectAuth.isWorkspaceOnScreen = { [weak self] in
+            self?.windowLifecycle.isWorkspaceWindowOnScreen ?? false
+        }
+        openConnectAuth.start()
 
         appActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -186,6 +462,55 @@ final class MacAppRuntimeCoordinator {
             }
             await self.store.bootstrap()
         }
+        startAutoUpdateChecks()
+    }
+
+    /// Opens the workspace window, or brings it forward, and activates the app. Goes through the menu bar
+    /// label, which owns SwiftUI's `openWindow`; when macOS dropped the status item it is put back first.
+    func requestOpenWorkspaceWindow() {
+        guard !MacHostTerminationPolicy.shared.explicitlyQuitting else { return }
+        let wasInserted = menuBarPresence.isInserted
+        menuBarPresence.recoverOnReopen()
+        if wasInserted {
+            NotificationCenter.default.post(name: .xdialRequestOpenWorkspace, object: nil)
+        } else {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(100))
+                NotificationCenter.default.post(name: .xdialRequestOpenWorkspace, object: nil)
+            }
+        }
+    }
+
+    /// "去认证" from the menu bar. Showing the sheet brings the workspace forward by itself; when the
+    /// gateway is not asking at this moment the window is opened anyway, so the click visibly lands.
+    func requestOpenConnectAuthentication(endpointTag: String?) {
+        if openConnectAuth.presentManually(endpointTag: endpointTag) != .presenting {
+            requestOpenWorkspaceWindow()
+        }
+    }
+
+    /// Checks for updates shortly after launch and then every 24 hours while the "自动检查更新" preference is on.
+    /// Reuses the manual check; the result only lights the menu bar badge and the workspace update card.
+    private func startAutoUpdateChecks() {
+        guard autoUpdateCheckTask == nil, !BuildIdentity.isDevelopmentIdentity else { return }
+        autoUpdateCheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(AutoUpdateCheckPolicy.initialDelaySeconds))
+            while !Task.isCancelled {
+                guard let self else { return }
+                if AutoUpdateCheckPolicy.isEnabled,
+                   self.store.isBootstrapped,
+                   AutoUpdateCheckPolicy.isDue(lastCheckedAt: self.updateManager.lastCheckedAt) {
+                    let channel = UpdateChannel.resolved(from: self.store.library.settings.updateChannel)
+                    await self.updateManager.checkForUpdates(channel: channel)
+                }
+                try? await Task.sleep(for: .seconds(AutoUpdateCheckPolicy.pollIntervalSeconds))
+            }
+        }
+    }
+
+    private func stopAutoUpdateChecks() {
+        autoUpdateCheckTask?.cancel()
+        autoUpdateCheckTask = nil
     }
 
     func prepareForRelaunch() {
@@ -193,6 +518,8 @@ final class MacAppRuntimeCoordinator {
             NotificationCenter.default.removeObserver(observer)
             appActiveObserver = nil
         }
+        stopAutoUpdateChecks()
+        openConnectAuth.stop()
         menuBarPresence.stop()
         windowLifecycle.stop()
         store.prepareForHostExit()
@@ -205,6 +532,8 @@ final class MacAppRuntimeCoordinator {
             NotificationCenter.default.removeObserver(observer)
             appActiveObserver = nil
         }
+        stopAutoUpdateChecks()
+        openConnectAuth.stop()
         menuBarPresence.stop()
         windowLifecycle.stop()
         store.prepareForHostExit()
@@ -293,16 +622,7 @@ struct XDialMacApp: App {
             await coord?.gracefulShutdown()
         }
         appDelegate.onReopenRequested = { @MainActor [weak coord] in
-            let wasInserted = coord?.menuBarPresence.isInserted ?? true
-            coord?.menuBarPresence.recoverOnReopen()
-            if wasInserted {
-                NotificationCenter.default.post(name: .xdialRequestOpenWorkspace, object: nil)
-            } else {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(100))
-                    NotificationCenter.default.post(name: .xdialRequestOpenWorkspace, object: nil)
-                }
-            }
+            coord?.requestOpenWorkspaceWindow()
         }
     }
 
@@ -311,10 +631,11 @@ struct XDialMacApp: App {
             MenuBarView(
                 store: coordinator.store,
                 extensionInstaller: coordinator.extensionInstaller,
+                updateManager: coordinator.updateManager,
+                recovery: coordinator.libraryRecovery,
                 onOpenWorkspace: openWorkspaceWindow,
-                onOpenOpenConnectAuth: {
-                    coordinator.pendingDeepLink = .openConnectAuth
-                    openWorkspaceWindow()
+                onOpenOpenConnectAuth: { endpointTag in
+                    coordinator.requestOpenConnectAuthentication(endpointTag: endpointTag)
                 },
                 onOpenTailscaleAuth: { endpointTag in
                     coordinator.pendingDeepLink = .tailscale(endpointTag)
@@ -335,6 +656,8 @@ struct XDialMacApp: App {
                 store: coordinator.store,
                 extensionInstaller: coordinator.extensionInstaller,
                 updateManager: coordinator.updateManager,
+                recovery: coordinator.libraryRecovery,
+                openConnectAuth: coordinator.openConnectAuth,
                 deepLink: $coordinator.pendingDeepLink,
                 onBeforeRelocateRelaunch: {
                     coordinator.prepareForRelaunch()

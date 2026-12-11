@@ -121,13 +121,28 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             var listenPort: Int32 = 0
             var portError: NSError?
             let portAllocated = LibboxAvailablePort(29100, &listenPort, &portError) && portError == nil && listenPort > 0
-            #if os(macOS)
+            #if os(macOS) || os(tvOS)
+            // The command channel must be a loopback TCP port here. Port 0 would make libbox fall
+            // back to a unix socket at `<base path>/command.sock`:
+            // - macOS: host and system extension do not share that directory;
+            // - tvOS: the base path is `<group container>/Library/Caches`, which puts the socket
+            //   path (about 111 bytes) past the 104-byte `sun_path` limit, so the fallback could only
+            //   fail later with an obscure bind error. Upstream uses TCP only on tvOS as well.
             guard portAllocated else {
-                throw portError ?? NSError(domain: "com.kafeifei.xdial.tunnel", code: 11, userInfo: [
-                    NSLocalizedDescriptionKey: "无法分配 CommandServer 本地端口"
+                let detail = portError?.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var message = "无法为命令通道分配本机环回端口（127.0.0.1，自 29100 起）"
+                if !detail.isEmpty {
+                    message += "：\(detail)"
+                }
+                #if os(tvOS)
+                message += "。tvOS 上命令通道只能使用环回端口，请重启 Apple TV 后重试"
+                #endif
+                throw NSError(domain: "com.kafeifei.xdial.tunnel", code: 11, userInfo: [
+                    NSLocalizedDescriptionKey: message
                 ])
             }
             #else
+            // iOS: fall back to the unix socket in the shared app group container (short path).
             if !portAllocated {
                 listenPort = 0
             }
@@ -393,7 +408,77 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             server?.wakeNow()
             #endif
             completionHandler?(Data("{\"ok\":true}".utf8))
+
+        case .updateEnvelope(let singBoxJSON, let scenarioID, let runtimeFingerprint):
+            // Hot switches (selector outbound / Tailscale exit node) already took effect through the
+            // command server; this only brings the handshake fingerprint and the sealed cold-start
+            // snapshot in line with what is running. Serialized with starts and reloads.
+            let completionBox = UnsafeSendableBox(value: completionHandler)
+            Self.lifecycleQueue.async { [weak self] in
+                guard let self else {
+                    completionBox.value?(nil)
+                    return
+                }
+                let response = self.applyEnvelopeUpdate(
+                    singBoxJSON: singBoxJSON,
+                    scenarioID: scenarioID,
+                    runtimeFingerprint: runtimeFingerprint
+                )
+                completionBox.value?(try? JSONEncoder().encode(response))
+            }
         }
+    }
+
+    private func applyEnvelopeUpdate(
+        singBoxJSON: String,
+        scenarioID: String,
+        runtimeFingerprint: String?
+    ) -> TunnelReloadResponse {
+        stateLock.lock()
+        let generation = tunnelGeneration
+        let runningScenarioID = currentScenarioID
+        #if canImport(Libbox)
+        let isRunning = commandServer != nil
+        #else
+        let isRunning = false
+        #endif
+        stateLock.unlock()
+
+        guard isRunning else {
+            return TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "隧道服务未启动")
+        }
+        guard !singBoxJSON.isEmpty else {
+            return TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "配置信封内容为空")
+        }
+        // A snapshot for another scenario would make the next cold start silently switch scenarios.
+        guard runningScenarioID.isEmpty || runningScenarioID == scenarioID else {
+            return TunnelReloadResponse(
+                ok: false,
+                scenarioID: runningScenarioID,
+                error: "运行中的场景（\(runningScenarioID)）与待同步的配置信封（\(scenarioID)）不一致"
+            )
+        }
+
+        do {
+            try TunnelEnvelopeStore.saveExtensionLocalEnvelope(
+                singBoxJSON: singBoxJSON,
+                scenarioID: scenarioID,
+                runtimeFingerprint: runtimeFingerprint,
+                in: resolveWorkingDirectory()
+            )
+        } catch {
+            return TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: error.localizedDescription)
+        }
+
+        stateLock.lock()
+        guard tunnelGeneration == generation else {
+            stateLock.unlock()
+            return TunnelReloadResponse(ok: false, scenarioID: scenarioID, error: "隧道已重启，配置信封同步已取消")
+        }
+        currentScenarioID = scenarioID
+        currentRuntimeFingerprint = runtimeFingerprint
+        stateLock.unlock()
+        return TunnelReloadResponse(ok: true, scenarioID: scenarioID, error: nil)
     }
 
     // MARK: - Helpers

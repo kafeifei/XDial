@@ -325,7 +325,12 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         }
         needsApprovalHint = true
         state = .needsUserApproval
-        statusDetail = "请在“系统设置 → 通用 → 登录项与扩展 / 隐私与安全性”中允许 \(BuildIdentity.tunnelDisplayName) 网络扩展。"
+        // Canonical wording (contains the keywords the recovery coordinator classifies as terminal),
+        // so automatic reconnection parks instead of resubmitting activation requests while the
+        // user has not approved the extension yet.
+        statusDetail = NetworkRecoveryCoordinator.systemExtensionApprovalPendingMessage(
+            detail: "请在“系统设置 → 通用 → 登录项与扩展 / 隐私与安全性”中允许 \(BuildIdentity.tunnelDisplayName) 网络扩展。"
+        )
         resumeActivationWaiters(throwing: NSError(
             domain: "com.kafeifei.xdial.sysex",
             code: 1,
@@ -420,7 +425,16 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
 
         state = .failed(error.localizedDescription)
         statusDetail = "系统扩展请求失败：\(error.localizedDescription)"
-        resumeActivationWaiters(throwing: error)
+        // Surface the failure under the same wording: a rejected activation request is not something
+        // a blind retry fixes, and the prefix lets the recovery coordinator treat it as terminal.
+        resumeActivationWaiters(throwing: NSError(
+            domain: "com.kafeifei.xdial.sysex",
+            code: (error as NSError).code,
+            userInfo: [
+                NSLocalizedDescriptionKey: statusDetail,
+                NSUnderlyingErrorKey: error as NSError
+            ]
+        ))
     }
 
     private func resumeActivationWaiters(throwing error: Error?) {

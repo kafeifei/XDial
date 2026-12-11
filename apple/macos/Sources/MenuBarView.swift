@@ -4,71 +4,45 @@ import SwiftUI
 public struct MenuBarView: View {
     @Bindable var store: AppStore
     @Bindable var extensionInstaller: SystemExtensionInstaller
+    var updateManager: UpdateReleaseManager? = nil
+    let recovery: LibraryRecoveryModel
     let onOpenWorkspace: () -> Void
-    var onOpenOpenConnectAuth: (() -> Void)? = nil
+    /// "去认证" for one OpenConnect endpoint (by endpoint tag).
+    var onOpenOpenConnectAuth: ((String) -> Void)? = nil
     var onOpenTailscaleAuth: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("com.kafeifei.xdial.menubar.groupsExpanded") private var groupsExpanded = true
     @State private var isTestingGroup: String?
     @State private var localActionError: String?
+    @State private var isCheckingExtension = false
 
     public init(
         store: AppStore,
         extensionInstaller: SystemExtensionInstaller,
+        updateManager: UpdateReleaseManager? = nil,
+        recovery: LibraryRecoveryModel,
         onOpenWorkspace: @escaping () -> Void,
-        onOpenOpenConnectAuth: (() -> Void)? = nil,
+        onOpenOpenConnectAuth: ((String) -> Void)? = nil,
         onOpenTailscaleAuth: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.extensionInstaller = extensionInstaller
+        self.updateManager = updateManager
+        self.recovery = recovery
         self.onOpenWorkspace = onOpenWorkspace
         self.onOpenOpenConnectAuth = onOpenOpenConnectAuth
         self.onOpenTailscaleAuth = onOpenTailscaleAuth
     }
 
     public var body: some View {
-        let targetNames = store.library.targetDisplayNameMap()
-        let scenarioGroups = store.activeScenarioReferencedGroups
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             headerSection
 
-            if let errorText = localActionError ?? store.runtimeLastError {
-                bannerView(text: errorText, tint: XDialTheme.failed, systemImage: "exclamationmark.triangle.fill") {
-                    localActionError = nil
-                    store.clearError()
-                }
-            }
-
-            MenuBarEndpointAuthBannersView(
-                store: store,
-                onOpenWorkspace: openWorkspaceAndDismiss,
-                onOpenOpenConnectAuth: openOpenConnectAndDismiss,
-                onOpenTailscaleAuth: openTailscaleAndDismiss
-            )
-
-            if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
-                PendingRuntimeChangesBanner(compact: true, isApplying: store.isBusy) {
-                    Task { await applyPendingChanges() }
-                }
-            }
-
-            if !AppInstallLocationHelper.isInApplicationsFolder() {
-                interactivePromptButton(
-                    title: "未在 /Applications 运行（点击迁移并激活扩展）",
-                    systemImage: "exclamationmark.triangle",
-                    tint: XDialTheme.connecting,
-                    action: openWorkspaceAndDismiss
-                )
-            }
-
-            Divider()
-
-            scenariosSection(targetNames: targetNames)
-
-            if !store.runtimeGroups.isEmpty || !scenarioGroups.isEmpty {
-                Divider()
-                groupsSection(targetNames: targetNames, scenarioGroups: scenarioGroups)
+            if store.isBootstrapped {
+                loadedLibraryContent
+            } else {
+                libraryUnavailableContent
             }
 
             Divider()
@@ -80,10 +54,135 @@ public struct MenuBarView: View {
         .xdialOpaquePopoverSurface()
     }
 
+    /// Everything that reads the library. Only built once the library is really loaded.
+    @ViewBuilder
+    private var loadedLibraryContent: some View {
+        let targetNames = store.library.targetDisplayNameMap()
+        let scenarioGroups = store.activeScenarioReferencedGroups
+
+        if let errorText = localActionError ?? store.runtimeLastError {
+            bannerView(text: errorText, tint: XDialTheme.failed, systemImage: "exclamationmark.triangle.fill") {
+                localActionError = nil
+                store.clearError()
+            }
+        }
+
+        ConnectionAdvisoryView(
+            store: store,
+            compact: true,
+            onReconnect: { Task { await connectFromAdvisory() } },
+            onStopReconnecting: { Task { await store.disconnect() } }
+        )
+
+        MenuBarEndpointAuthBannersView(
+            store: store,
+            onOpenWorkspace: openWorkspaceAndDismiss,
+            onOpenOpenConnectAuth: openOpenConnectAndDismiss,
+            onOpenTailscaleAuth: openTailscaleAndDismiss
+        )
+
+        if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
+            PendingRuntimeChangesBanner(
+                compact: true,
+                isApplying: store.isBusy,
+                scenarioSwitch: store.pendingScenarioSwitch,
+                errorMessage: store.pendingRuntimeChangesError
+            ) {
+                Task { await applyPendingChanges() }
+            }
+        }
+
+        updateAndInstallPrompts
+
+        Divider()
+
+        scenariosSection(targetNames: targetNames)
+
+        if !store.runtimeGroups.isEmpty || !scenarioGroups.isEmpty {
+            Divider()
+            groupsSection(targetNames: targetNames, scenarioGroups: scenarioGroups)
+        }
+    }
+
+    /// Until the library is loaded the store only holds a placeholder: no scenarios, groups or
+    /// configuration prompts are shown, only what went wrong and how to recover.
+    @ViewBuilder
+    private var libraryUnavailableContent: some View {
+        if let localActionError {
+            bannerView(text: localActionError, tint: XDialTheme.failed, systemImage: "exclamationmark.triangle.fill") {
+                self.localActionError = nil
+            }
+        }
+
+        if let failure = store.bootstrapFailure {
+            LibraryRecoveryPanel(failure: failure, recovery: recovery, compact: true)
+                .padding(10)
+                .background(XDialTheme.failed.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        } else {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在加载配置库…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        updateAndInstallPrompts
+    }
+
+    @ViewBuilder
+    private var updateAndInstallPrompts: some View {
+        if let decision = updateManager?.lastDecision, decision.requiresAction {
+            interactivePromptButton(
+                title: decision.statusSummary,
+                systemImage: decision.isRollbackRequired ? "exclamationmark.arrow.circlepath" : "arrow.down.circle",
+                tint: decision.isRollbackRequired ? XDialTheme.failed : XDialTheme.accent,
+                action: openWorkspaceAndDismiss
+            )
+        }
+
+        if let backupURL = recovery.backupURL, store.isBootstrapped {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("无法读取的配置库已备份，当前是全新的配置库", systemImage: "externaldrive.badge.checkmark")
+                    .font(.caption.weight(.medium))
+                Text(backupURL.path)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+                    .help(backupURL.path)
+                HStack(spacing: 12) {
+                    Button("在访达中显示") {
+                        recovery.revealBackupInFinder()
+                    }
+                    Button("知道了") {
+                        recovery.dismissBackupNotice()
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+
+        if !AppInstallLocationHelper.isInApplicationsFolder() {
+            interactivePromptButton(
+                title: "未在 /Applications 运行（点击迁移并激活扩展）",
+                systemImage: "exclamationmark.triangle",
+                tint: XDialTheme.connecting,
+                action: openWorkspaceAndDismiss
+            )
+        }
+    }
+
     // MARK: - Header
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let control = ConnectionControlState(store: store)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -98,12 +197,13 @@ public struct MenuBarView: View {
                     }
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(XDialTheme.phaseColor(store.connectionPhase))
+                            .fill(control.statusColor)
                             .frame(width: 8, height: 8)
-                        Text(store.connectionPhase.localizedLabel)
+                        Text(control.statusText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .help(control.statusText)
                     }
                 }
 
@@ -112,12 +212,14 @@ public struct MenuBarView: View {
                 Button {
                     Task { await togglePrimaryConnection() }
                 } label: {
-                    Text(store.connectionPhase.isActive ? "断开" : "连接")
+                    Text(control.shortTitle)
                         .font(.callout.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(store.connectionPhase.isActive ? XDialTheme.failed : XDialTheme.accent)
-                .disabled(store.isBusy)
+                .tint(control.showsStopAction ? XDialTheme.failed : XDialTheme.accent)
+                // Stopping (a tunnel, or a connect that is still in flight no matter who started it) is always
+                // possible; only starting a new connection waits for the store and needs a loaded library.
+                .disabled(control.isDisabled)
             }
 
             LiveTrafficRateBadge(store: store, compact: false, fillsLeadingWidth: true)
@@ -132,6 +234,11 @@ public struct MenuBarView: View {
                 Text("网络场景")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                // Tapping a card switches the running tunnel right away, but only selects while disconnected.
+                Text(store.connectionPhase.isActive ? "点按即切换并重载隧道" : "点按选中，连接后生效")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
                 Spacer()
                 if let port = store.library.settings.localMixedPort, port > 0, store.connectionPhase.isConnected {
                     Text("本地代理 :\(port)")
@@ -370,10 +477,19 @@ public struct MenuBarView: View {
                 Button("打开配置与诊断…", action: openWorkspaceAndDismiss)
                     .buttonStyle(.link)
                 Spacer()
-                Button("检查系统扩展") {
-                    extensionInstaller.activateExtension()
+                if extensionInstaller.needsApprovalHint {
+                    Button("去批准") {
+                        extensionInstaller.openPrivacySecuritySettings()
+                    }
+                    .buttonStyle(.link)
+                    .help("打开系统设置，允许 \(BuildIdentity.tunnelDisplayName) 的网络扩展")
+                }
+                Button(isCheckingExtension ? "检查中…" : "检查系统扩展") {
+                    Task { await checkSystemExtension() }
                 }
                 .buttonStyle(.link)
+                .disabled(isCheckingExtension)
+                .help("查询系统扩展状态；尚未激活或有新版本时才向 macOS 提交激活请求，结果显示在下方")
             }
             .font(.callout)
 
@@ -443,9 +559,13 @@ public struct MenuBarView: View {
         onOpenWorkspace()
     }
 
-    private func openOpenConnectAndDismiss() {
+    private func openOpenConnectAndDismiss(_ endpointTag: String) {
         dismiss()
-        (onOpenOpenConnectAuth ?? onOpenWorkspace)()
+        if let onOpenOpenConnectAuth {
+            onOpenOpenConnectAuth(endpointTag)
+        } else {
+            onOpenWorkspace()
+        }
     }
 
     private func openTailscaleAndDismiss(_ tag: String) {
@@ -457,12 +577,42 @@ public struct MenuBarView: View {
         }
     }
 
+    /// Connect-type requests end with `connectCancelledByDisconnect` when the user stops them on purpose;
+    /// that is not an error worth showing.
+    private func reportConnectFailure(_ error: Error) {
+        guard !AppStoreError.isUserCancellation(error) else { return }
+        localActionError = error.localizedDescription
+    }
+
     private func togglePrimaryConnection() async {
         localActionError = nil
         do {
+            // Stops the tunnel or whatever connect is in flight (no matter who started it); connects otherwise.
             try await store.toggleConnection()
         } catch {
-            localActionError = error.localizedDescription
+            reportConnectFailure(error)
+        }
+    }
+
+    /// "重新连接" after automatic reconnection gave up.
+    private func connectFromAdvisory() async {
+        localActionError = nil
+        do {
+            try await store.connect()
+        } catch {
+            reportConnectFailure(error)
+        }
+    }
+
+    /// "检查" really checks first: an extension that is already active and current is left alone,
+    /// and an activation request is only submitted when one is needed.
+    private func checkSystemExtension() async {
+        guard !isCheckingExtension else { return }
+        isCheckingExtension = true
+        defer { isCheckingExtension = false }
+        await extensionInstaller.refreshStatus()
+        if !extensionInstaller.state.isReady && extensionInstaller.state != .needsUserApproval {
+            extensionInstaller.activateExtension()
         }
     }
 
@@ -471,7 +621,7 @@ public struct MenuBarView: View {
         do {
             try await store.applyPendingChanges()
         } catch {
-            localActionError = error.localizedDescription
+            reportConnectFailure(error)
         }
     }
 
@@ -486,7 +636,7 @@ public struct MenuBarView: View {
                 try store.selectScenario(scenario.id)
             }
         } catch {
-            localActionError = error.localizedDescription
+            reportConnectFailure(error)
         }
     }
 
@@ -543,21 +693,36 @@ private struct MenuBarInteractivePromptButton: View {
 private struct MenuBarEndpointAuthBannersView: View {
     let store: AppStore
     let onOpenWorkspace: () -> Void
-    let onOpenOpenConnectAuth: (() -> Void)?
+    let onOpenOpenConnectAuth: (String) -> Void
     let onOpenTailscaleAuth: ((String) -> Void)?
 
     var body: some View {
-        if let challenge = store.activeOpenConnectChallenge {
-            MenuBarInteractivePromptButton(
-                title: "OpenConnect 需要认证：\(challenge.challenge.message.isEmpty ? challenge.endpointTag : challenge.challenge.message)",
-                systemImage: "key.fill",
-                tint: XDialTheme.connecting,
-                action: onOpenOpenConnectAuth ?? onOpenWorkspace
-            )
+        // Every OpenConnect endpoint keeps a standing row here. The authentication sheet comes up by itself
+        // only for a fresh challenge; once the user put it off, this row is the way back to it.
+        ForEach(store.openConnectEndpoints) { endpoint in
+            let name = store.library.displayName(forTargetID: endpoint.endpointTag)
+            if store.isOpenConnectAuthDeferred(endpointTag: endpoint.endpointTag) {
+                // Holds between the gateway's repeated challenges too, so the row does not flicker.
+                MenuBarInteractivePromptButton(
+                    title: "OpenConnect「\(name)」已暂缓认证，线路暂时连不上 · 去认证",
+                    systemImage: "pause.circle.fill",
+                    tint: XDialTheme.connecting,
+                    action: { onOpenOpenConnectAuth(endpoint.endpointTag) }
+                )
+            } else if let challenge = endpoint.authChallenge {
+                MenuBarInteractivePromptButton(
+                    title: "OpenConnect「\(name)」需要认证\(challenge.message.isEmpty ? "" : "：\(challenge.message)") · 去认证",
+                    systemImage: "key.fill",
+                    tint: XDialTheme.connecting,
+                    action: { onOpenOpenConnectAuth(endpoint.endpointTag) }
+                )
+            } else {
+                openConnectStatusRow(endpoint)
+            }
         }
         if let tsAuth = store.activeTailscaleAuthURL {
             MenuBarInteractivePromptButton(
-                title: "Tailscale 需要登录授权（\(tsAuth.endpointTag)）",
+                title: "Tailscale 需要登录授权（\(store.library.displayName(forTargetID: tsAuth.endpointTag))）",
                 systemImage: "person.badge.key.fill",
                 tint: XDialTheme.connecting,
                 action: {
@@ -568,6 +733,358 @@ private struct MenuBarEndpointAuthBannersView: View {
                     }
                 }
             )
+        }
+    }
+
+    private func openConnectStatusRow(_ endpoint: OpenConnectRuntimeSnapshot) -> some View {
+        let failure = (endpoint.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let state = endpoint.stateText.isEmpty ? endpoint.state : endpoint.stateText
+        let text = "OpenConnect「\(store.library.displayName(forTargetID: endpoint.endpointTag))」：\(failure.isEmpty ? state : failure)"
+        return HStack(spacing: 6) {
+            Image(systemName: failure.isEmpty ? "lock.shield" : "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(failure.isEmpty ? Color.secondary : XDialTheme.failed)
+            Text(text)
+                .font(.caption2)
+                .foregroundStyle(failure.isEmpty ? Color.secondary : XDialTheme.failed)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .help(text)
+    }
+}
+
+// MARK: - Shared by the menu bar popover and the workspace window
+
+/// What the primary connection control and the status line show. Derived from the store in one place so
+/// the popover and the workspace window always agree.
+@MainActor
+struct ConnectionControlState {
+    enum Action {
+        case connect
+        /// Stops a connect that has not produced a tunnel yet (whoever started it: the user, automatic
+        /// reconnection or the CLI).
+        case cancel
+        case disconnect
+    }
+
+    let action: Action
+    let statusText: String
+    let statusColor: Color
+    /// Only starting a connection can be unavailable; stopping never is.
+    let isDisabled: Bool
+
+    init(store: AppStore) {
+        let phase = store.connectionPhase
+        let inFlight = store.isConnectInFlight
+
+        if phase.isConnected || phase == .reasserting {
+            action = .disconnect
+        } else if inFlight || phase == .connecting {
+            action = .cancel
+        } else {
+            action = .connect
+        }
+        isDisabled = action == .connect && (store.isBusy || !store.isBootstrapped)
+
+        if phase.isConnected {
+            // A request in flight while the tunnel is up is a reload (scenario switch, applied changes).
+            statusText = inFlight ? "已连接，正在重载配置…" : phase.localizedLabel
+            statusColor = XDialTheme.phaseColor(phase)
+        } else if phase.isActive {
+            statusText = phase.localizedLabel
+            statusColor = XDialTheme.phaseColor(phase)
+        } else if inFlight {
+            // Rule-set prefetch, compile, waiting for the system extension: no tunnel phase yet.
+            statusText = "正在准备连接…"
+            statusColor = XDialTheme.connecting
+        } else if !store.isBootstrapped {
+            statusText = store.bootstrapFailure == nil ? "正在加载配置库…" : "配置库未加载，无法连接"
+            statusColor = store.bootstrapFailure == nil ? XDialTheme.connecting : XDialTheme.failed
+        } else if store.isAutomaticReconnectScheduled {
+            statusText = "等待自动重连…"
+            statusColor = XDialTheme.connecting
+        } else {
+            statusText = phase.localizedLabel
+            statusColor = XDialTheme.phaseColor(phase)
+        }
+    }
+
+    /// The button stops something rather than starting a connection.
+    var showsStopAction: Bool {
+        action != .connect
+    }
+
+    var shortTitle: String {
+        switch action {
+        case .connect:
+            return "连接"
+        case .cancel:
+            return "取消"
+        case .disconnect:
+            return "断开"
+        }
+    }
+
+    var longTitle: String {
+        switch action {
+        case .connect:
+            return "连接当前场景"
+        case .cancel:
+            return "取消连接"
+        case .disconnect:
+            return "断开隧道"
+        }
+    }
+
+    var systemImage: String {
+        action == .connect ? "play.circle.fill" : "stop.circle.fill"
+    }
+}
+
+/// Notes about the connection that are not errors of the current action: automatic reconnection waiting
+/// or given up, and the live status channel being down.
+struct ConnectionAdvisoryView: View {
+    let store: AppStore
+    let compact: Bool
+    let onReconnect: () -> Void
+    let onStopReconnecting: () -> Void
+
+    var body: some View {
+        if let reason = store.automaticReconnectStoppedReason, !reason.isEmpty {
+            row(
+                systemImage: "arrow.clockwise.circle.fill",
+                tint: XDialTheme.failed,
+                text: "已停止自动重连：\(reason)",
+                actionTitle: "重新连接",
+                isActionDisabled: store.isBusy,
+                action: onReconnect
+            )
+        } else if store.isAutomaticReconnectScheduled,
+                  !store.connectionPhase.isActive,
+                  !store.isConnectInFlight {
+            row(
+                systemImage: "clock.arrow.circlepath",
+                tint: XDialTheme.connecting,
+                text: "等待自动重连…网络恢复或到时间后会自动再试",
+                actionTitle: "停止重连",
+                isActionDisabled: false,
+                action: onStopReconnecting
+            )
+        }
+
+        if store.isCommandStreamUnavailable {
+            row(
+                systemImage: "antenna.radiowaves.left.and.right.slash",
+                tint: XDialTheme.connecting,
+                text: "实时状态暂不可用（流量、节点与认证提示可能不更新）",
+                actionTitle: nil,
+                isActionDisabled: true,
+                action: {}
+            )
+        }
+    }
+
+    private func row(
+        systemImage: String,
+        tint: Color,
+        text: String,
+        actionTitle: String?,
+        isActionDisabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(tint)
+            Text(text)
+                .font(compact ? .caption : .callout)
+                .lineLimit(compact ? 3 : 2)
+                .help(text)
+            Spacer(minLength: 4)
+            if let actionTitle {
+                Button(actionTitle, action: action)
+                    .controlSize(compact ? .small : .regular)
+                    .disabled(isActionDisabled)
+            }
+        }
+        .padding(.horizontal, compact ? 8 : 16)
+        .padding(.vertical, 8)
+        .background(
+            tint.opacity(0.12),
+            in: RoundedRectangle(cornerRadius: compact ? 8 : 0, style: .continuous)
+        )
+    }
+}
+
+/// Shown instead of the configuration UI while `AppStore.bootstrapFailure` is set: says what went wrong
+/// and offers the recovery actions that apply. The two that give up on the existing data ask again in
+/// place, spelling out what is lost and what is kept.
+struct LibraryRecoveryPanel: View {
+    let failure: BootstrapFailure
+    let recovery: LibraryRecoveryModel
+    let compact: Bool
+
+    @State private var confirming: LibraryRecoveryModel.Action?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "externaldrive.badge.xmark")
+                    .font(compact ? .title3 : .largeTitle)
+                    .foregroundStyle(XDialTheme.failed)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("配置库没有加载成功")
+                        .font(compact ? .subheadline.weight(.semibold) : .title2.bold())
+                    Text(failure.title)
+                        .font(compact ? .caption.weight(.semibold) : .headline)
+                        .foregroundStyle(XDialTheme.failed)
+                }
+            }
+
+            Text(failure.message)
+                .font(compact ? .caption : .callout)
+                .textSelection(.enabled)
+                .lineLimit(compact ? 5 : nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(failure.message)
+
+            Text(failure.recoveryHint)
+                .font(compact ? .caption : .callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("恢复之前不能连接、切换场景，也不能编辑或导入配置。")
+                .font(compact ? .caption2 : .caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let confirming {
+                confirmationBox(for: confirming)
+            } else {
+                actionButtons
+            }
+
+            if let error = recovery.errorMessage {
+                Text("操作没有成功：\(error)")
+                    .font(compact ? .caption : .callout)
+                    .foregroundStyle(XDialTheme.failed)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let backupURL = recovery.backupURL {
+                // The backup was made but loading still fails: keep saying where the file went.
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("原配置库已备份到：")
+                        .font(compact ? .caption2 : .caption)
+                        .foregroundStyle(.secondary)
+                    Text(backupURL.path)
+                        .font(.system(compact ? .caption2 : .caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        let layout = compact
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 10))
+        layout {
+            if failure.canRetry {
+                Button {
+                    Task { await recovery.perform(.retry) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if recovery.runningAction == .retry {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text(recovery.runningAction == .retry ? "正在重试…" : "重试")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            if failure.canSkipLegacyMigration {
+                Button(recovery.runningAction == .skipLegacyMigration ? "正在创建…" : "跳过旧版迁移，从全新配置开始…") {
+                    confirming = .skipLegacyMigration
+                }
+            }
+            if failure.canBackupAndReset {
+                Button(recovery.runningAction == .backupAndReset ? "正在备份并重置…" : "备份损坏的配置库并重置…") {
+                    confirming = .backupAndReset
+                }
+            }
+        }
+        .controlSize(compact ? .small : .regular)
+        .disabled(recovery.isRunning)
+    }
+
+    private func confirmationBox(for action: LibraryRecoveryModel.Action) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(Self.confirmationTitle(for: action))
+                .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+            Text(Self.consequences(of: action))
+                .font(compact ? .caption2 : .callout)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("取消") {
+                    confirming = nil
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(Self.confirmButtonTitle(for: action), role: .destructive) {
+                    confirming = nil
+                    Task { await recovery.perform(action) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(XDialTheme.failed)
+            }
+            .controlSize(compact ? .small : .regular)
+        }
+        .padding(compact ? 8 : 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            XDialTheme.failed.opacity(0.1),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(XDialTheme.failed.opacity(0.4), lineWidth: 1)
+        )
+    }
+
+    private static func confirmationTitle(for action: LibraryRecoveryModel.Action) -> String {
+        switch action {
+        case .retry:
+            return "重试"
+        case .skipLegacyMigration:
+            return "确认跳过旧版迁移？"
+        case .backupAndReset:
+            return "确认备份并重置配置库？"
+        }
+    }
+
+    private static func consequences(of action: LibraryRecoveryModel.Action) -> String {
+        switch action {
+        case .retry:
+            return ""
+        case .skipLegacyMigration:
+            return "会创建一份全新的空白配置库并立即使用。旧版配置库文件不会被改动或删除，但里面的线路、规则和场景不会带过来，以后也不会再自动迁移，需要的话只能重新导入订阅或手动配置。"
+        case .backupAndReset:
+            return "无法读取的配置库文件会被改名备份到原来的文件夹（不会删除），然后创建一份全新的空白配置库并立即使用。原来的线路、线路组、规则集和场景不会出现在新库里，需要重新导入或配置。"
+        }
+    }
+
+    private static func confirmButtonTitle(for action: LibraryRecoveryModel.Action) -> String {
+        switch action {
+        case .retry:
+            return "重试"
+        case .skipLegacyMigration:
+            return "跳过迁移，从全新配置开始"
+        case .backupAndReset:
+            return "备份并重置"
         }
     }
 }

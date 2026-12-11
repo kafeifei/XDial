@@ -1,4 +1,7 @@
 import Darwin
+#if os(macOS)
+import Darwin.bsm
+#endif
 import Foundation
 import Network
 import Observation
@@ -42,6 +45,130 @@ public enum RecoveryFailureKind: Sendable, Hashable {
             return true
         }
         return false
+    }
+}
+
+/// Identifies one boot of the device so state persisted before a reboot can be told apart from
+/// state persisted during the current uptime.
+public struct BootIdentity: Sendable, Hashable, Codable {
+    /// `kern.bootsessionuuid` when the kernel exposes it.
+    public var sessionUUID: String?
+    /// `kern.boottime` as seconds since 1970; shifts slightly whenever the wall clock is adjusted.
+    public var bootTime: TimeInterval?
+
+    public static let bootTimeToleranceSeconds: TimeInterval = 120
+
+    public init(sessionUUID: String? = nil, bootTime: TimeInterval? = nil) {
+        self.sessionUUID = sessionUUID
+        self.bootTime = bootTime
+    }
+
+    /// Conservative comparison: only returns true when both sides positively describe the same boot.
+    public func isSameBoot(as other: BootIdentity) -> Bool {
+        if let lhs = sessionUUID, let rhs = other.sessionUUID, !lhs.isEmpty, !rhs.isEmpty {
+            return lhs == rhs
+        }
+        if let lhs = bootTime, let rhs = other.bootTime, lhs > 0, rhs > 0 {
+            return abs(lhs - rhs) <= Self.bootTimeToleranceSeconds
+        }
+        return false
+    }
+
+    public static func current() -> BootIdentity {
+        BootIdentity(sessionUUID: readBootSessionUUID(), bootTime: readBootTime())
+    }
+
+    private static func readBootSessionUUID() -> String? {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else {
+            return nil
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else {
+            return nil
+        }
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        let value = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private static func readBootTime() -> TimeInterval? {
+        var bootTime = timeval()
+        var size = MemoryLayout<timeval>.stride
+        guard sysctlbyname("kern.boottime", &bootTime, &size, nil, 0) == 0, bootTime.tv_sec > 0 else {
+            return nil
+        }
+        return TimeInterval(bootTime.tv_sec) + TimeInterval(bootTime.tv_usec) / 1_000_000
+    }
+}
+
+/// Identifies the login session a host process runs in. On macOS a user can log out and back in
+/// within one boot, and the system may stop the tunnel cleanly on logout without anyone having
+/// switched it off; a tunnel found down in ANOTHER login session therefore proves nothing.
+public enum LoginSessionIdentity: Sendable, Hashable, Codable {
+    /// The platform has a single user session for the whole uptime (iOS, tvOS): nothing to compare.
+    case notApplicable
+    /// macOS audit session ID (`ai_asid`): assigned at login, different after logging out and in.
+    case auditSession(Int64)
+    /// The session could not be determined, so nothing may be concluded from it.
+    case unknown
+
+    /// Conservative comparison: true only when both sides positively describe the same session.
+    public func isConfirmedSameSession(as other: LoginSessionIdentity) -> Bool {
+        switch (self, other) {
+        case (.notApplicable, .notApplicable):
+            return true
+        case (.auditSession(let lhs), .auditSession(let rhs)):
+            return lhs == rhs
+        default:
+            return false
+        }
+    }
+
+    public static func current() -> LoginSessionIdentity {
+        #if os(macOS)
+        var info = auditinfo_addr_t()
+        guard getaudit_addr(&info, Int32(MemoryLayout<auditinfo_addr_t>.size)) == 0 else {
+            return .unknown
+        }
+        // 0 is the kernel's default session (no login session was ever assigned), -1 the
+        // "assign one" request value: neither identifies a login.
+        let sessionID = Int64(info.ai_asid)
+        guard sessionID > 0 else {
+            return .unknown
+        }
+        return .auditSession(sessionID)
+        #else
+        return .notApplicable
+        #endif
+    }
+}
+
+/// Last tunnel reachability this host process observed, persisted on every phase change so the next
+/// launch can tell "the user switched the VPN off in System Settings while the app was not running".
+public struct ObservedTunnelRecord: Sendable, Hashable, Codable {
+    public var online: Bool
+    public var boot: BootIdentity
+    public var observedAt: TimeInterval
+    /// Build of the host that wrote the record. An app update replaces the tunnel extension, which
+    /// stops the tunnel without any user involvement, so records from another build prove nothing.
+    public var hostBuild: String?
+    /// Login session of the host that wrote the record. `nil` in records written before the field
+    /// existed, which is treated like `.unknown`.
+    public var loginSession: LoginSessionIdentity?
+
+    public init(
+        online: Bool,
+        boot: BootIdentity,
+        observedAt: TimeInterval,
+        hostBuild: String? = nil,
+        loginSession: LoginSessionIdentity? = nil
+    ) {
+        self.online = online
+        self.boot = boot
+        self.observedAt = observedAt
+        self.hostBuild = hostBuild
+        self.loginSession = loginSession
     }
 }
 
@@ -124,8 +251,19 @@ public final class NetworkRecoveryCoordinator {
     public var onForegroundResume: (@MainActor () -> Void)?
     public var onParked: (@MainActor (String) -> Void)?
 
+    /// What the previous host process last observed, captured once at init before this process
+    /// records anything. `nil` when nothing was ever recorded.
+    public let previousObservedTunnelRecord: ObservedTunnelRecord?
+
     private let userDefaults: UserDefaults
     private let explicitDisconnectKey: String
+    private let observedTunnelKey: String
+    private let bootIdentityProvider: @Sendable () -> BootIdentity
+    private let loginSessionProvider: @Sendable () -> LoginSessionIdentity
+    private let hostBuild: String
+    private var lastRecordedTunnelOnline: Bool?
+    private var isReconnectInFlight = false
+    private var hasQueuedReconnectRequest = false
     private let retryDelays: [TimeInterval]
     private let pathDebounceInterval: TimeInterval
     private let wakeSettleDelay: TimeInterval
@@ -148,10 +286,23 @@ public final class NetworkRecoveryCoordinator {
         userDefaults: UserDefaults = .standard,
         retryDelays: [TimeInterval] = NetworkRecoveryCoordinator.defaultRetryDelays,
         pathDebounceInterval: TimeInterval = 0.6,
-        wakeSettleDelay: TimeInterval = 0.5
+        wakeSettleDelay: TimeInterval = 0.5,
+        bootIdentityProvider: @escaping @Sendable () -> BootIdentity = { BootIdentity.current() },
+        hostBuild: String = BuildIdentity.appBuildNumber,
+        loginSessionProvider: @escaping @Sendable () -> LoginSessionIdentity = { LoginSessionIdentity.current() }
     ) {
         self.userDefaults = userDefaults
         self.explicitDisconnectKey = "xdial.v3.explicitDisconnect.\(BuildIdentity.runtimeSubdirectoryName)"
+        self.observedTunnelKey = "xdial.v3.observedTunnel.\(BuildIdentity.runtimeSubdirectoryName)"
+        self.bootIdentityProvider = bootIdentityProvider
+        self.loginSessionProvider = loginSessionProvider
+        self.hostBuild = hostBuild
+        if let data = userDefaults.data(forKey: observedTunnelKey),
+           let record = try? JSONDecoder().decode(ObservedTunnelRecord.self, from: data) {
+            self.previousObservedTunnelRecord = record
+        } else {
+            self.previousObservedTunnelRecord = nil
+        }
         self.retryDelays = retryDelays
         self.pathDebounceInterval = max(0, pathDebounceInterval)
         self.wakeSettleDelay = max(0, wakeSettleDelay)
@@ -176,6 +327,7 @@ public final class NetworkRecoveryCoordinator {
         parkedTerminalReason = nil
         pendingReconnectOnSatisfied = false
         pendingReconnectAfterWake = false
+        hasQueuedReconnectRequest = false
         cancelPendingRetry()
     }
 
@@ -186,6 +338,7 @@ public final class NetworkRecoveryCoordinator {
         parkedTerminalReason = nil
         pendingReconnectOnSatisfied = false
         pendingReconnectAfterWake = false
+        hasQueuedReconnectRequest = false
         pendingWakeHealthCheck = false
         cancelPendingRetry()
         pathDebounceTask?.cancel()
@@ -203,6 +356,86 @@ public final class NetworkRecoveryCoordinator {
         pendingReconnectOnSatisfied = false
         pendingReconnectAfterWake = false
         cancelPendingRetry()
+    }
+
+    // MARK: - Observed Tunnel State (cross-launch)
+
+    /// Persists whether the tunnel is currently up, together with the boot identity, the login
+    /// session and the host build. Called on every phase change so it never depends on an exit hook
+    /// running.
+    public func recordObservedTunnelState(online: Bool) {
+        if lastRecordedTunnelOnline == online {
+            return
+        }
+        lastRecordedTunnelOnline = online
+        let record = ObservedTunnelRecord(
+            online: online,
+            boot: bootIdentityProvider(),
+            observedAt: Date().timeIntervalSince1970,
+            hostBuild: hostBuild,
+            loginSession: loginSessionProvider()
+        )
+        if let data = try? JSONEncoder().encode(record) {
+            userDefaults.set(data, forKey: observedTunnelKey)
+        }
+    }
+
+    /// True only when the previous host process last saw the tunnel up, during the current boot and
+    /// running this very build. A reboot, an app update or an unknown boot identity returns false so
+    /// launch-time auto-connect survives.
+    public var previousProcessSawTunnelOnlineThisBoot: Bool {
+        guard let record = previousObservedTunnelRecord, record.online else {
+            return false
+        }
+        guard let recordedBuild = record.hostBuild, recordedBuild == hostBuild else {
+            return false
+        }
+        return record.boot.isSameBoot(as: bootIdentityProvider())
+    }
+
+    /// True only when the previous host process positively ran in the login session this process
+    /// runs in. Logging out and back in (macOS), a record without the session, or a session that
+    /// cannot be read returns false: a logout can stop the tunnel cleanly without the user having
+    /// switched it off. Always true on iOS / tvOS, which have a single session per boot.
+    public var previousProcessSharedThisLoginSession: Bool {
+        guard let recorded = previousObservedTunnelRecord?.loginSession else {
+            return false
+        }
+        return recorded.isConfirmedSameSession(as: loginSessionProvider())
+    }
+
+    /// A reconnect is scheduled, waiting for the network / wake, or currently being attempted.
+    public var hasScheduledReconnect: Bool {
+        guard !explicitDisconnect, !isParked else {
+            return false
+        }
+        return pendingRetryTask != nil
+            || isReconnectInFlight
+            || pendingReconnectOnSatisfied
+            || pendingReconnectAfterWake
+    }
+
+    /// Decides whether a tunnel found down at launch was switched off by the user while the app was
+    /// not running. Every condition must hold (seen up by the previous process, same boot, same
+    /// build, same login session, down now, stopped cleanly); anything uncertain keeps auto-connect
+    /// enabled.
+    public func shouldTreatLaunchStateAsUserDisconnect(
+        isTunnelActiveNow: Bool,
+        lastDisconnect: TunnelLastDisconnectProbe
+    ) -> Bool {
+        guard previousProcessSawTunnelOnlineThisBoot,
+              previousProcessSharedThisLoginSession,
+              !isTunnelActiveNow else {
+            return false
+        }
+        return lastDisconnect == .cleanStop
+    }
+
+    /// Canonical wording for "the system extension is waiting for the user's approval". Contains the
+    /// terminal keywords so `classifyFailure` parks instead of resubmitting activation requests.
+    public nonisolated static func systemExtensionApprovalPendingMessage(detail: String) -> String {
+        let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "系统扩展等待审批" : "系统扩展等待审批：\(trimmed)"
     }
 
     // MARK: - Failure Classification
@@ -405,6 +638,10 @@ public final class NetworkRecoveryCoordinator {
 
     public func handleSimulatedWillSleep() {
         isSleeping = true
+        if pendingRetryTask != nil, !explicitDisconnect, !isParked {
+            // A retry was scheduled but will not fire while asleep: make it up after wake.
+            pendingReconnectAfterWake = true
+        }
         cancelPendingRetry()
         pathDebounceTask?.cancel()
         pathDebounceTask = nil
@@ -528,14 +765,37 @@ public final class NetworkRecoveryCoordinator {
                 self.observationBag.setTask(nil, forKey: "retry")
                 return
             }
-            await self.onReconnectRequested?()
-            if !Task.isCancelled {
-                self.pendingRetryTask = nil
-                self.observationBag.setTask(nil, forKey: "retry")
-            }
+            self.launchReconnectRequest()
+            self.pendingRetryTask = nil
+            self.observationBag.setTask(nil, forKey: "retry")
         }
         pendingRetryTask = task
         observationBag.setTask(task, forKey: "retry")
+    }
+
+    /// Runs the reconnect callback in its own task. The delay task above is cancelled whenever the
+    /// user connects, the lid closes or a newer retry is scheduled; a reconnect already in flight must
+    /// not inherit that cancellation (its start polling would otherwise unwind as a fake timeout).
+    private func launchReconnectRequest() {
+        guard let onReconnectRequested else { return }
+        if isReconnectInFlight {
+            // Never drop a request: replay it once the running attempt has reported back.
+            hasQueuedReconnectRequest = true
+            return
+        }
+        isReconnectInFlight = true
+        Task { @MainActor [weak self] in
+            await onReconnectRequested()
+            guard let self else { return }
+            self.isReconnectInFlight = false
+            if self.hasQueuedReconnectRequest {
+                self.hasQueuedReconnectRequest = false
+                // Skip the replay when the attempt that just finished already scheduled its own retry.
+                if !self.explicitDisconnect, !self.isSleeping, !self.isParked, self.pendingRetryTask == nil {
+                    self.launchReconnectRequest()
+                }
+            }
+        }
     }
 
     private func scheduleDebouncedPathUpdate(_ snapshot: UnderlaySnapshot) {
@@ -618,6 +878,10 @@ public final class NetworkRecoveryCoordinator {
 
     private func triggerImmediateReconnect() {
         guard pendingRetryTask == nil else { return }
+        if isReconnectInFlight {
+            hasQueuedReconnectRequest = true
+            return
+        }
         let task = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
             guard !self.explicitDisconnect, !self.isSleeping, !self.isParked else {
@@ -625,11 +889,9 @@ public final class NetworkRecoveryCoordinator {
                 self.observationBag.setTask(nil, forKey: "retry")
                 return
             }
-            await self.onReconnectRequested?()
-            if !Task.isCancelled {
-                self.pendingRetryTask = nil
-                self.observationBag.setTask(nil, forKey: "retry")
-            }
+            self.launchReconnectRequest()
+            self.pendingRetryTask = nil
+            self.observationBag.setTask(nil, forKey: "retry")
         }
         pendingRetryTask = task
         observationBag.setTask(task, forKey: "retry")

@@ -198,6 +198,14 @@ final class WorkspaceWindowLifecycleController {
         }
     }
 
+    /// The workspace window is on screen: neither closed nor minimized.
+    var isWorkspaceWindowOnScreen: Bool {
+        guard let app = NSApp else { return false }
+        return app.windows.contains { window in
+            isWorkspaceWindow(window) && window.isVisible && !window.isMiniaturized
+        }
+    }
+
     private func handleWindowBecameKey(_ window: NSWindow?) {
         guard let window, isWorkspaceWindow(window) else { return }
         window.hidesOnDeactivate = false

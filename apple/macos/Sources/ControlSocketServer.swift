@@ -93,6 +93,9 @@ public final class ControlSocketServer: @unchecked Sendable {
 
     private static let maxConcurrentClients = 16
     private static let readLineDeadlineNanoseconds: UInt64 = 10_000_000_000
+    /// Upper bound for one request line. `library_import` carries a whole library document,
+    /// so this must stay in sync with `maxControlReqBytes` in `cmd/xdial/control.go`.
+    private static let maxRequestBytes = 8 * 1024 * 1024
 
     private var listenFD: Int32 = -1
     private var readSource: DispatchSourceRead?
@@ -294,14 +297,18 @@ public final class ControlSocketServer: @unchecked Sendable {
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        let maxRequestBytes = 1024 * 1024
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        let maxRequestBytes = Self.maxRequestBytes
         var lineDeadlineNS: UInt64?
+        // Bytes at the front of `buffer` already known to contain no newline, so a multi-megabyte
+        // `library_import` line is scanned once instead of once per received chunk.
+        var scannedCount = 0
 
         while true {
-            if let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            if let newlineIndex = buffer[scannedCount...].firstIndex(of: 0x0A) {
                 let lineData = buffer.subdata(in: 0..<newlineIndex)
                 buffer.removeSubrange(0...newlineIndex)
+                scannedCount = 0
                 lineDeadlineNS = nil
                 if !lineData.isEmpty {
                     let responseData = processLineBlocking(lineData)
@@ -311,12 +318,13 @@ public final class ControlSocketServer: @unchecked Sendable {
                 }
                 continue
             }
+            scannedCount = buffer.count
 
             if buffer.count >= maxRequestBytes {
                 let errData = encodeResponseLine(.failure(
                     code: "request_too_large",
                     message: "控制请求超过最大长度限制",
-                    hint: "请发送不超过 1 MiB 的单行 JSON 请求"
+                    hint: "请发送不超过 8 MiB 的单行 JSON 请求"
                 ))
                 _ = writeAll(errData, to: clientFD)
                 return
@@ -622,13 +630,194 @@ public final class ControlSocketServer: @unchecked Sendable {
         case "doctor":
             return .success(await buildDoctorPayload())
 
+        case "library_export":
+            guard store.isBootstrapped else {
+                return .failure(
+                    code: "library_not_loaded",
+                    message: "配置库尚未成功加载，无法导出",
+                    hint: "请执行 xdial doctor 查看配置库加载失败的原因"
+                )
+            }
+            let exportedLibrary = store.library
+            let exportedValue: AnyCodableValue
+            do {
+                exportedValue = try Self.jsonValue(of: exportedLibrary)
+            } catch {
+                return .failure(
+                    code: "export_failed",
+                    message: "导出配置库失败：\(error.localizedDescription)",
+                    hint: "请查看 XDial 应用日志"
+                )
+            }
+            let exportedRefs = Self.credentialRefs(of: exportedLibrary)
+            let exportedMissingRefs = Self.missingCredentialRefs(exportedRefs, in: store.credentials)
+            return .success(.object([
+                "library": exportedValue,
+                "credential_refs": .array(exportedRefs.map { .string($0) }),
+                "missing_credential_refs": .array(exportedMissingRefs.map { .string($0) })
+            ]))
+
+        case "library_import":
+            guard store.isBootstrapped else {
+                return .failure(
+                    code: "library_not_loaded",
+                    message: "配置库尚未成功加载，已拒绝导入以保护现有数据",
+                    hint: "请执行 xdial doctor 查看配置库加载失败的原因"
+                )
+            }
+            guard boolParam("replace", in: params) == true else {
+                return .failure(
+                    code: "replace_required",
+                    message: "library_import 会整体替换宿主当前配置库，必须显式传入 params.replace=true",
+                    hint: "建议先调用 library_export 备份当前配置库"
+                )
+            }
+            guard let libraryValue = params["library"], case .object = libraryValue else {
+                return .failure(
+                    code: "missing_param",
+                    message: "library_import 请求缺少 params.library（配置库 JSON 对象）",
+                    hint: "请传入与 library_export 返回的 library 字段同构的 JSON 对象"
+                )
+            }
+            var incomingCredentials: [String: String] = [:]
+            if let credentialsValue = params["credentials"] {
+                switch credentialsValue {
+                case .null:
+                    break
+                case .object(let fields):
+                    for (key, value) in fields {
+                        guard case .string(let secret) = value else {
+                            return .failure(
+                                code: "invalid_param",
+                                message: "params.credentials 中 \(key) 的值必须是字符串",
+                                hint: "params.credentials 的格式为 {\"凭据键名\": \"明文\"}"
+                            )
+                        }
+                        if !secret.isEmpty {
+                            incomingCredentials[key] = secret
+                        }
+                    }
+                default:
+                    return .failure(
+                        code: "invalid_param",
+                        message: "params.credentials 必须是 JSON 对象",
+                        hint: "params.credentials 的格式为 {\"凭据键名\": \"明文\"}"
+                    )
+                }
+            }
+            let importedLibrary: XDialLibrary
+            do {
+                importedLibrary = try Self.decodeLibrary(from: libraryValue)
+            } catch {
+                return .failure(
+                    code: "invalid_library",
+                    message: "无法解析 params.library：\(Self.describeDecodingFailure(error))",
+                    hint: "请先用 xdial config check <file> 离线检查配置库 JSON"
+                )
+            }
+            do {
+                if incomingCredentials.isEmpty {
+                    try store.saveLibrary(importedLibrary)
+                } else {
+                    var mergedCredentials = store.credentials
+                    for (key, secret) in incomingCredentials {
+                        mergedCredentials[key] = secret
+                    }
+                    try store.saveLibrary(importedLibrary, credentials: mergedCredentials)
+                }
+            } catch {
+                return .failure(
+                    code: "import_failed",
+                    message: error.localizedDescription,
+                    hint: "请根据错误信息修正后重试，可先用 xdial config check <file> 离线检查"
+                )
+            }
+            let savedLibrary = store.library
+            let savedRefs = Self.credentialRefs(of: savedLibrary)
+            let savedMissingRefs = Self.missingCredentialRefs(savedRefs, in: store.credentials)
+            var importPayload: [String: AnyCodableValue] = [:]
+            if case .object(let statusFields) = buildStatusPayload() {
+                importPayload = statusFields
+            }
+            importPayload["counts"] = .object([
+                "sources": .int(Int64(savedLibrary.sources.count)),
+                "lines": .int(Int64(savedLibrary.lines.count)),
+                "groups": .int(Int64(savedLibrary.groups.count)),
+                "rule_sets": .int(Int64(savedLibrary.ruleSets.count)),
+                "scenarios": .int(Int64(savedLibrary.scenarios.count))
+            ])
+            importPayload["pending_runtime_changes"] = .bool(store.hasPendingRuntimeChanges)
+            importPayload["credentials_updated"] = .int(Int64(incomingCredentials.count))
+            importPayload["missing_credential_refs"] = .array(savedMissingRefs.map { .string($0) })
+            return .success(.object(importPayload))
+
         default:
             return .failure(
                 code: "unknown_method",
                 message: "不支持的方法：\(request.method)",
-                hint: "支持的方法：status, connect, disconnect, switch, select, urltest, logs, reload, doctor"
+                hint: "支持的方法：status, connect, disconnect, switch, select, urltest, logs, reload, doctor, library_export, library_import"
             )
         }
+    }
+
+    // MARK: - Library Transfer Helpers
+
+    /// Re-encodes any `Encodable` model as a JSON tree so it can travel inside a control response.
+    private static func jsonValue<Value: Encodable>(of value: Value) throws -> AnyCodableValue {
+        let data = try JSONEncoder().encode(value)
+        return try JSONDecoder().decode(AnyCodableValue.self, from: data)
+    }
+
+    /// Decodes a request-supplied JSON tree into the typed library model.
+    private static func decodeLibrary(from value: AnyCodableValue) throws -> XDialLibrary {
+        let data = try JSONEncoder().encode(value)
+        return try JSONDecoder().decode(XDialLibrary.self, from: data)
+    }
+
+    /// Names the offending field in Chinese; `DecodingError.localizedDescription` is a generic English sentence.
+    private static func describeDecodingFailure(_ error: Error) -> String {
+        guard let decodingError = error as? DecodingError else {
+            return error.localizedDescription
+        }
+        func fieldPath(_ context: DecodingError.Context) -> String {
+            var path = ""
+            for key in context.codingPath {
+                if let index = key.intValue {
+                    path += "[\(index)]"
+                } else if path.isEmpty {
+                    path = key.stringValue
+                } else {
+                    path += ".\(key.stringValue)"
+                }
+            }
+            return path.isEmpty ? "顶层" : path
+        }
+        switch decodingError {
+        case .typeMismatch(_, let context):
+            return "字段 \(fieldPath(context)) 的类型不正确"
+        case .valueNotFound(_, let context):
+            return "字段 \(fieldPath(context)) 不能为空"
+        case .keyNotFound(let key, let context):
+            return "\(fieldPath(context)) 缺少必填字段 \(key.stringValue)"
+        case .dataCorrupted(let context):
+            return "字段 \(fieldPath(context)) 的内容无效"
+        @unknown default:
+            return error.localizedDescription
+        }
+    }
+
+    /// Sorted credential key names referenced by the library's lines. Never includes secret values.
+    private static func credentialRefs(of library: XDialLibrary) -> [String] {
+        var refs: Set<String> = []
+        for line in library.lines {
+            refs.formUnion(line.credentialRefs)
+        }
+        return refs.sorted()
+    }
+
+    /// Referenced key names that have no stored secret, so callers can warn before connecting.
+    private static func missingCredentialRefs(_ refs: [String], in credentials: [String: String]) -> [String] {
+        refs.filter { (credentials[$0] ?? "").isEmpty }
     }
 
     @MainActor
@@ -651,6 +840,24 @@ public final class ControlSocketServer: @unchecked Sendable {
                         "url_test_delay_ms": .int(Int64(member.urlTestDelayMS))
                     ])
                 })
+            ])
+        }
+
+        // Static groups from the saved library, so callers can discover group IDs and members
+        // (for `select`) even while disconnected, when `groups` (runtime data) is empty.
+        let savedLibrary = store.library
+        let libraryGroupValues: [AnyCodableValue] = savedLibrary.groups.map { group -> AnyCodableValue in
+            let memberValues: [AnyCodableValue] = savedLibrary.effectiveGroupMembers(group).map { .string($0) }
+            var selectedValue: AnyCodableValue = .null
+            if let selected = group.selected, !selected.isEmpty {
+                selectedValue = .string(selected)
+            }
+            return .object([
+                "id": .string(group.id),
+                "name": .string(group.name),
+                "mode": .string(group.mode),
+                "selected": selectedValue,
+                "members": .array(memberValues)
             ])
         }
 
@@ -689,12 +896,20 @@ public final class ControlSocketServer: @unchecked Sendable {
             return nil
         }()).map(DiagnosticRedactor.redact)
 
+        // `active_scenario_id` is the scenario the user has SELECTED; `applied_scenario_id` is the one
+        // the tunnel is actually RUNNING. They differ after selecting a scenario without applying it.
+        var appliedScenarioValue: AnyCodableValue = .null
+        if store.connectionPhase.isActive, let applied = store.appliedScenarioID, !applied.isEmpty {
+            appliedScenarioValue = .string(applied)
+        }
+
         return .object([
             "app_version": .string(BuildIdentity.appMarketingVersion),
             "build_number": .string(BuildIdentity.appBuildNumber),
             "phase": .string(phaseText),
             "active_scenario_id": .string(store.activeScenarioID),
             "active_scenario_name": .string(activeScenario?.name ?? ""),
+            "applied_scenario_id": appliedScenarioValue,
             "scenarios": .array(store.library.scenarios.map { sc in
                 .object([
                     "id": .string(sc.id),
@@ -709,6 +924,7 @@ public final class ControlSocketServer: @unchecked Sendable {
             "connections": .int(Int64(traffic.connectionsIn + traffic.connectionsOut)),
             "memory_bytes": .int(traffic.memoryBytes),
             "groups": .array(groupValues),
+            "library_groups": .array(libraryGroupValues),
             "tailscale": .array(tailscaleValues),
             "openconnect": .array(openConnectValues),
             "last_error": lastErr.map { .string($0) } ?? .null
@@ -790,6 +1006,13 @@ public final class ControlSocketServer: @unchecked Sendable {
             return nil
         }
         return string
+    }
+
+    private func boolParam(_ key: String, in params: [String: AnyCodableValue]) -> Bool? {
+        guard let value = params[key], case .bool(let flag) = value else {
+            return nil
+        }
+        return flag
     }
 
     private func intParam(_ key: String, in params: [String: AnyCodableValue]) -> Int? {

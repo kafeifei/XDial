@@ -829,6 +829,66 @@ public struct XDialWireGuardPeer: Codable, Sendable, Hashable {
         self.reserved = reserved
         self.persistentKeepalive = persistentKeepalive
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.server = try container.decode(String.self, forKey: .server)
+        self.serverPort = try container.decode(UInt16.self, forKey: .serverPort)
+        self.publicKey = try container.decode(String.self, forKey: .publicKey)
+        self.preSharedKeyRef = try container.decodeIfPresent(String.self, forKey: .preSharedKeyRef)
+        self.allowedIPs = try container.decodeIfPresent([String].self, forKey: .allowedIPs)
+        self.reserved = try Self.decodeReserved(from: container)
+        self.persistentKeepalive = try container.decodeIfPresent(UInt16.self, forKey: .persistentKeepalive)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(server, forKey: .server)
+        try container.encode(serverPort, forKey: .serverPort)
+        try container.encode(publicKey, forKey: .publicKey)
+        try container.encodeIfPresent(preSharedKeyRef, forKey: .preSharedKeyRef)
+        try container.encodeIfPresent(allowedIPs, forKey: .allowedIPs)
+        // Always a JSON number array (what sing-box documents), never a base64 string.
+        try container.encodeIfPresent(reserved, forKey: .reserved)
+        try container.encodeIfPresent(persistentKeepalive, forKey: .persistentKeepalive)
+    }
+
+    /// `reserved` is a JSON number array. Output of older Go builds (the core bridge, CLI exports,
+    /// library files) carried Go's default `[]uint8` encoding instead, a base64 string; accept both.
+    private static func decodeReserved(from container: KeyedDecodingContainer<CodingKeys>) throws -> [UInt8]? {
+        guard container.contains(.reserved), try !container.decodeNil(forKey: .reserved) else {
+            return nil
+        }
+        if let numbers = try? container.decode([UInt8].self, forKey: .reserved) {
+            return numbers
+        }
+        guard let text = try? container.decode(String.self, forKey: .reserved) else {
+            throw DecodingError.typeMismatch(
+                [UInt8].self,
+                DecodingError.Context(
+                    codingPath: container.codingPath + [CodingKeys.reserved],
+                    debugDescription: "reserved 必须是 0-255 的数字数组或 base64 字符串"
+                )
+            )
+        }
+        var normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        if normalized.isEmpty {
+            return nil
+        }
+        while normalized.count % 4 != 0 {
+            normalized.append("=")
+        }
+        guard let data = Data(base64Encoded: normalized) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .reserved,
+                in: container,
+                debugDescription: "reserved 不是有效的 base64 字符串"
+            )
+        }
+        return [UInt8](data)
+    }
 }
 
 public struct XDialLineGroup: Codable, Sendable, Hashable, Identifiable {
@@ -1911,5 +1971,482 @@ public struct MigrationSummary: Codable, Sendable, Hashable {
         try container.encode(importedRuleSets, forKey: .importedRuleSets)
         try container.encode(importedScenarios, forKey: .importedScenarios)
         try container.encode(warnings, forKey: .warnings)
+    }
+}
+
+// MARK: - IPv6 Policy (shared by all three host UIs)
+
+/// User-facing IPv6 policy. The compiler treats the stored values `auto` and the legacy `prefer_ipv4`
+/// identically, so the UI offers only two choices and folds `prefer_ipv4` into `.automatic`.
+public enum XDialIPv6Mode: String, CaseIterable, Sendable, Hashable, Identifiable {
+    case automatic = "auto"
+    case ipv4Only = "ipv4_only"
+
+    /// Stored value still accepted by the model that behaves exactly like `auto`.
+    public static let legacyPreferIPv4StoredValue = "prefer_ipv4"
+
+    /// Ordered list for pickers.
+    public static var selectableModes: [XDialIPv6Mode] { [.automatic, .ipv4Only] }
+
+    public var id: String { rawValue }
+
+    /// Value written to `XDialSettings.ipv6Mode`.
+    public var storedValue: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .automatic:
+            return "自动"
+        case .ipv4Only:
+            return "仅 IPv4（屏蔽 IPv6）"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .automatic:
+            return "物理网络具备公网 IPv6 时启用双栈，否则只走 IPv4"
+        case .ipv4Only:
+            return "不下发 IPv6 地址与路由，所有 IPv6 流量被屏蔽"
+        }
+    }
+
+    /// Maps any stored value (`nil`, empty, `auto`, legacy `prefer_ipv4`, unknown) onto a selectable mode.
+    public init(storedValue: String?) {
+        let trimmed = (storedValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = trimmed == XDialIPv6Mode.ipv4Only.rawValue ? .ipv4Only : .automatic
+    }
+
+    public static func displayName(forStoredValue storedValue: String?) -> String {
+        XDialIPv6Mode(storedValue: storedValue).displayName
+    }
+}
+
+public extension XDialSettings {
+    /// Picker-friendly view of `ipv6Mode`. Reading folds the legacy `prefer_ipv4` into `.automatic`;
+    /// writing the mode that is already in effect leaves the stored string untouched.
+    var normalizedIPv6Mode: XDialIPv6Mode {
+        get { XDialIPv6Mode(storedValue: ipv6Mode) }
+        set {
+            guard newValue != XDialIPv6Mode(storedValue: ipv6Mode) else { return }
+            ipv6Mode = newValue.storedValue
+        }
+    }
+}
+
+// MARK: - Object Identity Helpers (editors)
+
+public enum XDialObjectKind: String, Sendable, Hashable, CaseIterable {
+    case source
+    case line
+    case group
+    case ruleSet
+    case scenario
+
+    public var displayName: String {
+        switch self {
+        case .source:
+            return "来源"
+        case .line:
+            return "线路"
+        case .group:
+            return "线路组"
+        case .ruleSet:
+            return "规则集"
+        case .scenario:
+            return "场景"
+        }
+    }
+
+    /// Prefix used when a name yields no usable ID characters.
+    public var defaultIDPrefix: String {
+        switch self {
+        case .source:
+            return "src"
+        case .line:
+            return "line"
+        case .group:
+            return "grp"
+        case .ruleSet:
+            return "rs"
+        case .scenario:
+            return "scn"
+        }
+    }
+}
+
+public extension XDialLibrary {
+    /// IDs the engine reserves for itself; never usable for lines or groups.
+    static let reservedTargetIDs: Set<String> = [
+        XDialConstants.lineDirect,
+        XDialConstants.lineBlock,
+        "tun-in",
+        "mixed-in",
+        "dns-direct",
+        "dns-bootstrap"
+    ]
+
+    /// Whether `id` is already taken for an object of `kind`. Lines and groups share one namespace
+    /// (both are route targets) together with the reserved engine IDs, mirroring `core/model` validation.
+    func containsObject(id: String, kind: XDialObjectKind) -> Bool {
+        switch kind {
+        case .source:
+            return sources.contains { $0.id == id }
+        case .line, .group:
+            return Self.reservedTargetIDs.contains(id)
+                || lines.contains { $0.id == id }
+                || groups.contains { $0.id == id }
+        case .ruleSet:
+            return ruleSets.contains { $0.id == id }
+        case .scenario:
+            return scenarios.contains { $0.id == id }
+        }
+    }
+
+    /// Human-readable description of what currently owns `id`, or `nil` when it is free.
+    func conflictDescription(forID id: String, kind: XDialObjectKind) -> String? {
+        switch kind {
+        case .source:
+            return sources.first { $0.id == id }.map { "来源「\($0.name)」" }
+        case .line, .group:
+            if Self.reservedTargetIDs.contains(id) {
+                return "系统保留 ID"
+            }
+            if let line = lines.first(where: { $0.id == id }) {
+                return "线路「\(line.name)」"
+            }
+            return groups.first { $0.id == id }.map { "线路组「\($0.name)」" }
+        case .ruleSet:
+            return ruleSets.first { $0.id == id }.map { "规则集「\($0.name)」" }
+        case .scenario:
+            return scenarios.first { $0.id == id }.map { "场景「\($0.name)」" }
+        }
+    }
+
+    /// Lowercases `name` into the model's ID alphabet (`[A-Za-z0-9._:-]`, must start alphanumeric).
+    /// Returns an empty string when nothing usable is left (for example an all-CJK name).
+    static func slugifiedID(from name: String, maxLength: Int = 48) -> String {
+        var slug = ""
+        var lastWasSeparator = true
+        for scalar in name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().unicodeScalars {
+            let isASCIIAlphanumeric = scalar.isASCII
+                && (CharacterSet.alphanumerics.contains(scalar))
+            if isASCIIAlphanumeric {
+                slug.unicodeScalars.append(scalar)
+                lastWasSeparator = false
+            } else if !lastWasSeparator {
+                slug.append("-")
+                lastWasSeparator = true
+            }
+            if slug.count >= maxLength {
+                break
+            }
+        }
+        while slug.hasSuffix("-") {
+            slug.removeLast()
+        }
+        return slug
+    }
+
+    /// Returns an ID derived from `name` that does not collide with any existing object of `kind`.
+    /// Falls back to `<prefix>-<random>` when the name has no ID-safe characters, and appends
+    /// `-2`, `-3`, ... on collision. `additionallyReserved` lets a caller reserve IDs it is about to
+    /// create in the same batch.
+    func uniqueID(
+        basedOn name: String,
+        kind: XDialObjectKind,
+        prefix: String? = nil,
+        additionallyReserved: Set<String> = []
+    ) -> String {
+        let resolvedPrefix = (prefix ?? kind.defaultIDPrefix)
+        let slug = Self.slugifiedID(from: name)
+        let isTaken: (String) -> Bool = { candidate in
+            additionallyReserved.contains(candidate) || self.containsObject(id: candidate, kind: kind)
+        }
+
+        if slug.isEmpty {
+            while true {
+                let candidate = "\(resolvedPrefix)-\(UUID().uuidString.prefix(6).lowercased())"
+                if !isTaken(candidate) {
+                    return candidate
+                }
+            }
+        }
+
+        let base = resolvedPrefix.isEmpty || slug.hasPrefix("\(resolvedPrefix)-") ? slug : "\(resolvedPrefix)-\(slug)"
+        if !isTaken(base) {
+            return base
+        }
+        var counter = 2
+        while true {
+            let candidate = "\(base)-\(counter)"
+            if !isTaken(candidate) {
+                return candidate
+            }
+            counter += 1
+        }
+    }
+}
+
+// MARK: - Tailscale Exit Node Helpers
+
+public extension TailscalePeerSnapshot {
+    /// Value to persist as the library's `exit_node` for this peer. The engine configuration only
+    /// understands a Tailscale IP or a host name (upstream `SetExitNodeIP`), never a StableID.
+    /// Prefers IPv4, then IPv6, then the MagicDNS name, then the host name.
+    var exitNodeConfigurationValue: String? {
+        let addresses = tailscaleIPs
+            .map { Self.strippingPrefixLength($0) }
+            .filter { !$0.isEmpty }
+        if let ipv4 = addresses.first(where: { !$0.contains(":") }) {
+            return ipv4
+        }
+        if let ipv6 = addresses.first {
+            return ipv6
+        }
+        let trimmedDNS = Self.normalizedHostName(dnsName)
+        if !trimmedDNS.isEmpty {
+            return trimmedDNS
+        }
+        let trimmedHost = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedHost.isEmpty ? nil : trimmedHost
+    }
+
+    /// Whether a stored `exit_node` value designates this peer. Accepts a Tailscale IP (with or
+    /// without prefix length), the MagicDNS / host name, and StableIDs written by older builds.
+    func matchesStoredExitNode(_ stored: String?) -> Bool {
+        let value = (stored ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else {
+            return false
+        }
+        if value == stableID {
+            return true
+        }
+        let address = Self.strippingPrefixLength(value).lowercased()
+        if tailscaleIPs.contains(where: { Self.strippingPrefixLength($0).lowercased() == address }) {
+            return true
+        }
+        let host = Self.normalizedHostName(value)
+        if !host.isEmpty {
+            if host == Self.normalizedHostName(dnsName) {
+                return true
+            }
+            if host == hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func strippingPrefixLength(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let slash = trimmed.firstIndex(of: "/") else {
+            return trimmed
+        }
+        return String(trimmed[..<slash])
+    }
+
+    private static func normalizedHostName(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while value.hasSuffix(".") {
+            value.removeLast()
+        }
+        return value
+    }
+}
+
+public extension TailscaleRuntimeSnapshot {
+    /// Resolves the peer designated by a stored `exit_node` value (IP, host name or legacy StableID).
+    func peer(matchingStoredExitNode stored: String?) -> TailscalePeerSnapshot? {
+        peers.first { $0.matchesStoredExitNode(stored) }
+    }
+
+    func peer(stableID: String) -> TailscalePeerSnapshot? {
+        guard !stableID.isEmpty else { return nil }
+        return peers.first { $0.stableID == stableID }
+    }
+}
+
+// MARK: - OpenConnect Browser Authentication Helpers
+
+/// How a browser (SSO) challenge is completed. Mirrors upstream `sing-openconnect`
+/// `validateBrowserRequest`: a request selects exactly one mode.
+public enum OpenConnectBrowserCompletionMode: Sendable, Hashable {
+    /// The browser is redirected to a URL starting with one of `callbackURLPrefixes`.
+    case callback
+    /// The browser reaches `finalURL` while holding the cookies named in `cookieNames`.
+    case cookies
+    /// A response carries the HTTP headers named in `headerNames`.
+    case headers
+    /// The request mixes or omits modes; upstream rejects it before it ever reaches the UI.
+    case unsupported
+}
+
+/// A browser authentication result shaped so that upstream `validateBrowserResponse` accepts it.
+public struct OpenConnectBrowserAuthResult: Sendable, Hashable {
+    public struct Pair: Sendable, Hashable {
+        public var name: String
+        public var value: String
+
+        public init(name: String, value: String) {
+            self.name = name
+            self.value = value
+        }
+    }
+
+    public var finalURL: String
+    public var cookies: [Pair]
+    public var headers: [Pair]
+
+    public init(finalURL: String, cookies: [Pair] = [], headers: [Pair] = []) {
+        self.finalURL = finalURL
+        self.cookies = cookies
+        self.headers = headers
+    }
+
+    public var cookieTuples: [(String, String)] { cookies.map { ($0.name, $0.value) } }
+    public var headerTuples: [(String, String)] { headers.map { ($0.name, $0.value) } }
+}
+
+public enum OpenConnectBrowserAuthError: Error, LocalizedError, Sendable, Hashable {
+    case unsupportedRequest
+    case callbackURLMismatch([String])
+    case missingCookies([String])
+    case missingHeaders([String])
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedRequest:
+            return "服务端下发的浏览器认证请求不完整，无法手动完成"
+        case .callbackURLMismatch(let prefixes):
+            return "回调地址必须以 \(prefixes.joined(separator: " 或 ")) 开头"
+        case .missingCookies(let names):
+            return "请填写 Cookie：\(names.joined(separator: "、"))"
+        case .missingHeaders(let names):
+            return "请至少填写一个响应头：\(names.joined(separator: "、"))"
+        }
+    }
+}
+
+public extension OpenConnectBrowserRequestSnapshot {
+    var completionMode: OpenConnectBrowserCompletionMode {
+        let callbackMode = !callbackURLPrefixes.isEmpty
+        let cookieMode = !finalURL.isEmpty || !cookieNames.isEmpty || !earlyCookieNames.isEmpty
+        let headerMode = !headerNames.isEmpty
+        switch (callbackMode, cookieMode, headerMode) {
+        case (true, false, false):
+            return .callback
+        case (false, true, false):
+            return (finalURL.isEmpty || cookieNames.isEmpty) ? .unsupported : .cookies
+        case (false, false, true):
+            return .headers
+        default:
+            return .unsupported
+        }
+    }
+
+    /// Upstream matches callback prefixes with a case-sensitive `strings.HasPrefix`.
+    func matchesCallbackPrefix(_ urlString: String) -> Bool {
+        callbackURLPrefixes.contains { !$0.isEmpty && urlString.hasPrefix($0) }
+    }
+
+    /// Callback mode: the redirect target only, without cookies or headers.
+    func callbackResult(redirectURL: String) throws -> OpenConnectBrowserAuthResult {
+        let trimmed = redirectURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard completionMode == .callback else {
+            throw OpenConnectBrowserAuthError.unsupportedRequest
+        }
+        guard matchesCallbackPrefix(trimmed) else {
+            throw OpenConnectBrowserAuthError.callbackURLMismatch(callbackURLPrefixes)
+        }
+        return OpenConnectBrowserAuthResult(finalURL: trimmed)
+    }
+
+    /// Cookie mode: the server-mandated `finalURL` verbatim plus every requested cookie under the
+    /// exact name the server asked for. Lookup of supplied names is case-insensitive; cookies the
+    /// server did not request are dropped (upstream rejects them).
+    func cookieResult(cookies supplied: [(name: String, value: String)]) throws -> OpenConnectBrowserAuthResult {
+        guard completionMode == .cookies else {
+            throw OpenConnectBrowserAuthError.unsupportedRequest
+        }
+        var collected: [OpenConnectBrowserAuthResult.Pair] = []
+        var missing: [String] = []
+        for requested in cookieNames {
+            let match = supplied.first { $0.name == requested && !$0.value.isEmpty }
+                ?? supplied.first { $0.name.caseInsensitiveCompare(requested) == .orderedSame && !$0.value.isEmpty }
+            if let match {
+                collected.append(.init(name: requested, value: match.value))
+            } else {
+                missing.append(requested)
+            }
+        }
+        guard missing.isEmpty, !collected.isEmpty else {
+            throw OpenConnectBrowserAuthError.missingCookies(missing.isEmpty ? cookieNames : missing)
+        }
+        return OpenConnectBrowserAuthResult(finalURL: finalURL, cookies: collected)
+    }
+
+    /// Cookie mode, early exit: upstream accepts exactly one non-empty "early" cookie (for AnyConnect
+    /// the SSO error cookie) with an empty final URL, so failures surface without waiting.
+    func earlyCookieResult(cookies supplied: [(name: String, value: String)]) -> OpenConnectBrowserAuthResult? {
+        guard completionMode == .cookies else {
+            return nil
+        }
+        for requested in earlyCookieNames {
+            if let match = supplied.first(where: { $0.name == requested && !$0.value.isEmpty }) {
+                return OpenConnectBrowserAuthResult(
+                    finalURL: "",
+                    cookies: [.init(name: requested, value: match.value)]
+                )
+            }
+        }
+        return nil
+    }
+
+    /// Header mode: only requested headers (case-insensitive), at least one, no URL and no cookies.
+    func headerResult(headers supplied: [(name: String, value: String)]) throws -> OpenConnectBrowserAuthResult {
+        guard completionMode == .headers else {
+            throw OpenConnectBrowserAuthError.unsupportedRequest
+        }
+        var collected: [OpenConnectBrowserAuthResult.Pair] = []
+        for requested in headerNames {
+            if let match = supplied.first(where: {
+                $0.name.caseInsensitiveCompare(requested) == .orderedSame && !$0.value.isEmpty
+            }) {
+                collected.append(.init(name: requested, value: match.value))
+            }
+        }
+        guard !collected.isEmpty else {
+            throw OpenConnectBrowserAuthError.missingHeaders(headerNames)
+        }
+        return OpenConnectBrowserAuthResult(finalURL: "", headers: collected)
+    }
+
+    /// Whether a page URL counts as "the browser reached the final URL" in cookie mode. Query and
+    /// fragment are ignored because identity providers commonly append state to the landing page.
+    func hasReachedFinalURL(_ urlString: String) -> Bool {
+        guard !finalURL.isEmpty else {
+            return false
+        }
+        if urlString == finalURL {
+            return true
+        }
+        func canonical(_ raw: String) -> String? {
+            guard var components = URLComponents(string: raw) else { return nil }
+            components.query = nil
+            components.fragment = nil
+            components.scheme = components.scheme?.lowercased()
+            components.host = components.host?.lowercased()
+            var path = components.path
+            while path.count > 1, path.hasSuffix("/") {
+                path.removeLast()
+            }
+            components.path = path
+            return components.string
+        }
+        guard let lhs = canonical(urlString), let rhs = canonical(finalURL) else {
+            return false
+        }
+        return lhs == rhs
     }
 }

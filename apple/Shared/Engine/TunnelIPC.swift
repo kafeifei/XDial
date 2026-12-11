@@ -35,6 +35,11 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
     case reloadConfig(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String? = nil)
     case status
     case wake
+    /// Replaces the configuration envelope and runtime fingerprint held by the running extension
+    /// WITHOUT reloading the service. Sent after a live hot switch (selector outbound, Tailscale exit
+    /// node) so the extension's handshake fingerprint and on-disk cold-start envelope stay in sync
+    /// with what is actually running. Answered with `TunnelReloadResponse`.
+    case updateEnvelope(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String? = nil)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -48,6 +53,7 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
         case reloadConfig = "reload_config"
         case status
         case wake
+        case updateEnvelope = "update_envelope"
     }
 
     public init(from decoder: Decoder) throws {
@@ -69,6 +75,15 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
             self = .status
         case .wake:
             self = .wake
+        case .updateEnvelope:
+            let json = try container.decode(String.self, forKey: .singBoxJSON)
+            let scenarioID = try container.decode(String.self, forKey: .scenarioID)
+            let runtimeFingerprint = try container.decodeIfPresent(String.self, forKey: .runtimeFingerprint)
+            self = .updateEnvelope(
+                singBoxJSON: json,
+                scenarioID: scenarioID,
+                runtimeFingerprint: runtimeFingerprint
+            )
         }
     }
 
@@ -86,6 +101,11 @@ public enum TunnelIPCMessage: Codable, Sendable, Hashable {
             try container.encode(MessageType.status, forKey: .type)
         case .wake:
             try container.encode(MessageType.wake, forKey: .type)
+        case .updateEnvelope(let singBoxJSON, let scenarioID, let runtimeFingerprint):
+            try container.encode(MessageType.updateEnvelope, forKey: .type)
+            try container.encode(singBoxJSON, forKey: .singBoxJSON)
+            try container.encode(scenarioID, forKey: .scenarioID)
+            try container.encodeIfPresent(runtimeFingerprint, forKey: .runtimeFingerprint)
         }
     }
 

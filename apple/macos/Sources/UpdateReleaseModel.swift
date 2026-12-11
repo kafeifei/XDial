@@ -674,6 +674,28 @@ public enum UpdateReleaseError: LocalizedError, Sendable {
     }
 }
 
+/// Preference and cadence for background update checks. Checks only surface a notice (menu bar badge and
+/// the workspace update card); nothing is downloaded or installed automatically.
+/// Stored in `UserDefaults` because the shared library settings have no field for it.
+public enum AutoUpdateCheckPolicy {
+    public static let enabledDefaultsKey = "com.kafeifei.xdial.updates.autoCheckEnabled"
+    public static let checkInterval: TimeInterval = 24 * 60 * 60
+    /// Delay after launch before the first check, leaving time for the library (and its update channel) to load.
+    public static let initialDelaySeconds = 20
+    /// How often the scheduler wakes up to see whether a check is due (also the retry cadence after a failure).
+    public static let pollIntervalSeconds = 60 * 60
+
+    /// On unless the user switched it off.
+    public static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: enabledDefaultsKey) as? Bool ?? true
+    }
+
+    public static func isDue(lastCheckedAt: Date?, now: Date = Date()) -> Bool {
+        guard let lastCheckedAt else { return true }
+        return now.timeIntervalSince(lastCheckedAt) >= checkInterval
+    }
+}
+
 @MainActor
 @Observable
 public final class UpdateReleaseManager {

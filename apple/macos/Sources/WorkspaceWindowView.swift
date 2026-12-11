@@ -43,7 +43,6 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable {
 }
 
 public enum WorkspaceDeepLink: Equatable, Sendable {
-    case openConnectAuth
     case tailscale(String)
 }
 
@@ -51,6 +50,9 @@ public struct WorkspaceWindowView: View {
     @Bindable var store: AppStore
     @Bindable var extensionInstaller: SystemExtensionInstaller
     @Bindable var updateManager: UpdateReleaseManager
+    let recovery: LibraryRecoveryModel
+    /// Owns the OpenConnect authentication sheet: which endpoint it shows and when it comes up.
+    let openConnectAuth: OpenConnectAuthPresenter
     @Binding private var deepLink: WorkspaceDeepLink?
 
     @State private var selectedSection: WorkspaceSection = .scenarios
@@ -63,7 +65,6 @@ public struct WorkspaceWindowView: View {
     @State private var editingGroup: GroupSheetTarget?
     @State private var editingRuleSet: RuleSetSheetTarget?
     @State private var inspectingTailscale: TailscaleRuntimeSnapshot?
-    @State private var showOpenConnectSheet = false
     @State private var showManifestTester = false
     @State private var manifestTestJSON = ""
     @State private var manifestTestError: String?
@@ -87,27 +88,31 @@ public struct WorkspaceWindowView: View {
     @State private var newRuleInvert = false
     @State private var newScenarioName = ""
     @State private var showNewScenarioPopover = false
-    @State private var pendingCascadeDeleteSource: (source: XDialSource, message: String)?
-    @State private var pendingCascadeDeleteRuleSet: (ruleSet: XDialRuleSet, refs: [String])?
     @State private var pendingDeleteTarget: PendingDeleteTarget?
+    /// A confirmed delete the store refused because of references a forced delete would resolve.
+    @State private var forcedDeletionOffer: DeletionImpact?
+    @State private var presentedWarningList: WarningListContent?
+    @State private var showMigrationReport = false
+    @State private var compileWarningsExpanded = false
     @State private var isRelocatingBundle = false
     @State private var actionError: String?
+    @State private var launchAtLoginStatus: LaunchAtLoginStatus = .notRegistered
+    @State private var launchAtLoginError: String?
+    @AppStorage(AutoUpdateCheckPolicy.enabledDefaultsKey) private var autoCheckUpdates = true
 
     private let onBeforeRelocateRelaunch: (@MainActor () async -> Void)?
 
     private enum PendingDeleteTarget {
         case scenario(XDialScenario)
-        case line(XDialLine)
-        case group(XDialLineGroup)
+        /// A source, line, group or rule set, together with the store's preview of what deleting it does.
+        case object(DeletionImpact)
 
         var title: String {
             switch self {
-            case .scenario(let s):
-                return "确认删除场景「\(s.name)」？"
-            case .line(let l):
-                return "确认删除线路「\(l.name)」？"
-            case .group(let g):
-                return "确认删除线路组「\(g.name)」？"
+            case .scenario(let scenario):
+                return "确认删除场景「\(scenario.name)」？"
+            case .object(let impact):
+                return "确认删除\(impact.kind.displayName)「\(impact.objectName)」？"
             }
         }
 
@@ -115,12 +120,29 @@ public struct WorkspaceWindowView: View {
             switch self {
             case .scenario:
                 return "删除后将移除该场景及其分流规则配置，且无法恢复。"
-            case .line:
-                return "若该线路仍被场景或规则集引用，删除将被安全阻止。"
-            case .group:
-                return "若该线路组仍被场景引用，删除将被安全阻止。"
+            case .object(let impact):
+                return WorkspaceWindowView.deletionConsequences(impact)
             }
         }
+
+        var confirmTitle: String {
+            switch self {
+            case .scenario:
+                return "删除"
+            case .object(let impact):
+                return WorkspaceWindowView.deletionConfirmTitle(impact)
+            }
+        }
+    }
+
+    /// A complete warning list shown in a sheet ("查看全部 N 条警告").
+    private struct WarningListContent: Identifiable {
+        let id = UUID()
+        let title: String
+        let subtitle: String
+        let warnings: [String]
+        /// The list belongs to `AppStore.lastSubscriptionWarningReport`, which is cleared once it was read.
+        let clearsSubscriptionReportOnClose: Bool
     }
 
     enum LineSheetTarget: Identifiable {
@@ -160,12 +182,16 @@ public struct WorkspaceWindowView: View {
         store: AppStore,
         extensionInstaller: SystemExtensionInstaller,
         updateManager: UpdateReleaseManager,
+        recovery: LibraryRecoveryModel,
+        openConnectAuth: OpenConnectAuthPresenter,
         deepLink: Binding<WorkspaceDeepLink?> = .constant(nil),
         onBeforeRelocateRelaunch: (@MainActor () async -> Void)? = nil
     ) {
         self.store = store
         self.extensionInstaller = extensionInstaller
         self.updateManager = updateManager
+        self.recovery = recovery
+        self.openConnectAuth = openConnectAuth
         self._deepLink = deepLink
         self.onBeforeRelocateRelaunch = onBeforeRelocateRelaunch
     }
@@ -192,6 +218,8 @@ public struct WorkspaceWindowView: View {
             Label(section.title, systemImage: section.systemImage)
                 .tag(section)
         }
+        // Until the library is loaded there is nothing real behind any of the tabs.
+        .disabled(!store.isBootstrapped)
         .scrollContentBackground(.hidden)
         .background(XDialTheme.sidebarSurface)
         .navigationSplitViewColumnWidth(min: 180, ideal: 205, max: 240)
@@ -207,51 +235,255 @@ public struct WorkspaceWindowView: View {
                 installLocationWarningBar
             }
 
-            if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
-                PendingRuntimeChangesBanner(compact: false, isApplying: store.isBusy) {
-                    Task { await applyPendingChanges() }
+            if store.isBootstrapped {
+                loadedLibraryBars
+                detailContent
+            } else {
+                if let actionError {
+                    alertBar(message: actionError, tint: XDialTheme.failed) {
+                        self.actionError = nil
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                libraryUnavailableContent
             }
-
-            EndpointAuthBannersView(
-                store: store,
-                onOpenOpenConnectAuth: {
-                    showOpenConnectSheet = true
-                },
-                onOpenTailscaleAuth: { snapshot in
-                    inspectingTailscale = snapshot
-                }
-            )
-
-            if let err = actionError ?? store.lastError {
-                alertBar(message: err, tint: XDialTheme.failed) {
-                    actionError = nil
-                    store.clearError()
-                }
-            } else if let notice = store.lastNotice {
-                alertBar(message: notice, tint: XDialTheme.connected) {
-                    store.clearNotice()
-                }
-            }
-
-            detailContent
         }
         .background(XDialTheme.windowCanvas)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 LiveTrafficRateBadge(store: store, compact: true)
-                Button {
-                    Task { await toggleConnection() }
-                } label: {
-                    Label(
-                        store.connectionPhase.isActive ? "断开隧道" : "连接当前场景",
-                        systemImage: store.connectionPhase.isActive ? "stop.circle.fill" : "play.circle.fill"
-                    )
-                }
-                .tint(store.connectionPhase.isActive ? XDialTheme.failed : XDialTheme.accent)
+                connectionToolbarButton
             }
+        }
+    }
+
+    /// Banners above the tab content. Only built once the library is loaded.
+    @ViewBuilder
+    private var loadedLibraryBars: some View {
+        if let backupURL = recovery.backupURL {
+            libraryBackupNoticeBar(backupURL)
+        }
+
+        if store.connectionPhase.isConnected && store.hasPendingRuntimeChanges {
+            PendingRuntimeChangesBanner(
+                compact: false,
+                isApplying: store.isBusy,
+                scenarioSwitch: store.pendingScenarioSwitch,
+                errorMessage: store.pendingRuntimeChangesError
+            ) {
+                Task { await applyPendingChanges() }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+
+        ConnectionAdvisoryView(
+            store: store,
+            compact: false,
+            onReconnect: { Task { await connectFromAdvisory() } },
+            onStopReconnecting: { Task { await store.disconnect() } }
+        )
+
+        EndpointAuthBannersView(
+            store: store,
+            onOpenOpenConnectAuth: { endpointTag in
+                requestOpenConnectAuth(endpointTag: endpointTag)
+            },
+            onOpenTailscaleAuth: { snapshot in
+                inspectingTailscale = snapshot
+            }
+        )
+
+        if let summary = store.migrationSummary {
+            migrationSummaryBar(summary)
+        }
+
+        if let err = actionError ?? store.lastError {
+            alertBar(message: err, tint: XDialTheme.failed) {
+                actionError = nil
+                store.clearError()
+            }
+        } else if let notice = store.lastNotice, !isCoveredByMigrationBanner(notice) {
+            alertBar(message: notice, tint: XDialTheme.connected) {
+                store.clearNotice()
+            }
+        }
+
+        if let report = store.lastSubscriptionWarningReport {
+            subscriptionWarningBar(report)
+        }
+    }
+
+    private var connectionToolbarButton: some View {
+        let control = ConnectionControlState(store: store)
+        return Button {
+            Task { await toggleConnection() }
+        } label: {
+            Label(control.longTitle, systemImage: control.systemImage)
+        }
+        .tint(control.showsStopAction ? XDialTheme.failed : XDialTheme.accent)
+        // Stopping (a tunnel, or a connect that is still in flight no matter who started it) is always
+        // possible; only starting a new connection waits for the store and needs a loaded library.
+        .disabled(control.isDisabled)
+        .help(control.statusText)
+    }
+
+    /// Shown instead of every configuration tab until the library is loaded. The store only holds a
+    /// placeholder library meanwhile, which must not be presented (or edited) as the user's configuration.
+    @ViewBuilder
+    private var libraryUnavailableContent: some View {
+        if let failure = store.bootstrapFailure {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    GroupBox {
+                        LibraryRecoveryPanel(failure: failure, recovery: recovery, compact: false)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    // Still useful while recovering: the extension state, and an update that may carry the fix.
+                    HStack(alignment: .top, spacing: 14) {
+                        systemExtensionBox
+                        updateBox
+                    }
+                }
+                .padding(20)
+            }
+        } else {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在加载配置库…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func libraryBackupNoticeBar(_ backupURL: URL) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "externaldrive.badge.checkmark")
+                .foregroundStyle(XDialTheme.connecting)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("无法读取的配置库已备份，当前使用的是全新的配置库")
+                    .font(.callout.weight(.semibold))
+                Text(backupURL.path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button("在访达中显示") {
+                recovery.revealBackupInFinder()
+            }
+            Button("关闭") {
+                recovery.dismissBackupNotice()
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(XDialTheme.connecting.opacity(0.12))
+    }
+
+    private func migrationSummaryBar(_ summary: MigrationSummary) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "shippingbox")
+                .foregroundStyle(summary.warnings.isEmpty ? XDialTheme.connected : XDialTheme.connecting)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("已从旧版配置库迁移：\(Self.migrationCounts(summary))")
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                Text(Self.migrationDetailLine(summary, date: store.migrationSummaryDate))
+                    .font(.caption)
+                    .foregroundStyle(summary.warnings.isEmpty ? Color.secondary : XDialTheme.connecting)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button(summary.warnings.isEmpty ? "查看迁移报告" : "查看全部 \(summary.warnings.count) 条警告") {
+                showMigrationReport = true
+            }
+            Button("知道了") {
+                dismissMigrationSummary()
+            }
+            .buttonStyle(.borderless)
+            .help("不再显示这份迁移报告")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background((summary.warnings.isEmpty ? XDialTheme.connected : XDialTheme.connecting).opacity(0.12))
+    }
+
+    /// Right after a migration the store also posts a one-time "已从旧版配置库迁移 …" notice. The banner
+    /// says the same and more, so that notice is not shown next to it.
+    private func isCoveredByMigrationBanner(_ notice: String) -> Bool {
+        store.migrationSummary != nil && notice.hasPrefix(Self.migrationNoticePrefix)
+    }
+
+    private static let migrationNoticePrefix = "已从旧版配置库迁移"
+
+    private func dismissMigrationSummary() {
+        // The notice the banner stood in for must not surface now that the banner goes away.
+        if let notice = store.lastNotice, isCoveredByMigrationBanner(notice) {
+            store.clearNotice()
+        }
+        store.dismissMigrationSummary()
+    }
+
+    private static func migrationCounts(_ summary: MigrationSummary) -> String {
+        var parts = ["\(summary.importedProfiles) 个配置", "\(summary.importedLines) 条线路"]
+        if summary.importedRuleSets > 0 {
+            parts.append("\(summary.importedRuleSets) 个规则集")
+        }
+        if summary.importedScenarios > 0 {
+            parts.append("\(summary.importedScenarios) 个场景")
+        }
+        return parts.joined(separator: "、")
+    }
+
+    private static func migrationDetailLine(_ summary: MigrationSummary, date: Date?) -> String {
+        let warningText = summary.warnings.isEmpty
+            ? "没有警告"
+            : "\(summary.warnings.count) 条警告或跳过项，建议看一下"
+        guard let date else {
+            return warningText
+        }
+        return "\(warningText) · 迁移于 \(date.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    private func subscriptionWarningBar(_ report: SubscriptionWarningReport) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(XDialTheme.connecting)
+            Text("订阅「\(report.sourceName)」\(Self.operationLabel(report.operation))时有 \(report.warnings.count) 条警告")
+                .font(.callout)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button("查看全部 \(report.warnings.count) 条警告") {
+                presentedWarningList = WarningListContent(
+                    title: "订阅警告",
+                    subtitle: "「\(report.sourceName)」\(Self.operationLabel(report.operation))时产生，共 \(report.warnings.count) 条",
+                    warnings: report.warnings,
+                    clearsSubscriptionReportOnClose: true
+                )
+            }
+            Button("关闭") {
+                store.clearSubscriptionWarningReport()
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(XDialTheme.connecting.opacity(0.12))
+    }
+
+    private static func operationLabel(_ operation: SubscriptionWarningReport.Operation) -> String {
+        switch operation {
+        case .imported:
+            return "导入"
+        case .refreshed:
+            return "刷新"
+        case .autoUpdated:
+            return "自动更新"
         }
     }
 
@@ -259,6 +491,7 @@ public struct WorkspaceWindowView: View {
         content
             .onAppear {
                 syncSettingsFields(force: true)
+                refreshLaunchAtLoginStatus()
                 if selectedScenarioID == nil {
                     selectedScenarioID = store.activeScenarioID
                 }
@@ -266,10 +499,16 @@ public struct WorkspaceWindowView: View {
                 if newRuleSetID.isEmpty {
                     newRuleSetID = store.library.ruleSets.first?.id ?? ""
                 }
-                if store.activeOpenConnectChallenge != nil {
-                    showOpenConnectSheet = true
-                }
                 consumeDeepLinkIfNeeded()
+            }
+            .onChange(of: store.isBootstrapped) { _, loaded in
+                // The placeholder library was just replaced by the real one (launch, or a recovery action):
+                // re-seed everything that was derived from it.
+                guard loaded else { return }
+                syncSettingsFields(force: true)
+                selectedScenarioID = store.activeScenarioID
+                scenarioNameDraft = currentEditingScenario?.name ?? ""
+                newRuleSetID = store.library.ruleSets.first?.id ?? ""
             }
             .onChange(of: store.library.settings) { _, _ in
                 syncSettingsFields(force: false)
@@ -286,6 +525,14 @@ public struct WorkspaceWindowView: View {
             }
             .onChange(of: selectedSection) { _, _ in
                 actionError = nil
+                // Leaving a tab discards drafts that were typed but never applied.
+                syncSettingsFields(force: true)
+                scenarioNameDraft = currentEditingScenario?.name ?? ""
+                launchAtLoginError = nil
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                // The user may have flipped the login item in System Settings while we were in the background.
+                refreshLaunchAtLoginStatus()
             }
             .onChange(of: currentEditingScenario?.id) { _, _ in
                 scenarioNameDraft = currentEditingScenario?.name ?? ""
@@ -293,13 +540,15 @@ public struct WorkspaceWindowView: View {
             .onChange(of: deepLink) { _, _ in
                 consumeDeepLinkIfNeeded()
             }
-            .onChange(of: store.activeOpenConnectChallenge?.challenge.id) { oldID, newID in
-                if let newID, !newID.isEmpty, newID != oldID {
-                    showOpenConnectSheet = true
-                } else if newID == nil && showOpenConnectSheet {
-                    showOpenConnectSheet = false
-                }
-            }
+    }
+
+    /// The manual "去认证" entry points (banner, endpoint card): ends a postponement and shows the sheet
+    /// even if it was shown before.
+    private func requestOpenConnectAuth(endpointTag: String) {
+        actionError = nil
+        if openConnectAuth.presentManually(endpointTag: endpointTag) == .nothingPending {
+            actionError = "「\(store.library.displayName(forTargetID: endpointTag))」当前没有待处理的 OpenConnect 认证"
+        }
     }
 
     private func applyEditorSheets<Content: View>(to content: Content) -> some View {
@@ -334,9 +583,82 @@ public struct WorkspaceWindowView: View {
                     RuleSetEditorSheet(store: store, existingRuleSet: rs)
                 }
             }
+            .sheet(item: $presentedWarningList) { content in
+                WarningListSheet(
+                    title: content.title,
+                    subtitle: content.subtitle,
+                    warnings: content.warnings,
+                    acknowledgeTitle: nil,
+                    onAcknowledge: nil,
+                    onClose: {
+                        if content.clearsSubscriptionReportOnClose {
+                            store.clearSubscriptionWarningReport()
+                        }
+                    }
+                )
+            }
+            .sheet(isPresented: $showMigrationReport) {
+                migrationReportSheet
+            }
+    }
+
+    /// The sheet follows the endpoint's live challenge, so the next step of a multi-step login replaces
+    /// the form in place. Once the challenge is gone the presenter takes the sheet down.
+    @ViewBuilder
+    private func openConnectAuthSheet(for target: OpenConnectAuthPresenter.Target) -> some View {
+        let endpointTag = target.endpointTag
+        if let challenge = store.openConnectEndpoints.first(where: { $0.endpointTag == endpointTag })?.authChallenge {
+            OpenConnectAuthSheet(
+                endpointTag: endpointTag,
+                challenge: challenge,
+                onSubmitForm: { values in
+                    try await store.submitOpenConnectForm(
+                        endpointTag: endpointTag,
+                        challengeID: challenge.id,
+                        values: values
+                    )
+                },
+                onSubmitBrowserAuth: { finalURL, cookies, headers in
+                    try await store.submitOpenConnectBrowserResult(
+                        endpointTag: endpointTag,
+                        challengeID: challenge.id,
+                        finalURL: finalURL,
+                        cookies: cookies,
+                        headers: headers
+                    )
+                },
+                onCancel: {
+                    try await store.cancelOpenConnectAuth(
+                        endpointTag: endpointTag,
+                        challengeID: challenge.id
+                    )
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var migrationReportSheet: some View {
+        if let summary = store.migrationSummary {
+            WarningListSheet(
+                title: "旧版配置库迁移报告",
+                subtitle: "迁移了 \(Self.migrationCounts(summary))。\(Self.migrationDetailLine(summary, date: store.migrationSummaryDate))。",
+                warnings: summary.warnings,
+                emptyText: "迁移过程没有产生警告，也没有跳过任何内容。",
+                acknowledgeTitle: "知道了",
+                onAcknowledge: {
+                    showMigrationReport = false
+                    dismissMigrationSummary()
+                },
+                onClose: nil
+            )
+        }
     }
 
     private func applyEndpointSheets<Content: View>(to content: Content) -> some View {
+        // SwiftUI evaluates the sheet binding outside this view's body; reading the target here is what
+        // makes the view follow the presenter.
+        _ = openConnectAuth.target
         let base = content
             .sheet(item: $inspectingTailscale) { snapshot in
                 TailscaleStatusSheet(
@@ -352,35 +674,8 @@ public struct WorkspaceWindowView: View {
                     }
                 )
             }
-            .sheet(isPresented: $showOpenConnectSheet) {
-                if let challenge = store.activeOpenConnectChallenge {
-                    OpenConnectAuthSheet(
-                        endpointTag: challenge.endpointTag,
-                        challenge: challenge.challenge,
-                        onSubmitForm: { values in
-                            try await store.submitOpenConnectForm(
-                                endpointTag: challenge.endpointTag,
-                                challengeID: challenge.challenge.id,
-                                values: values
-                            )
-                        },
-                        onSubmitBrowserAuth: { finalURL, cookies, headers in
-                            try await store.submitOpenConnectBrowserResult(
-                                endpointTag: challenge.endpointTag,
-                                challengeID: challenge.challenge.id,
-                                finalURL: finalURL,
-                                cookies: cookies,
-                                headers: headers
-                            )
-                        },
-                        onCancel: {
-                            try await store.cancelOpenConnectAuth(
-                                endpointTag: challenge.endpointTag,
-                                challengeID: challenge.challenge.id
-                            )
-                        }
-                    )
-                }
+            .sheet(item: openConnectAuth.sheetBinding) { target in
+                openConnectAuthSheet(for: target)
             }
         #if DEBUG
         return base.sheet(isPresented: $showManifestTester) {
@@ -394,52 +689,22 @@ public struct WorkspaceWindowView: View {
     private func applyDialogsAndImporter<Content: View>(to content: Content) -> some View {
         content
             .alert(
-                "确认级联删除订阅来源",
+                forcedDeletionOffer.map { "「\($0.objectName)」仍被引用" } ?? "仍被引用",
                 isPresented: Binding(
-                    get: { pendingCascadeDeleteSource != nil },
-                    set: { if !$0 { pendingCascadeDeleteSource = nil } }
+                    get: { forcedDeletionOffer != nil },
+                    set: { if !$0 { forcedDeletionOffer = nil } }
                 ),
-                presenting: pendingCascadeDeleteSource
-            ) { item in
+                presenting: forcedDeletionOffer
+            ) { impact in
                 Button("取消", role: .cancel) {
-                    pendingCascadeDeleteSource = nil
+                    forcedDeletionOffer = nil
                 }
-                Button("强制删除并清理引用", role: .destructive) {
-                    let source = item.source
-                    pendingCascadeDeleteSource = nil
-                    do {
-                        try store.deleteSource(id: source.id, forceCascade: true)
-                        if lineSourceFilter == source.id { lineSourceFilter = "" }
-                        if ruleSetSourceFilter == source.id { ruleSetSourceFilter = "" }
-                    } catch {
-                        actionError = error.localizedDescription
-                    }
+                Button(Self.deletionConfirmTitle(impact), role: .destructive) {
+                    forcedDeletionOffer = nil
+                    performDeletion(impact, force: true)
                 }
-            } message: { item in
-                Text(item.message)
-            }
-            .alert(
-                "确认删除规则集",
-                isPresented: Binding(
-                    get: { pendingCascadeDeleteRuleSet != nil },
-                    set: { if !$0 { pendingCascadeDeleteRuleSet = nil } }
-                ),
-                presenting: pendingCascadeDeleteRuleSet
-            ) { item in
-                Button("取消", role: .cancel) {
-                    pendingCascadeDeleteRuleSet = nil
-                }
-                Button("移除规则并删除", role: .destructive) {
-                    let rs = item.ruleSet
-                    pendingCascadeDeleteRuleSet = nil
-                    do {
-                        try store.deleteRuleSet(id: rs.id, removeReferencingRules: true)
-                    } catch {
-                        actionError = error.localizedDescription
-                    }
-                }
-            } message: { item in
-                Text("规则集「\(item.ruleSet.name)」正被 \(item.refs.joined(separator: "、")) 引用，是否同时移除这些场景中的对应规则并删除该规则集？")
+            } message: { impact in
+                Text(Self.deletionConsequences(impact))
             }
             .confirmationDialog(
                 pendingDeleteTarget?.title ?? "确认删除？",
@@ -450,15 +715,14 @@ public struct WorkspaceWindowView: View {
                 titleVisibility: .visible,
                 presenting: pendingDeleteTarget
             ) { target in
-                Button("删除", role: .destructive) {
+                Button(target.confirmTitle, role: .destructive) {
                     pendingDeleteTarget = nil
                     switch target {
-                    case .scenario(let s):
-                        deleteScenario(s.id)
-                    case .line(let l):
-                        deleteLine(l.id)
-                    case .group(let g):
-                        deleteGroup(g.id)
+                    case .scenario(let scenario):
+                        deleteScenario(scenario.id)
+                    case .object(let impact):
+                        // Forced only when the dialog said so, i.e. the preview already listed the references.
+                        performDeletion(impact, force: impact.requiresForce)
                     }
                 }
                 Button("取消", role: .cancel) {
@@ -479,20 +743,51 @@ public struct WorkspaceWindowView: View {
     // MARK: - Sidebar Footer & Detail Switcher
 
     private var sidebarStatusFooter: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let control = ConnectionControlState(store: store)
+        return VStack(alignment: .leading, spacing: 6) {
             Divider()
             HStack(spacing: 6) {
                 Circle()
-                    .fill(XDialTheme.phaseColor(store.connectionPhase))
+                    .fill(control.statusColor)
                     .frame(width: 8, height: 8)
-                Text(store.connectionPhase.localizedLabel)
+                Text(control.statusText)
                     .font(.caption.weight(.medium))
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .help(control.statusText)
             }
-            Text(store.activeScenario?.name ?? "未选择场景")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if let reason = store.automaticReconnectStoppedReason, !reason.isEmpty {
+                Text("已停止自动重连")
+                    .font(.caption2)
+                    .foregroundStyle(XDialTheme.failed)
+                    .lineLimit(1)
+                    .help("已停止自动重连：\(reason)")
+            }
+            if store.isCommandStreamUnavailable {
+                Text("实时状态暂不可用")
+                    .font(.caption2)
+                    .foregroundStyle(XDialTheme.connecting)
+                    .lineLimit(1)
+                    .help("实时状态暂不可用（流量、节点与认证提示可能不更新）")
+            }
+            if store.isBootstrapped {
+                // While connected the tunnel may still be running another scenario than the selected one.
+                Text(store.appliedScenario?.name ?? store.activeScenario?.name ?? "未选择场景")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if !store.lastCompileWarnings.isEmpty {
+                    Button {
+                        selectedSection = .diagnostics
+                        compileWarningsExpanded = true
+                    } label: {
+                        Label("配置编译警告 \(store.lastCompileWarnings.count) 条", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(XDialTheme.connecting)
+                    }
+                    .buttonStyle(.plain)
+                    .help("在“诊断与通用”里查看全部编译警告")
+                }
+            }
             Text("版本：\(BuildIdentity.versionDisplayString)")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -630,31 +925,22 @@ public struct WorkspaceWindowView: View {
                         }
                     }
 
-                    let runningScenarioID = store.appliedScenarioID ?? store.activeScenarioID
-                    let isCurrentConnected = scenario.id == runningScenarioID && store.connectionPhase.isConnected
-                    let needsApplyForScenario = store.connectionPhase.isConnected
-                        && ((scenario.id == store.activeScenarioID && store.hasPendingRuntimeChanges)
-                            || (scenario.id == store.activeScenarioID && runningScenarioID != scenario.id))
-                    Button {
-                        Task {
-                            if needsApplyForScenario {
-                                await applyPendingChanges()
-                            } else {
-                                await activateAndSwitchScenario(scenario.id)
-                            }
+                    if !store.connectionPhase.isActive && scenario.id != store.activeScenarioID {
+                        Button("设为当前场景") {
+                            selectScenarioOnly(scenario.id)
                         }
+                        .help("只选中，不建立连接；下次连接时使用这个场景")
+                    }
+
+                    let primary = scenarioPrimaryAction(for: scenario)
+                    Button {
+                        Task { await activateAndSwitchScenario(scenario.id) }
                     } label: {
-                        Label(
-                            isCurrentConnected
-                                ? (store.hasPendingRuntimeChanges ? "重载并应用变更" : "已连接此场景")
-                                : (needsApplyForScenario ? "立即应用此场景" : "切换并应用"),
-                            systemImage: (isCurrentConnected && store.hasPendingRuntimeChanges) || needsApplyForScenario
-                                ? "arrow.triangle.2.circlepath"
-                                : "bolt.fill"
-                        )
+                        Label(primary.title, systemImage: primary.systemImage)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(store.isBusy || (isCurrentConnected && !store.hasPendingRuntimeChanges))
+                    .disabled(store.isBusy || !primary.isActionable)
+                    .help(primary.help)
                 }
 
                 GroupBox("场景配置") {
@@ -787,6 +1073,59 @@ public struct WorkspaceWindowView: View {
             }
             .padding(20)
         }
+    }
+
+    private struct ScenarioPrimaryAction {
+        let title: String
+        let systemImage: String
+        let help: String
+        let isActionable: Bool
+    }
+
+    /// Every actionable variant ends up in `AppStore.connect(scenarioID:)`, which (re)loads the whole tunnel,
+    /// so the wording here has to say "connect" or "reload" rather than a vague "apply".
+    private func scenarioPrimaryAction(for scenario: XDialScenario) -> ScenarioPrimaryAction {
+        let phase = store.connectionPhase
+        guard phase.isActive else {
+            return ScenarioPrimaryAction(
+                title: "连接此场景",
+                systemImage: "play.fill",
+                help: "设为当前场景并建立隧道",
+                isActionable: true
+            )
+        }
+        let runningScenarioID = store.appliedScenarioID ?? store.activeScenarioID
+        if phase.isConnected && scenario.id == runningScenarioID {
+            if store.hasPendingRuntimeChanges {
+                return ScenarioPrimaryAction(
+                    title: "重载以应用变更",
+                    systemImage: "arrow.triangle.2.circlepath",
+                    help: "用最新配置重载整条隧道，现有连接会短暂中断",
+                    isActionable: true
+                )
+            }
+            return ScenarioPrimaryAction(
+                title: "已连接此场景",
+                systemImage: "checkmark.circle.fill",
+                help: "隧道正在运行这个场景",
+                isActionable: false
+            )
+        }
+        if phase.isConnected && scenario.id == store.activeScenarioID {
+            // Selected as the current scenario, but the tunnel is still running another one.
+            return ScenarioPrimaryAction(
+                title: "重载并切到此场景",
+                systemImage: "arrow.triangle.2.circlepath",
+                help: "已选中但尚未生效；点击会重载整条隧道，现有连接会短暂中断",
+                isActionable: true
+            )
+        }
+        return ScenarioPrimaryAction(
+            title: "立即切换到此场景",
+            systemImage: "bolt.fill",
+            help: "立即重载整条隧道并切到这个场景，现有连接会短暂中断",
+            isActionable: true
+        )
     }
 
     private func scenarioRuleRow(
@@ -932,6 +1271,13 @@ public struct WorkspaceWindowView: View {
                                         Text(oc.stateText.isEmpty ? oc.state : oc.stateText)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
+                                        if let error = oc.error, !error.isEmpty {
+                                            Text(error)
+                                                .font(.caption)
+                                                .foregroundStyle(XDialTheme.failed)
+                                                .lineLimit(2)
+                                                .help(error)
+                                        }
                                         if !oc.ipv4.isEmpty {
                                             Text("IP: \(oc.ipv4.joined(separator: ", "))")
                                                 .font(.caption.monospaced())
@@ -939,12 +1285,7 @@ public struct WorkspaceWindowView: View {
                                         }
                                     }
                                     Spacer()
-                                    if oc.authChallenge != nil {
-                                        Button("打开认证表单") {
-                                            showOpenConnectSheet = true
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                    }
+                                    openConnectAuthControls(for: oc)
                                 }
                             }
 
@@ -956,6 +1297,11 @@ public struct WorkspaceWindowView: View {
                                         Text(ts.stateText.isEmpty ? ts.backendState : ts.stateText)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
+                                        if let exitNodeText = tailscaleExitNodeText(for: ts) {
+                                            Text(exitNodeText)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     Spacer()
                                     Button(ts.authURL != nil ? "打开登录链接 / 二维码" : "查看 Tailnet 状态") {
@@ -1003,11 +1349,9 @@ public struct WorkspaceWindowView: View {
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                         }
+                                        sourceAutoUpdateLines(source)
                                         if let warnings = source.importWarnings, !warnings.isEmpty {
-                                            Text("提示：\(warnings.joined(separator: "；"))")
-                                                .font(.caption2)
-                                                .foregroundStyle(XDialTheme.connecting)
-                                                .lineLimit(2)
+                                            sourceWarningsLine(source, warnings: warnings)
                                         }
                                     }
                                     Spacer()
@@ -1026,7 +1370,7 @@ public struct WorkspaceWindowView: View {
                                         editingSource = source
                                     }
                                     Button(role: .destructive) {
-                                        deleteSource(source)
+                                        requestDeletion(store.sourceDeletionImpact(sourceID: source.id))
                                     } label: {
                                         Image(systemName: "trash")
                                     }
@@ -1112,7 +1456,7 @@ public struct WorkspaceWindowView: View {
                                             editingLine = .edit(line)
                                         }
                                         Button(role: .destructive) {
-                                            pendingDeleteTarget = .line(line)
+                                            requestDeletion(store.lineDeletionImpact(lineID: line.id))
                                         } label: {
                                             Image(systemName: "trash")
                                         }
@@ -1188,7 +1532,7 @@ public struct WorkspaceWindowView: View {
                                         editingGroup = .edit(group)
                                     }
                                     Button(role: .destructive) {
-                                        pendingDeleteTarget = .group(group)
+                                        requestDeletion(store.groupDeletionImpact(groupID: group.id))
                                     } label: {
                                         Image(systemName: "trash")
                                     }
@@ -1341,13 +1685,7 @@ public struct WorkspaceWindowView: View {
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                         } else {
-                                            let summary = [
-                                                rs.domains.map { "域名 \($0.count)" },
-                                                rs.domainSuffixes.map { "后缀 \($0.count)" },
-                                                rs.domainKeywords.map { "关键词 \($0.count)" },
-                                                rs.ipCIDRs.map { "CIDR \($0.count)" },
-                                                rs.portRanges.map { "端口范围 \($0.count)" }
-                                            ].compactMap { $0 }.joined(separator: " · ")
+                                            let summary = inlineRuleSetSummary(rs)
                                             Text(summary.isEmpty ? "无条件" : summary)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
@@ -1358,7 +1696,7 @@ public struct WorkspaceWindowView: View {
                                         editingRuleSet = .edit(rs)
                                     }
                                     Button(role: .destructive) {
-                                        requestDeleteRuleSet(rs)
+                                        requestDeletion(store.ruleSetDeletionImpact(ruleSetID: rs.id))
                                     } label: {
                                         Image(systemName: "trash")
                                     }
@@ -1379,6 +1717,8 @@ public struct WorkspaceWindowView: View {
     private var diagnosticsAndSettingsTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                compileWarningsBox
+
                 GroupBox("路由与 DNS 归因分析 (Explain)") {
                     ExplainInspectorView(
                         scenarioName: store.activeScenario?.name ?? "默认",
@@ -1411,23 +1751,31 @@ public struct WorkspaceWindowView: View {
                         }
                         GridRow {
                             Text("IPv6 策略").foregroundStyle(.secondary)
-                            Picker("IPv6 策略", selection: Binding(
-                                get: { store.library.settings.ipv6Mode ?? "auto" },
-                                set: { next in
-                                    actionError = nil
-                                    do {
-                                        try store.updateSettings { $0.ipv6Mode = next }
-                                    } catch {
-                                        actionError = error.localizedDescription
+                            VStack(alignment: .leading, spacing: 4) {
+                                Picker("IPv6 策略", selection: Binding(
+                                    get: { store.library.settings.normalizedIPv6Mode },
+                                    set: { next in
+                                        // A legacy `prefer_ipv4` reads as "自动" (it compiles identically) and is
+                                        // only rewritten when the user really picks the other option.
+                                        guard next != store.library.settings.normalizedIPv6Mode else { return }
+                                        actionError = nil
+                                        do {
+                                            try store.updateSettings { $0.normalizedIPv6Mode = next }
+                                        } catch {
+                                            actionError = error.localizedDescription
+                                        }
+                                    }
+                                )) {
+                                    ForEach(XDialIPv6Mode.selectableModes) { mode in
+                                        Text(mode.displayName).tag(mode)
                                     }
                                 }
-                            )) {
-                                Text("自动 (auto)").tag("auto")
-                                Text("优先 IPv4 (prefer_ipv4)").tag("prefer_ipv4")
-                                Text("仅 IPv4 (ipv4_only)").tag("ipv4_only")
+                                .labelsHidden()
+                                .frame(maxWidth: 240)
+                                Text(store.library.settings.normalizedIPv6Mode.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .labelsHidden()
-                            .frame(maxWidth: 240)
                         }
                         GridRow {
                             Text("远端加密 DNS (DoH)").foregroundStyle(.secondary)
@@ -1446,127 +1794,185 @@ public struct WorkspaceWindowView: View {
                         }
                         GridRow {
                             Text("登录时自动启动").foregroundStyle(.secondary)
-                            Toggle("开机自启", isOn: Binding(
-                                get: { store.library.settings.launchAtLogin ?? false },
-                                set: { next in
-                                    actionError = nil
-                                    do {
-                                        try LaunchAtLoginController.setEnabled(next)
-                                        try store.updateSettings { $0.launchAtLogin = next }
-                                    } catch {
-                                        actionError = error.localizedDescription
-                                    }
-                                }
-                            ))
-                            .labelsHidden()
+                            launchAtLoginControl
                         }
                     }
                     .padding(6)
                 }
 
                 HStack(alignment: .top, spacing: 14) {
-                    GroupBox("macOS 系统扩展") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("状态：\(extensionInstaller.state.summaryLabel)")
-                                    .font(.callout.weight(.semibold))
-                                Spacer()
-                            }
-                            Text(extensionInstaller.statusDetail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("Bundle ID: \(BuildIdentity.tunnelBundleID)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                            HStack {
-                                Button("激活 / 更新扩展") {
-                                    extensionInstaller.activateExtension()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                Button("停用") {
-                                    extensionInstaller.deactivateExtension()
-                                }
-                                if extensionInstaller.needsApprovalHint {
-                                    Button("打开系统设置") {
-                                        extensionInstaller.openPrivacySecuritySettings()
-                                    }
-                                }
-                            }
-                        }
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    GroupBox("更新通道与版本回退") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Picker("更新通道", selection: Binding(
-                                    get: { UpdateChannel.resolved(from: store.library.settings.updateChannel) },
-                                    set: { next in
-                                        actionError = nil
-                                        do {
-                                            try store.updateSettings { $0.updateChannel = next.rawValue }
-                                        } catch {
-                                            actionError = error.localizedDescription
-                                        }
-                                    }
-                                )) {
-                                    ForEach(UpdateChannel.allCases) { ch in
-                                        Text(ch.displayName).tag(ch)
-                                    }
-                                }
-                                .frame(maxWidth: 240)
-                            }
-
-                            Text("当前版本：\(BuildIdentity.versionDisplayString) · 身份：\(BuildIdentity.appBundleID)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-
-                            if let decision = updateManager.lastDecision {
-                                Text(decision.statusSummary)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(decision.isRollbackRequired ? XDialTheme.failed : .primary)
-                            }
-                            if let checkError = updateManager.checkError {
-                                Text("检查失败：\(checkError)")
-                                    .font(.caption)
-                                    .foregroundStyle(XDialTheme.failed)
-                            }
-
-                            HStack(spacing: 10) {
-                                Button(updateManager.isChecking ? "检查中..." : "检查更新") {
-                                    Task {
-                                        let ch = UpdateChannel.resolved(from: store.library.settings.updateChannel)
-                                        await updateManager.checkForUpdates(channel: ch)
-                                    }
-                                }
-                                .disabled(updateManager.isChecking)
-
-                                if let decision = updateManager.lastDecision,
-                                   let downloadURL = decision.actionDownloadURL {
-                                    Button(decision.isRollbackRequired ? "下载回退版本" : "下载新版本") {
-                                        NSWorkspace.shared.open(downloadURL)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(decision.isRollbackRequired ? XDialTheme.failed : XDialTheme.accent)
-                                }
-
-                                #if DEBUG
-                                Button("验证清单 JSON…") {
-                                    manifestTestError = nil
-                                    showManifestTester = true
-                                }
-                                #endif
-                            }
-                        }
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                    systemExtensionBox
+                    updateBox
                 }
 
                 WorkspaceLiveLogsCard(store: store)
             }
             .padding(20)
+        }
+    }
+
+    /// Warnings of the most recent successful compile; the configuration works, but something in it was
+    /// adjusted or ignored.
+    @ViewBuilder
+    private var compileWarningsBox: some View {
+        let warnings = store.lastCompileWarnings
+        if !warnings.isEmpty {
+            GroupBox {
+                DisclosureGroup(isExpanded: $compileWarningsExpanded) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("•")
+                                    .foregroundStyle(.secondary)
+                                Text(warning)
+                                    .font(.callout)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Label("配置编译警告 \(warnings.count) 条", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(XDialTheme.connecting)
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    private var systemExtensionBox: some View {
+        GroupBox("macOS 系统扩展") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("状态：\(extensionInstaller.state.summaryLabel)")
+                        .font(.callout.weight(.semibold))
+                    Spacer()
+                }
+                Text(extensionInstaller.statusDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Bundle ID: \(BuildIdentity.tunnelBundleID)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("激活 / 更新扩展") {
+                        extensionInstaller.activateExtension()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help("向 macOS 提交系统扩展激活请求；首次安装或扩展有新版本时需要")
+                    Button("刷新状态") {
+                        Task { await extensionInstaller.refreshStatus() }
+                    }
+                    .help("只查询当前状态，不提交激活请求")
+                    Button("停用") {
+                        extensionInstaller.deactivateExtension()
+                    }
+                    if extensionInstaller.needsApprovalHint {
+                        Button("打开系统设置") {
+                            extensionInstaller.openPrivacySecuritySettings()
+                        }
+                    }
+                }
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var updateBox: some View {
+        GroupBox("更新通道与版本回退") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Picker("更新通道", selection: Binding(
+                        get: { UpdateChannel.resolved(from: store.library.settings.updateChannel) },
+                        set: { next in
+                            actionError = nil
+                            do {
+                                try store.updateSettings { $0.updateChannel = next.rawValue }
+                            } catch {
+                                actionError = error.localizedDescription
+                            }
+                        }
+                    )) {
+                        ForEach(UpdateChannel.allCases) { ch in
+                            Text(ch.displayName).tag(ch)
+                        }
+                    }
+                    .frame(maxWidth: 240)
+                    // The channel is stored in the library; without one it can neither be read nor changed.
+                    .disabled(!store.isBootstrapped)
+                }
+                if !store.isBootstrapped {
+                    Text("配置库未加载，暂按默认通道检查更新。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("当前版本：\(BuildIdentity.versionDisplayString) · 身份：\(BuildIdentity.appBundleID)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("自动检查更新", isOn: $autoCheckUpdates)
+                    .disabled(BuildIdentity.isDevelopmentIdentity)
+                    .onChange(of: autoCheckUpdates) { _, isOn in
+                        guard isOn, updateManager.lastCheckedAt == nil else { return }
+                        Task {
+                            let ch = UpdateChannel.resolved(from: store.library.settings.updateChannel)
+                            await updateManager.checkForUpdates(channel: ch)
+                        }
+                    }
+                Text(BuildIdentity.isDevelopmentIdentity
+                    ? "Debug 身份不检查正式版更新源。"
+                    : "启动后及之后每 24 小时检查一次；发现新版本只提示，不会自动下载或安装。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let checkedAt = updateManager.lastCheckedAt {
+                    Text("上次检查：\(checkedAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let decision = updateManager.lastDecision {
+                    Text(decision.statusSummary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(decision.isRollbackRequired ? XDialTheme.failed : .primary)
+                }
+                if let checkError = updateManager.checkError {
+                    Text("检查失败：\(checkError)")
+                        .font(.caption)
+                        .foregroundStyle(XDialTheme.failed)
+                }
+
+                HStack(spacing: 10) {
+                    Button(updateManager.isChecking ? "检查中..." : "检查更新") {
+                        Task {
+                            let ch = UpdateChannel.resolved(from: store.library.settings.updateChannel)
+                            await updateManager.checkForUpdates(channel: ch)
+                        }
+                    }
+                    .disabled(updateManager.isChecking)
+
+                    if let decision = updateManager.lastDecision,
+                       let downloadURL = decision.actionDownloadURL {
+                        Button(decision.isRollbackRequired ? "下载回退版本" : "下载新版本") {
+                            NSWorkspace.shared.open(downloadURL)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(decision.isRollbackRequired ? XDialTheme.failed : XDialTheme.accent)
+                    }
+
+                    #if DEBUG
+                    Button("验证清单 JSON…") {
+                        manifestTestError = nil
+                        showManifestTester = true
+                    }
+                    #endif
+                }
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1701,8 +2107,6 @@ public struct WorkspaceWindowView: View {
         deepLink = nil
         selectedSection = .linesAndSources
         switch link {
-        case .openConnectAuth:
-            showOpenConnectSheet = true
         case .tailscale(let endpointTag):
             if let matched = store.tailscaleEndpoints.first(where: { $0.endpointTag == endpointTag })
                 ?? store.tailscaleEndpoints.first {
@@ -1722,7 +2126,7 @@ public struct WorkspaceWindowView: View {
         do {
             try await store.applyPendingChanges()
         } catch {
-            actionError = error.localizedDescription
+            reportConnectFailure(error)
         }
     }
 
@@ -1767,38 +2171,254 @@ public struct WorkspaceWindowView: View {
         saveScenarioQuietly(copy)
     }
 
-    private func deleteSource(_ source: XDialSource) {
-        actionError = nil
-        do {
-            try store.deleteSource(id: source.id, forceCascade: false)
-            if lineSourceFilter == source.id { lineSourceFilter = "" }
-            if ruleSetSourceFilter == source.id { ruleSetSourceFilter = "" }
-        } catch {
-            store.clearError()
-            pendingCascadeDeleteSource = (source, error.localizedDescription)
-        }
-    }
+    // MARK: - Deletion
 
-    private func deleteGroup(_ id: String) {
+    /// Entry point of every delete button for sources, lines, groups and rule sets. `impact` is the store's
+    /// own preview, so the dialog describes exactly what the delete will do.
+    private func requestDeletion(_ impact: DeletionImpact) {
         actionError = nil
-        do {
-            try store.deleteGroup(id: id)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func requestDeleteRuleSet(_ rs: XDialRuleSet) {
-        actionError = nil
-        let refs = store.library.referencesToRuleSet(rs.id)
-        if !refs.isEmpty {
-            pendingCascadeDeleteRuleSet = (rs, refs)
+        guard impact.exists else {
+            actionError = "\(impact.kind.displayName)「\(impact.objectName)」已经不存在"
             return
         }
+        if impact.isBlocked && !impact.requiresForce {
+            // Nothing to confirm: the store would refuse and there is no forced variant (lines, groups).
+            actionError = impact.blockedMessage
+            return
+        }
+        pendingDeleteTarget = .object(impact)
+    }
+
+    /// Runs a confirmed delete. `force` is set only when the confirmation itself announced a forced delete.
+    /// When the store still refuses (the library changed since the preview), a forced delete is offered only
+    /// if the store says one would resolve it; any other failure is shown as the error it is.
+    private func performDeletion(_ impact: DeletionImpact, force: Bool) {
+        actionError = nil
         do {
-            try store.deleteRuleSet(id: rs.id)
+            switch impact.kind {
+            case .source:
+                try store.deleteSource(id: impact.objectID, forceCascade: force)
+                if lineSourceFilter == impact.objectID { lineSourceFilter = "" }
+                if ruleSetSourceFilter == impact.objectID { ruleSetSourceFilter = "" }
+            case .line:
+                try store.deleteLine(id: impact.objectID)
+            case .group:
+                try store.deleteGroup(id: impact.objectID)
+            case .ruleSet:
+                try store.deleteRuleSet(id: impact.objectID, removeReferencingRules: force)
+            case .scenario:
+                try store.deleteScenario(id: impact.objectID)
+                selectedScenarioID = store.activeScenarioID
+            }
         } catch {
-            actionError = error.localizedDescription
+            if AppStoreError.isDeletionRequiringForce(error),
+               let blocked = AppStoreError.blockedDeletionImpact(from: error) {
+                // The follow-up dialog explains the refusal; the store's error bar would only repeat it.
+                store.clearError()
+                forcedDeletionOffer = blocked
+            } else {
+                actionError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Dialog text for a delete, built from the store's preview. When the delete has to be forced it names
+    /// what still references the object and lists what forcing rewrites.
+    fileprivate nonisolated static func deletionConsequences(_ impact: DeletionImpact) -> String {
+        var paragraphs: [String] = []
+        if impact.requiresForce {
+            let references = impact.blockingReferences.joined(separator: "、")
+            paragraphs.append("它仍被 \(references) 引用。继续删除会连同这些引用一起处理：")
+        }
+        let details = impact.summaryLines
+        if !details.isEmpty {
+            paragraphs.append(details.map { "• \($0)" }.joined(separator: "\n"))
+        } else if !impact.requiresForce {
+            paragraphs.append("只删除它本身，不影响其它配置。")
+        }
+        paragraphs.append("删除后无法恢复。")
+        return paragraphs.joined(separator: "\n\n")
+    }
+
+    fileprivate nonisolated static func deletionConfirmTitle(_ impact: DeletionImpact) -> String {
+        guard impact.requiresForce else {
+            return "删除"
+        }
+        return impact.kind == .ruleSet ? "移除规则并删除" : "强制删除并清理引用"
+    }
+
+    // MARK: - Source Rows
+
+    /// Automatic-update schedule and its last failure, for sources that have one.
+    @ViewBuilder
+    private func sourceAutoUpdateLines(_ source: XDialSource) -> some View {
+        let status = SourceAutoUpdateStatus(source: source, store: store)
+        if let schedule = status.scheduleText {
+            Text(schedule)
+                .font(.caption2)
+                .foregroundStyle(status.isScheduleProblem ? XDialTheme.connecting : .secondary)
+                .lineLimit(1)
+        }
+        if let failure = status.failureText {
+            Text(failure)
+                .font(.caption2)
+                .foregroundStyle(XDialTheme.failed)
+                .lineLimit(2)
+                .help(failure)
+        }
+    }
+
+    /// Warnings recorded on the source by its last import / refresh: a short preview plus the full list.
+    private func sourceWarningsLine(_ source: XDialSource, warnings: [String]) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("提示：\(WarningListFormatter.summary(warnings) ?? "")")
+                .font(.caption2)
+                .foregroundStyle(XDialTheme.connecting)
+                .lineLimit(2)
+            if warnings.count > 2 {
+                Button("查看全部 \(warnings.count) 条") {
+                    presentedWarningList = WarningListContent(
+                        title: "订阅警告",
+                        subtitle: "「\(source.name)」最近一次导入或刷新时记录，共 \(warnings.count) 条",
+                        warnings: warnings,
+                        clearsSubscriptionReportOnClose: false
+                    )
+                }
+                .buttonStyle(.link)
+                .font(.caption2)
+            }
+        }
+    }
+
+    /// Authentication state of a live OpenConnect endpoint, with "去认证" whenever the user has to act.
+    @ViewBuilder
+    private func openConnectAuthControls(for endpoint: OpenConnectRuntimeSnapshot) -> some View {
+        let endpointTag = endpoint.endpointTag
+        if store.isOpenConnectAuthDeferred(endpointTag: endpointTag) {
+            // Stays this way between the gateway's repeated challenges too: none of them pops up by
+            // itself until the user asks for it here.
+            Text("已暂缓认证")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(XDialTheme.connecting)
+                .help("认证窗口被关掉了。在点“去认证”之前不会再自动弹出，这条线路也不会连上。")
+            Button("去认证") {
+                requestOpenConnectAuth(endpointTag: endpointTag)
+            }
+            .buttonStyle(.borderedProminent)
+        } else if endpoint.authChallenge != nil {
+            Text("等待认证")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(XDialTheme.connecting)
+            Button("去认证") {
+                requestOpenConnectAuth(endpointTag: endpointTag)
+            }
+            .buttonStyle(.borderedProminent)
+        } else if openConnectAuth.isAwaitingChallenge(endpointTag: endpointTag) {
+            Text("等待网关重新发起认证，到时会自动弹出…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// The exit node of a live Tailscale endpoint. The library stores an IP or host name, so the peer it
+    /// designates is looked up with the shared matcher instead of comparing IDs.
+    private func tailscaleExitNodeText(for snapshot: TailscaleRuntimeSnapshot) -> String? {
+        let stored = store.library.lines
+            .first { $0.id == snapshot.endpointTag }?
+            .tailscale?.exitNode?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let running = snapshot.exitNode ?? snapshot.peers.first { $0.isExitNode }
+        if let running {
+            let name = running.hostName.isEmpty ? running.dnsName : running.hostName
+            if !stored.isEmpty, !running.matchesStoredExitNode(stored) {
+                return "出口节点：\(name)（与已保存的 \(stored) 不一致，重载后生效）"
+            }
+            return "出口节点：\(name)"
+        }
+        guard !stored.isEmpty else {
+            return nil
+        }
+        if let configured = snapshot.peer(matchingStoredExitNode: stored) {
+            let name = configured.hostName.isEmpty ? configured.dnsName : configured.hostName
+            return "出口节点：\(name)（已保存，尚未生效）"
+        }
+        return "出口节点：\(stored)（当前 Tailnet 里没有匹配的节点）"
+    }
+
+    private func inlineRuleSetSummary(_ rs: XDialRuleSet) -> String {
+        let counts: [(label: String, count: Int)] = [
+            ("域名", rs.domains?.count ?? 0),
+            ("后缀", rs.domainSuffixes?.count ?? 0),
+            ("关键词", rs.domainKeywords?.count ?? 0),
+            ("正则", rs.domainRegexes?.count ?? 0),
+            ("CIDR", rs.ipCIDRs?.count ?? 0),
+            ("端口", rs.ports?.count ?? 0),
+            ("端口范围", rs.portRanges?.count ?? 0)
+        ]
+        return counts
+            .filter { $0.count > 0 }
+            .map { "\($0.label) \($0.count)" }
+            .joined(separator: " · ")
+    }
+
+    // MARK: - Launch at Login
+
+    /// Shows the real `SMAppService` state rather than a remembered flag, so a login item switched off
+    /// in System Settings is reflected here.
+    @ViewBuilder
+    private var launchAtLoginControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Toggle("开机自启", isOn: Binding(
+                    get: { launchAtLoginStatus == .enabled || launchAtLoginStatus == .requiresApproval },
+                    set: { next in setLaunchAtLogin(next) }
+                ))
+                .labelsHidden()
+                if launchAtLoginStatus == .requiresApproval || launchAtLoginError != nil {
+                    Button("打开登录项设置") {
+                        LaunchAtLoginController.openLoginItemsSettings()
+                    }
+                }
+            }
+            if launchAtLoginStatus == .requiresApproval {
+                Text("已登记，但还需要在“系统设置 → 通用 → 登录项与扩展”里允许 \(BuildIdentity.tunnelDisplayName)，否则登录时不会启动。")
+                    .font(.caption)
+                    .foregroundStyle(XDialTheme.connecting)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let launchAtLoginError {
+                Text(launchAtLoginError)
+                    .font(.caption)
+                    .foregroundStyle(XDialTheme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func refreshLaunchAtLoginStatus() {
+        let current = LaunchAtLoginController.status
+        if launchAtLoginStatus != current {
+            launchAtLoginStatus = current
+        }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        actionError = nil
+        launchAtLoginError = nil
+        do {
+            try LaunchAtLoginController.setEnabled(enabled)
+        } catch {
+            launchAtLoginError = "\(enabled ? "登记" : "取消")登录项失败：\(error.localizedDescription)"
+        }
+        refreshLaunchAtLoginStatus()
+        // Keep the library's copy in line with what the system reports; the toggle itself never reads it.
+        let effective = launchAtLoginStatus == .enabled || launchAtLoginStatus == .requiresApproval
+        if (store.library.settings.launchAtLogin ?? false) != effective {
+            do {
+                try store.updateSettings { $0.launchAtLogin = effective }
+            } catch {
+                actionError = error.localizedDescription
+            }
         }
     }
 
@@ -1846,10 +2466,37 @@ public struct WorkspaceWindowView: View {
         }
     }
 
+    /// Connect-type requests end with `connectCancelledByDisconnect` when the user stops them on purpose
+    /// (the "取消" button, or disconnecting from the menu bar); that is not an error worth showing.
+    private func reportConnectFailure(_ error: Error) {
+        guard !AppStoreError.isUserCancellation(error) else { return }
+        actionError = error.localizedDescription
+    }
+
     private func toggleConnection() async {
         actionError = nil
         do {
+            // Stops the tunnel or whatever connect is in flight (no matter who started it); connects otherwise.
             try await store.toggleConnection()
+        } catch {
+            reportConnectFailure(error)
+        }
+    }
+
+    /// "重新连接" after automatic reconnection gave up.
+    private func connectFromAdvisory() async {
+        actionError = nil
+        do {
+            try await store.connect()
+        } catch {
+            reportConnectFailure(error)
+        }
+    }
+
+    private func selectScenarioOnly(_ scenarioID: String) {
+        actionError = nil
+        do {
+            try store.selectScenario(scenarioID)
         } catch {
             actionError = error.localizedDescription
         }
@@ -1864,20 +2511,24 @@ public struct WorkspaceWindowView: View {
                 try await store.connect(scenarioID: scenarioID)
             }
         } catch {
-            actionError = error.localizedDescription
+            reportConnectFailure(error)
         }
     }
 
     private func createScenario() {
         let clean = newScenarioName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        let newID = "sc-\(UUID().uuidString.prefix(6).lowercased())"
+        // The ID is derived from the name and guaranteed free; `createScenario` still refuses a taken one
+        // (`AppStoreError.objectIDConflict`) rather than replacing an existing scenario.
+        let newID = store.suggestedObjectID(basedOn: clean, kind: .scenario)
         let scenario = XDialScenario(id: newID, name: clean, icon: nil, rules: [], finalLineID: XDialConstants.lineDirect)
         do {
-            try store.upsertScenario(scenario)
+            try store.createScenario(scenario)
             selectedScenarioID = newID
             showNewScenarioPopover = false
         } catch {
+            // The popover would cover the error bar, so close it.
+            showNewScenarioPopover = false
             actionError = error.localizedDescription
         }
     }
@@ -1928,14 +2579,6 @@ public struct WorkspaceWindowView: View {
         }
     }
 
-    private func deleteLine(_ id: String) {
-        do {
-            try store.deleteLine(id: id)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
     private func handleImportedFile(_ result: Result<[URL], Error>) {
         actionError = nil
         switch result {
@@ -1955,7 +2598,8 @@ public struct WorkspaceWindowView: View {
                     _ = try await store.importSubscriptionAsync(
                         content: data,
                         name: cleanName,
-                        sourceURL: nil
+                        sourceURL: nil,
+                        activateAfterImport: true
                     )
                 } catch {
                     actionError = error.localizedDescription
@@ -1969,41 +2613,17 @@ public struct WorkspaceWindowView: View {
 
 private struct EndpointAuthBannersView: View {
     let store: AppStore
-    let onOpenOpenConnectAuth: () -> Void
+    let onOpenOpenConnectAuth: (String) -> Void
     let onOpenTailscaleAuth: (TailscaleRuntimeSnapshot) -> Void
 
     var body: some View {
-        if let challenge = store.activeOpenConnectChallenge {
-            HStack(spacing: 12) {
-                Image(systemName: "key.fill")
-                    .foregroundStyle(XDialTheme.connecting)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("OpenConnect 需要认证（\(store.library.displayName(forTargetID: challenge.endpointTag))）")
-                        .font(.subheadline.weight(.semibold))
-                    if !challenge.challenge.message.isEmpty {
-                        Text(challenge.challenge.message)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 8)
-                Button("立即认证", action: onOpenOpenConnectAuth)
-                    .buttonStyle(.borderedProminent)
-                    .tint(XDialTheme.connecting)
+        // One banner per endpoint that needs the user: a challenge is pending, or its authentication was
+        // put off (which holds between the gateway's repeated challenges as well).
+        ForEach(store.openConnectEndpoints) { endpoint in
+            let isDeferred = store.isOpenConnectAuthDeferred(endpointTag: endpoint.endpointTag)
+            if isDeferred || endpoint.authChallenge != nil {
+                openConnectBanner(endpoint, isDeferred: isDeferred)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(XDialTheme.connecting.opacity(0.12))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(XDialTheme.connecting.opacity(0.4), lineWidth: 1)
-            )
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
         }
 
         if let tsAuth = store.activeTailscaleAuthURL {
@@ -2045,20 +2665,111 @@ private struct EndpointAuthBannersView: View {
             .padding(.vertical, 6)
         }
     }
+
+    private func openConnectBanner(_ endpoint: OpenConnectRuntimeSnapshot, isDeferred: Bool) -> some View {
+        let name = store.library.displayName(forTargetID: endpoint.endpointTag)
+        let message = endpoint.authChallenge?.message ?? ""
+        return HStack(spacing: 12) {
+            Image(systemName: isDeferred ? "pause.circle.fill" : "key.fill")
+                .foregroundStyle(XDialTheme.connecting)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(isDeferred ? "OpenConnect 已暂缓认证（\(name)）" : "OpenConnect 需要认证（\(name)）")
+                    .font(.subheadline.weight(.semibold))
+                if isDeferred {
+                    Text("认证窗口被关掉了，这条线路在完成认证前不会连上")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if !message.isEmpty {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("去认证") {
+                onOpenOpenConnectAuth(endpoint.endpointTag)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(XDialTheme.connecting)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(XDialTheme.connecting.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(XDialTheme.connecting.opacity(0.4), lineWidth: 1)
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+    }
 }
 
 private struct WorkspaceLiveLogsCard: View {
     let store: AppStore
 
     @State private var logSearchText = ""
-    @State private var minLogLevel: Int32 = 0
+    @State private var levelFilter: LogLevelFilter = .all
+
+    /// sing-box log levels: panic=0, fatal=1, error=2, warn=3, info=4, debug=5, trace=6 —
+    /// the smaller the number, the more severe. "警告及以上" therefore keeps `level <= 3`.
+    private enum LogLevelFilter: String, CaseIterable, Identifiable {
+        case all
+        case info
+        case warn
+        case error
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .all:
+                return "全部"
+            case .info:
+                return "信息及以上"
+            case .warn:
+                return "警告及以上"
+            case .error:
+                return "仅错误"
+            }
+        }
+
+        /// Highest (least severe) sing-box level still shown.
+        var maxLevel: Int32 {
+            switch self {
+            case .all:
+                return Int32.max
+            case .info:
+                return 4
+            case .warn:
+                return 3
+            case .error:
+                return 2
+            }
+        }
+    }
+
+    private static func levelTint(_ level: Int32) -> Color {
+        if level <= 2 {
+            return XDialTheme.failed
+        }
+        if level == 3 {
+            return XDialTheme.connecting
+        }
+        return .primary
+    }
 
     var body: some View {
         let query = logSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxLevel = levelFilter.maxLevel
         let visibleLogs = Array(
             store.logs
                 .filter { entry in
-                    entry.level >= minLogLevel
+                    entry.level <= maxLevel
                         && (query.isEmpty || entry.message.localizedCaseInsensitiveContains(query))
                 }
                 .suffix(120)
@@ -2070,13 +2781,12 @@ private struct WorkspaceLiveLogsCard: View {
                 HStack {
                     TextField("搜索日志…", text: $logSearchText)
                         .textFieldStyle(.roundedBorder)
-                    Picker("级别", selection: $minLogLevel) {
-                        Text("全部").tag(Int32(0))
-                        Text("Info+").tag(Int32(2))
-                        Text("Warn+").tag(Int32(3))
-                        Text("Error+").tag(Int32(4))
+                    Picker("级别", selection: $levelFilter) {
+                        ForEach(LogLevelFilter.allCases) { filter in
+                            Text(filter.title).tag(filter)
+                        }
                     }
-                    .frame(width: 110)
+                    .frame(width: 150)
                     Button("复制全部") {
                         copyLogsToPasteboard(visibleLogs)
                     }
@@ -2101,6 +2811,7 @@ private struct WorkspaceLiveLogsCard: View {
                                         .foregroundStyle(.secondary)
                                     Text(entry.message)
                                         .font(.caption.monospaced())
+                                        .foregroundStyle(Self.levelTint(entry.level))
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contextMenu {
@@ -2125,5 +2836,82 @@ private struct WorkspaceLiveLogsCard: View {
             .joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+/// Complete, copyable list of warnings (subscription import / refresh, legacy migration report).
+private struct WarningListSheet: View {
+    let title: String
+    let subtitle: String
+    let warnings: [String]
+    var emptyText = "没有警告。"
+    /// Extra confirming action ("知道了" for the migration report); `nil` leaves only "关闭".
+    let acknowledgeTitle: String?
+    let onAcknowledge: (() -> Void)?
+    /// Runs when the sheet goes away, however it was dismissed.
+    let onClose: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(subtitle)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if warnings.isEmpty {
+                    Text(emptyText)
+                        .font(.callout)
+                    Spacer(minLength: 0)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(warnings.enumerated()), id: \.offset) { index, warning in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("\(index + 1).")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 32, alignment: .trailing)
+                                    Text(warning)
+                                        .font(.callout)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .navigationTitle(title)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+                ToolbarItem(placement: .automatic) {
+                    Button("复制全部") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(warnings.joined(separator: "\n"), forType: .string)
+                    }
+                    .disabled(warnings.isEmpty)
+                }
+                if let acknowledgeTitle, let onAcknowledge {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(acknowledgeTitle) {
+                            onAcknowledge()
+                            dismiss()
+                        }
+                    }
+                }
+            }
+        }
+        .frame(width: 560, height: 440)
+        .xdialOpaqueSheetSurface()
+        .onDisappear {
+            onClose?()
+        }
     }
 }

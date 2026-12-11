@@ -35,11 +35,116 @@ public struct LibraryLoadResult: Sendable {
     public let library: XDialLibrary
     public let migrationSummary: MigrationSummary?
     public let createdDefault: Bool
+    /// The library file was gone (purged by the system) and was written back from the keychain copy.
+    public let restoredFromKeychainMirror: Bool
 
-    public init(library: XDialLibrary, migrationSummary: MigrationSummary? = nil, createdDefault: Bool = false) {
+    public init(
+        library: XDialLibrary,
+        migrationSummary: MigrationSummary? = nil,
+        createdDefault: Bool = false,
+        restoredFromKeychainMirror: Bool = false
+    ) {
         self.library = library
         self.migrationSummary = migrationSummary
         self.createdDefault = createdDefault
+        self.restoredFromKeychainMirror = restoredFromKeychainMirror
+    }
+}
+
+/// State of the keychain copy of the library. Only platforms whose library file lives in purgeable
+/// storage keep one (tvOS, where the app group container is only writable under `Library/Caches`).
+public enum LibraryKeychainMirrorStatus: Sendable, Hashable {
+    /// This store keeps no keychain copy: its library file lives in durable storage.
+    case notApplicable
+    /// A copy is kept, but nothing was written or checked yet in this process.
+    case pending
+    /// The keychain holds a copy of exactly what is on disk.
+    case upToDate
+    /// The last attempt to write the copy failed (reason attached). What is on disk right now only
+    /// exists in storage the system may purge; an older copy may still be in the keychain.
+    case failed(String)
+
+    public var failureMessage: String? {
+        if case .failed(let message) = self {
+            return message
+        }
+        return nil
+    }
+}
+
+/// Why a keychain copy of the library could not be produced.
+enum LibraryKeychainMirrorError: Error, LocalizedError {
+    case compressionFailed(String)
+    case payloadTooLarge(bytes: Int, limit: Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .compressionFailed(let detail):
+            return "配置库压缩失败：\(detail)"
+        case .payloadTooLarge(let bytes, let limit):
+            return "配置库过大，无法备份到钥匙串（压缩后 \(bytes) 字节，上限 \(limit) 字节）"
+        }
+    }
+}
+
+/// Counts and warnings of a completed legacy migration, persisted next to the library so the report
+/// stays readable on later launches. Deliberately carries neither the library nor any secret.
+public struct MigrationReportRecord: Codable, Sendable, Hashable {
+    public var importedProfiles: Int
+    public var importedLines: Int
+    public var importedRuleSets: Int
+    public var importedScenarios: Int
+    public var warnings: [String]
+    /// Seconds since 1970.
+    public var migratedAt: Int64
+
+    public enum CodingKeys: String, CodingKey {
+        case importedProfiles = "imported_profiles"
+        case importedLines = "imported_lines"
+        case importedRuleSets = "imported_rule_sets"
+        case importedScenarios = "imported_scenarios"
+        case warnings
+        case migratedAt = "migrated_at"
+    }
+
+    public init(
+        importedProfiles: Int = 0,
+        importedLines: Int = 0,
+        importedRuleSets: Int = 0,
+        importedScenarios: Int = 0,
+        warnings: [String] = [],
+        migratedAt: Int64 = Int64(Date().timeIntervalSince1970)
+    ) {
+        self.importedProfiles = importedProfiles
+        self.importedLines = importedLines
+        self.importedRuleSets = importedRuleSets
+        self.importedScenarios = importedScenarios
+        self.warnings = warnings
+        self.migratedAt = migratedAt
+    }
+
+    public init(summary: MigrationSummary, migratedAt: Int64 = Int64(Date().timeIntervalSince1970)) {
+        self.init(
+            importedProfiles: summary.importedProfiles,
+            importedLines: summary.importedLines,
+            importedRuleSets: summary.importedRuleSets,
+            importedScenarios: summary.importedScenarios,
+            warnings: summary.warnings,
+            migratedAt: migratedAt
+        )
+    }
+
+    /// Rebuilds a display-only `MigrationSummary` (no credentials) around the given library.
+    public func summary(library: XDialLibrary) -> MigrationSummary {
+        MigrationSummary(
+            library: library,
+            credentials: [:],
+            importedProfiles: importedProfiles,
+            importedLines: importedLines,
+            importedRuleSets: importedRuleSets,
+            importedScenarios: importedScenarios,
+            warnings: warnings
+        )
     }
 }
 
@@ -47,28 +152,59 @@ public struct LibraryLoadResult: Sendable {
 /// advisory `flock` locking, atomic writes, and optional one-shot read-only legacy vault migration.
 public final class LibraryStore: @unchecked Sendable {
     public static let vaultAAD = Data("XDial Library v3".utf8)
+    /// Authenticates keychain copies, so a copy can never be mistaken for a library file or back.
+    public static let keychainMirrorAAD = Data("XDial Library v3 keychain mirror".utf8)
+    /// Upper bound for a keychain copy (compressed and encrypted). Keychain items are meant to be
+    /// small; a library that compresses to more than this is not mirrored (the save still succeeds).
+    public static let defaultMaximumKeychainMirrorBytes = 1 << 20
+
+    /// Whether a store keeps a keychain copy of the library unless told otherwise. True on tvOS
+    /// only: there the library file lives under `Library/Caches`, which the system purges when
+    /// storage runs low, while the keychain survives.
+    public static var mirrorsLibraryToKeychainByDefault: Bool {
+        #if os(tvOS)
+        return true
+        #else
+        return false
+        #endif
+    }
 
     private let fileURL: URL
     private let legacyProfilesURL: URL?
     private let secretStore: any SecretStoring
     private let keychainAccessGroup: String?
     private let allowHostLegacyFallbacks: Bool
+    private let mirrorsLibraryToKeychain: Bool
+    private let maximumKeychainMirrorBytes: Int
     private let digestLock = NSLock()
     private var loadedDigest: Data?
+    private var mirrorStatus: LibraryKeychainMirrorStatus
 
     public init(
         fileURL: URL = BuildIdentity.libraryFileURL,
         legacyProfilesURL: URL? = BuildIdentity.legacyProfilesPath,
         secretStore: any SecretStoring = KeychainStore(),
-        keychainAccessGroup: String? = KeychainStore.defaultAccessGroup
+        keychainAccessGroup: String? = KeychainStore.defaultAccessGroup,
+        mirrorsLibraryToKeychain: Bool = LibraryStore.mirrorsLibraryToKeychainByDefault,
+        maximumKeychainMirrorBytes: Int = LibraryStore.defaultMaximumKeychainMirrorBytes
     ) {
         self.fileURL = fileURL
         self.legacyProfilesURL = legacyProfilesURL
         self.secretStore = secretStore
         self.keychainAccessGroup = keychainAccessGroup
+        self.mirrorsLibraryToKeychain = mirrorsLibraryToKeychain
+        self.maximumKeychainMirrorBytes = max(0, maximumKeychainMirrorBytes)
+        self.mirrorStatus = mirrorsLibraryToKeychain ? .pending : .notApplicable
         let customHome = ProcessInfo.processInfo.environment["XDIAL_HOME"] ?? ""
         self.allowHostLegacyFallbacks = customHome.isEmpty
             && fileURL.standardizedFileURL == BuildIdentity.libraryFileURL.standardizedFileURL
+    }
+
+    /// State of the keychain copy after the most recent load or save (see `LibraryKeychainMirrorStatus`).
+    public var keychainMirrorStatus: LibraryKeychainMirrorStatus {
+        digestLock.lock()
+        defer { digestLock.unlock() }
+        return mirrorStatus
     }
 
     public func hasExternalModification() -> Bool {
@@ -95,10 +231,362 @@ public final class LibraryStore: @unchecked Sendable {
 
     public func loadOrInitialize(using coreBridge: any CoreDriving) throws -> LibraryLoadResult {
         if FileManager.default.fileExists(atPath: fileURL.path) {
+            if mirrorsLibraryToKeychain {
+                // Also covers a library that predates the keychain copy, and a copy whose last
+                // write failed: bring it in line with the file that was just read.
+                return try withFileLock(shared: false) {
+                    let loaded = try loadUnlockedWithPlaintext()
+                    refreshKeychainMirrorIfStale(plaintext: loaded.plaintext)
+                    return LibraryLoadResult(library: loaded.library)
+                }
+            }
             let library = try load()
             return LibraryLoadResult(library: library)
         }
 
+        // The file is gone. Where it lives in purgeable storage that is an expected event, not a
+        // first launch: bring it back from the keychain copy before considering anything else. A
+        // copy that exists but cannot be read is an error (thrown as `corruptedVault`); it must
+        // never be answered by silently creating an empty library.
+        if mirrorsLibraryToKeychain, let restored = try restoreFromKeychainMirrorIfPresent() {
+            return restored
+        }
+
+        // Anything that goes wrong while reading or converting a legacy vault is reported as a
+        // migration failure, so callers can offer "skip the legacy migration" as a way out.
+        let legacySummary: MigrationSummary?
+        do {
+            legacySummary = try resolveLegacyMigrationSummary(using: coreBridge)
+        } catch let storeError as LibraryStoreError {
+            throw storeError
+        } catch {
+            throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
+        }
+        if let legacySummary {
+            return try persistMigratedSummary(legacySummary)
+        }
+
+        return try initializeFreshLibrarySkippingLegacyMigration()
+    }
+
+    /// Creates a brand-new default library without consulting any legacy vault. Legacy files and
+    /// keychain items are left untouched (read-only principle); once the new library file exists,
+    /// `loadOrInitialize` never attempts the migration again.
+    @discardableResult
+    public func initializeFreshLibrarySkippingLegacyMigration() throws -> LibraryLoadResult {
+        try withFileLock(shared: false) {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                let library = try loadUnlocked()
+                return LibraryLoadResult(library: library)
+            }
+            let defaultLibrary = XDialLibrary.defaultLibrary()
+            try saveUnlocked(defaultLibrary)
+            return LibraryLoadResult(library: defaultLibrary, migrationSummary: nil, createdDefault: true)
+        }
+    }
+
+    /// Moves a library file that can no longer be decrypted or decoded aside to a timestamped backup
+    /// in the same directory, so the next `loadOrInitialize` starts from a clean slate. Returns the
+    /// backup location, or `nil` when there was nothing to move (missing file, or the file turned out
+    /// to be readable after all). Failures that are not about the file itself (for example the
+    /// keychain being unavailable) are rethrown without touching anything.
+    ///
+    /// Where a keychain copy is kept (tvOS), the copy is set aside too: written to a file next to
+    /// the library and removed from the keychain, so a copy that cannot be read is not what the
+    /// next launch tries to restore again. With the library file missing and an unreadable copy,
+    /// that file is what is returned.
+    @discardableResult
+    public func backupUnreadableLibraryFile(now: Date = Date()) throws -> URL? {
+        try withFileLock(shared: false) {
+            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                guard mirrorsLibraryToKeychain, !isKeychainMirrorReadable() else {
+                    return nil
+                }
+                let mirrorBackupURL = try setAsideKeychainMirror(now: now)
+                // Same as below: a key of the wrong length can never be used again.
+                if let keyData = try? secretStore.loadSecretData(
+                    service: BuildIdentity.libraryKeychainService,
+                    account: BuildIdentity.libraryKeychainAccount,
+                    accessGroup: keychainAccessGroup
+                ), keyData.count != 32 {
+                    try? secretStore.deleteSecret(
+                        service: BuildIdentity.libraryKeychainService,
+                        account: BuildIdentity.libraryKeychainAccount,
+                        accessGroup: keychainAccessGroup
+                    )
+                }
+                return mirrorBackupURL
+            }
+            var hasUnusableKey = false
+            do {
+                _ = try loadUnlocked()
+                return nil
+            } catch let storeError as LibraryStoreError {
+                switch storeError {
+                case .corruptedVault, .missingEncryptionKey:
+                    break
+                case .invalidKeyLength:
+                    hasUnusableKey = true
+                default:
+                    throw storeError
+                }
+            }
+
+            let backupURL = backupDestination(suffix: "corrupt", now: now)
+            try FileManager.default.moveItem(at: fileURL, to: backupURL)
+            clearLoadedDigest()
+            // The reset that follows replaces the keychain copy as well: keep what it held next to
+            // the file backup instead of dropping it.
+            _ = try? setAsideKeychainMirror(now: now)
+
+            if hasUnusableKey {
+                // A key that is not 32 bytes can never decrypt anything; drop it so a fresh one is minted.
+                try? secretStore.deleteSecret(
+                    service: BuildIdentity.libraryKeychainService,
+                    account: BuildIdentity.libraryKeychainAccount,
+                    accessGroup: keychainAccessGroup
+                )
+            }
+            return backupURL
+        }
+    }
+
+    private func backupDestination(suffix: String, now: Date) -> URL {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: now)
+        let directory = fileURL.deletingLastPathComponent()
+        let baseName = "\(fileURL.lastPathComponent).\(suffix)-\(stamp)"
+        var backupURL = directory.appendingPathComponent(baseName, isDirectory: false)
+        var counter = 1
+        while FileManager.default.fileExists(atPath: backupURL.path) {
+            counter += 1
+            backupURL = directory.appendingPathComponent("\(baseName)-\(counter)", isDirectory: false)
+        }
+        return backupURL
+    }
+
+    // MARK: - Keychain Mirror
+
+    private static let keychainMirrorMagic = Data("XDLM".utf8)
+    private static let keychainMirrorVersion: UInt8 = 1
+    private static let keychainMirrorAlgorithmZlib: UInt8 = 1
+    /// magic (4) + version (1) + compression algorithm (1) + SHA-256 of the plaintext (32).
+    private static let keychainMirrorHeaderLength = 4 + 1 + 1 + 32
+
+    /// Builds a keychain copy of the library: the plaintext JSON is compressed FIRST and then sealed
+    /// with the library key (ciphertext does not compress, so the encrypted file itself cannot be
+    /// shrunk). The header carries the plaintext digest and is authenticated with the payload.
+    static func makeKeychainMirrorPayload(plaintext: Data, key: SymmetricKey) throws -> Data {
+        let compressed: Data
+        do {
+            compressed = try (plaintext as NSData).compressed(using: .zlib) as Data
+        } catch {
+            throw LibraryKeychainMirrorError.compressionFailed(error.localizedDescription)
+        }
+        var header = keychainMirrorMagic
+        header.append(keychainMirrorVersion)
+        header.append(keychainMirrorAlgorithmZlib)
+        header.append(Data(SHA256.hash(data: plaintext)))
+        let sealed = try AES.GCM.seal(compressed, using: key, authenticating: keychainMirrorAAD + header)
+        guard let combined = sealed.combined else {
+            throw LibraryStoreError.corruptedVault("AES-GCM combined payload unavailable")
+        }
+        return header + combined
+    }
+
+    /// The plaintext digest a keychain copy claims to hold, without decrypting it.
+    static func keychainMirrorPlaintextDigest(of payload: Data) -> Data? {
+        guard payload.count > keychainMirrorHeaderLength,
+              payload.prefix(4) == keychainMirrorMagic,
+              payload[payload.startIndex + 4] == keychainMirrorVersion,
+              payload[payload.startIndex + 5] == keychainMirrorAlgorithmZlib else {
+            return nil
+        }
+        return Data(payload[(payload.startIndex + 6)..<(payload.startIndex + keychainMirrorHeaderLength)])
+    }
+
+    /// Opens a keychain copy and returns the library plaintext. Every way this can fail (unknown
+    /// format, wrong key, tampering, truncated data) is reported as `corruptedVault`.
+    static func openKeychainMirrorPayload(_ payload: Data, key: SymmetricKey) throws -> Data {
+        guard let expectedDigest = keychainMirrorPlaintextDigest(of: payload) else {
+            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份格式无法识别")
+        }
+        let header = Data(payload.prefix(keychainMirrorHeaderLength))
+        let body = Data(payload.dropFirst(keychainMirrorHeaderLength))
+        let compressed: Data
+        do {
+            let sealedBox = try AES.GCM.SealedBox(combined: body)
+            compressed = try AES.GCM.open(sealedBox, using: key, authenticating: keychainMirrorAAD + header)
+        } catch {
+            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份无法解密 (\(error.localizedDescription))")
+        }
+        let plaintext: Data
+        do {
+            plaintext = try (compressed as NSData).decompressed(using: .zlib) as Data
+        } catch {
+            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份无法解压 (\(error.localizedDescription))")
+        }
+        guard Data(SHA256.hash(data: plaintext)) == expectedDigest else {
+            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份校验不一致")
+        }
+        return plaintext
+    }
+
+    private func loadKeychainMirrorPayload() throws -> Data? {
+        try secretStore.loadSecretData(
+            service: BuildIdentity.libraryMirrorKeychainService,
+            account: BuildIdentity.libraryMirrorKeychainAccount,
+            accessGroup: keychainAccessGroup
+        )
+    }
+
+    /// Writes the keychain copy for what was just written to (or read from) disk. Never throws: a
+    /// library that cannot be mirrored still is a saved library. The outcome is `keychainMirrorStatus`.
+    private func updateKeychainMirror(plaintext: Data, key: SymmetricKey) {
+        guard mirrorsLibraryToKeychain else {
+            return
+        }
+        do {
+            let payload = try Self.makeKeychainMirrorPayload(plaintext: plaintext, key: key)
+            guard payload.count <= maximumKeychainMirrorBytes else {
+                throw LibraryKeychainMirrorError.payloadTooLarge(
+                    bytes: payload.count,
+                    limit: maximumKeychainMirrorBytes
+                )
+            }
+            try secretStore.saveSecretData(
+                payload,
+                service: BuildIdentity.libraryMirrorKeychainService,
+                account: BuildIdentity.libraryMirrorKeychainAccount,
+                accessGroup: keychainAccessGroup
+            )
+            setMirrorStatus(.upToDate)
+        } catch {
+            // An older copy, if any, is left in place: restoring a slightly dated library after a
+            // purge beats restoring nothing.
+            setMirrorStatus(.failed(error.localizedDescription))
+        }
+    }
+
+    /// After a successful load: rewrite the copy unless it already holds exactly this plaintext.
+    private func refreshKeychainMirrorIfStale(plaintext: Data) {
+        guard mirrorsLibraryToKeychain else {
+            return
+        }
+        let digest = Data(SHA256.hash(data: plaintext))
+        if let payload = try? loadKeychainMirrorPayload(),
+           Self.keychainMirrorPlaintextDigest(of: payload) == digest {
+            setMirrorStatus(.upToDate)
+            return
+        }
+        do {
+            updateKeychainMirror(plaintext: plaintext, key: try loadOrCreateSymmetricKey())
+        } catch {
+            setMirrorStatus(.failed(error.localizedDescription))
+        }
+    }
+
+    /// The library file is missing: write it back from the keychain copy. Returns `nil` when there
+    /// is no copy (a real first launch). Throws when the copy exists but cannot be used.
+    private func restoreFromKeychainMirrorIfPresent() throws -> LibraryLoadResult? {
+        try withFileLock(shared: false) {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                // Another process wrote the file in the meantime.
+                return LibraryLoadResult(library: try loadUnlocked())
+            }
+            guard let payload = try loadKeychainMirrorPayload() else {
+                return nil
+            }
+            guard let keyData = try secretStore.loadSecretData(
+                service: BuildIdentity.libraryKeychainService,
+                account: BuildIdentity.libraryKeychainAccount,
+                accessGroup: keychainAccessGroup
+            ) else {
+                throw LibraryStoreError.corruptedVault("钥匙串中有配置库备份，但缺少解密它的密钥")
+            }
+            guard keyData.count == 32 else {
+                throw LibraryStoreError.invalidKeyLength
+            }
+            let plaintext = try Self.openKeychainMirrorPayload(payload, key: SymmetricKey(data: keyData))
+            let library: XDialLibrary
+            do {
+                library = try JSONDecoder().decode(XDialLibrary.self, from: plaintext)
+            } catch {
+                throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份 JSON 解析失败 (\(error.localizedDescription))")
+            }
+            // The copy already holds exactly this content: only the file needs writing.
+            try saveUnlocked(plaintext: plaintext, updatesKeychainMirror: false)
+            setMirrorStatus(.upToDate)
+            return LibraryLoadResult(library: library, restoredFromKeychainMirror: true)
+        }
+    }
+
+    private func isKeychainMirrorReadable() -> Bool {
+        guard let payload = try? loadKeychainMirrorPayload() else {
+            // No copy at all (or the keychain cannot be read right now): nothing to set aside.
+            return true
+        }
+        guard let keyData = try? secretStore.loadSecretData(
+            service: BuildIdentity.libraryKeychainService,
+            account: BuildIdentity.libraryKeychainAccount,
+            accessGroup: keychainAccessGroup
+        ), keyData.count == 32,
+            let plaintext = try? Self.openKeychainMirrorPayload(payload, key: SymmetricKey(data: keyData)) else {
+            return false
+        }
+        return (try? JSONDecoder().decode(XDialLibrary.self, from: plaintext)) != nil
+    }
+
+    /// Moves the keychain copy out of the way: its raw payload goes to a file next to the library
+    /// and the keychain item is removed. Returns the file, or `nil` when there was no copy.
+    private func setAsideKeychainMirror(now: Date) throws -> URL? {
+        guard mirrorsLibraryToKeychain, let payload = try loadKeychainMirrorPayload() else {
+            return nil
+        }
+        let destination = backupDestination(suffix: "keychain-mirror", now: now)
+        try writeAtomically(payload, to: destination)
+        try secretStore.deleteSecret(
+            service: BuildIdentity.libraryMirrorKeychainService,
+            account: BuildIdentity.libraryMirrorKeychainAccount,
+            accessGroup: keychainAccessGroup
+        )
+        setMirrorStatus(.pending)
+        return destination
+    }
+
+    private func setMirrorStatus(_ status: LibraryKeychainMirrorStatus) {
+        digestLock.lock()
+        mirrorStatus = status
+        digestLock.unlock()
+    }
+
+    // MARK: - Migration Report
+
+    public var migrationReportFileURL: URL {
+        fileURL.deletingLastPathComponent()
+            .appendingPathComponent("\(fileURL.lastPathComponent).migration-report.json", isDirectory: false)
+    }
+
+    public func loadMigrationReport() -> MigrationReportRecord? {
+        guard let data = try? Data(contentsOf: migrationReportFileURL) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(MigrationReportRecord.self, from: data)
+    }
+
+    public func saveMigrationReport(_ record: MigrationReportRecord) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try writeAtomically(try encoder.encode(record), to: migrationReportFileURL)
+    }
+
+    public func clearMigrationReport() {
+        try? FileManager.default.removeItem(at: migrationReportFileURL)
+    }
+
+    private func resolveLegacyMigrationSummary(using coreBridge: any CoreDriving) throws -> MigrationSummary? {
         if let legacyURL = legacyProfilesURL,
            FileManager.default.fileExists(atPath: legacyURL.path) {
             let encryptedData = try Data(contentsOf: legacyURL)
@@ -119,30 +607,21 @@ public final class LibraryStore: @unchecked Sendable {
             if allowHostLegacyFallbacks {
                 applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
             }
-            return try persistMigratedSummary(summary)
+            return summary
         }
 
         if allowHostLegacyFallbacks {
             #if os(macOS)
             if let fallbackSummary = try attemptMacOSFallbackVaultMigration(using: coreBridge) {
-                return try persistMigratedSummary(fallbackSummary)
+                return fallbackSummary
             }
             #endif
 
             if let singleProfileSummary = try attemptSingleProfileFallbackMigration(using: coreBridge) {
-                return try persistMigratedSummary(singleProfileSummary)
+                return singleProfileSummary
             }
         }
-
-        return try withFileLock(shared: false) {
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                let library = try loadUnlocked()
-                return LibraryLoadResult(library: library)
-            }
-            let defaultLibrary = XDialLibrary.defaultLibrary()
-            try saveUnlocked(defaultLibrary)
-            return LibraryLoadResult(library: defaultLibrary, migrationSummary: nil, createdDefault: true)
-        }
+        return nil
     }
 
     public func save(_ library: XDialLibrary) throws {
@@ -166,6 +645,8 @@ public final class LibraryStore: @unchecked Sendable {
             }
             try secretStore.saveCredentials(mergedCredentials)
             try saveUnlocked(summary.library)
+            // Best effort: losing the report must never fail a migration that already succeeded.
+            try? saveMigrationReport(MigrationReportRecord(summary: summary))
             return LibraryLoadResult(library: summary.library, migrationSummary: summary, createdDefault: false)
         }
     }
@@ -319,10 +800,20 @@ public final class LibraryStore: @unchecked Sendable {
     // MARK: - Unlocked Core & CAS Helpers
 
     private func loadUnlocked() throws -> XDialLibrary {
-        let data = try Data(contentsOf: fileURL)
-        let library = try decryptLibrary(from: data)
+        try loadUnlockedWithPlaintext().library
+    }
+
+    private func loadUnlockedWithPlaintext() throws -> (library: XDialLibrary, plaintext: Data) {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            throw LibraryStoreError.corruptedVault("无法读取配置库文件 (\(error.localizedDescription))")
+        }
+        let plaintext = try decryptPlaintext(from: data)
+        let library = try decodeLibrary(fromPlaintext: plaintext)
         setLoadedDigest(Data(SHA256.hash(data: data)))
-        return library
+        return (library, plaintext)
     }
 
     private func saveUnlocked(_ library: XDialLibrary) throws {
@@ -330,7 +821,7 @@ public final class LibraryStore: @unchecked Sendable {
         try saveUnlocked(plaintext: plaintext)
     }
 
-    private func saveUnlocked(plaintext: Data) throws {
+    private func saveUnlocked(plaintext: Data, updatesKeychainMirror: Bool = true) throws {
         if FileManager.default.fileExists(atPath: fileURL.path) {
             guard let expectedDigest = currentLoadedDigest() else {
                 throw LibraryStoreError.externalModificationDetected
@@ -349,6 +840,10 @@ public final class LibraryStore: @unchecked Sendable {
         }
         try writeAtomically(combined, to: fileURL)
         setLoadedDigest(Data(SHA256.hash(data: combined)))
+        if updatesKeychainMirror {
+            // After the file, never instead of it, and never able to fail the save.
+            updateKeychainMirror(plaintext: plaintext, key: key)
+        }
     }
 
     private func encodeLibrary(_ library: XDialLibrary) throws -> Data {
@@ -369,9 +864,15 @@ public final class LibraryStore: @unchecked Sendable {
         digestLock.unlock()
     }
 
+    private func clearLoadedDigest() {
+        digestLock.lock()
+        loadedDigest = nil
+        digestLock.unlock()
+    }
+
     // MARK: - Encryption Helpers
 
-    private func decryptLibrary(from combined: Data) throws -> XDialLibrary {
+    private func decryptPlaintext(from combined: Data) throws -> Data {
         guard let keyData = try secretStore.loadSecretData(
             service: BuildIdentity.libraryKeychainService,
             account: BuildIdentity.libraryKeychainAccount,
@@ -389,12 +890,14 @@ public final class LibraryStore: @unchecked Sendable {
         } catch {
             throw LibraryStoreError.corruptedVault(error.localizedDescription)
         }
-        let plaintext: Data
         do {
-            plaintext = try AES.GCM.open(sealedBox, using: key, authenticating: Self.vaultAAD)
+            return try AES.GCM.open(sealedBox, using: key, authenticating: Self.vaultAAD)
         } catch {
             throw LibraryStoreError.corruptedVault("认证标签校验失败 (\(error.localizedDescription))")
         }
+    }
+
+    private func decodeLibrary(fromPlaintext plaintext: Data) throws -> XDialLibrary {
         do {
             return try JSONDecoder().decode(XDialLibrary.self, from: plaintext)
         } catch {
