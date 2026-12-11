@@ -100,7 +100,12 @@ public enum XDialEditorReload {
     ///
     /// For a line: `openedSecrets` / `currentSecrets` are the `storedSecrets` of `original` /
     /// `current` (they tell an SSH key from a password); `editedUsesSSHPrivateKey` is the form's SSH
-    /// login choice (`nil`: the form has none, taken as unchanged).
+    /// login choice (`nil`: the form has none, taken as unchanged). The SSH login is compared only
+    /// when BOTH secrets can be read (`sshUsesPrivateKeyIfKnown`): a key that went from the keychain
+    /// is a lost secret (the form's "凭据丢失" handling), not a login changed to a password.
+    ///
+    /// The words follow the editors' pickers: a line's "协议" (and "认证方式"), a rule set's "类型",
+    /// a group's "模式".
     public static func typeChangedElsewhere(
         original: XDialLine,
         openedSecrets: [String: String],
@@ -113,13 +118,13 @@ public enum XDialEditorReload {
             return nil
         }
         if current.type != original.type {
-            return XDialEditorProblem(.type, "这条线路的类型已在别处改为「\(XDialConstants.lineTypeDisplayName(current.type))」，请先点上方「载入最新值」再修改")
+            return XDialEditorProblem(.type, "这条线路的协议已在别处改为「\(XDialConstants.lineTypeDisplayName(current.type))」，请先点上方「载入最新值」再修改")
         }
-        guard original.type == XDialConstants.lineTypeSSH else {
+        guard original.type == XDialConstants.lineTypeSSH,
+              let openedKey = sshUsesPrivateKeyIfKnown(original, secrets: openedSecrets),
+              let currentKey = sshUsesPrivateKeyIfKnown(current, secrets: currentSecrets) else {
             return nil
         }
-        let openedKey = usesSSHPrivateKey(original, secrets: openedSecrets)
-        let currentKey = usesSSHPrivateKey(current, secrets: currentSecrets)
         guard openedKey != currentKey, (editedUsesSSHPrivateKey ?? openedKey) == openedKey else {
             return nil
         }
@@ -139,7 +144,79 @@ public enum XDialEditorReload {
         guard let current, edited.mode == original.mode, current.mode != original.mode else {
             return nil
         }
-        return XDialEditorProblem(.mode, "这个线路组的类型已在别处改为「\(XDialConstants.groupModeDisplayName(current.mode))」，请先点上方「载入最新值」再修改")
+        return XDialEditorProblem(.mode, "这个线路组的模式已在别处改为「\(XDialConstants.groupModeDisplayName(current.mode))」，请先点上方「载入最新值」再修改")
+    }
+
+    // MARK: Type changed elsewhere, loaded (rule sets, groups)
+
+    /// What "载入最新值" does to the fields that belong to a rule set's type or a group's mode. The
+    /// same rule as a line's protocol (`credentialOutcomeOfReload`): a type the load brings into the
+    /// form is the library's, not a switch by the user, so nothing typed for the old type is carried
+    /// over.
+    public struct ReloadKindOutcome: Sendable, Hashable {
+        /// The load changes the type / mode in the form (the library's change; the user had not
+        /// switched it here).
+        public var kindChanged: Bool
+        /// Every type field (a rule set's inline conditions and remote download settings; a group's
+        /// selected member, test URL, interval, tolerance) takes the library's value, also one the
+        /// user changed. Otherwise the usual rule holds: changed fields stay, untouched ones follow
+        /// the library.
+        public var contentsFollowLibrary: Bool
+        /// To show in the form when set: the user had changed some of those fields, and it was not
+        /// carried over. Cleared when the user switches the type / mode themselves.
+        public var notice: String?
+
+        public init(kindChanged: Bool, notice: String?) {
+            self.kindChanged = kindChanged
+            self.contentsFollowLibrary = kindChanged
+            self.notice = notice
+        }
+    }
+
+    /// Call when "载入最新值" is pressed in the rule set editor, before the fields change.
+    ///
+    /// - Parameters:
+    ///   - base: the rule set the form was filled from (as opened, or as last loaded).
+    ///   - latest: the library's rule set now.
+    ///   - formKind: the type the form shows now; one other than `base`'s is the user's own switch,
+    ///     which stays (with what they typed for it): nothing special then.
+    ///   - contentsWereEdited: the user changed some content field (inline conditions, remote URL,
+    ///     format, download exit, update interval) from what the form was filled with.
+    ///
+    /// With `contentsFollowLibrary` every content field takes the latest value; `notice` ("类型已在别处
+    /// 改为「远程」，你之前填的内容没有带过去") is set when something typed went.
+    public static func ruleSetOutcomeOfReload(
+        base: XDialRuleSet?,
+        latest: XDialRuleSet,
+        formKind: String,
+        contentsWereEdited: Bool
+    ) -> ReloadKindOutcome {
+        guard let base, latest.kind != base.kind, formKind == base.kind else {
+            return ReloadKindOutcome(kindChanged: false, notice: nil)
+        }
+        let notice = contentsWereEdited
+            ? "类型已在别处改为「\(XDialConstants.ruleSetKindDisplayName(latest.kind))」，你之前填的内容没有带过去"
+            : nil
+        return ReloadKindOutcome(kindChanged: true, notice: notice)
+    }
+
+    /// The same for the group editor: `formMode` the mode the form shows now; `settingsWereEdited`
+    /// the user changed a field of the mode (manual selection: the selected member; auto test: test
+    /// URL, interval, tolerance). Members belong to both modes and follow the usual rule.
+    /// `notice`: "模式已在别处改为「自动测速」，你之前填的设置没有带过去".
+    public static func groupOutcomeOfReload(
+        base: XDialLineGroup?,
+        latest: XDialLineGroup,
+        formMode: String,
+        settingsWereEdited: Bool
+    ) -> ReloadKindOutcome {
+        guard let base, latest.mode != base.mode, formMode == base.mode else {
+            return ReloadKindOutcome(kindChanged: false, notice: nil)
+        }
+        let notice = settingsWereEdited
+            ? "模式已在别处改为「\(XDialConstants.groupModeDisplayName(latest.mode))」，你之前填的设置没有带过去"
+            : nil
+        return ReloadKindOutcome(kindChanged: true, notice: notice)
     }
 
     // MARK: "不再使用" after a reload
@@ -327,7 +404,27 @@ public enum XDialEditorReload {
         return meaning != .none && meaning == secretMeaning(ofType: otherType)
     }
 
-    /// An SSH line that logs in with a private key (its stored main secret looks like one).
+    /// How an SSH line logs in, as far as its stored main secret tells: `true` a private key, `false`
+    /// a password (or no secret at all); `nil` when it cannot be told: the line has a reference but
+    /// `secrets` has no value for it (the keychain lost it). Not SSH: `false`.
+    ///
+    /// Compare logins with this, not `usesSSHPrivateKey`: a key that went from the keychain is a lost
+    /// secret, not a login changed to a password. After "载入最新值", a form shows the library's login
+    /// when this is not `nil`, and keeps its own choice otherwise.
+    public static func sshUsesPrivateKeyIfKnown(_ line: XDialLine, secrets: [String: String]) -> Bool? {
+        guard line.type == XDialConstants.lineTypeSSH,
+              let ref = line.credentialRef?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
+            return false
+        }
+        let value = secrets[ref] ?? ""
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return XDialEditorValidation.looksLikeSSHPrivateKey(value)
+    }
+
+    /// An SSH line that logs in with a private key (its stored main secret looks like one). A lost
+    /// secret reads as a password here: see `sshUsesPrivateKeyIfKnown`.
     public static func usesSSHPrivateKey(_ line: XDialLine, secrets: [String: String]) -> Bool {
         guard line.type == XDialConstants.lineTypeSSH,
               let ref = line.credentialRef?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
@@ -341,7 +438,9 @@ public enum XDialEditorReload {
         /// The load changes the line's protocol (the library's change, not the user's switch).
         public var protocolChanged: Bool
         /// The load switches an SSH line between password and private key login (elsewhere, the
-        /// stored secret became a key, or a password).
+        /// stored secret became a key, or a password). Only when both stored secrets can be read: a
+        /// secret the keychain lost changes no login (`sshUsesPrivateKeyIfKnown`), and no notice says
+        /// "你之前填的私钥没有带过去" for it; the form keeps its login choice and shows the lost secret.
         public var sshLoginChanged: Bool
         /// Every credential field (password, UUID, keys, obfuscation password, SSH key…) takes the
         /// library's value, also one the user changed: what was typed for the old protocol or login
@@ -385,9 +484,13 @@ public enum XDialEditorReload {
             return ReloadCredentialOutcome(protocolChanged: false, sshLoginChanged: false, notice: nil)
         }
         let protocolChanged = base.type != latest.type
-        let latestUsesKey = usesSSHPrivateKey(latest, secrets: latestSecrets)
+        // Only when both secrets can be read: a key (or password) that went from the keychain is a
+        // lost secret, handled as one by the form, not a login changed elsewhere.
+        let latestKnownKey = sshUsesPrivateKeyIfKnown(latest, secrets: latestSecrets)
+        let baseKnownKey = sshUsesPrivateKeyIfKnown(base, secrets: baseSecrets)
+        let latestUsesKey = latestKnownKey ?? false
         let sshLoginChanged = !protocolChanged && latest.type == XDialConstants.lineTypeSSH
-            && usesSSHPrivateKey(base, secrets: baseSecrets) != latestUsesKey
+            && latestKnownKey != nil && baseKnownKey != nil && baseKnownKey != latestKnownKey
         guard credentialsWereEdited, protocolChanged || sshLoginChanged else {
             return ReloadCredentialOutcome(protocolChanged: protocolChanged, sshLoginChanged: sshLoginChanged, notice: nil)
         }

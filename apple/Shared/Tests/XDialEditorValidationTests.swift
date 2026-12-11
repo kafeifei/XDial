@@ -103,7 +103,7 @@ final class XDialEditorValidationTests: XCTestCase {
 
         // Name and type.
         XCTAssertEqual(messages(proxy(XDialConstants.lineTypeSOCKS) { $0.name = "  " }), ["请填写线路名称"])
-        XCTAssertEqual(messages(proxy("snell")), ["不支持的线路类型「snell」"])
+        XCTAssertEqual(messages(proxy("snell")), ["不支持的协议「snell」"])
 
         // Trojan / AnyTLS need a password; Shadowsocks a method and (except "none") a password.
         XCTAssertEqual(messages(proxy(XDialConstants.lineTypeTrojan)), ["请填写 Trojan 密码"])

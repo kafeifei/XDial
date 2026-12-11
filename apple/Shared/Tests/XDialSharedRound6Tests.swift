@@ -431,7 +431,8 @@ final class XDialSharedRound6Tests: XCTestCase {
     // MARK: Item 6 — which editor can fix what
 
     func testIPhoneLineEditorInputsArePinned() {
-        let base: Set<XDialEditorProblem.Field> = [.objectID, .name, .type]
+        // The front proxy: only "去掉前置代理" (round 8), which fixes every front proxy problem.
+        let base: Set<XDialEditorProblem.Field> = [.objectID, .name, .type, .detour]
         let proxy = base.union([.server, .port, .secret])
         let expected: [String: Set<XDialEditorProblem.Field>] = [
             XDialConstants.lineTypeShadowsocks: proxy.union([.method]),
@@ -451,7 +452,7 @@ final class XDialSharedRound6Tests: XCTestCase {
         ]
         for (type, fields) in expected {
             XCTAssertEqual(XDialEditorInputs.iPhoneLineFields(forType: type), fields, type)
-            for missing: XDialEditorProblem.Field in [.reality, .plugin, .obfs, .detour, .multiplex, .security,
+            for missing: XDialEditorProblem.Field in [.reality, .plugin, .obfs, .multiplex, .security,
                                                        .network, .udpRelay, .congestionControl, .openConnectDPD, .extra] {
                 XCTAssertFalse(XDialEditorInputs.iPhoneLineFields(forType: type).contains(missing), "\(type) \(missing)")
             }
@@ -497,21 +498,25 @@ final class XDialSharedRound6Tests: XCTestCase {
         func place(_ problem: P, _ type: String, _ device: XDialEditorInputs.Device, key: Bool = false) -> XDialEditPlace {
             XDialEditorInputs.place(for: problem, lineType: type, on: device, sshUsesPrivateKey: key)
         }
+        // Only "this device can fix it" or not (round 8: nothing syncs the devices' libraries).
         XCTAssertEqual(place(P(.server, "x"), XDialConstants.lineTypeHysteria2, .tv), .thisDevice)
-        XCTAssertEqual(place(P(.tls, "uTLS"), XDialConstants.lineTypeHysteria2, .tv), .macOnly)
-        XCTAssertEqual(place(P(.flow, "x"), XDialConstants.lineTypeVLESS, .tv), .macOrIPhone)
-        XCTAssertEqual(place(P(.reality, "x"), XDialConstants.lineTypeVLESS, .tv), .macOnly)
-        XCTAssertEqual(place(P(.secret, "x"), XDialConstants.lineTypeSSH, .tv, key: true), .macOrIPhone, "私钥 iPhone 能改")
-        XCTAssertEqual(place(P(.wireGuardPrivateKey, "x"), XDialConstants.lineTypeWireGuard, .tv), .macOrIPhone)
-        XCTAssertEqual(place(P(.wireGuardPeer, "请重新填写第 2 个 Peer 的预共享密钥"), XDialConstants.lineTypeWireGuard, .tv), .macOnly)
-        XCTAssertEqual(place(P(.obfs, "x"), XDialConstants.lineTypeHysteria2, .iPhone), .macOnly)
+        XCTAssertEqual(place(P(.tls, "uTLS"), XDialConstants.lineTypeHysteria2, .tv), .notOnThisDevice)
+        XCTAssertEqual(place(P(.flow, "x"), XDialConstants.lineTypeVLESS, .tv), .notOnThisDevice)
+        XCTAssertEqual(place(P(.reality, "x"), XDialConstants.lineTypeVLESS, .tv), .notOnThisDevice)
+        XCTAssertEqual(place(P(.secret, "x"), XDialConstants.lineTypeSSH, .tv, key: true), .notOnThisDevice, "电视没有私钥输入框")
+        XCTAssertEqual(place(P(.secret, "x"), XDialConstants.lineTypeSSH, .tv), .thisDevice)
+        XCTAssertEqual(place(P(.wireGuardPrivateKey, "x"), XDialConstants.lineTypeWireGuard, .tv), .notOnThisDevice)
+        XCTAssertEqual(place(P(.wireGuardPeer, "请重新填写第 2 个 Peer 的预共享密钥"), XDialConstants.lineTypeWireGuard, .tv), .notOnThisDevice)
+        XCTAssertEqual(place(P(.obfs, "x"), XDialConstants.lineTypeHysteria2, .iPhone), .notOnThisDevice)
         XCTAssertEqual(place(P(.server, "x"), XDialConstants.lineTypeHysteria2, .iPhone), .thisDevice)
-        XCTAssertEqual(place(P(.detour, "x"), XDialConstants.lineTypeTrojan, .iPhone), .macOnly, "iOS 没有前置代理选择器")
+        XCTAssertEqual(place(P(.detour, "x"), XDialConstants.lineTypeTrojan, .iPhone), .thisDevice, "iPhone 能去掉前置代理")
+        XCTAssertEqual(place(P(.detour, "x"), XDialConstants.lineTypeTrojan, .tv), .notOnThisDevice, "电视不能去掉前置代理")
         XCTAssertEqual(place(P(.extra, "x"), XDialConstants.lineTypeAnyTLS, .mac), .thisDevice)
 
         let tvMixed = [P(.server, "x"), P(.flow, "x")]
-        XCTAssertEqual(XDialEditorInputs.place(for: tvMixed, lineType: XDialConstants.lineTypeVLESS, on: .tv), .macOrIPhone)
-        XCTAssertEqual(XDialEditorInputs.place(for: tvMixed + [P(.reality, "x")], lineType: XDialConstants.lineTypeVLESS, on: .tv), .macOnly)
+        XCTAssertEqual(XDialEditorInputs.place(for: [P(.server, "x")], lineType: XDialConstants.lineTypeVLESS, on: .tv), .thisDevice)
+        XCTAssertEqual(XDialEditorInputs.place(for: tvMixed, lineType: XDialConstants.lineTypeVLESS, on: .tv), .notOnThisDevice)
+        XCTAssertEqual(XDialEditorInputs.place(for: tvMixed, lineType: XDialConstants.lineTypeVLESS, on: .iPhone), .thisDevice)
         XCTAssertEqual(XDialEditorInputs.place(for: [], lineType: XDialConstants.lineTypeVLESS, on: .tv), .thisDevice)
     }
 

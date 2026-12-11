@@ -258,7 +258,7 @@ public enum XDialEditorValidation {
             add(.name, "请填写线路名称")
         }
         guard knownLineTypes.contains(line.type) else {
-            add(.type, line.type.isEmpty ? "请选择线路类型" : "不支持的线路类型「\(line.type)」")
+            add(.type, line.type.isEmpty ? "请选择协议" : "不支持的协议「\(line.type)」")
             return problems
         }
 
@@ -929,7 +929,7 @@ public enum XDialEditorValidation {
         // Everything the scenario can reach: enabled rules, download exits of their remote rule
         // sets, the fallback exit, group members and line detours. Same walk as the scenario check
         // of `core/model/validate.go`: a disabled line reached as somebody's detour or as a
-        // download exit is an error there ("引用的前置或下载出口线路 … 已停用"); one reached as a
+        // download exit is an error there ("引用的前置代理或下载出口线路 … 已停用"); one reached as a
         // rule's exit or the fallback exit is reported above; disabled group members are skipped.
         enum Via {
             case exit

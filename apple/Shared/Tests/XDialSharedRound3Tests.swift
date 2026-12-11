@@ -658,8 +658,8 @@ final class XDialSharedRound3Tests: XCTestCase {
             // validate.go (joined "path: message; …" by ValidationError)
             "scenarios[0].final_line_id: 兜底出口线路 \"hk\" 已停用",
             "scenarios[0].rules[1].line_id: 启用规则引用的出口线路 \"hk\" 已停用",
-            "scenarios[0].rules[0].download_detour: 引用的前置或下载出口线路 \"us-1\" 已停用",
-            "scenarios[0]: 引用的前置或下载出口线路 \"jump-1\" 已停用",
+            "scenarios[0].rules[0].download_detour: 引用的前置代理或下载出口线路 \"us-1\" 已停用",
+            "scenarios[0]: 引用的前置代理或下载出口线路 \"jump-1\" 已停用",
             "scenarios[0]: 场景 \"work\" 引用的线路组 \"grp-1\" 没有可用启用成员",
             "scenarios[0].final_line_id: 兜底出口 \"gone\" 不存在",
             "groups: 线路或线路组存在循环引用：a -> b -> a",

@@ -436,7 +436,15 @@ public enum CoreErrorHumanizer {
         if root == "scenarios", component.name == "download_detour" {
             return "规则集下载出口"
         }
-        return fieldLabels[component.name] ?? component.name
+        if let label = fieldLabels[component.name] {
+            return label
+        }
+        // A line's engine option in `extra` (`lines[0].extra.tcp_fast_open`): the name the editors
+        // show for it ("TCP 快速打开（TFO）").
+        if root == "lines", let extraName = XDialLine.extraKeyDisplayNames[component.name] {
+            return extraName
+        }
+        return component.name
     }
 
     // MARK: Quoted IDs

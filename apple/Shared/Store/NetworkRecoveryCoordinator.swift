@@ -462,7 +462,7 @@ public final class NetworkRecoveryCoordinator {
         "找不到场景",          // validate.go FindScenario: "找不到场景 %q"
         "没有可用场景",        // validate.go FindScenario: "配置中没有可用场景"
         // A disabled line in use. compile.go: "引用的线路 %q 已停用"; validate.go: "兜底出口线路 %q 已停用",
-        // "启用规则引用的出口线路 %q 已停用", "引用的前置或下载出口线路 %q 已停用".
+        // "启用规则引用的出口线路 %q 已停用", "引用的前置代理或下载出口线路 %q 已停用".
         "已停用",
         // The same, as older cores and tunnel extensions still in the field word it.
         "已禁用",

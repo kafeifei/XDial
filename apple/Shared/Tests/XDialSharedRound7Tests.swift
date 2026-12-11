@@ -2,7 +2,7 @@ import Foundation
 import NetworkExtension
 import XCTest
 
-/// Seventh round: "前置代理" everywhere (a deleted one is fixed on the Mac only), and automatic
+/// Seventh round: "前置代理" everywhere (a deleted one is fixed where the editor can take it away), and automatic
 /// reconnection judging system errors by domain and code, not by their localized text.
 final class XDialSharedRound7Tests: XCTestCase {
     private typealias Coordinator = NetworkRecoveryCoordinator
@@ -21,8 +21,9 @@ final class XDialSharedRound7Tests: XCTestCase {
             let detour = problems.filter { $0.field == .detour }
             XCTAssertEqual(detour.map(\.message), ["前置代理已被删除，请重新选择或去掉前置代理"], type)
             guard let problem = detour.first else { continue }
-            XCTAssertEqual(XDialEditorInputs.place(for: problem, lineType: type, on: .iPhone), .macOnly, "iOS 没有前置代理选择器")
-            XCTAssertEqual(XDialEditorInputs.place(for: problem, lineType: type, on: .tv), .macOnly, type)
+            // Round 8: the iPhone can take the front proxy away; the TV cannot.
+            XCTAssertEqual(XDialEditorInputs.place(for: problem, lineType: type, on: .iPhone), .thisDevice, "iPhone 能去掉前置代理")
+            XCTAssertEqual(XDialEditorInputs.place(for: problem, lineType: type, on: .tv), .notOnThisDevice, type)
             XCTAssertEqual(XDialEditorInputs.place(for: problem, lineType: type, on: .mac), .thisDevice)
         }
         XCTAssertEqual(XDialLine.extraKeyDisplayName("detour"), "前置代理")
@@ -120,8 +121,11 @@ final class XDialSharedRound7Tests: XCTestCase {
         // Another failure: not this error.
         XCTAssertNil(AppStore.systemError(behind: nil, message: "别的错误", lastDisconnectError: failed))
         XCTAssertNil(AppStore.systemError(behind: CoreBridgeError.coreFailure("校验"), message: "校验", lastDisconnectError: nil))
-        // A system error thrown directly.
+        // A system error thrown as it is: saving the VPN configuration before the start failed with
+        // an error `mappingPreferencesSaveError` passes through unchanged. (A refused session start
+        // is thrown as `startFailed` and kept as `lastDisconnectError`: see round 8.)
         let thrown = error(NEVPNErrorDomain, NEVPNError.Code.configurationInvalid.rawValue, "VPN 配置无效")
+        XCTAssertTrue(TunnelControllerError.mappingPreferencesSaveError(thrown, creatingConfiguration: false) as NSError === thrown)
         XCTAssertTrue(AppStore.systemError(behind: thrown, message: "VPN 配置无效", lastDisconnectError: nil) as NSError? === thrown)
     }
 
@@ -187,7 +191,7 @@ final class XDialSharedRound7Tests: XCTestCase {
                                                              currentSecrets: secrets, edited: edited)
         XCTAssertEqual(problem?.field, .type)
         XCTAssertEqual(problem?.message,
-                       "这条线路的类型已在别处改为「\(XDialConstants.lineTypeDisplayName(XDialConstants.lineTypeSOCKS))」，请先点上方「载入最新值」再修改")
+                       "这条线路的协议已在别处改为「\(XDialConstants.lineTypeDisplayName(XDialConstants.lineTypeSOCKS))」，请先点上方「载入最新值」再修改")
 
         XCTAssertNil(XDialEditorReload.typeChangedElsewhere(original: current, openedSecrets: secrets, current: current,
                                                             currentSecrets: secrets, edited: current))
@@ -232,7 +236,7 @@ final class XDialSharedRound7Tests: XCTestCase {
         current.selected = nil
         let problem = XDialEditorReload.typeChangedElsewhere(original: opened, current: current, edited: edited)
         XCTAssertEqual(problem?.field, .mode)
-        XCTAssertEqual(problem?.message, "这个线路组的类型已在别处改为「自动测速」，请先点上方「载入最新值」再修改")
+        XCTAssertEqual(problem?.message, "这个线路组的模式已在别处改为「自动测速」，请先点上方「载入最新值」再修改")
         XCTAssertNil(XDialEditorReload.typeChangedElsewhere(original: current, current: current, edited: current))
     }
 }

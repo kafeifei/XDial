@@ -425,6 +425,10 @@ public enum XDialEditorMerge {
     /// - a peer the user deleted is gone, also when `current` changed it;
     /// - a peer the user added is kept;
     /// - a peer added in `current` (by a refresh, say) is kept, after the peer that precedes it there;
+    /// - a peer the user added and a peer added in `current` with the same public key are ONE peer
+    ///   (both sides replaced a peer with the same new one, say; `newPeerPairs`): what the user
+    ///   filled in wins, what the user left empty (the pre-shared key, Reserved…) comes from
+    ///   `current`, and it sits where `current` has it. Never two peers with that key;
     /// - a peer deleted in `current` is gone when the user left it alone, and kept as the user
     ///   edited it otherwise (as a line deleted while open is created again).
     ///
@@ -459,9 +463,23 @@ public enum XDialEditorMerge {
                 originalToEdited[originalIndex] = editedIndex
             }
         }
+        // The same new peer added on both sides: edited index -> current index, and back.
+        let newEditedToCurrent = newPeerPairs(edited: edited, editedToOriginal: editedToOriginal,
+                                              current: current, currentToOriginal: currentToOriginal)
+        var newCurrentToEdited: [Int: Int] = [:]
+        for (editedIndex, currentIndex) in newEditedToCurrent {
+            newCurrentToEdited[currentIndex] = editedIndex
+        }
         // Each edited peer as saved; nil: deleted in `current` and left alone by the user.
         let saved: [XDialWireGuardPeer?] = edited.indices.map { editedIndex in
             guard let originalIndex = editedToOriginal[editedIndex] else {
+                if let currentIndex = newEditedToCurrent[editedIndex] {
+                    // Added on both sides: the user's fields over `current`'s (an empty one, i.e.
+                    // left as a blank peer has it, takes `current`'s value).
+                    let blank = XDialWireGuardPeer(server: "", serverPort: 0, publicKey: "")
+                    return merging(original: blank, edited: edited[editedIndex],
+                                   current: current[currentIndex], dropsCurrentOnlyFields: false)
+                }
                 return edited[editedIndex] // added by the user
             }
             guard let currentIndex = originalToCurrent[originalIndex] else {
@@ -470,12 +488,13 @@ public enum XDialEditorMerge {
             return merging(original: original[originalIndex], edited: edited[editedIndex],
                            current: current[currentIndex], dropsCurrentOnlyFields: false)
         }
-        // The edited peer standing for each current peer (nil: added in `current`, or deleted by the user).
+        // The edited peer standing for each current peer (nil: added in `current` alone, or deleted
+        // by the user).
         let currentToEdited: [Int?] = current.indices.map { currentIndex in
-            currentToOriginal[currentIndex].flatMap { originalToEdited[$0] }
+            currentToOriginal[currentIndex].flatMap { originalToEdited[$0] } ?? newCurrentToEdited[currentIndex]
         }
         let editedToCurrent: [Int?] = edited.indices.map { editedIndex in
-            editedToOriginal[editedIndex].flatMap { originalToCurrent[$0] }
+            editedToOriginal[editedIndex].flatMap { originalToCurrent[$0] } ?? newEditedToCurrent[editedIndex]
         }
 
         let originalOrder = edited.indices.compactMap { editedToOriginal[$0] }
@@ -534,6 +553,40 @@ public enum XDialEditorMerge {
             result += pending
         }
         return result
+    }
+
+    /// The peers added on BOTH sides that are the same peer: a peer of `edited` that has no
+    /// counterpart in `original` (added by the user) and one of `current` that has none either
+    /// (added elsewhere), paired by `peerCounterparts` among those new peers alone, and only when
+    /// their public keys are the same (not empty). Key: the edited index; value: the current index.
+    static func newPeerPairs(
+        edited: [XDialWireGuardPeer],
+        editedToOriginal: [Int?],
+        current: [XDialWireGuardPeer],
+        currentToOriginal: [Int?]
+    ) -> [Int: Int] {
+        let editedNew = edited.indices.filter { editedToOriginal[$0] == nil }
+        let currentNew = current.indices.filter { currentToOriginal[$0] == nil }
+        guard !editedNew.isEmpty, !currentNew.isEmpty else {
+            return [:]
+        }
+        func key(_ peer: XDialWireGuardPeer) -> String {
+            peer.publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let counterparts = peerCounterparts(of: editedNew.map { edited[$0] }, in: currentNew.map { current[$0] })
+        var pairs: [Int: Int] = [:]
+        for (position, match) in counterparts.enumerated() {
+            guard let match else {
+                continue
+            }
+            let editedIndex = editedNew[position]
+            let currentIndex = currentNew[match]
+            let editedKey = key(edited[editedIndex])
+            if !editedKey.isEmpty, editedKey == key(current[currentIndex]) {
+                pairs[editedIndex] = currentIndex
+            }
+        }
+        return pairs
     }
 
     /// `line` with its WireGuard peers lined up with the peers of `target`: peer `i` of the result is

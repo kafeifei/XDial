@@ -682,10 +682,15 @@ public final class AppStore {
 
     /// The system error behind a failure, to judge it by domain and code
     /// (`NetworkRecoveryCoordinator.isTerminalSystemError`) instead of its localized text:
-    /// - `error` itself when it is one (an NE error thrown by a start, say);
-    /// - else `lastDisconnectError` (the backend's) when this failure reports it: the failure's
-    ///   text is its description (a session that went down), or `error` is the start that failed
-    ///   with it (`TunnelControllerError.startFailed` carrying that description).
+    /// - `error` itself when it is one: a preferences error that `mappingPreferencesSaveError`
+    ///   passed through unchanged (saving the VPN configuration before the start);
+    /// - else `lastDisconnectError` (the backend's, see `TunnelBackendControlling.lastDisconnectError`)
+    ///   when this failure reports it: the failure's text is its description (a session that went
+    ///   down), or `error` is the start that failed with it (`TunnelControllerError.startFailed`
+    ///   carrying that description: the session went down while starting, or the system refused to
+    ///   start it, `NetworkExtensionTunnelBackend.requestSessionStart`). The backend forgets the
+    ///   error when the next start begins, and the text must match: an earlier error is never
+    ///   taken for another failure.
     /// `nil` otherwise: the failure is judged by its words (the core's text).
     nonisolated static func systemError(behind error: Error?, message: String, lastDisconnectError: NSError?) -> Error? {
         if let error, NetworkRecoveryCoordinator.isTerminalSystemError(error) != nil {

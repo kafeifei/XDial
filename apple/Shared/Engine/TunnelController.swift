@@ -134,8 +134,10 @@ public protocol TunnelBackendControlling: AnyObject {
     var hasConfiguredProfile: Bool { get }
     var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)? { get set }
     var onExternalUserDisconnect: (@MainActor () -> Void)? { get set }
-    /// The error the system reported for the last disconnect that put the phase to `.failed`
-    /// (`fetchLastDisconnectError`), with its domain and code. `nil` by default.
+    /// The system's error behind the latest `.failed` phase, with its domain and code: the session
+    /// went down with it (`fetchLastDisconnectError`), or the system refused to start the session
+    /// with it (`NEVPNError.configurationInvalid`, say). Forgotten when the next start begins, so it
+    /// never explains a failure of a later attempt. `nil` by default.
     var lastDisconnectError: NSError? { get }
 
     func prepare() async
@@ -439,8 +441,9 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     public var hasConfiguredProfile: Bool { manager != nil }
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
     public var onExternalUserDisconnect: (@MainActor () -> Void)?
-    /// Set right before the phase becomes `.failed` from a disconnect error, so the phase handler
-    /// sees it.
+    /// Set right before the phase becomes `.failed` from a system error (the session went down with
+    /// it, or the system refused to start it: `requestSessionStart`), so the phase handler and the
+    /// caller of the failed start see it; cleared when a start begins (`beginStartAttempt`).
     public private(set) var lastDisconnectError: NSError?
 
     private var manager: NETunnelProviderManager?
@@ -504,6 +507,30 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         }
     }
 
+    /// Begins a start attempt (`ledger.beginStart()`). The error kept from an earlier failure
+    /// (`lastDisconnectError`) explains nothing about this attempt and is forgotten.
+    func beginStartAttempt() -> UInt64 {
+        lastDisconnectError = nil
+        return ledger.beginStart()
+    }
+
+    /// Asks the system to start the session (`start`: `session.startTunnel(options:)`). When the
+    /// system refuses right away (`NEVPNError.configurationInvalid` / `.configurationDisabled`, …),
+    /// its error is kept as `lastDisconnectError` (automatic reconnection judges it by domain and
+    /// code: `AppStore.systemError(behind:message:lastDisconnectError:)`), the phase becomes
+    /// `.failed` with its description, and `TunnelControllerError.startFailed` carrying that
+    /// description is thrown.
+    func requestSessionStart(_ start: () throws -> Void) throws {
+        do {
+            try start()
+        } catch {
+            let systemError = error as NSError
+            lastDisconnectError = systemError
+            phase = .failed(systemError.localizedDescription)
+            throw TunnelControllerError.startFailed(systemError.localizedDescription)
+        }
+    }
+
     public static func sanitizedProviderConfiguration(scenarioID: String) -> [String: Any] {
         [TunnelProviderOptionKey.scenarioID: scenarioID]
     }
@@ -514,7 +541,7 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
 
     public func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws {
         // Takes over from an unfinished stop as well: "stopping" belongs to that stop's attempt.
-        let attemptID = ledger.beginStart()
+        let attemptID = beginStartAttempt()
         defer { self.ledger.finishStart(attemptID) }
         if case .failed = phase {
             phase = .disconnected
@@ -590,13 +617,8 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
             options[TunnelProviderOptionKey.runtimeFingerprint] = runtimeFingerprint as NSString
         }
 
-        do {
-            try session.startTunnel(options: options)
-            syncPhase(from: session.status)
-        } catch {
-            phase = .failed(error.localizedDescription)
-            throw TunnelControllerError.startFailed(error.localizedDescription)
-        }
+        try requestSessionStart { try session.startTunnel(options: options) }
+        syncPhase(from: session.status)
 
         // Wait up to 15s for the extension to finish opening utun and report .connected (or fail after entering .connecting).
         var sawNonDisconnected = false
@@ -1125,9 +1147,9 @@ public final class TunnelController {
     public private(set) var lastHandshake: TunnelHandshakeResponse?
     public private(set) var usingSimulatedBackend: Bool
     public var hasConfiguredProfile: Bool { backend.hasConfiguredProfile }
-    /// The system's error behind the last `.failed` phase that came from a disconnect (see
-    /// `TunnelBackendControlling.lastDisconnectError`): judge it by domain and code
-    /// (`NetworkRecoveryCoordinator.isTerminalSystemError`), not by its localized text.
+    /// The system's error behind the latest `.failed` phase: a session that went down with it, or a
+    /// start the system refused (see `TunnelBackendControlling.lastDisconnectError`). Judge it by
+    /// domain and code (`NetworkRecoveryCoordinator.isTerminalSystemError`), not by its localized text.
     public var lastDisconnectError: NSError? { backend.lastDisconnectError }
     public var onPhaseChanged: (@MainActor (TunnelConnectionPhase) -> Void)?
     public var onExternalUserDisconnect: (@MainActor () -> Void)?

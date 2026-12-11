@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import NetworkExtension
 import XCTest
 
 final class XDialSharedTests: XCTestCase {
@@ -739,7 +740,7 @@ final class XDialSharedTests: XCTestCase {
     {"target": "api.github.com", "parsed_host": "api.github.com", "scenario_id": "plain", "scenario_name": "普通", "matched_rule_index": 0, "matched_rule_set_id": "rs-dev", "matched_rule_set_name": "开发", "matched_reason": "命中规则集「开发」域名后缀 github.com", "selected_line_id": "hk-proxy", "selected_line_name": "香港", "selected_line_type": "trojan", "is_fallback": false, "dns_server_tag": "dns-via-hk-proxy", "dns_perspective": "经出口「香港」隧道加密 DoH 解析"}
     """
     static let goExplainFallbackIP = """
-    {"target": "8.8.8.8", "parsed_ip": "8.8.8.8", "scenario_id": "plain", "scenario_name": "普通", "matched_rule_index": -1, "matched_reason": "未命中任何规则，走场景兜底出口 final", "selected_line_id": "direct", "selected_line_name": "直连", "selected_line_type": "direct", "is_fallback": true, "dns_server_tag": "dns-direct", "dns_perspective": "直连本地 DNS（经物理网络默认接口）（目标为字面 IP，连接时无需 DNS 解析）"}
+    {"target": "8.8.8.8", "parsed_ip": "8.8.8.8", "scenario_id": "plain", "scenario_name": "普通", "matched_rule_index": -1, "matched_reason": "未命中任何规则，走场景兜底出口", "selected_line_id": "direct", "selected_line_name": "直连", "selected_line_type": "direct", "is_fallback": true, "dns_server_tag": "dns-direct", "dns_perspective": "直连本地 DNS（经物理网络默认接口）（目标为字面 IP，连接时无需 DNS 解析）"}
     """
     static let goExplainUncertain = """
     {"target": "example.org", "parsed_host": "example.org", "scenario_id": "work", "scenario_name": "办公", "matched_rule_index": -1, "matched_reason": "未命中本地可判定的规则；运行时可能命中远程规则集「广告」、「流媒体」，否则走兜底出口", "selected_line_id": "hk-proxy", "selected_line_name": "香港", "selected_line_type": "trojan", "is_fallback": false, "dns_server_tag": "dns-via-hk-proxy", "dns_perspective": "经出口「香港」隧道加密 DoH 解析", "candidate_remote_rule_sets": ["rs-ads", "rs-media"], "candidate_remote_rule_set_names": ["广告", "流媒体"]}
@@ -1267,6 +1268,13 @@ private final class GatedTunnelBackend: TunnelBackendControlling {
     var startGate: CheckedContinuation<Void, Never>?
     var failNextStartError: Error?
     private var wasStoppedDuringGate = false
+    /// The system refuses to start the next session with this error (`session.startTunnel` throws
+    /// it). Handled by the production code: a real `NetworkExtensionTunnelBackend`
+    /// (`beginStartAttempt` at every start, `requestSessionStart`), whose `lastDisconnectError`
+    /// this backend reports.
+    var refuseNextSessionStartWith: NSError?
+    let sessionStarter = NetworkExtensionTunnelBackend()
+    var lastDisconnectError: NSError? { sessionStarter.lastDisconnectError }
 
     // Knobs and counters for the fix-pack tests. Unlike `SimulatedTunnelBackend` this backend is
     // treated as a real one by `AppStore` (command streams, envelope refresh, auto-connect).
@@ -1307,6 +1315,7 @@ private final class GatedTunnelBackend: TunnelBackendControlling {
     func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws {
         _ = singBoxJSON
         startCount += 1
+        _ = sessionStarter.beginStartAttempt()
         wasStoppedDuringGate = false
         phase = .connecting
         if shouldGateStart {
@@ -1317,6 +1326,15 @@ private final class GatedTunnelBackend: TunnelBackendControlling {
         guard !wasStoppedDuringGate else {
             phase = .disconnected
             return
+        }
+        if let refusal = refuseNextSessionStartWith {
+            refuseNextSessionStartWith = nil
+            do {
+                try sessionStarter.requestSessionStart { throw refusal }
+            } catch {
+                phase = sessionStarter.phase
+                throw error
+            }
         }
         if let error = failNextStartError {
             failNextStartError = nil
@@ -5542,5 +5560,87 @@ final class XDialSharedFixPackTests: XCTestCase {
         // Errors that are not a rejected delete are told apart.
         XCTAssertNil(AppStoreError.blockedDeletionImpact(from: CoreBridgeError.coreFailure("x")))
         XCTAssertFalse(AppStoreError.isDeletionRequiringForce(AppStoreError.connectCancelledByDisconnect))
+    }
+}
+
+// MARK: - Round 8: a session start the system refuses
+
+extension XDialSharedFixPackTests {
+    /// The real backend keeps the system's refusal (`requestSessionStart`) and forgets it when the
+    /// next start begins.
+    @MainActor
+    func testRound8TheBackendKeepsARefusedStartsErrorUntilTheNextStart() throws {
+        let backend = NetworkExtensionTunnelBackend()
+        var phases: [TunnelConnectionPhase] = []
+        backend.onPhaseChanged = { phases.append($0) }
+        let refusal = NSError(domain: NEVPNErrorDomain, code: NEVPNError.Code.configurationInvalid.rawValue,
+                              userInfo: [NSLocalizedDescriptionKey: "VPN 配置无效"])
+        XCTAssertThrowsError(try backend.requestSessionStart { throw refusal }) { error in
+            guard case TunnelControllerError.startFailed(let text)? = error as? TunnelControllerError else {
+                return XCTFail("\(error)")
+            }
+            XCTAssertEqual(text, "VPN 配置无效")
+        }
+        XCTAssertTrue(backend.lastDisconnectError === refusal)
+        XCTAssertEqual(phases, [.failed("VPN 配置无效")])
+        XCTAssertEqual(NetworkRecoveryCoordinator.isTerminalSystemError(try XCTUnwrap(backend.lastDisconnectError)), true)
+
+        _ = backend.beginStartAttempt()
+        XCTAssertNil(backend.lastDisconnectError, "下一次启动开始时忘掉上一次的错误")
+        // A start the system accepts leaves nothing behind.
+        XCTAssertNoThrow(try backend.requestSessionStart {})
+        XCTAssertNil(backend.lastDisconnectError)
+    }
+
+    /// An automatic reconnection whose session start the system refuses as "configuration invalid"
+    /// (in the app's language: words no keyword matches) stops by the error's code, not after all
+    /// retries.
+    @MainActor
+    func testRound8AReconnectTheSystemRefusesAsInvalidStopsAtOnce() async throws {
+        let h = makeHarness("round8-refused-start", backend: .gated, retryDelays: [0.01, 0.01, 0.01])
+        let gated = try XCTUnwrap(h.gated)
+        await h.store.bootstrap()
+        try h.store.upsertLine(trojanLine("node-a"))
+        try h.store.upsertScenario(XDialScenario(id: "pro", name: "Pro", finalLineID: "node-a"))
+        try await h.store.connect(scenarioID: "pro")
+        XCTAssertEqual(gated.startCount, 1)
+
+        let refusal = NSError(domain: NEVPNErrorDomain, code: NEVPNError.Code.configurationInvalid.rawValue,
+                              userInfo: [NSLocalizedDescriptionKey: "VPN 配置无效"])
+        // By its words alone it would be retried (control).
+        XCTAssertEqual(NetworkRecoveryCoordinator.classifyFailure("启动隧道失败：VPN 配置无效"), .transient("启动隧道失败：VPN 配置无效"))
+        gated.refuseNextSessionStartWith = refusal
+        gated.simulateUnexpectedDrop()
+        _ = await pollUntil { h.coordinator.isParked && !h.store.isConnectInFlight }
+        XCTAssertEqual(gated.startCount, 2)
+        XCTAssertEqual(h.coordinator.parkedTerminalReason, "启动隧道失败：VPN 配置无效")
+        // Bounded wait that ends early if another retry does get through.
+        _ = await pollUntil(maxTicks: 30) { gated.startCount > 2 || h.store.isConnectInFlight }
+        XCTAssertEqual(gated.startCount, 2, "不再自动重试")
+        h.store.prepareForHostExit()
+    }
+
+    /// The error of a refused start does not explain the failure of the next one.
+    @MainActor
+    func testRound8ARefusedStartsErrorIsNotTakenForTheNextFailure() async throws {
+        let h = makeHarness("round8-stale-refusal", backend: .gated, retryDelays: [0.01, 0.01, 0.01])
+        let gated = try XCTUnwrap(h.gated)
+        await h.store.bootstrap()
+        try h.store.upsertLine(trojanLine("node-a"))
+        try h.store.upsertScenario(XDialScenario(id: "pro", name: "Pro", finalLineID: "node-a"))
+        try await h.store.connect(scenarioID: "pro")
+
+        // Retry 1: refused with a passing error (retried); retry 2: the core refuses the
+        // configuration (terminal by its words).
+        gated.refuseNextSessionStartWith = NSError(domain: NEVPNErrorDomain, code: NEVPNError.Code.connectionFailed.rawValue,
+                                                   userInfo: [NSLocalizedDescriptionKey: "VPN 连接失败"])
+        gated.failNextStartError = TunnelControllerError.startFailed("生成的 sing-box 配置校验未通过: x")
+        gated.simulateUnexpectedDrop()
+        _ = await pollUntil { h.coordinator.isParked && !h.store.isConnectInFlight }
+        XCTAssertEqual(gated.startCount, 3)
+        XCTAssertNil(gated.lastDisconnectError, "第三次启动开始时已忘掉第二次的系统错误")
+        XCTAssertEqual(h.coordinator.parkedTerminalReason.map { $0.contains("校验") }, true,
+                       String(describing: h.coordinator.parkedTerminalReason))
+        h.store.prepareForHostExit()
     }
 }
