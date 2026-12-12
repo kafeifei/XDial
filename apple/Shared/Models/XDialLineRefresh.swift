@@ -13,10 +13,8 @@ import Foundation
 /// editors tell it in advance.
 ///
 /// Usage in the line editors (Mac, iPhone; the TV edits only lines without a source):
-/// - at the top of the form, when not `nil`: `overwriteNote(for: line, in: store.library)`;
-/// - next to the fields, live: `revertNotice(original:originalSecrets:edited:editedSecrets:in:)`
-///   ("你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容");
-/// - under "去掉前置代理" (iPhone) / the front proxy picker (Mac): `detourNote(for:in:)`;
+/// - once something that would be reverted was changed: `revertNotice(original:originalSecrets:edited:editedSecrets:in:)`
+///   ("下次刷新「机场」会还原你改的服务器、密码");
 /// - deleting such a line: `deletionNote(for:in:)`.
 public enum XDialLineRefresh {
     /// What overwrites a line, and how.
@@ -150,53 +148,22 @@ public enum XDialLineRefresh {
 
     // MARK: Notes
 
-    /// The note at the top of a line editor, `nil` for a line nothing overwrites:
-    /// - "这条线路来自订阅「机场」：刷新订阅（含自动更新）时，除名称和启用状态外，其余设置都会恢复成订阅里的内容";
-    /// - "这条线路来自导入的来源「节点」：以后导入时只要把来源名称填为「节点」，除名称和启用状态外，其余设置都会恢复成
-    ///   导入内容里的样子" ("…把来源名称留空…" for a source named by an empty name field). Never "the same name
-    ///   again": the name may be one the import did not get by itself (the Mac's "另建为「config 2」").
-    public static func overwriteNote(for line: XDialLine, in library: XDialLibrary) -> String? {
-        switch overwriter(of: line, in: library) {
-        case .subscription(_, let sourceName):
-            return "这条线路来自订阅「\(sourceName)」：刷新订阅（含自动更新）时，除名称和启用状态外，其余设置都会恢复成订阅里的内容"
-        case .reimport(_, let sourceName, let nameLeftEmpty):
-            return "这条线路来自导入的来源「\(sourceName)」：以后导入时只要把\(importName(sourceName, nameLeftEmpty))，除名称和启用状态外，其余设置都会恢复成导入内容里的样子"
-        case nil:
-            return nil
-        }
-    }
-
-    /// The note under "去掉前置代理" (or the front proxy picker) of a line something overwrites:
-    /// "下次刷新订阅「机场」（含自动更新）时，前置代理会恢复成订阅里的设置" /
-    /// "…以后导入时只要把来源名称填为「节点」，前置代理就会恢复成导入内容里的设置". `nil` otherwise.
-    public static func detourNote(for line: XDialLine, in library: XDialLibrary) -> String? {
-        switch overwriter(of: line, in: library) {
-        case .subscription(_, let sourceName):
-            return "下次刷新订阅「\(sourceName)」（含自动更新）时，前置代理会恢复成订阅里的设置"
-        case .reimport(_, let sourceName, let nameLeftEmpty):
-            return "这条线路来自导入的来源「\(sourceName)」：以后导入时只要把\(importName(sourceName, nameLeftEmpty))，前置代理就会恢复成导入内容里的设置"
-        case nil:
-            return nil
-        }
-    }
-
-    /// What deleting a line something overwrites leads to: "这条线路来自订阅「机场」：订阅里还有它的话，下次刷新
-    /// 订阅（含自动更新）时会被重新加回来" / "…以后再次导入同一份内容并把来源名称填为「节点」时，它会被重新加回来".
-    /// `nil` otherwise.
+    /// What deleting a line something overwrites leads to: "刷新「机场」时，订阅里还有它就会加回来" /
+    /// "再次导入「节点」时会加回来". `nil` otherwise.
     public static func deletionNote(for line: XDialLine, in library: XDialLibrary) -> String? {
         switch overwriter(of: line, in: library) {
         case .subscription(_, let sourceName):
-            return "这条线路来自订阅「\(sourceName)」：订阅里还有它的话，下次刷新订阅（含自动更新）时会被重新加回来"
-        case .reimport(_, let sourceName, let nameLeftEmpty):
-            return "这条线路来自导入的来源「\(sourceName)」：以后再次导入同一份内容并把\(importName(sourceName, nameLeftEmpty))时，它会被重新加回来"
+            return "刷新「\(sourceName)」时，订阅里还有它就会加回来"
+        case .reimport(_, let sourceName, _):
+            return "再次导入「\(sourceName)」时会加回来"
         case nil:
             return nil
         }
     }
 
-    /// "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容" (or "…会在下次导入并把来源名称填为
-    /// 「节点」时恢复成导入内容里的样子"), for the fields `fieldsRevertedOnRefresh` lists. `nil` when
-    /// nothing overwrites the line or nothing that would be reverted was changed.
+    /// "下次刷新「机场」会还原你改的端口、密码" / "再次导入「节点」时会还原你改的端口", for the fields
+    /// `fieldsRevertedOnRefresh` lists. `nil` when nothing overwrites the line or nothing that would
+    /// be reverted was changed.
     public static func revertNotice(
         original: XDialLine,
         originalSecrets: [String: String],
@@ -212,19 +179,13 @@ public enum XDialLineRefresh {
         guard !fields.isEmpty else {
             return nil
         }
-        let list = "「" + fields.joined(separator: "、") + "」"
+        let list = fields.joined(separator: "、")
         switch overwriter {
         case .subscription(_, let sourceName):
-            return "你改的\(list)会在下次刷新订阅「\(sourceName)」时恢复成订阅里的内容"
-        case .reimport(_, let sourceName, let nameLeftEmpty):
-            return "你改的\(list)会在下次导入并把\(importName(sourceName, nameLeftEmpty))时恢复成导入内容里的样子"
+            return "下次刷新「\(sourceName)」会还原你改的\(list)"
+        case .reimport(_, let sourceName, _):
+            return "再次导入「\(sourceName)」时会还原你改的\(list)"
         }
-    }
-
-    /// How an import lands in the source named `sourceName`, after "把": "来源名称填为「节点」" /
-    /// "来源名称留空" (`nameLeftEmpty`).
-    static func importName(_ sourceName: String, _ nameLeftEmpty: Bool) -> String {
-        nameLeftEmpty ? "来源名称留空" : "来源名称填为「\(sourceName)」"
     }
 
     // MARK: Changed fields

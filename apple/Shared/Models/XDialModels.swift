@@ -254,40 +254,6 @@ public struct XDialLibrary: Codable, Sendable, Hashable {
         return out
     }
 
-    public func referencesToTarget(_ targetID: String) -> [String] {
-        var refs: [String] = []
-        let ruleSetNames = Dictionary(uniqueKeysWithValues: ruleSets.map { ($0.id, $0.name) })
-
-        for scenario in scenarios {
-            if scenario.finalLineID == targetID {
-                refs.append("场景「\(scenario.name)」兜底出口")
-            }
-            for rule in scenario.rules where rule.lineID == targetID {
-                let rsName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
-                refs.append("场景「\(scenario.name)」规则（\(rsName)）")
-            }
-        }
-        for group in groups where (group.members ?? []).contains(targetID) {
-            refs.append("线路组「\(group.name)」成员")
-        }
-        for line in lines where line.detourTargetID == targetID {
-            refs.append("线路「\(line.name)」前置代理")
-        }
-        for ruleSet in ruleSets where ruleSet.downloadDetour == targetID {
-            refs.append("规则集「\(ruleSet.name)」下载经由")
-        }
-        return refs
-    }
-
-    public func referencesToRuleSet(_ ruleSetID: String) -> [String] {
-        scenarios.compactMap { scenario in
-            guard scenario.rules.contains(where: { $0.ruleSetID == ruleSetID }) else {
-                return nil
-            }
-            return "场景「\(scenario.name)」规则"
-        }
-    }
-
     /// Returns the ordered closure of `XDialLineGroup`s actually referenced by the given scenario
     /// (matching `core/compiler`'s `collectClosure` traversal across enabled rules, `download_detour`,
     /// `final_line_id`, nested group members, and line `detour` chains).
@@ -533,12 +499,6 @@ public struct XDialLine: Codable, Sendable, Hashable, Identifiable {
         enabled ?? true
     }
 
-    public var isEndpoint: Bool {
-        type == XDialConstants.lineTypeOpenConnect
-            || type == XDialConstants.lineTypeTailscale
-            || type == XDialConstants.lineTypeWireGuard
-    }
-
     public var detourTargetID: String? {
         guard case .string(let raw) = extra?["detour"] else {
             return nil
@@ -555,7 +515,7 @@ public struct XDialLine: Codable, Sendable, Hashable, Identifiable {
     ///
     /// The compiler refuses a line whose reference here has no stored value ("缺少凭据"), whether
     /// the protocol needs that secret or not. `AppStore.linesMissingCredentials` and the editor rules
-    /// ("请重新填写…：之前保存的值已经不在钥匙串里") look at exactly these references.
+    /// ("请重新填写…", `XDialEditorProblem.isLostSecret`) look at exactly these references.
     public var credentialRefsInUse: Set<String> {
         var candidates: [String?] = []
         switch type {
@@ -1622,6 +1582,15 @@ public struct RuntimeLogEntry: Sendable, Hashable, Identifiable {
         self.level = level
         self.message = message
     }
+
+    /// `message` without the terminal colour codes the engine writes (`ESC[31m`, `ESC[0m`), which
+    /// a log view shows as garbage.
+    public static func strippingColorCodes(_ message: String) -> String {
+        guard message.contains("\u{1B}") else {
+            return message
+        }
+        return message.replacing(#/\x{1B}\[[0-9;]*m/#, with: "")
+    }
 }
 
 // MARK: - Compiler, Explain, Subscription & Migration Payloads
@@ -2373,15 +2342,6 @@ public enum XDialIPv6Mode: String, CaseIterable, Sendable, Hashable, Identifiabl
             return "自动"
         case .ipv4Only:
             return "仅 IPv4（屏蔽 IPv6）"
-        }
-    }
-
-    public var detail: String {
-        switch self {
-        case .automatic:
-            return "物理网络具备公网 IPv6 时启用双栈，否则只走 IPv4"
-        case .ipv4Only:
-            return "不下发 IPv6 地址与路由，所有 IPv6 流量被屏蔽"
         }
     }
 

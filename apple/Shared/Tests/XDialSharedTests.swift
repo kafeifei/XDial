@@ -550,7 +550,7 @@ final class XDialSharedTests: XCTestCase {
             guard let impact = AppStoreError.blockedDeletionImpact(from: error) else {
                 return XCTFail("Expected deletionBlocked, got \(error)")
             }
-            XCTAssertTrue(error.localizedDescription.contains("无法删除线路"))
+            XCTAssertTrue(error.localizedDescription.contains("用着，先"), error.localizedDescription)
             // Lines have no forced variant: the reference has to be detached first.
             XCTAssertFalse(impact.requiresForce)
             XCTAssertFalse(AppStoreError.isDeletionRequiringForce(error))
@@ -563,7 +563,7 @@ final class XDialSharedTests: XCTestCase {
             guard AppStoreError.blockedDeletionImpact(from: error) != nil else {
                 return XCTFail("Expected deletionBlocked, got \(error)")
             }
-            XCTAssertTrue(error.localizedDescription.contains("无法删除线路组"))
+            XCTAssertTrue(error.localizedDescription.contains("用着，先"), error.localizedDescription)
             XCTAssertFalse(AppStoreError.isDeletionRequiringForce(error))
         }
         XCTAssertNotNil(store.lastError)
@@ -573,7 +573,7 @@ final class XDialSharedTests: XCTestCase {
             guard let impact = AppStoreError.blockedDeletionImpact(from: error) else {
                 return XCTFail("Expected deletionBlocked, got \(error)")
             }
-            XCTAssertTrue(error.localizedDescription.contains("无法删除规则集"))
+            XCTAssertTrue(error.localizedDescription.contains("的规则用着，先在场景里换掉它"), error.localizedDescription)
             // Rule sets can be force-deleted together with the rules that reference them.
             XCTAssertTrue(impact.requiresForce)
             XCTAssertTrue(AppStoreError.isDeletionRequiringForce(error))
@@ -703,7 +703,7 @@ final class XDialSharedTests: XCTestCase {
 
         // Deleting node-a must fail because node-b references it via extra["detour"].
         XCTAssertThrowsError(try store.deleteLine(id: "node-a")) { error in
-            XCTAssertTrue(error.localizedDescription.contains("前置代理"))
+            XCTAssertEqual(error.localizedDescription, "「Node A」还被「Node B」用着，先换掉它")
         }
 
         try await store.connect(scenarioID: "pro")
@@ -2185,7 +2185,8 @@ final class XDialSharedFixPackTests: XCTestCase {
         XCTAssertFalse(failure.canSkipLegacyMigration)
         XCTAssertFalse(failure.isPossiblyTransient)
         XCTAssertFalse(failure.title.isEmpty)
-        XCTAssertFalse(failure.recoveryHint.isEmpty)
+        XCTAssertEqual(LibraryRecoveryCopy.title(for: failure), "配置库读不出来")
+        XCTAssertEqual(LibraryRecoveryCopy.actions(for: failure), [.backupAndReset])
         XCTAssertEqual(h.store.lastError, failure.message)
 
         // With only a placeholder library nothing may be started: no network monitoring, no
@@ -2740,7 +2741,8 @@ final class XDialSharedFixPackTests: XCTestCase {
         let failedOnce = await h.store.runDueSubscriptionAutoUpdates()
         XCTAssertTrue(failedOnce.isEmpty)
         XCTAssertEqual(h.bridge.state.refreshCount, 1)
-        XCTAssertTrue(h.store.subscriptionAutoUpdateErrors["sub-a"]?.contains("HTTP 500") == true)
+        XCTAssertEqual(h.store.subscriptionAutoUpdateErrors["sub-a"], "服务器返回 500", "行里已有来源名，只放原因")
+        XCTAssertEqual(h.store.subscriptionAutoUpdateFailure(sourceID: "sub-a"), "自动更新「机场 A」失败：服务器返回 500")
         XCTAssertNil(h.store.lastError)
         XCTAssertFalse(h.store.isBusy)
         XCTAssertTrue(h.store.subscriptionSourceIDsDueForAutoUpdate().isEmpty)
@@ -2753,15 +2755,18 @@ final class XDialSharedFixPackTests: XCTestCase {
 
         clock.advance(by: 601)
         StubURLProtocol.setResponse(url, status: 200, body: "payload-2")
+        h.bridge.update { $0.refreshWarnings = ["节点「x」已跳过"] }
         let recovered = await h.store.runDueSubscriptionAutoUpdates()
         XCTAssertEqual(recovered, ["sub-a"])
+        XCTAssertEqual(h.store.lastNotice, "订阅「机场 A」已自动更新", "自动更新的警告只在提示槽里")
         XCTAssertTrue(h.store.subscriptionAutoUpdateErrors.isEmpty)
         XCTAssertTrue(h.store.library.lines.contains { $0.id == "sub-a-r2" })
         XCTAssertEqual(h.store.nextSubscriptionAutoUpdateDate(), clock.now.addingTimeInterval(3600))
 
-        // A manual refresh also moves the schedule.
+        // A manual refresh also moves the schedule, and says how many warnings it brought.
         clock.advance(by: 1800)
         _ = try await h.store.refreshSubscription(sourceID: "sub-a", content: Data("manual".utf8))
+        XCTAssertEqual(h.store.lastNotice, "已刷新订阅「机场 A」，有 1 条警告")
         XCTAssertEqual(h.store.nextSubscriptionAutoUpdateDate(), clock.now.addingTimeInterval(3600))
 
         XCTAssertEqual(AppStore.subscriptionAutoUpdateRetryDelay(failureCount: 1), 300)
@@ -2811,7 +2816,7 @@ final class XDialSharedFixPackTests: XCTestCase {
             _ = try await h.store.importSubscription(fromURL: url, name: "坏订阅")
             XCTFail("An HTTP 404 page must not be imported")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("HTTP 404"))
+            XCTAssertEqual(error.localizedDescription, "服务器返回 404")
         }
         XCTAssertEqual(h.store.library.sources.count, sourcesBefore)
         XCTAssertFalse(h.store.isBusy)
@@ -2827,7 +2832,7 @@ final class XDialSharedFixPackTests: XCTestCase {
             _ = try await h.store.refreshSubscription(sourceID: sourceID)
             XCTFail("An HTTP 503 page must not be parsed as a subscription")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("HTTP 503"))
+            XCTAssertEqual(error.localizedDescription, "刷新「好订阅」失败：服务器返回 503", "两个来源同时失败也分得清")
         }
         XCTAssertEqual(bridge.state.refreshCount, 0)
         XCTAssertEqual(h.store.library.lines.filter { $0.sourceID == sourceID }.count, 2)
@@ -3007,12 +3012,14 @@ final class XDialSharedFixPackTests: XCTestCase {
         _ = try await h.store.refreshSubscription(sourceID: imported.source.id, content: Data("nodes".utf8))
         XCTAssertEqual(h.store.lastSubscriptionWarningReport?.operation, .refreshed)
         XCTAssertEqual(h.store.lastSubscriptionWarningReport?.warnings.count, 3)
-        XCTAssertEqual(h.store.lastNotice, "已刷新订阅「带警告」")
+        // A manual refresh says how many: the prompt slot may be showing missing passwords first.
+        XCTAssertEqual(h.store.lastNotice, "已刷新订阅「带警告」，有 3 条警告")
 
         // A clean refresh replaces the stale report; it can also be dismissed by hand.
         bridge.update { $0.refreshWarnings = [] }
         _ = try await h.store.refreshSubscription(sourceID: imported.source.id, content: Data("nodes".utf8))
         XCTAssertNil(h.store.lastSubscriptionWarningReport)
+        XCTAssertEqual(h.store.lastNotice, "已刷新订阅「带警告」")
         bridge.update { $0.refreshWarnings = ["又一条"] }
         _ = try await h.store.refreshSubscription(sourceID: imported.source.id, content: Data("nodes".utf8))
         XCTAssertNotNil(h.store.lastSubscriptionWarningReport)
@@ -4309,7 +4316,7 @@ final class XDialSharedFixPackTests: XCTestCase {
         // Another scenario is selected but not applied yet.
         try h.store.selectScenario("work")
         XCTAssertEqual(h.store.activeScenarioID, "work")
-        XCTAssertEqual(h.store.appliedScenario?.id, "default")
+        XCTAssertEqual(h.store.appliedScenarioID, "default")
         XCTAssertTrue(h.store.hasPendingRuntimeChanges)
         XCTAssertEqual(h.store.pendingScenarioSwitch?.running, defaultName)
         XCTAssertEqual(h.store.pendingScenarioSwitch?.target, "办公")
@@ -4353,7 +4360,6 @@ final class XDialSharedFixPackTests: XCTestCase {
         XCTAssertNil(h.store.pendingScenarioSwitch)
         XCTAssertFalse(h.store.hasPendingRuntimeChanges)
         await h.store.disconnect()
-        XCTAssertNil(h.store.appliedScenario)
         XCTAssertNil(h.store.pendingScenarioSwitch)
     }
 
@@ -5395,7 +5401,7 @@ final class XDialSharedFixPackTests: XCTestCase {
         XCTAssertThrowsError(try h.store.deleteSource(id: "src-a")) { error in
             XCTAssertEqual(AppStoreError.blockedDeletionImpact(from: error), impact)
             XCTAssertTrue(AppStoreError.isDeletionRequiringForce(error))
-            XCTAssertTrue(error.localizedDescription.contains("无法删除来源"))
+            XCTAssertTrue(error.localizedDescription.contains("用着，先换掉它"), error.localizedDescription)
             XCTAssertEqual(h.store.lastError, error.localizedDescription)
         }
         XCTAssertEqual(h.store.library, libraryBefore)
@@ -5512,7 +5518,7 @@ final class XDialSharedFixPackTests: XCTestCase {
         XCTAssertThrowsError(try h.store.deleteLine(id: "solo")) { error in
             XCTAssertEqual(AppStoreError.blockedDeletionImpact(from: error), soloImpact)
             XCTAssertFalse(AppStoreError.isDeletionRequiringForce(error))
-            XCTAssertTrue(error.localizedDescription.contains("没有可用的有效成员"))
+            XCTAssertTrue(error.localizedDescription.hasSuffix("就没有可用成员了"), error.localizedDescription)
         }
         XCTAssertTrue(h.store.library.lines.contains { $0.id == "solo" })
 
@@ -5531,7 +5537,7 @@ final class XDialSharedFixPackTests: XCTestCase {
             .init(id: "main", name: "主场景", resetsFinalLineToDirect: false, removedRuleCount: 1)
         ])
         XCTAssertEqual(singleImpact.prunedGroups.map(\.id), ["outer"])
-        XCTAssertTrue(singleImpact.blockingReferences.contains { $0.contains("外层") })
+        XCTAssertTrue(singleImpact.blockedMessage?.contains("「外层」") == true, singleImpact.blockedMessage ?? "")
         XCTAssertThrowsError(try h.store.deleteGroup(id: "single")) { error in
             XCTAssertEqual(AppStoreError.blockedDeletionImpact(from: error), singleImpact)
             XCTAssertFalse(AppStoreError.isDeletionRequiringForce(error))

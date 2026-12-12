@@ -431,14 +431,16 @@ final class XDialSharedRound2Tests: XCTestCase {
         XCTAssertEqual(locked.kind, .credentialsUnreadable)
         XCTAssertFalse(locked.canResetCredentials)
         XCTAssertTrue(locked.isPossiblyTransient)
+        XCTAssertEqual(LibraryRecoveryCopy.title(for: locked), "暂时读不出已保存的密码")
         #if os(macOS)
-        XCTAssertTrue(locked.recoveryHint.contains("登录钥匙串"))
-        #else
-        XCTAssertFalse(locked.recoveryHint.contains("钥匙串已解锁并允许访问"))
+        XCTAssertEqual(LibraryRecoveryCopy.consequence(for: locked), "解锁登录钥匙串并允许 XDial 访问后重试")
         #endif
+        XCTAssertEqual(LibraryRecoveryCopy.actions(for: locked), [])
         let corrupt = BootstrapFailure.classify(SecretStoreError.decodingFailed, whileLoadingCredentials: true)
         XCTAssertTrue(corrupt.canResetCredentials)
-        XCTAssertTrue(corrupt.recoveryHint.contains("重置凭据"))
+        XCTAssertEqual(LibraryRecoveryCopy.title(for: corrupt), "密码数据已损坏")
+        XCTAssertEqual(LibraryRecoveryCopy.consequence(for: corrupt), "清除已保存的密码后可以继续使用，线路和场景都保留")
+        XCTAssertEqual(LibraryRecoveryCopy.actions(for: corrupt), [.resetCredentials])
     }
 
     // MARK: Item 26 — secrets nobody references any more

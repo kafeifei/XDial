@@ -97,13 +97,10 @@ final class XDialSharedRound10Tests: XCTestCase {
         board.dismissNewest()
         XCTAssertEqual(board.reports.map(\.sourceID), ["a"])
         board.record(["B3"], sourceID: "b", sourceName: "B", operation: .autoUpdated, importWarningsBefore: [])
-        board.dismiss(sourceID: "a")
-        XCTAssertEqual(board.reports.map(\.sourceID), ["b"])
-        board.dismissAll()
-        XCTAssertTrue(board.reports.isEmpty)
         board.dismissNewest()
+        XCTAssertEqual(board.reports.map(\.sourceID), ["a"])
         board.dismiss(shown)
-        XCTAssertTrue(board.reports.isEmpty)
+        XCTAssertEqual(board.reports.map(\.sourceID), ["a"], "a report already gone: nothing else goes")
     }
 
     // MARK: Item 3 — after a refresh removed the line
@@ -135,28 +132,27 @@ final class XDialSharedRound10Tests: XCTestCase {
 
     func testWhereAnImportLands() throws {
         let lib = library()
-        let tail = "其中的线路换成新内容里的（新内容里没有的会被移除，线路名称和停用状态保留），本机对这些线路的其他修改也会恢复"
 
         // A Chinese name, imported before (spaces around it as the core trims them).
         let mine = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: " 我的节点\u{3000}", url: nil, in: lib))
         XCTAssertEqual(mine.source.id, "sub-d955bc")
         XCTAssertFalse(mine.sameSubscriptionURL)
-        XCTAssertEqual(mine.note, "已有来源「我的节点」：这次导入会按新内容更新它——\(tail)。要另建一个来源，请换个名称")
+        XCTAssertEqual(mine.note, "会覆盖已有的「我的节点」及你对其线路的修改；换个名称可另建")
         XCTAssertNil(XDialImportCopy.existingSource(forImportNamed: "我的节点 2", url: nil, in: lib))
 
         // The ID of the name is a source's that was renamed since: it lands there all the same.
         let config = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "config", url: nil, in: lib))
         XCTAssertEqual(config.source.id, "config-b79606")
-        XCTAssertEqual(config.note, "已有来源「公司」：这次导入会按新内容更新它——\(tail)，来源名称会改成「config」。要另建一个来源，请换个名称")
+        XCTAssertEqual(config.note, "会覆盖已有的「公司」及你对其线路的修改，并改名为「config」；换个名称可另建")
 
         // The name left empty: the source "订阅导入" (renamed or not, it is named that again).
         let unnamed = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "  ", url: nil, in: lib))
         XCTAssertEqual(unnamed.source.id, "sub-import")
-        XCTAssertEqual(unnamed.note, "已有来源「订阅导入」：这次导入会按新内容更新它——\(tail)。要另建一个来源，请填写来源名称")
+        XCTAssertEqual(unnamed.note, "会覆盖已有的「订阅导入」及你对其线路的修改；填写名称可另建")
         var renamed = lib
         renamed.sources[3].name = "我改的名"
         XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "", url: "", in: renamed)?.note,
-                       "已有来源「我改的名」：这次导入会按新内容更新它——\(tail)，来源名称会改成「订阅导入」。要另建一个来源，请填写来源名称")
+                       "会覆盖已有的「我改的名」及你对其线路的修改，并改名为「订阅导入」；填写名称可另建")
         var withoutUnnamed = lib
         withoutUnnamed.sources.remove(at: 3)
         XCTAssertNil(XDialImportCopy.existingSource(forImportNamed: "", url: nil, in: withoutUnnamed))
@@ -165,12 +161,10 @@ final class XDialSharedRound10Tests: XCTestCase {
         let again = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "", url: " https://sub.example/a ", in: lib))
         XCTAssertEqual(again.source.id, "sub-ff228885")
         XCTAssertTrue(again.sameSubscriptionURL)
-        XCTAssertEqual(again.note,
-                       "已有来源「机场」用的就是这个订阅地址：这次导入会按订阅当前内容更新它——其中的线路换成订阅里的（订阅里已经没有的会被移除，"
-                       + "线路名称和停用状态保留），本机对这些线路的其他修改也会恢复。同一个订阅地址只对应一个来源")
+        XCTAssertEqual(again.note, "会更新已有的「机场」，你对其中线路的修改会还原")
         XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "机场", url: "https://sub.example/a", in: lib)?.note, again.note)
-        XCTAssertTrue(XDialImportCopy.existingSource(forImportNamed: "新名", url: "https://sub.example/a", in: lib)?.note
-                        .contains("，来源名称会改成「新名」。同一个订阅地址只对应一个来源") == true)
+        XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "新名", url: "https://sub.example/a", in: lib)?.note,
+                       "会更新已有的「机场」，你对其中线路的修改会还原，并改名为「新名」")
 
         // Same name, another link (or no link): a new source, as the core does; since the in-VM
         // acceptance it is reported as a source of the same name (`XDialSharedAcceptanceTests`).
@@ -181,7 +175,8 @@ final class XDialSharedRound10Tests: XCTestCase {
         let moved = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "", url: "https://sub.example/b", in: lib))
         XCTAssertEqual(moved.source.id, "sub-5eb0c664")
         XCTAssertFalse(moved.sameSubscriptionURL)
-        XCTAssertFalse(moved.note.contains("换个名称"), "名称决定不了按地址算出的来源")
+        // No "换个名称可另建": a name does not decide a source found by its link.
+        XCTAssertEqual(moved.note, "会覆盖已有的「旧链接」及你对其线路的修改，并改名为「订阅导入」")
     }
 
     func testNamesForAutomaticImportsMakeNewSources() {

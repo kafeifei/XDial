@@ -62,17 +62,10 @@ final class XDialSharedRound9Tests: XCTestCase {
         }
         XCTAssertNil(Refresh.overwriter(of: line(nil), in: lib))
 
-        XCTAssertEqual(Refresh.overwriteNote(for: line("sub-1234abcd"), in: lib),
-                       "这条线路来自订阅「机场」：刷新订阅（含自动更新）时，除名称和启用状态外，其余设置都会恢复成订阅里的内容")
-        // The wording for imported sources changed after the in-VM acceptance: `XDialSharedAcceptanceTests`.
-        XCTAssertNil(Refresh.overwriteNote(for: line(nil), in: lib))
-        XCTAssertNil(Refresh.overwriteNote(for: line("home"), in: lib))
-
-        XCTAssertEqual(Refresh.detourNote(for: line("sub-1234abcd"), in: lib),
-                       "下次刷新订阅「机场」（含自动更新）时，前置代理会恢复成订阅里的设置")
-        XCTAssertNil(Refresh.detourNote(for: line(nil), in: lib))
-        XCTAssertEqual(Refresh.deletionNote(for: line("sub-1234abcd"), in: lib),
-                       "这条线路来自订阅「机场」：订阅里还有它的话，下次刷新订阅（含自动更新）时会被重新加回来")
+        // The wording for imported sources: `XDialSharedAcceptanceTests`.
+        XCTAssertNil(Refresh.deletionNote(for: line(nil), in: lib))
+        XCTAssertNil(Refresh.deletionNote(for: line("home"), in: lib))
+        XCTAssertEqual(Refresh.deletionNote(for: line("sub-1234abcd"), in: lib), "刷新「机场」时，订阅里还有它就会加回来")
         XCTAssertNil(Refresh.deletionNote(for: line("man"), in: lib))
     }
 
@@ -116,7 +109,7 @@ final class XDialSharedRound9Tests: XCTestCase {
         edited.server = "b.example.com"
         XCTAssertEqual(Refresh.revertNotice(original: original, originalSecrets: secrets, edited: edited,
                                             editedSecrets: ["cred:a": "new"], in: library()),
-                       "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容")
+                       "下次刷新「机场」会还原你改的服务器、密码")
         var manual = line(nil)
         let manualOriginal = manual
         manual.server = "x"
@@ -146,11 +139,14 @@ final class XDialSharedRound9Tests: XCTestCase {
         }
 
         XCTAssertEqual(Remedy.updateSubscription(sourceID: "s", sourceName: "机场").message,
-                       "本机改不了，可以刷新订阅「机场」，按订阅当前内容更新这条线路；除名称和启用状态外，本机对这个订阅里各条线路的修改也会恢复")
-        XCTAssertEqual(Remedy.updateSubscription(sourceID: "s", sourceName: "机场").action, "刷新订阅「机场」，按订阅当前内容更新这条线路")
-        XCTAssertEqual(Remedy.deleteAndAddAgain.message, "本机改不了，可以删除这条线路后重新添加或导入")
+                       "可以刷新「机场」，你对其中线路的修改会还原")
+        XCTAssertEqual(Remedy.updateSubscription(sourceID: "s", sourceName: "速云机场").credentialMessage,
+                       "刷新「速云机场」可取回密码，你对其中线路的修改会还原")
+        XCTAssertEqual(Remedy.deleteAndAddAgain.credentialMessage, "可以删除后重新添加")
+        XCTAssertEqual(Remedy.updateSubscription(sourceID: "s", sourceName: "机场").action, "刷新「机场」")
+        XCTAssertEqual(Remedy.deleteAndAddAgain.message, "可以删除后重新添加")
         XCTAssertEqual(Remedy.deleteSourceAndAddAgain(sourceID: "home", sourceName: "Home").message,
-                       "本机改不了，可以删除来源「Home」（连同其中的线路）后，重新添加或导入这条线路")
+                       "可以删除来源「Home」后重新导入")
         for remedy in [Remedy.updateSubscription(sourceID: "s", sourceName: "机场"), .reimportSource(sourceID: "s", sourceName: "n", nameLeftEmpty: false),
                        .deleteAndAddAgain, .deleteSourceAndAddAgain(sourceID: "home", sourceName: "Home")] {
             XCTAssertFalse(remedy.message.contains("取回"), "不承诺取回：\(remedy.message)")

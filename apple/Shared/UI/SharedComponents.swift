@@ -124,7 +124,6 @@ public enum XDialTheme {
         light: (0.74, 0.15, 0.16),
         dark: (0.96, 0.38, 0.36)
     )
-    public static let muted = Color.secondary
 
     // Opaque surface hierarchy (alpha = 1.0) preventing background window / wallpaper bleed-through.
     public static let windowCanvas = adaptiveColor(
@@ -238,12 +237,17 @@ public struct PendingRuntimeChangesBanner: View {
 
     private var title: String {
         if trimmedErrorMessage != nil {
-            return "配置已保存，但当前无法应用"
+            return "改动无法应用"
         }
         if let scenarioSwitch {
-            return "当前运行的是「\(scenarioSwitch.running)」，应用后切到「\(scenarioSwitch.target)」"
+            return "应用后切到「\(scenarioSwitch.target)」"
         }
-        return "配置已保存，运行中的隧道还在用旧配置"
+        return "改动尚未生效"
+    }
+
+    /// Why it cannot be applied, else (not compact) what applying costs: a full reload, not a seamless switch.
+    private var subtitle: String? {
+        trimmedErrorMessage ?? (compact ? nil : "应用时网络会短暂中断")
     }
 
     public var body: some View {
@@ -256,24 +260,14 @@ public struct PendingRuntimeChangesBanner: View {
                 Text(title)
                     .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(compact ? 2 : nil)
+                    .lineLimit(1)
 
-                if let trimmedErrorMessage {
-                    Text(trimmedErrorMessage)
+                if let subtitle {
+                    Text(subtitle)
                         .font(compact ? .caption2 : .caption)
-                        .foregroundStyle(XDialTheme.failed)
-                        .lineLimit(compact ? 3 : nil)
+                        .foregroundStyle(trimmedErrorMessage == nil ? Color.secondary : XDialTheme.failed)
+                        .lineLimit(compact ? 2 : nil)
                 }
-
-                // Applying is a full engine reload, not a seamless switch: say what it costs.
-                Text(
-                    trimmedErrorMessage == nil
-                        ? "应用会重载整条隧道，现有连接会短暂中断"
-                        : "隧道仍按旧配置运行；修正上面的问题后再应用"
-                )
-                    .font(compact ? .caption2 : .caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(compact ? 2 : nil)
             }
 
             Spacer(minLength: 8)
@@ -286,7 +280,7 @@ public struct PendingRuntimeChangesBanner: View {
                             .controlSize(.small)
                             #endif
                     }
-                    Text(isApplying ? "应用中..." : "立即应用")
+                    Text(isApplying ? "应用中…" : "立即应用")
                         .font(compact ? .caption.weight(.semibold) : .callout.weight(.semibold))
                 }
             }
@@ -304,131 +298,6 @@ public struct PendingRuntimeChangesBanner: View {
             RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous)
                 .strokeBorder(XDialTheme.connecting.opacity(0.42), lineWidth: 1)
         )
-    }
-}
-
-// MARK: - ScenarioOrbCard
-
-public struct ScenarioOrbCard: View {
-    public let scenario: XDialScenario
-    public let finalLineName: String
-    public let isSelected: Bool
-    public let appliedScenarioID: String?
-    public let phase: TunnelConnectionPhase
-    public let onSelect: () -> Void
-
-    public init(
-        scenario: XDialScenario,
-        finalLineName: String,
-        isSelected: Bool,
-        appliedScenarioID: String? = nil,
-        phase: TunnelConnectionPhase,
-        onSelect: @escaping () -> Void
-    ) {
-        self.scenario = scenario
-        self.finalLineName = finalLineName
-        self.isSelected = isSelected
-        self.appliedScenarioID = appliedScenarioID
-        self.phase = phase
-        self.onSelect = onSelect
-    }
-
-    private var isRunningScenario: Bool {
-        guard phase.isConnected else { return false }
-        if let appliedScenarioID, !appliedScenarioID.isEmpty {
-            return scenario.id == appliedScenarioID
-        }
-        return isSelected
-    }
-
-    private var isPendingScenario: Bool {
-        guard phase.isConnected, isSelected, let appliedScenarioID, !appliedScenarioID.isEmpty else {
-            return false
-        }
-        return appliedScenarioID != scenario.id
-    }
-
-    private var isHighlighted: Bool {
-        isSelected || isRunningScenario
-    }
-
-    private var badgeInfo: (text: String, tint: Color)? {
-        if phase.isConnected {
-            if isRunningScenario {
-                return ("运行中", XDialTheme.connected)
-            }
-            if isPendingScenario {
-                return ("待应用", XDialTheme.connecting)
-            }
-            return nil
-        }
-        if isSelected {
-            return ("当前", activeColor)
-        }
-        return nil
-    }
-
-    private var activeColor: Color {
-        if isRunningScenario {
-            return XDialTheme.connected
-        }
-        if isPendingScenario {
-            return XDialTheme.connecting
-        }
-        guard isSelected else { return .secondary }
-        return phase.isActive ? XDialTheme.phaseColor(phase) : XDialTheme.accent
-    }
-
-    public var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(activeColor.opacity(isHighlighted ? 0.16 : 0.08))
-                        .frame(width: 44, height: 44)
-                    Circle()
-                        .strokeBorder(activeColor.opacity(isHighlighted ? 0.7 : 0.2), lineWidth: isHighlighted ? 2 : 1)
-                        .frame(width: 44, height: 44)
-                    Image(systemName: ScenarioIconCatalog.symbolName(for: scenario))
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(isHighlighted ? activeColor : .primary)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(scenario.name)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if let badge = badgeInfo {
-                            Text(badge.text)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(badge.tint.opacity(0.15), in: Capsule())
-                                .foregroundStyle(badge.tint)
-                        }
-                    }
-
-                    Text("\(scenario.ruleCountSummary) · 兜底出口 \(finalLineName)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(XDialTheme.cardSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isHighlighted ? activeColor.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: isHighlighted ? 1.5 : 1)
-            )
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -480,18 +349,11 @@ public struct LiveTrafficRateBadge: View {
     public let store: AppStore
     public let compact: Bool
     public let fillsLeadingWidth: Bool
-    public let emptyHint: String?
 
-    public init(
-        store: AppStore,
-        compact: Bool = false,
-        fillsLeadingWidth: Bool = false,
-        emptyHint: String? = nil
-    ) {
+    public init(store: AppStore, compact: Bool = false, fillsLeadingWidth: Bool = false) {
         self.store = store
         self.compact = compact
         self.fillsLeadingWidth = fillsLeadingWidth
-        self.emptyHint = emptyHint
     }
 
     public var body: some View {
@@ -503,10 +365,6 @@ public struct LiveTrafficRateBadge: View {
                 TrafficRateBadge(traffic: store.traffic, compact: compact)
                     .fixedSize(horizontal: true, vertical: false)
             }
-        } else if let emptyHint {
-            Text(emptyHint)
-                .font(.callout)
-                .foregroundStyle(.secondary)
         }
     }
 }
@@ -1727,7 +1585,11 @@ public struct TailscaleStatusSheet: View {
 
 // MARK: - ExplainInspectorView
 
+/// 分流测试：which exit a domain, URL or IP takes in the selected scenario, and why.
 public struct ExplainInspectorView: View {
+    /// The section title every platform puts above it (the glossary's word, button "测试").
+    public static let title = "分流测试"
+
     public let scenarioName: String
     public let onExplain: (String) throws -> ExplainReport
     private let onExplainAsync: ((String) async throws -> ExplainReport)?
@@ -1755,7 +1617,7 @@ public struct ExplainInspectorView: View {
             throw NSError(
                 domain: "com.kafeifei.xdial.explain",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "请使用异步归因通道"]
+                userInfo: [NSLocalizedDescriptionKey: "分流测试暂不可用"]
             )
         }
         self.onExplainAsync = onExplainAsync
@@ -1764,7 +1626,7 @@ public struct ExplainInspectorView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                TextField("输入域名或 IP，例如 api.github.com", text: $targetInput)
+                TextField("输入网址或 IP，如 google.com", text: $targetInput)
                     #if !os(tvOS)
                     .textFieldStyle(.roundedBorder)
                     #endif
@@ -1787,7 +1649,7 @@ public struct ExplainInspectorView: View {
                             .controlSize(.small)
                             #endif
                     } else {
-                        Text("归因分析")
+                        Text("测试")
                     }
                 }
                 .buttonStyle(.borderedProminent)

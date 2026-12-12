@@ -129,16 +129,16 @@ final class XDialEditorValidationTests: XCTestCase {
         // A reference whose secret is gone breaks compilation whatever the protocol.
         XCTAssertEqual(
             messages(proxy(XDialConstants.lineTypeSOCKS) { $0.credentialRef = "gone" }),
-            ["请重新填写密码：之前保存的值已经不在钥匙串里"]
+            ["请重新填写密码"]
         )
         XCTAssertEqual(
             messages(proxy(XDialConstants.lineTypeTrojan) { $0.credentialRef = "gone" }, ["gone": ""]),
-            ["请重新填写密码：之前保存的值已经不在钥匙串里"]
+            ["请重新填写密码"]
         )
 
         // UUIDs.
         XCTAssertEqual(messages(proxy(XDialConstants.lineTypeVMess)), ["请填写 UUID"])
-        XCTAssertEqual(messages(proxy(XDialConstants.lineTypeVLESS) { $0.credentialRef = "gone" }), ["请重新填写UUID：之前保存的值已经不在钥匙串里"])
+        XCTAssertEqual(messages(proxy(XDialConstants.lineTypeVLESS) { $0.credentialRef = "gone" }), ["请重新填写UUID"])
         XCTAssertEqual(messages(proxy(XDialConstants.lineTypeTUIC)), ["请填写 UUID"])
         XCTAssertEqual(
             messages(proxy(XDialConstants.lineTypeTUIC) { $0.uuid = "not-a-uuid" }),
@@ -298,9 +298,9 @@ final class XDialEditorValidationTests: XCTestCase {
                 $0.openconnect = XDialOpenConnectOptions(dpdInterval: "30", totpCredentialRef: "t", cookieRef: "c")
             }),
             [
-                "请重新填写密码：之前保存的值已经不在钥匙串里",
-                "请重新填写令牌密钥：之前保存的值已经不在钥匙串里",
-                "请重新填写Cookie：之前保存的值已经不在钥匙串里",
+                "请重新填写密码",
+                "请重新填写令牌密钥",
+                "请重新填写Cookie",
                 "DPD 间隔格式不正确：要带单位，如 30s、5m、1h"
             ]
         )
@@ -333,7 +333,7 @@ final class XDialEditorValidationTests: XCTestCase {
         assertClean(wireGuard(), ["priv": key32])
         assertClean(wireGuard { $0.peers[0].preSharedKeyRef = "psk"; $0.peers[0].reserved = [1, 2, 3] }, ["priv": key32, "psk": key32])
 
-        XCTAssertEqual(messages(wireGuard()), ["请重新填写WireGuard 私钥：之前保存的值已经不在钥匙串里"])
+        XCTAssertEqual(messages(wireGuard()), ["请重新填写WireGuard 私钥"])
         XCTAssertEqual(messages(wireGuard { $0.privateKeyRef = "" }), ["请填写 WireGuard 私钥"])
         XCTAssertEqual(
             messages(wireGuard(), ["priv": key31]),
@@ -575,10 +575,14 @@ final class XDialEditorValidationTests: XCTestCase {
             problems(XDialLineGroup(id: "new", name: "跟随", followSourceID: "gone")),
             ["自动收录的来源已不存在，请重新选择或改为不自动收录"]
         )
-        // g1 → g2 → g1.
+        // g1 → g2 → g1; the group being edited is "本组" (editors check candidates under a stand-in name).
         XCTAssertEqual(
             problems(XDialLineGroup(id: "g1", name: "手动组", members: ["a", "g2"])),
-            ["线路组不能绕回自己：手动组 → 嵌套组 → 手动组"]
+            ["线路组不能绕回自己：本组 → 嵌套组 → 本组"]
+        )
+        XCTAssertEqual(
+            problems(XDialLineGroup(id: "g1", name: "probe", members: ["g2"])),
+            ["线路组不能绕回自己：本组 → 嵌套组 → 本组"]
         )
         XCTAssertEqual(
             problems(XDialLineGroup(id: "new", name: "选", members: ["a"], selected: "b")),

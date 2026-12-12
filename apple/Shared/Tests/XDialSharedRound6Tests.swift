@@ -13,9 +13,9 @@ final class XDialSharedRound6Tests: XCTestCase {
     private let kB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
     private let kC = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="
     private let kN = "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNA="
-    private let lostSingle = "请重新填写Peer 预共享密钥：之前保存的值已经不在钥匙串里"
+    private let lostSingle = "请重新填写Peer 预共享密钥"
     private func lost(_ number: Int) -> String {
-        "请重新填写第 \(number) 个 Peer 的预共享密钥：之前保存的值已经不在钥匙串里"
+        "请重新填写第 \(number) 个 Peer 的预共享密钥"
     }
 
     private func peer(_ server: String, port: UInt16 = 51820, psk: String? = nil, key: String,
@@ -520,13 +520,7 @@ final class XDialSharedRound6Tests: XCTestCase {
         XCTAssertEqual(XDialEditorInputs.place(for: [], lineType: XDialConstants.lineTypeVLESS, on: .tv), .thisDevice)
     }
 
-    // MARK: Item 8 — one wording for "仅导入线路"
-
-    func testLinesOnlyImportNote() {
-        // The full sentence: `XDialSharedAcceptanceTests` (no "订阅" for what a file or text brings, since the in-VM acceptance).
-        XCTAssertTrue(XDialImportCopy.linesOnlyNote(sourceName: "  ").contains("线路组「来源名」"))
-        XCTAssertEqual(XDialImportCopy.linesOnlyNoteWithoutName, XDialImportCopy.linesOnlyNote(sourceName: ""))
-    }
+    // Item 8 — one wording for "仅导入线路": `XDialSharedAcceptanceTests`.
 }
 
 /// Item 3 through the store: a lines-only first import into a library whose default scenario the

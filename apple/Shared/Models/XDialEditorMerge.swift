@@ -129,12 +129,6 @@ public enum XDialEditorMerge {
     /// Source: identity, name, and the refresh bookkeeping no editor shows.
     static let sourceBookkeepingKeys: Set<String> = ["id", "name", "updated_at", "import_warnings"]
 
-    /// A scenario. Its rules are one list: an editor that changed any rule replaces them all, one
-    /// that did not keeps the rules as they are now (switched on or off from a list meanwhile).
-    public static func mergingScenario(original: XDialScenario, edited: XDialScenario, current: XDialScenario) -> XDialScenario {
-        merging(original: original, edited: edited, current: current, dropsCurrentOnlyFields: false)
-    }
-
     // MARK: Lines with their secrets
 
     /// Saving an edited line over the library's line.
@@ -185,7 +179,7 @@ public enum XDialEditorMerge {
     ///   showed empty, is still empty, and the reference is kept although an editor building the
     ///   line from its fields drops it. The line stays "missing its secret"
     ///   (`AppStore.linesMissingCredentials`), and `XDialEditorValidation` asks to type it again
-    ///   ("请重新填写…：之前保存的值已经不在钥匙串里") instead of the line silently losing it;
+    ///   ("请重新填写…", `XDialEditorProblem.isLostSecret`) instead of the line silently losing it;
     /// - retyped (a new value): written under the reference the saved line uses (the edited one
     ///   when `current` has none for that field);
     /// - emptied (a field that showed a value is now empty, or an explicit clear): the saved line

@@ -26,28 +26,23 @@ final class XDialSharedAcceptanceTests: XCTestCase {
                   server: "a.example.com", serverPort: 443, credentialRef: "cred:a")
     }
 
-    // MARK: M3 — what the import does, apart from the advice to rename
+    // MARK: M3 — what the import does, in one short note
 
-    func testImportCollisionTextComesInTwoParts() throws {
+    func testImportCollisionNote() throws {
         let lib = library()
-        let tail = "其中的线路换成新内容里的（新内容里没有的会被移除，线路名称和停用状态保留），本机对这些线路的其他修改也会恢复"
         let config = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "config", url: nil, in: lib))
         XCTAssertTrue(config.updatesSource)
-        XCTAssertEqual(config.consequence, "已有来源「config」：这次导入会按新内容更新它——\(tail)")
-        XCTAssertEqual(config.renameAdvice, "要另建一个来源，请换个名称")
-        // `note` stays what it was: both, for under the name field.
-        XCTAssertEqual(config.note, "已有来源「config」：这次导入会按新内容更新它——\(tail)。要另建一个来源，请换个名称")
+        XCTAssertEqual(config.note, "会覆盖已有的「config」及你对其线路的修改；换个名称可另建")
 
         let unnamed = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "", url: nil, in: lib))
-        XCTAssertEqual(unnamed.renameAdvice, "要另建一个来源，请填写来源名称")
-        XCTAssertEqual(unnamed.note, unnamed.consequence + "。要另建一个来源，请填写来源名称")
+        XCTAssertEqual(unnamed.note, "会覆盖已有的「订阅导入」及你对其线路的修改；填写名称可另建")
 
-        // The same link: no name makes another source, so no advice; the note is the consequence.
+        // The same link: no name makes another source, so no advice; another name renames it.
         let again = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "W1", url: "https://sub.example/a", in: lib))
         XCTAssertTrue(again.updatesSource)
-        XCTAssertNil(again.renameAdvice)
-        XCTAssertEqual(again.note, again.consequence)
-        XCTAssertTrue(again.consequence.hasSuffix("。同一个订阅地址只对应一个来源"))
+        XCTAssertEqual(again.note, "会更新已有的「W1」，你对其中线路的修改会还原")
+        XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "W9", url: "https://sub.example/a", in: lib)?.note,
+                       "会更新已有的「W1」，你对其中线路的修改会还原，并改名为「W9」")
     }
 
     // MARK: T5 — a new source with a name already in use
@@ -59,18 +54,16 @@ final class XDialSharedAcceptanceTests: XCTestCase {
         XCTAssertFalse(text.updatesSource)
         XCTAssertFalse(text.sameSubscriptionURL)
         XCTAssertEqual(text.source.id, "sub-ff228885")
-        XCTAssertEqual(text.consequence, "已有来源「W1」：这次导入会另建一个同名来源，列表里分不清两者")
-        XCTAssertEqual(text.renameAdvice, "建议换个名称")
-        XCTAssertEqual(text.note, "已有来源「W1」：这次导入会另建一个同名来源，列表里分不清两者。建议换个名称")
+        XCTAssertEqual(text.note, "已有同名来源「W1」，建议换个名称")
 
         // Another link under a name in use, text or a file under a subscription's name: the same.
-        XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "config", url: "https://sub.example/new", in: lib)?.consequence,
-                       "已有来源「config」：这次导入会另建一个同名来源，列表里分不清两者")
+        XCTAssertEqual(XDialImportCopy.existingSource(forImportNamed: "config", url: "https://sub.example/new", in: lib)?.note,
+                       "已有同名来源「config」，建议换个名称")
         // A new link without a name gets the core's "订阅导入", which a source has already.
         let nameless = try XCTUnwrap(XDialImportCopy.existingSource(forImportNamed: "", url: "https://sub.example/new", in: lib))
         XCTAssertFalse(nameless.updatesSource)
         XCTAssertEqual(nameless.source.id, "sub-import")
-        XCTAssertEqual(nameless.renameAdvice, "建议填写来源名称")
+        XCTAssertEqual(nameless.note, "已有同名来源「订阅导入」，建议填写名称")
 
         // A name no source has: nothing; what `unusedSourceName` gives is always such a name.
         XCTAssertNil(XDialImportCopy.existingSource(forImportNamed: "W2", url: nil, in: lib))
@@ -85,27 +78,23 @@ final class XDialSharedAcceptanceTests: XCTestCase {
 
     func testImportedSourcesAreNeverCalledSubscriptions() {
         let lib = library()
-        XCTAssertEqual(Refresh.overwriteNote(for: line("config-2-884590"), in: lib),
-                       "这条线路来自导入的来源「config 2」：以后导入时只要把来源名称填为「config 2」，除名称和启用状态外，其余设置都会恢复成导入内容里的样子")
-        XCTAssertEqual(Refresh.overwriteNote(for: line("sub-import"), in: lib),
-                       "这条线路来自导入的来源「订阅导入」：以后导入时只要把来源名称留空，除名称和启用状态外，其余设置都会恢复成导入内容里的样子")
-        XCTAssertEqual(Refresh.detourNote(for: line("config-2-884590"), in: lib),
-                       "这条线路来自导入的来源「config 2」：以后导入时只要把来源名称填为「config 2」，前置代理就会恢复成导入内容里的设置")
-        XCTAssertEqual(Refresh.deletionNote(for: line("config-2-884590"), in: lib),
-                       "这条线路来自导入的来源「config 2」：以后再次导入同一份内容并把来源名称填为「config 2」时，它会被重新加回来")
-        XCTAssertEqual(Refresh.deletionNote(for: line("sub-import"), in: lib),
-                       "这条线路来自导入的来源「订阅导入」：以后再次导入同一份内容并把来源名称留空时，它会被重新加回来")
+        XCTAssertEqual(Refresh.deletionNote(for: line("config-2-884590"), in: lib), "再次导入「config 2」时会加回来")
+        XCTAssertEqual(Refresh.deletionNote(for: line("sub-import"), in: lib), "再次导入「订阅导入」时会加回来")
         var edited = line("config-2-884590")
         edited.serverPort = 8443
         XCTAssertEqual(Refresh.revertNotice(original: line("config-2-884590"), originalSecrets: [:], edited: edited, editedSecrets: [:], in: lib),
-                       "你改的「端口」会在下次导入并把来源名称填为「config 2」时恢复成导入内容里的样子")
+                       "再次导入「config 2」时会还原你改的端口")
         XCTAssertEqual(Remedy.reimportSource(sourceID: "config-2-884590", sourceName: "config 2", nameLeftEmpty: false).message,
-                       "本机改不了，可以重新导入同一份内容并把来源名称填为「config 2」，按导入内容更新这条线路；除名称和启用状态外，本机对这个来源里各条线路的修改也会恢复")
+                       "可以重新导入「config 2」的原内容，你对其中线路的修改会还原")
+        XCTAssertEqual(Remedy.reimportSource(sourceID: "config-2-884590", sourceName: "VPS", nameLeftEmpty: false).credentialMessage,
+                       "重新导入「VPS」的原内容可取回密码，你对其中线路的修改会还原")
         XCTAssertEqual(Remedy.reimportSource(sourceID: "sub-import", sourceName: "订阅导入", nameLeftEmpty: true).action,
-                       "重新导入同一份内容并把来源名称留空，按导入内容更新这条线路")
-        XCTAssertEqual(XDialImportCopy.linesOnlyNote(sourceName: " 机场 "),
-                       "只导入线路，并生成线路组「机场」（手动选择）；有代理线路时另加「机场 自动选优」（自动测速）。不导入内容里自带的线路组、规则集和场景。"
-                       + "如果配置库里只有没改过的默认场景，它会改名为「机场」并以这个线路组为出口。")
+                       "名称留空重新导入原内容")
+        XCTAssertEqual(XDialImportCopy.linesOnlyNote(sourceName: " 机场 ", in: lib), "会生成线路组「机场」，默认场景改用它")
+        XCTAssertEqual(XDialImportCopy.linesOnlyNote(sourceName: " ", in: lib), "会生成线路组「来源名」，默认场景改用它")
+        var touched = lib
+        touched.scenarios[0].name = "我的场景"
+        XCTAssertEqual(XDialImportCopy.linesOnlyNote(sourceName: "机场", in: touched), "会生成线路组「机场」")
 
         // Every text the shared layer makes for a source without a link, with the names taken out.
         var texts: [String] = []
@@ -113,7 +102,7 @@ final class XDialSharedAcceptanceTests: XCTestCase {
             let l = line(sourceID)
             var changed = l
             changed.server = "b.example.com"
-            texts += [Refresh.overwriteNote(for: l, in: lib), Refresh.detourNote(for: l, in: lib), Refresh.deletionNote(for: l, in: lib),
+            texts += [Refresh.deletionNote(for: l, in: lib),
                       Refresh.revertNotice(original: l, originalSecrets: [:], edited: changed, editedSecrets: [:], in: lib)].compactMap { $0 }
             for device in [XDialEditorInputs.Device.mac, .iPhone, .tv] {
                 texts.append(XDialEditorInputs.remedy(for: l, in: lib, on: device).message)
@@ -122,8 +111,8 @@ final class XDialSharedAcceptanceTests: XCTestCase {
         for name in ["config", "", "W1", "config 2"] {
             texts += [XDialImportCopy.existingSource(forImportNamed: name, url: nil, in: lib)?.note].compactMap { $0 }
         }
-        texts.append(XDialImportCopy.linesOnlyNote(sourceName: "config"))
-        XCTAssertGreaterThan(texts.count, 20)
+        texts.append(XDialImportCopy.linesOnlyNote(sourceName: "config", in: lib))
+        XCTAssertGreaterThan(texts.count, 16)
         for text in texts {
             let words = text.replacingOccurrences(of: "「订阅导入」", with: "「」")
             XCTAssertFalse(words.contains("订阅") || words.contains("刷新"), text)

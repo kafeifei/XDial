@@ -96,7 +96,7 @@ final class XDialSharedRound4Tests: XCTestCase {
         XCTAssertEqual(edit.line.credentialRef, "cred:t1")
         XCTAssertEqual(edit.credentials, [:], "不能把 UUID 写进密码的引用")
         XCTAssertEqual(messages(edit, stored: [:], in: library([original])),
-                       ["请重新填写密码：之前保存的值已经不在钥匙串里"])
+                       ["请重新填写密码"])
 
         // Deleted while open: created again the same way.
         let created = M.lineUpdate(original: original, openedSecrets: [:], edited: edited,
@@ -230,7 +230,7 @@ final class XDialSharedRound4Tests: XCTestCase {
         XCTAssertEqual(edit.credentials, ["cred:wg:psk:0": ""])
         let problems = messages(edit, stored: stored, in: library([original]))
         XCTAssertEqual(problems.count, 1, problems.joined(separator: "\n"))
-        XCTAssertTrue(problems.first?.contains("钥匙串") == true, problems.joined(separator: "\n"))
+        XCTAssertEqual(problems, ["请重新填写Peer 预共享密钥"])
     }
 
     func testPeersWithoutIdentityArePairedByPositionOnlyWithEachOther() {
@@ -404,7 +404,7 @@ final class XDialSharedRound4Tests: XCTestCase {
         XCTAssertEqual(copy.line.obfsPasswordRef, "line:hy-2:obfs:2", "照常查重")
         XCTAssertEqual(copy.credentials, ["line:hy-2:secret": "pw"], "丢失的值不写")
         XCTAssertEqual(messages(copy, stored: [:], in: library([squatter])),
-                       ["请重新填写混淆密码：之前保存的值已经不在钥匙串里"])
+                       ["请重新填写混淆密码"])
 
         // Given up with "不再使用": the copy does without it.
         let givenUp = M.lineCopy(edited, editedSecrets: ["hy:pw": "pw"], fallbackSecrets: opened, newID: "hy-2",

@@ -82,7 +82,7 @@ public enum CoreErrorHumanizer {
             return nil
         }
         // Keeps "缺少": `NetworkRecoveryCoordinator.classifyFailure` stops retrying on it.
-        return "线路「\(line.name)」缺少密码或密钥：之前保存的值已经不在钥匙串里，请在线路设置里重新填写后再连接"
+        return "「\(line.name)」缺少密码，请重新填写后再连接"
     }
 
     // MARK: Engine errors

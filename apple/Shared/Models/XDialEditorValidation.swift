@@ -58,10 +58,14 @@ public struct XDialEditorProblem: Error, LocalizedError, Sendable, Hashable, Ide
 
     public let field: Field
     public let message: String
+    /// A secret the line refers to is no longer stored ("请重新填写密码"): editors that show their own
+    /// note for that case tell such problems apart by this, never by the wording.
+    public let isLostSecret: Bool
 
-    public init(_ field: Field, _ message: String) {
+    public init(_ field: Field, _ message: String, isLostSecret: Bool = false) {
         self.field = field
         self.message = message
+        self.isLostSecret = isLostSecret
     }
 
     public var id: String { "\(field.rawValue)\u{1F}\(message)" }
@@ -292,7 +296,7 @@ public enum XDialEditorValidation {
                 add(.tailscaleControlURL, problem + "；使用官方服务请留空")
             }
             if let ref = nonEmpty(line.tailscale?.authKeyRef), secrets.value(ref) == nil {
-                add(.tailscaleAuthKey, lostSecretMessage("Auth Key"))
+                problems.append(lostSecret(.tailscaleAuthKey, "Auth Key"))
             }
         case XDialConstants.lineTypeWireGuard:
             problems.append(contentsOf: wireGuardProblems(line, secrets: secrets, library: library))
@@ -343,10 +347,10 @@ public enum XDialEditorValidation {
                         add(.secret, problem)
                     }
                 } else {
-                    add(.secret, mainRef == nil ? "请填写 Shadowsocks 密码" : lostSecretMessage("密码"))
+                    problems.append(mainRef == nil ? XDialEditorProblem(.secret, "请填写 Shadowsocks 密码") : lostSecret(.secret, "密码"))
                 }
             } else if mainRef != nil, mainSecret == nil {
-                add(.secret, lostSecretMessage("密码"))
+                problems.append(lostSecret(.secret, "密码"))
             }
             if let plugin = nonEmpty(line.plugin), !shadowsocksPlugins.contains(plugin) {
                 add(.plugin, "插件「\(plugin)」不受支持（可用：\(shadowsocksPlugins.joined(separator: "、"))）")
@@ -356,16 +360,16 @@ public enum XDialEditorValidation {
             // The engine starts with an empty password (it is only hashed), but a server that
             // accepts one does not exist in practice: the line would never connect.
             if mainSecret == nil {
-                add(.secret, mainRef == nil ? "请填写 \(typeName) 密码" : lostSecretMessage("密码"))
+                problems.append(mainRef == nil ? XDialEditorProblem(.secret, "请填写 \(typeName) 密码") : lostSecret(.secret, "密码"))
             }
 
         case XDialConstants.lineTypeVMess, XDialConstants.lineTypeVLESS:
             // Upstream turns any non-UUID text into a UUIDv5 (V2Ray's "custom ID"), so only an
             // empty value is wrong.
             if plainUUID.isEmpty, mainSecret == nil {
-                add(.uuid, mainRef == nil ? "请填写 UUID" : lostSecretMessage("UUID"))
+                problems.append(mainRef == nil ? XDialEditorProblem(.uuid, "请填写 UUID") : lostSecret(.uuid, "UUID"))
             } else if !plainUUID.isEmpty, mainRef != nil, mainSecret == nil {
-                add(.secret, lostSecretMessage("凭据"))
+                problems.append(lostSecret(.secret, "凭据"))
             }
             if type == XDialConstants.lineTypeVMess, let security = nonEmpty(line.security),
                !vmessSecurities.contains(security) {
@@ -380,12 +384,12 @@ public enum XDialEditorValidation {
             // credential, or no plain UUID and the credential IS the UUID (no password then).
             let effectiveUUID = plainUUID.isEmpty ? (mainSecret ?? "") : plainUUID
             if effectiveUUID.isEmpty {
-                add(.uuid, plainUUID.isEmpty && mainRef != nil ? lostSecretMessage("UUID") : "请填写 UUID")
+                problems.append(plainUUID.isEmpty && mainRef != nil ? lostSecret(.uuid, "UUID") : XDialEditorProblem(.uuid, "请填写 UUID"))
             } else if !isValidUUID(effectiveUUID) {
                 add(.uuid, "UUID 格式不正确：应形如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
             }
             if !plainUUID.isEmpty, mainRef != nil, mainSecret == nil {
-                add(.secret, lostSecretMessage("密码"))
+                problems.append(lostSecret(.secret, "密码"))
             }
             if let congestion = nonEmpty(line.congestionControl), !tuicCongestionControls.contains(congestion) {
                 add(.congestionControl, "拥塞控制「\(congestion)」不受支持（可用：\(tuicCongestionControls.joined(separator: "、"))）")
@@ -397,7 +401,7 @@ public enum XDialEditorValidation {
         case XDialConstants.lineTypeHysteria2:
             // No password is legal: a server may run without authentication.
             if mainRef != nil, mainSecret == nil {
-                add(.secret, lostSecretMessage("密码"))
+                problems.append(lostSecret(.secret, "密码"))
             }
             if let obfsType = nonEmpty(line.obfsType) {
                 if !hysteria2ObfsTypes.contains(obfsType) {
@@ -405,13 +409,13 @@ public enum XDialEditorValidation {
                 }
                 let obfsRef = nonEmpty(line.obfsPasswordRef)
                 if obfsRef.flatMap({ secrets.value($0) }) == nil {
-                    add(.obfs, obfsRef == nil ? "请填写混淆密码" : lostSecretMessage("混淆密码"))
+                    problems.append(obfsRef == nil ? XDialEditorProblem(.obfs, "请填写混淆密码") : lostSecret(.obfs, "混淆密码"))
                 }
             }
 
         case XDialConstants.lineTypeSSH:
             if mainRef != nil, mainSecret == nil {
-                add(.secret, lostSecretMessage("密码或私钥"))
+                problems.append(lostSecret(.secret, "密码或私钥"))
             } else if let mainSecret, looksLikeSSHPrivateKey(mainSecret) {
                 // The compiler hands anything containing "-----BEGIN" to the engine as a private
                 // key. A key that went through a single-line password field has lost its line
@@ -425,7 +429,7 @@ public enum XDialEditorValidation {
         default:
             // SOCKS / HTTP: user name and password are optional.
             if mainRef != nil, mainSecret == nil {
-                add(.secret, lostSecretMessage("密码"))
+                problems.append(lostSecret(.secret, "密码"))
             }
         }
 
@@ -488,7 +492,7 @@ public enum XDialEditorValidation {
             add(.port, "网关 \(endpoint.host):\(mixedPort) 就是本机的混合代理端口，会连回自己，请换一个地址或端口")
         }
         if let ref = nonEmpty(line.credentialRef), secrets.value(ref) == nil {
-            add(.secret, lostSecretMessage("密码"))
+            problems.append(lostSecret(.secret, "密码"))
         }
         let options = line.openconnect
         if let flavor = nonEmpty(options?.flavor), !openConnectFlavors.contains(flavor) {
@@ -497,7 +501,7 @@ public enum XDialEditorValidation {
         let tokenRef = nonEmpty(options?.totpCredentialRef)
         let tokenSecret = tokenRef.flatMap { secrets.value($0) }
         if tokenRef != nil, tokenSecret == nil {
-            add(.openConnectToken, lostSecretMessage("令牌密钥"))
+            problems.append(lostSecret(.openConnectToken, "令牌密钥"))
         }
         if let tokenMode = nonEmpty(options?.tokenMode) {
             if !openConnectTokenModes.contains(tokenMode) {
@@ -508,7 +512,7 @@ public enum XDialEditorValidation {
             }
         }
         if let ref = nonEmpty(options?.cookieRef), secrets.value(ref) == nil {
-            add(.openConnectCookie, lostSecretMessage("Cookie"))
+            problems.append(lostSecret(.openConnectCookie, "Cookie"))
         }
         if let dpd = nonEmpty(options?.dpdInterval), let problem = durationProblem(dpd, label: "DPD 间隔") {
             add(.openConnectDPD, problem)
@@ -548,7 +552,7 @@ public enum XDialEditorValidation {
                 add(.wireGuardPrivateKey, "WireGuard 私钥格式不正确：应为 Base64 编码的 32 字节密钥（44 个字符）")
             }
         } else {
-            add(.wireGuardPrivateKey, privateRef.isEmpty ? "请填写 WireGuard 私钥" : lostSecretMessage("WireGuard 私钥"))
+            problems.append(privateRef.isEmpty ? XDialEditorProblem(.wireGuardPrivateKey, "请填写 WireGuard 私钥") : lostSecret(.wireGuardPrivateKey, "WireGuard 私钥"))
         }
 
         if options.peers.isEmpty {
@@ -578,7 +582,7 @@ public enum XDialEditorValidation {
                         add(.wireGuardPeer, "\(label)预共享密钥格式不正确：应为 Base64 编码的 32 字节密钥（44 个字符）")
                     }
                 } else {
-                    add(.wireGuardPeer, lostSecretMessage("\(label)预共享密钥"))
+                    problems.append(lostSecret(.wireGuardPeer, "\(label)预共享密钥"))
                 }
             }
             let allowed = (peer.allowedIPs ?? []).map { trimmed($0) }.filter { !$0.isEmpty }
@@ -596,6 +600,27 @@ public enum XDialEditorValidation {
     }
 
     // MARK: Groups
+
+    /// A few words for the end of a member or candidate row of a group editor, the full sentence going
+    /// into the help or a footer; `nil` when nothing is wrong:
+    /// - with `ruleProblem` (what the group rules say about the member, a `.members` problem of a group
+    ///   holding just it): `不能包含直连` / `不能包含阻断` / `测速组不支持` (the only rule a line can break:
+    ///   OpenConnect / Tailscale in an automatic-test group) / `会形成循环` / `已删除`;
+    /// - otherwise `unavailableReason`, why it cannot carry traffic (`exitAvailability(forTargetID:).reason`,
+    ///   e.g. `已停用`).
+    public static func memberShortReason(
+        _ memberID: String,
+        ruleProblem: String?,
+        unavailableReason: String?,
+        in library: XDialLibrary
+    ) -> String? {
+        guard ruleProblem != nil else { return unavailableReason }
+        if memberID == XDialConstants.lineDirect { return "不能包含直连" }
+        if memberID == XDialConstants.lineBlock { return "不能包含阻断" }
+        if library.lines.contains(where: { $0.id == memberID }) { return "测速组不支持" }
+        if library.groups.contains(where: { $0.id == memberID }) { return "会形成循环" }
+        return "已删除"
+    }
 
     /// What is wrong with `group`. `toleranceText` is what the tolerance field holds as typed (the
     /// model's `toleranceMS` cannot hold a bad value); pass it to have it checked with the rest
@@ -673,7 +698,9 @@ public enum XDialEditorValidation {
         }
         if !members.contains(group.id),
            let cycle = groupCycle(startingAt: group.id, library: nextLibrary, lineByID: lineByID, groupByID: groupByID) {
-            let names = cycle.map { nextLibrary.displayName(forTargetID: $0) }.joined(separator: " → ")
+            // The group being edited is "本组": editors check candidates under a stand-in ID and name.
+            let names = cycle.map { $0 == group.id ? "本组" : nextLibrary.displayName(forTargetID: $0) }
+                .joined(separator: " → ")
             add(.members, "线路组不能绕回自己：\(names)")
         }
 
@@ -1572,8 +1599,9 @@ public enum XDialEditorValidation {
         }
     }
 
-    private static func lostSecretMessage(_ label: String) -> String {
-        "请重新填写\(label)：之前保存的值已经不在钥匙串里"
+    /// "请重新填写密码": a secret the line refers to is no longer stored (`isLostSecret`).
+    private static func lostSecret(_ field: XDialEditorProblem.Field, _ label: String) -> XDialEditorProblem {
+        XDialEditorProblem(field, "请重新填写\(label)", isLostSecret: true)
     }
 
     // MARK: Protocol traits

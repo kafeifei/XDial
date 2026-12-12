@@ -204,10 +204,8 @@ public enum XDialEditorInputs {
         /// lists on every device).
         case updateSubscription(sourceID: String, sourceName: String)
         /// The line's source was imported from text or a file under a name a new import lands in
-        /// again: import the same content once more with the name field filled in with that name
-        /// (`nameLeftEmpty`: left empty). Said as "把来源名称填为「X」", not "the same name": the name
-        /// may not be the one the import got by itself (the Mac's file import under "另建为「config 2」").
-        /// No deletion needed, the import replaces the source's lines.
+        /// again: import the same content once more under that name (`nameLeftEmpty`: with the name
+        /// field left empty). No deletion needed, the import replaces the source's lines.
         case reimportSource(sourceID: String, sourceName: String, nameLeftEmpty: Bool)
         /// This device can delete the line: delete it and add or import it again (a line added by
         /// hand, of a source that cannot be imported again: migrated from the old app, renamed, …,
@@ -218,17 +216,17 @@ public enum XDialEditorInputs {
         /// the line again.
         case deleteSourceAndAddAgain(sourceID: String, sourceName: String)
 
-        /// What to do, as a clause after "可以": "刷新订阅「机场」，按订阅当前内容更新这条线路" …
+        /// What to do, as a clause after "可以": "刷新「机场」", "重新导入「VPS」的原内容", …
         public var action: String {
             switch self {
             case .updateSubscription(_, let sourceName):
-                return "刷新订阅「\(sourceName)」，按订阅当前内容更新这条线路"
+                return "刷新「\(sourceName)」"
             case .reimportSource(_, let sourceName, let nameLeftEmpty):
-                return "重新导入同一份内容并把\(XDialLineRefresh.importName(sourceName, nameLeftEmpty))，按导入内容更新这条线路"
+                return nameLeftEmpty ? "名称留空重新导入原内容" : "重新导入「\(sourceName)」的原内容"
             case .deleteAndAddAgain:
-                return "删除这条线路后重新添加或导入"
+                return "删除后重新添加"
             case .deleteSourceAndAddAgain(_, let sourceName):
-                return "删除来源「\(sourceName)」（连同其中的线路）后，重新添加或导入这条线路"
+                return "删除来源「\(sourceName)」后重新导入"
             }
         }
 
@@ -236,19 +234,25 @@ public enum XDialEditorInputs {
         /// of the source as the subscription / the content has it.
         public var caveat: String? {
             switch self {
-            case .updateSubscription:
-                return "除名称和启用状态外，本机对这个订阅里各条线路的修改也会恢复"
-            case .reimportSource:
-                return "除名称和启用状态外，本机对这个来源里各条线路的修改也会恢复"
+            case .updateSubscription, .reimportSource:
+                return "你对其中线路的修改会还原"
             case .deleteAndAddAgain, .deleteSourceAndAddAgain:
                 return nil
             }
         }
 
-        /// The sentence a form shows: "本机改不了，可以刷新订阅「机场」，按订阅当前内容更新这条线路；除名称和启用
-        /// 状态外，本机对这个订阅里各条线路的修改也会恢复".
+        /// The sentence a form shows for any problem: "可以刷新「机场」，你对其中线路的修改会还原". Promises
+        /// nothing back: the problem may be one the subscription has as well.
         public var message: String {
-            "本机改不了，可以\(action)" + (caveat.map { "；\($0)" } ?? "")
+            "可以\(action)" + (caveat.map { "，\($0)" } ?? "")
+        }
+
+        /// The sentence for lines that lost a password (or another secret): "刷新「机场」可取回密码，你对其中
+        /// 线路的修改会还原". The subscription / the content holds the secret, so the refresh / re-import
+        /// does bring it back. Deleting says no more than `message`.
+        public var credentialMessage: String {
+            guard let caveat else { return message }
+            return "\(action)可取回密码，\(caveat)"
         }
     }
 
@@ -292,5 +296,21 @@ public enum XDialEditorInputs {
                 + "如果只是订阅给它改了名，它会以新名字出现在线路列表里；确实没有了的话，需要时请重新添加或导入。"
                 + "这里列出的问题本机改不了，另存为手动线路也改不了"
             : "订阅「\(sourceName)」里的这条线路本身就是这样，刷新改变不了；可以停用或删除它"
+    }
+
+    // MARK: Protocol switch
+
+    /// Shown the moment a protocol switch empties a secret the user typed: "已清空代理密码，请按新协议填写"
+    /// (the new protocol has a main secret of another kind), "已清空代理密码" (it has none). `nil` when
+    /// both protocols mean the same secret, so nothing is cleared.
+    public static func secretClearedNotice(
+        old: XDialEditorReload.SecretMeaning,
+        new: XDialEditorReload.SecretMeaning
+    ) -> String? {
+        guard old != new else {
+            return nil
+        }
+        let cleared = "已清空\(old.label ?? "密码")"
+        return new.label == nil ? cleared : cleared + "，请按新协议填写"
     }
 }

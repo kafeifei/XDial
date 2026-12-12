@@ -109,8 +109,8 @@ final class XDialSubscriptionOwnershipTests: XCTestCase {
 
         // A plain delete goes through: nothing of the user's own is involved.
         let impact = store.sourceDeletionImpact(sourceID: sourceID)
-        XCTAssertFalse(impact.isBlocked, impact.blockingReferences.joined(separator: "、"))
-        XCTAssertEqual(impact.blockingReferences, [])
+        XCTAssertFalse(impact.isBlocked, impact.blockedMessage ?? "")
+        XCTAssertNil(impact.blockedMessage)
         XCTAssertEqual(impact.emptiedGroups, [])
         XCTAssertEqual(Set(impact.removedGroups.map(\.name)), ["节点选择", "自动选择", "国内"])
         XCTAssertEqual(impact.removedScenarios.map(\.id), [scenario.id])
@@ -154,10 +154,7 @@ final class XDialSubscriptionOwnershipTests: XCTestCase {
         XCTAssertTrue(impact.isBlocked)
         XCTAssertTrue(impact.requiresForce)
         XCTAssertEqual(Set(impact.emptiedGroups.map(\.id)), ["my-only-nodes", "my-nested"])
-        XCTAssertEqual(
-            Set(impact.blockingReferences),
-            ["线路组「我的香港」（删除后将没有可用成员）", "线路组「我的嵌套」（删除后将没有可用成员）"]
-        )
+        XCTAssertEqual(impact.blockedMessage, "「机场」还被「我的香港」、「我的嵌套」用着，先换掉它")
         XCTAssertEqual(impact.prunedGroups.map(\.id), ["my-mixed"])
         XCTAssertEqual(impact.prunedGroups.first?.newSelected, XDialConstants.lineDirect)
         // The generated groups are not reported as "the user's groups left empty".

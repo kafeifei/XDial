@@ -88,11 +88,16 @@ public struct DeletionImpact: Sendable, Hashable {
     /// usable member. They block the delete and cannot be forced.
     public var unusableGroups: [ObjectRef] = []
 
-    /// Human-readable list of the references that make a plain delete fail. Empty = deletable as is.
-    public var blockingReferences: [String] = []
     /// Whether this kind of object has a forced variant (`deleteSource(forceCascade:)`,
     /// `deleteRuleSet(removeReferencingRules:)`). Lines and groups have none.
     public var supportsForce: Bool = false
+    /// Line deletion: how the line comes back (`XDialLineRefresh.deletionNote`), `nil` for none.
+    public var restoreNote: String?
+    /// Scenario deletion: the scenario's own rules, which go with it.
+    public var removedRuleCount = 0
+    /// A removed scenario is the one the connection runs (`AppStore`'s previews set it): the
+    /// connection keeps it until "立即应用".
+    public var removesRunningScenario = false
 
     public init(kind: XDialObjectKind, objectID: String, objectName: String, exists: Bool) {
         self.kind = kind
@@ -101,9 +106,10 @@ public struct DeletionImpact: Sendable, Hashable {
         self.exists = exists
     }
 
-    /// A plain (non-forced) delete would be rejected.
+    /// A plain (non-forced) delete would be rejected: something survives that still uses the object
+    /// (`holderNames`), or a line delete leaves a group a scenario reaches without a usable member.
     public var isBlocked: Bool {
-        exists && (!blockingReferences.isEmpty || !unusableGroups.isEmpty)
+        exists && (!holderNames.isEmpty || !unusableGroups.isEmpty)
     }
 
     /// The delete is rejected unless the caller forces it, and forcing is possible.
@@ -121,31 +127,65 @@ public struct DeletionImpact: Sendable, Hashable {
             && unusableGroups.isEmpty
     }
 
-    /// The message a plain delete fails with, `nil` when it would succeed.
+    /// The message a plain delete fails with, `nil` when it would succeed: "「低延迟」还被「日常分流」的
+    /// 规则用着，先在场景里换掉它".
     public var blockedMessage: String? {
+        blockedReason.map { "「\(objectName)」" + $0 }
+    }
+
+    /// `blockedMessage` without the object's name, for under a title that has it ("不能删除「X」").
+    public var blockedReason: String? {
         guard isBlocked else {
             return nil
         }
-        let joined = blockingReferences.joined(separator: "、")
-        switch kind {
-        case .source:
-            return "无法删除来源：仍被 \(joined) 引用，请先调整对应配置或使用强制删除"
-        case .line:
-            if !blockingReferences.isEmpty {
-                return "无法删除线路：仍被 \(joined) 引用，请先修改对应场景或规则集出口"
-            }
-            let groupNames = unusableGroups.map { "「\($0.name)」" }.joined(separator: "、")
-            return "无法删除线路：移除后线路组\(groupNames)将没有可用的有效成员"
-        case .group:
-            return "无法删除线路组：仍被 \(joined) 引用，请先修改对应配置"
-        case .ruleSet:
-            return "无法删除规则集：仍被 \(joined) 引用"
-        case .scenario:
-            return "无法删除场景：仍被 \(joined) 引用"
+        let holders = holderNames
+        if holders.isEmpty {
+            return "删除后，\(Self.quoted(unusableGroups))就没有可用成员了"
         }
+        let names = holders.map(\.name).joined(separator: "、")
+        return "还被\(names)用着，" + (holders.allSatisfy(\.isScenario) ? "先在场景里换掉它" : "先换掉它")
     }
 
-    /// One-paragraph description of everything a (forced) delete does, for confirmation dialogs.
+    /// "删除线路「德国 01」？"; "不能删除「德国 01」" when a plain delete is rejected and cannot be forced
+    /// (`confirmationMessage` then says why).
+    public var confirmationTitle: String {
+        isBlocked && !requiresForce ? "不能删除「\(objectName)」" : "删除\(kind.displayName)「\(objectName)」？"
+    }
+
+    /// The body of the delete confirmation, `nil` when the delete does nothing the user would not
+    /// expect (then the dialog has only its title). Says what a forced delete rewrites, what goes
+    /// with the object (`summaryLines`), how a line comes back (`restoreNote`), the rules a
+    /// scenario takes along, and that the connection keeps a running scenario until "立即应用".
+    public var confirmationMessage: String? {
+        guard exists else {
+            return nil
+        }
+        if isBlocked && !requiresForce {
+            return blockedReason
+        }
+        var paragraphs: [String] = []
+        var list = summaryLines.map { "• \($0)" }
+        if requiresForce {
+            list.insert("还被\(holderNames.map(\.name).joined(separator: "、"))用着，继续会把这些引用一起改掉：", at: 0)
+        }
+        if !list.isEmpty {
+            paragraphs.append(list.joined(separator: "\n"))
+        }
+        if let restoreNote {
+            paragraphs.append(restoreNote)
+        }
+        if removedRuleCount > 0 {
+            paragraphs.append("它的 \(removedRuleCount) 条规则会一起删除")
+        }
+        if removesRunningScenario {
+            let running = kind == .scenario ? "它" : removedScenarios.first.map { "场景「\($0.name)」" } ?? "它"
+            paragraphs.append("连接会继续用\(running)，直到点「立即应用」")
+        }
+        return paragraphs.isEmpty ? nil : paragraphs.joined(separator: "\n")
+    }
+
+    /// What a (forced) delete takes along or rewrites, one item each: "会一并删除 3 条线路和 2 个线路组",
+    /// "「流媒体」「低延迟」各少 1 个成员".
     public var summaryLines: [String] {
         guard exists else {
             return []
@@ -155,43 +195,80 @@ public struct DeletionImpact: Sendable, Hashable {
         let ownLineCount = removedLines.filter { !(kind == .line && $0.id == objectID) }.count
         let ownGroupCount = removedGroups.filter { !(kind == .group && $0.id == objectID) }.count
         let ownRuleSetCount = removedRuleSets.filter { !(kind == .ruleSet && $0.id == objectID) }.count
+        let ownScenarioCount = removedScenarios.filter { !(kind == .scenario && $0.id == objectID) }.count
         if ownLineCount > 0 { removed.append("\(ownLineCount) 条线路") }
         if ownGroupCount > 0 { removed.append("\(ownGroupCount) 个线路组") }
         if ownRuleSetCount > 0 { removed.append("\(ownRuleSetCount) 个规则集") }
-        if !removedScenarios.isEmpty { removed.append("\(removedScenarios.count) 个自带场景") }
+        if ownScenarioCount > 0 { removed.append("\(ownScenarioCount) 个场景") }
         if !removed.isEmpty {
-            lines.append("将一并删除 \(removed.joined(separator: "、"))")
+            lines.append("会一并删除 " + Self.listed(removed))
         }
         if !emptiedGroups.isEmpty {
-            let names = emptiedGroups.map { "「\($0.name)」" }.joined(separator: "、")
-            lines.append("线路组\(names)将没有可用成员，会被一并删除")
+            lines.append("\(Self.quoted(emptiedGroups))没有可用成员了，会一并删除")
         }
         for scenario in affectedScenarios {
             var parts: [String] = []
             if scenario.resetsFinalLineToDirect { parts.append("兜底出口改为直连") }
-            if scenario.removedRuleCount > 0 { parts.append("移除 \(scenario.removedRuleCount) 条规则") }
-            lines.append("场景「\(scenario.name)」：\(parts.joined(separator: "，"))")
+            if scenario.removedRuleCount > 0 { parts.append("删掉 \(scenario.removedRuleCount) 条规则") }
+            lines.append("「\(scenario.name)」" + parts.joined(separator: "，"))
         }
         if !affectedLines.isEmpty {
-            let names = affectedLines.map { "「\($0.name)」" }.joined(separator: "、")
-            lines.append("线路\(names)的前置代理将被清除")
+            lines.append("\(Self.quoted(affectedLines))不再使用前置代理")
         }
         if !affectedRuleSets.isEmpty {
-            let names = affectedRuleSets.map { "「\($0.name)」" }.joined(separator: "、")
-            lines.append("规则集\(names)的下载出口将被清除")
+            lines.append("\(Self.quoted(affectedRuleSets))不再经由它下载")
         }
-        for group in prunedGroups {
-            var text = "线路组「\(group.name)」移除 \(group.removedMemberIDs.count) 个成员"
-            if group.selectionChanges {
-                text += group.newSelected == nil ? "，当前选中项被清空" : "，当前选中项改为其余首个可用成员"
-            }
-            lines.append(text)
+        // Groups that only lose members, those losing as many together: "「流媒体」「低延迟」各少 1 个成员".
+        let plain = prunedGroups.filter { !$0.selectionChanges && !$0.removedMemberIDs.isEmpty }
+        for count in Set(plain.map(\.removedMemberIDs.count)).sorted() {
+            let names = plain.filter { $0.removedMemberIDs.count == count }
+            lines.append(Self.quoted(names.map { ObjectRef(id: $0.id, name: $0.name) })
+                + (names.count > 1 ? "各" : "") + "少 \(count) 个成员")
+        }
+        for group in prunedGroups where group.selectionChanges {
+            let lost = group.removedMemberIDs.isEmpty ? "" : "少 \(group.removedMemberIDs.count) 个成员，"
+            let selection = group.newSelected == nil ? "不再有选中的成员" : "改选第一个可用成员"
+            lines.append("「\(group.name)」" + lost + selection)
         }
         if !unusableGroups.isEmpty {
-            let names = unusableGroups.map { "「\($0.name)」" }.joined(separator: "、")
-            lines.append("线路组\(names)将没有可用成员")
+            lines.append("\(Self.quoted(unusableGroups))没有可用成员了")
         }
         return lines
+    }
+
+    /// Who still uses the object, for "还被…用着", and what makes a plain delete fail: a scenario as
+    /// "「日常分流」的规则" / "「日常分流」的兜底出口" ("「日常分流」" for both), groups of the user's own a
+    /// source delete leaves empty, groups that hold a deleted group (a group losing a line or a source's
+    /// node does not block), lines that use it as front proxy, rule sets downloaded through it.
+    private var holderNames: [(name: String, isScenario: Bool)] {
+        var holders: [(name: String, isScenario: Bool)] = emptiedGroups.map { ("「\($0.name)」", false) }
+        for scenario in affectedScenarios {
+            switch (scenario.resetsFinalLineToDirect, scenario.removedRuleCount > 0) {
+            case (true, true): holders.append(("「\(scenario.name)」", true))
+            case (true, false): holders.append(("「\(scenario.name)」的兜底出口", true))
+            default: holders.append(("「\(scenario.name)」的规则", true))
+            }
+        }
+        if kind == .group {
+            holders += prunedGroups.filter { !$0.removedMemberIDs.isEmpty }.map { ("「\($0.name)」", false) }
+        }
+        holders += affectedLines.map { ("「\($0.name)」", false) }
+        holders += affectedRuleSets.map { ("「\($0.name)」", false) }
+        return holders
+    }
+
+    /// "「流媒体」「低延迟」".
+    private static func quoted(_ refs: [ObjectRef]) -> String {
+        refs.map { "「\($0.name)」" }.joined()
+    }
+
+    /// "3 条线路、2 个线路组和 1 个场景": 「、」 between items, 「和」 before the last. A number or a Latin
+    /// word after 「和」 gets the same space as anywhere else between Chinese and digits.
+    static func listed(_ items: [String]) -> String {
+        guard let last = items.last else { return "" }
+        guard items.count > 1 else { return last }
+        let spacer = last.first.map { $0.isASCII && ($0.isNumber || $0.isLetter) } == true ? " " : ""
+        return items.dropLast().joined(separator: "、") + "和" + spacer + last
     }
 }
 
@@ -569,18 +646,11 @@ public extension XDialLibrary {
         var impact = DeletionImpact(kind: .line, objectID: lineID, objectName: line.name, exists: true)
         impact.supportsForce = false
         impact.removedLines = [.init(id: line.id, name: line.name)]
+        impact.restoreNote = XDialLineRefresh.deletionNote(for: line, in: self)
 
-        let ruleSetNames = ruleSetNameMap()
         for scenario in scenarios {
             let resetsFinal = scenario.finalLineID == lineID
             let matchingRules = scenario.rules.filter { $0.lineID == lineID }
-            if resetsFinal {
-                impact.blockingReferences.append("场景「\(scenario.name)」兜底出口")
-            }
-            for rule in matchingRules {
-                let ruleSetName = ruleSetNames[rule.ruleSetID] ?? rule.ruleSetID
-                impact.blockingReferences.append("场景「\(scenario.name)」规则（\(ruleSetName)）")
-            }
             if resetsFinal || !matchingRules.isEmpty {
                 impact.affectedScenarios.append(.init(
                     id: scenario.id,
@@ -591,11 +661,9 @@ public extension XDialLibrary {
             }
         }
         for ruleSet in ruleSets where ruleSet.downloadDetour == lineID {
-            impact.blockingReferences.append("规则集「\(ruleSet.name)」下载经由")
             impact.affectedRuleSets.append(.init(id: ruleSet.id, name: ruleSet.name))
         }
         for other in lines where other.id != lineID && other.detourTargetID == lineID {
-            impact.blockingReferences.append("线路「\(other.name)」前置代理")
             impact.affectedLines.append(.init(id: other.id, name: other.name))
         }
 
@@ -621,7 +689,6 @@ public extension XDialLibrary {
         var impact = DeletionImpact(kind: .group, objectID: groupID, objectName: group.name, exists: true)
         impact.supportsForce = false
         impact.removedGroups = [.init(id: group.id, name: group.name)]
-        impact.blockingReferences = referencesToTarget(groupID)
 
         for scenario in scenarios {
             let resetsFinal = scenario.finalLineID == groupID
@@ -646,6 +713,19 @@ public extension XDialLibrary {
         return impact
     }
 
+    // MARK: Scenario
+
+    /// Nothing references a scenario: deleting it takes only its own rules along.
+    func scenarioDeletionImpact(scenarioID: String) -> DeletionImpact {
+        guard let scenario = scenarios.first(where: { $0.id == scenarioID }) else {
+            return DeletionImpact(kind: .scenario, objectID: scenarioID, objectName: scenarioID, exists: false)
+        }
+        var impact = DeletionImpact(kind: .scenario, objectID: scenarioID, objectName: scenario.name, exists: true)
+        impact.removedScenarios = [.init(id: scenario.id, name: scenario.name)]
+        impact.removedRuleCount = scenario.rules.count
+        return impact
+    }
+
     // MARK: Rule Set
 
     func ruleSetDeletionImpact(ruleSetID: String) -> DeletionImpact {
@@ -655,7 +735,6 @@ public extension XDialLibrary {
         var impact = DeletionImpact(kind: .ruleSet, objectID: ruleSetID, objectName: ruleSet.name, exists: true)
         impact.supportsForce = true
         impact.removedRuleSets = [.init(id: ruleSet.id, name: ruleSet.name)]
-        impact.blockingReferences = referencesToRuleSet(ruleSetID)
         for scenario in scenarios {
             let ruleCount = scenario.rules.filter { $0.ruleSetID == ruleSetID }.count
             if ruleCount > 0 {
@@ -759,10 +838,8 @@ extension XDialLibrary {
         impact.emptiedGroups = groups
             .filter { emptiedSet.contains($0.id) }
             .map { .init(id: $0.id, name: $0.name) }
-        // Removing a group of the user's own is never done behind their back: it needs a forced delete.
-        for group in impact.emptiedGroups {
-            impact.blockingReferences.append("线路组「\(group.name)」（删除后将没有可用成员）")
-        }
+        // Removing a group of the user's own is never done behind their back: it needs a forced delete
+        // (`emptiedGroups` block a plain one).
         impact.removedRuleSets = ownedRuleSets.map { .init(id: $0.id, name: $0.name) }
         impact.removedScenarios = scenarios
             .filter { $0.id == ownedScenarioID }
@@ -774,7 +851,6 @@ extension XDialLibrary {
                 removedTargets.contains(rule.lineID) || ownedRuleSetIDs.contains(rule.ruleSetID)
             }.count
             if resetsFinal || ruleCount > 0 {
-                impact.blockingReferences.append("场景「\(scenario.name)」")
                 impact.affectedScenarios.append(.init(
                     id: scenario.id,
                     name: scenario.name,
@@ -785,13 +861,11 @@ extension XDialLibrary {
         }
         for ruleSet in ruleSets where ruleSet.sourceID != sourceID {
             if let detour = ruleSet.downloadDetour, removedTargets.contains(detour) {
-                impact.blockingReferences.append("规则集「\(ruleSet.name)」")
                 impact.affectedRuleSets.append(.init(id: ruleSet.id, name: ruleSet.name))
             }
         }
         for line in lines where line.sourceID != sourceID {
             if let detour = line.detourTargetID, removedTargets.contains(detour) {
-                impact.blockingReferences.append("线路「\(line.name)」")
                 impact.affectedLines.append(.init(id: line.id, name: line.name))
             }
         }

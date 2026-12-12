@@ -2,24 +2,15 @@ import Foundation
 
 /// Wording of the subscription import forms that has to say the same on every platform.
 public enum XDialImportCopy {
-    /// The note under the "仅导入线路" switch, with the group names a lines-only import really creates
-    /// (`core/subscription`: a selector group named like the source; with proxy lines also
-    /// "<来源名> 自动选优", an auto-test group) and what the first import does to an untouched default
-    /// scenario (`XDialLibrary.activateImportedSubscription`: renamed after the source, exiting through
-    /// that group).
-    ///
-    /// Usage: `Text(XDialImportCopy.linesOnlyNote(sourceName: name))` with the name typed so far;
-    /// empty or blank shows "来源名". `linesOnlyNoteWithoutName` where the form has no name yet.
-    public static func linesOnlyNote(sourceName: String) -> String {
+    /// The note under the "仅导入线路" switch: "会生成线路组「机场」" (the selector group a lines-only
+    /// import really creates, `core/subscription`), and "，默认场景改用它" when `library` holds nothing but
+    /// the untouched default scenario (`XDialLibrary.activateImportedSubscription` then points it at
+    /// that group). A blank name shows "来源名".
+    public static func linesOnlyNote(sourceName: String, in library: XDialLibrary) -> String {
         let typed = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = typed.isEmpty ? "来源名" : typed
-        return "只导入线路，并生成线路组「\(name)」（手动选择）；有代理线路时另加「\(name) 自动选优」（自动测速）。"
-            + "不导入内容里自带的线路组、规则集和场景。"
-            + "如果配置库里只有没改过的默认场景，它会改名为「\(name)」并以这个线路组为出口。"
+        let note = "会生成线路组「\(typed.isEmpty ? "来源名" : typed)」"
+        return library.hasOnlyPristineDefaultScenario ? note + "，默认场景改用它" : note
     }
-
-    /// `linesOnlyNote` before a name was typed.
-    public static let linesOnlyNoteWithoutName = linesOnlyNote(sourceName: "")
 
     // MARK: Importing into a source that is already there
 
@@ -46,25 +37,11 @@ public enum XDialImportCopy {
         /// The import updates `source`. `false`: it makes a NEW source named like `source`; what to
         /// confirm then is the duplicate name, not an update.
         public let updatesSource: Bool
-        /// What the import will do: "已有来源「config」：这次导入会按新内容更新它——…也会恢复" /
-        /// "已有来源「W1」：这次导入会另建一个同名来源，列表里分不清两者". Where the form offers another
-        /// name itself (the Mac's "另建为「config 2」"), show this alone.
-        public let consequence: String
-        /// How to make a separate source instead, `nil` where a name cannot (the same link, a link's
-        /// ID): "要另建一个来源，请换个名称" / "…请填写来源名称" (the name left empty), "建议换个名称" /
-        /// "建议填写来源名称" for a duplicate name.
-        public let renameAdvice: String?
-        /// `consequence` and `renameAdvice` as one text, for under the name field.
+        /// What the import will do, for under the name field (and the Mac's file-name confirmation):
+        /// "会更新已有的「机场」，你对其中线路的修改会还原" (the same link), "会覆盖已有的「朋友分享」及你对其
+        /// 线路的修改；换个名称可另建" (the same name), "已有同名来源「机场」，建议换个名称" (a new source
+        /// with a name in use); "，并改名为「X」" when the import renames the source it updates.
         public let note: String
-
-        init(source: XDialSource, sameSubscriptionURL: Bool, updatesSource: Bool, consequence: String, renameAdvice: String?) {
-            self.source = source
-            self.sameSubscriptionURL = sameSubscriptionURL
-            self.updatesSource = updatesSource
-            self.consequence = consequence
-            self.renameAdvice = renameAdvice
-            note = renameAdvice.map { consequence + "。" + $0 } ?? consequence
-        }
     }
 
     /// The source in `library` an import named `name` with the subscription link `url` (`nil` or
@@ -85,14 +62,8 @@ public enum XDialImportCopy {
         let typedName = XDialLineRefresh.goTrimmed(name)
         let link = XDialLineRefresh.goTrimmed(url ?? "")
         if !link.isEmpty, let source = library.sources.first(where: { XDialLineRefresh.goTrimmed($0.url ?? "") == link }) {
-            var consequence = "已有来源「\(source.name)」用的就是这个订阅地址：这次导入会按订阅当前内容更新它——"
-                + "其中的线路换成订阅里的（订阅里已经没有的会被移除，线路名称和停用状态保留），本机对这些线路的其他修改也会恢复"
-            if !typedName.isEmpty, typedName != source.name {
-                consequence += "，来源名称会改成「\(typedName)」"
-            }
-            consequence += "。同一个订阅地址只对应一个来源"
-            return ExistingSourceImport(source: source, sameSubscriptionURL: true, updatesSource: true,
-                                        consequence: consequence, renameAdvice: nil)
+            let note = "会更新已有的「\(source.name)」，你对其中线路的修改会还原" + renamed(source, to: typedName)
+            return ExistingSourceImport(source: source, sameSubscriptionURL: true, updatesSource: true, note: note)
         }
         // Without a name the core names the source "订阅导入" (`parseWithSourceID`), also one renamed since.
         let newName = typedName.isEmpty ? "订阅导入" : typedName
@@ -102,17 +73,17 @@ public enum XDialImportCopy {
                 return nil
             }
             return ExistingSourceImport(source: namesake, sameSubscriptionURL: false, updatesSource: false,
-                                        consequence: "已有来源「\(namesake.name)」：这次导入会另建一个同名来源，列表里分不清两者",
-                                        renameAdvice: typedName.isEmpty ? "建议填写来源名称" : "建议换个名称")
+                                        note: "已有同名来源「\(namesake.name)」，" + (typedName.isEmpty ? "建议填写名称" : "建议换个名称"))
         }
-        var consequence = "已有来源「\(source.name)」：这次导入会按新内容更新它——"
-            + "其中的线路换成新内容里的（新内容里没有的会被移除，线路名称和停用状态保留），本机对这些线路的其他修改也会恢复"
-        if newName != source.name {
-            consequence += "，来源名称会改成「\(newName)」"
-        }
-        let renameAdvice = link.isEmpty ? (typedName.isEmpty ? "要另建一个来源，请填写来源名称" : "要另建一个来源，请换个名称") : nil
-        return ExistingSourceImport(source: source, sameSubscriptionURL: false, updatesSource: true,
-                                    consequence: consequence, renameAdvice: renameAdvice)
+        // A link's ID does not follow the name: only an import without a link makes another source by name.
+        let otherName = link.isEmpty ? (typedName.isEmpty ? "；填写名称可另建" : "；换个名称可另建") : ""
+        let note = "会覆盖已有的「\(source.name)」及你对其线路的修改" + renamed(source, to: newName) + otherName
+        return ExistingSourceImport(source: source, sameSubscriptionURL: false, updatesSource: true, note: note)
+    }
+
+    /// "，并改名为「X」" when an import named `name` renames `source`; "" for a blank or the same name.
+    private static func renamed(_ source: XDialSource, to name: String) -> String {
+        name.isEmpty || name == source.name ? "" : "，并改名为「\(name)」"
     }
 
     /// A name for an import named automatically (the file's name on the Mac, "导入订阅" on the TV when

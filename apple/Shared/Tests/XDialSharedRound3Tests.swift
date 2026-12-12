@@ -201,21 +201,6 @@ final class XDialSharedRound3Tests: XCTestCase {
         noURL.url = nil
         XCTAssertNil(M.mergingSource(original: source, edited: noURL, current: currentSource).url)
 
-        // Scenario: rules switched from a list meanwhile survive a rename.
-        let scenario = XDialScenario(id: "sc", name: "办公", rules: [XDialScenarioRule(ruleSetID: "rs", lineID: "hk")], finalLineID: "direct")
-        var editedScenario = scenario
-        editedScenario.name = "上班"
-        var currentScenario = scenario
-        currentScenario.rules[0].enabled = false
-        currentScenario.finalLineID = "hk"
-        let mergedScenario = M.mergingScenario(original: scenario, edited: editedScenario, current: currentScenario)
-        XCTAssertEqual(mergedScenario.name, "上班")
-        XCTAssertEqual(mergedScenario.rules.map(\.isEnabled), [false])
-        XCTAssertEqual(mergedScenario.finalLineID, "hk")
-        // An editor that changed the rules replaces them.
-        var reordered = scenario
-        reordered.rules.append(XDialScenarioRule(ruleSetID: "rs2", lineID: "direct"))
-        XCTAssertEqual(M.mergingScenario(original: scenario, edited: reordered, current: currentScenario).rules.map(\.ruleSetID), ["rs", "rs2"])
     }
 
     // MARK: Item 4 — lines with their secrets
@@ -388,7 +373,7 @@ final class XDialSharedRound3Tests: XCTestCase {
         // The line is still "missing its password", and the shared rules ask for it again.
         XCTAssertEqual(
             XDialEditorValidation.lineProblems(kept.line, credentials: [:], in: XDialLibrary.defaultLibrary()).map(\.message),
-            ["请重新填写密码：之前保存的值已经不在钥匙串里"]
+            ["请重新填写密码"]
         )
         // Same when the editor keeps the reference but carries no value.
         let keptToo = M.lineUpdate(original: socks, openedSecrets: [:], edited: socks, editedSecrets: [:], current: socks)
@@ -398,7 +383,7 @@ final class XDialSharedRound3Tests: XCTestCase {
         // Checked as it will be saved: the form's own line (no reference) would pass silently.
         XCTAssertEqual(
             XDialEditorValidation.lineProblems(kept.line, credentials: kept.effectiveCredentials(over: ["other": "x"]), in: XDialLibrary.defaultLibrary()).map(\.message),
-            ["请重新填写密码：之前保存的值已经不在钥匙串里"]
+            ["请重新填写密码"]
         )
         XCTAssertEqual(XDialEditorValidation.lineProblems(rebuilt, credentials: [:], in: XDialLibrary.defaultLibrary()).map(\.message), [])
 
@@ -477,7 +462,7 @@ final class XDialSharedRound3Tests: XCTestCase {
         XCTAssertEqual(Set(store.linesMissingCredentials.map(\.id)), ["s", "h"])
         XCTAssertEqual(
             XDialEditorValidation.lineProblems(stale, credentials: store.credentials, in: store.library).map(\.message),
-            ["请重新填写混淆密码：之前保存的值已经不在钥匙串里"]
+            ["请重新填写混淆密码"]
         )
     }
 
@@ -746,7 +731,7 @@ final class XDialSharedRound3Tests: XCTestCase {
         // A secret the keychain lost: the line by name (the one the label names when it is shared).
         XCTAssertEqual(
             CoreErrorHumanizer.humanize("线路 hk2 (trojan) 缺少凭据 \"hk:pw\"", library: library),
-            "线路「香港 2」缺少密码或密钥：之前保存的值已经不在钥匙串里，请在线路设置里重新填写后再连接"
+            "「香港 2」缺少密码，请重新填写后再连接"
         )
         XCTAssertNil(CoreErrorHumanizer.humanize("线路 x (trojan) 缺少凭据 \"unknown\"", library: library))
     }

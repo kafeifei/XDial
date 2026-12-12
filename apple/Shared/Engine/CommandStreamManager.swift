@@ -630,7 +630,7 @@ private final class ClientHandlerAdapter: NSObject, LibboxCommandClientHandlerPr
         while messageList.hasNext() {
             autoreleasepool {
                 if let entry = messageList.next() {
-                    parsed.append(RuntimeLogEntry(level: entry.level, message: entry.message))
+                    parsed.append(RuntimeLogEntry(level: entry.level, message: RuntimeLogEntry.strippingColorCodes(entry.message)))
                 }
             }
         }

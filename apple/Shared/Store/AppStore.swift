@@ -71,7 +71,9 @@ public final class AppStore {
     /// clears it, an automatic update without notes leaves it. Show it as "提示" (e.g. behind "另有 M 条提示"), never as
     /// warnings. `clearSubscriptionNotes()` once shown.
     public private(set) var lastSubscriptionNotes: SubscriptionNotesReport?
-    /// Last automatic-update failure per source ID. Cleared when that source updates successfully.
+    /// Why the last automatic update of a source failed, by source ID: the reason alone ("服务器返回
+    /// 404"), for a row that already shows the source; `subscriptionAutoUpdateFailure(sourceID:)` names
+    /// it. Cleared when that source updates successfully.
     public private(set) var subscriptionAutoUpdateErrors: [String: String] = [:]
     /// True while the tunnel is up but the command stream (traffic, groups, endpoint status) has
     /// failed to reconnect several times in a row. The store keeps retrying in the background.
@@ -588,15 +590,6 @@ public final class AppStore {
     /// wake. `disconnect()` cancels it.
     public var isAutomaticReconnectScheduled: Bool {
         recoveryCoordinator.hasScheduledReconnect
-    }
-
-    /// The scenario the tunnel is actually running (may differ from `activeScenario` while a
-    /// scenario change is waiting to be applied).
-    public var appliedScenario: XDialScenario? {
-        guard connectionPhase.isConnected, let appliedScenarioID else {
-            return nil
-        }
-        return library.scenarios.first { $0.id == appliedScenarioID }
     }
 
     /// The name of the scenario the tunnel is running, for titles and banners: `nil` while not
@@ -1478,7 +1471,22 @@ public final class AppStore {
     /// What `deleteSource(id:forceCascade:)` would remove and rewrite. `requiresForce` tells whether
     /// a plain delete would be rejected.
     public func sourceDeletionImpact(sourceID: String) -> DeletionImpact {
-        library.sourceDeletionImpact(sourceID: sourceID)
+        markingRunningScenario(library.sourceDeletionImpact(sourceID: sourceID))
+    }
+
+    /// What `deleteScenario(id:)` takes along (its rules), and whether the connection runs it.
+    public func scenarioDeletionImpact(scenarioID: String) -> DeletionImpact {
+        markingRunningScenario(library.scenarioDeletionImpact(scenarioID: scenarioID))
+    }
+
+    /// Sets `removesRunningScenario`: deleting a scenario neither stops nor switches the connection,
+    /// it keeps running that scenario until "立即应用" (or the next connect).
+    private func markingRunningScenario(_ impact: DeletionImpact) -> DeletionImpact {
+        var impact = impact
+        if connectionPhase.isConnected, let running = appliedScenarioID {
+            impact.removesRunningScenario = impact.removedScenarios.contains { $0.id == running }
+        }
+        return impact
     }
 
     /// What `deleteLine(id:)` would do and which scenarios / rule sets / lines / groups stand in the way.
@@ -1838,7 +1846,7 @@ public final class AppStore {
         }
         if let httpResponse = response as? HTTPURLResponse,
            !(200..<300).contains(httpResponse.statusCode) {
-            throw CoreBridgeError.coreFailure("订阅下载失败：服务器返回 HTTP \(httpResponse.statusCode)")
+            throw CoreBridgeError.coreFailure("服务器返回 \(httpResponse.statusCode)")
         }
         return data
     }
@@ -2104,26 +2112,56 @@ public final class AppStore {
         subscriptionWarningBoard.dismiss(report)
     }
 
-    /// Dismisses the report of the source `sourceID`.
-    public func clearSubscriptionWarningReports(sourceID: String) {
-        subscriptionWarningBoard.dismiss(sourceID: sourceID)
-    }
-
-    /// Dismisses every source's report.
-    public func clearAllSubscriptionWarningReports() {
-        subscriptionWarningBoard.dismissAll()
-    }
-
     public func clearSubscriptionNotes() {
         lastSubscriptionNotes = nil
     }
 
+    /// A failure says which source: "刷新「速云机场」失败：服务器返回 404" (`XDialCopy.refreshFailed`),
+    /// two sources failing at once must not read alike.
     @discardableResult
     public func refreshSubscription(
         sourceID: String,
         content: Data? = nil
     ) async throws -> SubscriptionRefreshResult {
-        try await performSubscriptionRefresh(sourceID: sourceID, content: content, isAutomatic: false)
+        do {
+            return try await performSubscriptionRefresh(sourceID: sourceID, content: content, isAutomatic: false)
+        } catch {
+            throw refreshFailure(error, sourceID: sourceID)
+        }
+    }
+
+    /// `error` of a manual refresh with the source's name in front. Cancellation, and a source that
+    /// is gone (its own error says so), stay as they are.
+    private func refreshFailure(_ error: Error, sourceID: String) -> Error {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled {
+            return error
+        }
+        guard let name = library.sources.first(where: { $0.id == sourceID })?.name else {
+            return error
+        }
+        if case let CoreBridgeError.validationFailed(readable, raw) = error {
+            return CoreBridgeError.validationFailed(readable: XDialCopy.refreshFailed(sourceName: name, reason: readable), raw: raw)
+        }
+        return CoreBridgeError.coreFailure(XDialCopy.refreshFailed(sourceName: name, reason: Self.refreshFailureReason(error)))
+    }
+
+    /// Why a refresh failed, to follow "…失败：": "服务器返回 404", "无法连接服务器" (no full stop).
+    static func refreshFailureReason(_ error: Error) -> String {
+        var reason = SystemErrorText.describe(error).trimmingCharacters(in: .whitespacesAndNewlines)
+        while reason.hasSuffix("。") {
+            reason.removeLast()
+        }
+        return reason
+    }
+
+    /// "自动更新「速云机场」失败：服务器返回 404" while the last automatic update of the source failed,
+    /// `nil` otherwise. For places that do not show the source already (a banner, a menu).
+    public func subscriptionAutoUpdateFailure(sourceID: String) -> String? {
+        guard let reason = subscriptionAutoUpdateErrors[sourceID],
+              let name = library.sources.first(where: { $0.id == sourceID })?.name else {
+            return nil
+        }
+        return XDialCopy.autoUpdateFailed(sourceName: name, reason: reason)
     }
 
     /// - Parameter isAutomatic: a scheduled background refresh. It must stay out of the user's way:
@@ -2153,7 +2191,7 @@ public final class AppStore {
         } else if let urlString = source.url, let url = URL(string: urlString) {
             payloadData = try await downloadSubscription(from: url)
         } else {
-            throw CoreBridgeError.coreFailure("来源 \(source.name) 没有可下载的订阅地址")
+            throw CoreBridgeError.coreFailure("没有订阅链接")
         }
 
         let bridge = coreBridge
@@ -2201,8 +2239,11 @@ public final class AppStore {
             importWarningsBefore: source.importWarnings ?? [],
             clearsWhenEmpty: !isAutomatic
         )
-        // The result only, as for imports: warnings and notes are in their own banners.
-        lastNotice = isAutomatic ? "订阅「\(sourceName)」已自动更新" : "已刷新订阅「\(sourceName)」"
+        // The result, and for a refresh by hand how many warnings it brought: the prompt slot may be
+        // showing something else first (missing passwords). The warnings themselves, the notes and an
+        // automatic update's warnings are in their own prompts.
+        let warnings = isAutomatic || refreshed.warnings.isEmpty ? "" : "，有 \(refreshed.warnings.count) 条警告"
+        lastNotice = isAutomatic ? "订阅「\(sourceName)」已自动更新" : "已刷新订阅「\(sourceName)」" + warnings
         return refreshed
     }
 
@@ -2351,7 +2392,7 @@ public final class AppStore {
                 autoUpdateRetryNotBefore[sourceID] = now().addingTimeInterval(
                     Self.subscriptionAutoUpdateRetryDelay(failureCount: failures)
                 )
-                subscriptionAutoUpdateErrors[sourceID] = error.localizedDescription
+                subscriptionAutoUpdateErrors[sourceID] = Self.refreshFailureReason(error)
             }
         }
         return updated

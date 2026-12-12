@@ -11,7 +11,7 @@ final class XDialSharedRound5Tests: XCTestCase {
     private let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     private let otherKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
     private let thirdKey = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="
-    private let lostMessage = "请重新填写Peer 预共享密钥：之前保存的值已经不在钥匙串里"
+    private let lostMessage = "请重新填写Peer 预共享密钥"
 
     private func peer(_ server: String, port: UInt16 = 51820, psk: String?, publicKey: String? = nil) -> XDialWireGuardPeer {
         XDialWireGuardPeer(server: "\(server).example.com", serverPort: port, publicKey: publicKey ?? key,
@@ -84,7 +84,7 @@ final class XDialSharedRound5Tests: XCTestCase {
         XCTAssertEqual(psks(edit.line), ["a.example.com:51820:r-a", "b.example.com:51820:r-b"])
         XCTAssertEqual(edit.credentials, [:])
         XCTAssertEqual(messages(edit, stored: stored, in: library([original])),
-                       ["请重新填写第 1 个 Peer 的预共享密钥：之前保存的值已经不在钥匙串里"])
+                       ["请重新填写第 1 个 Peer 的预共享密钥"])
 
         // Round 6 (R3): public key AND server both new is a peer that REPLACED the old one, even in
         // place with as many peers: it inherits nothing, the old reference goes.

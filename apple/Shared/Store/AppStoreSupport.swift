@@ -64,35 +64,6 @@ public struct BootstrapFailure: Sendable, Hashable {
         (kind == .credentialsUnreadable && !isCredentialDataCorrupt) || kind == .other
     }
 
-    public var recoveryHint: String {
-        switch kind {
-        case .legacyMigration:
-            return "可以重试，或跳过旧库迁移用全新的配置库开始（旧库文件不会被改动）。"
-        case .libraryUnreadable:
-            return "可以重试，或把无法读取的配置库备份后重置为全新配置库。"
-        case .credentialsUnreadable:
-            if isCredentialDataCorrupt {
-                return "保存的密码和密钥数据已损坏，重试也读不出来。可以重置凭据后继续使用："
-                    + "线路、场景和规则都会保留，损坏的原始数据会另存一份，之后只需要给用到密码的线路重新填写。"
-            }
-            return Self.keychainUnavailableHint
-        case .other:
-            return "请稍后重试。"
-        }
-    }
-
-    /// What to do about a keychain that cannot be read right now, in the terms of the platform.
-    static var keychainUnavailableHint: String {
-        let keepsExisting = "为避免覆盖钥匙串中的现有凭据，不会用空凭据继续。"
-        #if os(macOS)
-        return "请确认登录钥匙串已解锁，并在系统询问时允许 XDial 访问，然后重试。" + keepsExisting
-        #elseif os(tvOS)
-        return "Apple TV 刚启动时钥匙串可能还不可用，请稍等片刻后重试；仍然不行请重启 Apple TV。" + keepsExisting
-        #else
-        return "设备重启后要先解锁一次才能读取钥匙串，请解锁设备后重试。" + keepsExisting
-        #endif
-    }
-
     static func classify(_ error: Error, whileLoadingCredentials: Bool) -> BootstrapFailure {
         // A system error that only spells out its type and code ("CryptoKit.CryptoKitError 错误 2")
         // reads as a sentence; the original goes to the system log.
@@ -306,14 +277,6 @@ struct SubscriptionWarningBoard: Sendable, Hashable {
             reports[index].warnings = left
         }
     }
-
-    mutating func dismiss(sourceID: String) {
-        reports.removeAll { $0.sourceID == sourceID }
-    }
-
-    mutating func dismissAll() {
-        reports.removeAll()
-    }
 }
 
 /// What a subscription import / refresh did, for information only (`AppStore.lastSubscriptionNotes`).
@@ -333,13 +296,6 @@ public struct SubscriptionNotesReport: Sendable, Hashable {
 }
 
 public enum WarningListFormatter {
-    /// "；另有 M 条提示" for the notes of an import / refresh (never counted with the warnings). Empty
-    /// when there are none. The store's own completion notices no longer use it (they tell the
-    /// result only, the notes have a banner of their own); kept for hosts that word notes this way.
-    public static func notesSuffix(_ notes: [String]) -> String {
-        notes.isEmpty ? "" : "；另有 \(notes.count) 条提示"
-    }
-
     /// First two warnings, plus "等共 N 条警告" when more were produced. `nil` when there are none.
     public static func summary(_ warnings: [String], previewCount: Int = 2) -> String? {
         guard !warnings.isEmpty else {
