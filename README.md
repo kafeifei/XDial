@@ -1,14 +1,28 @@
 # XDial
 
-macOS、iOS 与 tvOS 同构的网络场景分流工具。底层仅依赖上游 `sing-box`（含 `experimental/libbox`）与 Apple 原生 `NEPacketTunnelProvider`，零补丁、零 root 守护进程。
+XDial 按场景分流网络请求，提供 macOS、iOS、tvOS 客户端和 Android 预览版。导入订阅或配置文件后，可以按规则直连、阻断或走指定线路，也可以让线路组自动测速选线。
+
+各端共用 Go 核心，网络引擎只用上游 `sing-box`（含 `experimental/libbox`），不打补丁。Apple 端通过 `NEPacketTunnelProvider` 接管流量，Android 端使用系统 `VpnService`，均无需 root 守护进程。
+
+[Mac 升级与退回](#mac-从-0912-升级和退回) · [Android 安装、回退与配置导入](android/README.md) · [构建与测试](#快速开始)
 
 ## 特性
 
-- **场景驱动分流**：来源（Source）、线路（Line）、线路组（LineGroup）、规则集（RuleSet）与场景（Scenario）正交解耦；同一套规则语义与编译核心贯穿 macOS 菜单栏、iOS、tvOS 与 CLI。
-- **企业与组网原生合一**：直接内置上游 `sing-box` 的 `openconnect`（Cisco AnyConnect，含密码、TOTP 与 SSO 网页登录）与 `tailscale`（登录、Exit Node、子网路由、MagicDNS 短域名）端点。
-- **严格防泄漏 DNS**：按“内网端点优先 → 场景规则同源映射 → 兜底出口对齐”三层顺序生成 DNS 与路由配置，杜绝物理网卡明文 DNS 泄漏。
-- **AI 友好的 CLI**：`xdial` 全命令支持 `--json`、`xdial schema` 自描述、离线配置编译校验与 `xdial explain <file> <域名|IP|URL>` 规则归因。
-- **平滑承接旧版**：首次启动支持只读解密导入旧版 `~/.xdial/configuration/profiles.enc` 配置库与凭据，不影响现有安装。
+- **场景与规则**　一个来源可以导入多条线路。场景按顺序匹配规则集，把请求交给指定线路或线路组。未匹配的请求走场景的兜底出口。Mac 上可直接从菜单栏切换场景和线路。
+- **DNS 与路由**　两者由同一套场景规则生成。内网域名优先交给相应的 AnyConnect 或 Tailscale 端点解析。直连域名用本地 DNS，阻断域名拒绝解析。兜底出口为代理时，默认通过该出口做加密 DNS 查询。
+- **企业网络**　XDial 通过 OpenConnect 连接 Cisco AnyConnect 网关。Apple 端支持密码和动态口令（TOTP）。需要 SSO 网页登录时，macOS 和 iOS 可在应用内完成，tvOS 需借助其他设备。Android 预览版支持密码和网关表单，暂不支持企业网关的网页登录。
+- **Tailscale**　可使用登录链接或认证密钥，支持出口节点、子网路由和 MagicDNS 短域名。
+- **命令行**　`xdial` 可离线编译、校验配置，用 `xdial explain` 查看目标会走哪条规则，也可控制本机的 Mac 应用。所有命令支持 `--json`，用 `xdial schema` 查看完整参数。
+
+Android 11 模拟器上已用实际请求核对直连、阻断、代理分流、手动切换和自动选线。Android 16 模拟器上已验证第二版覆盖升级、回退和再次升级，以及 AnyTLS 连接和 Wi-Fi 与移动网络之间的切换。企业网关认证和内网 DNS 仍需在相应网络环境中验证。
+
+## Mac 从 0.9.12 升级和退回
+
+先留好旧版安装包。双击下载目录里解压的新版 XDial，点「覆盖安装」。让安装程序在替换前关闭旧版网络服务。直接拖进「应用程序」会跳过这一步。
+
+首次启动且没有新版配置库时，新版会只读导入旧版 `~/.xdial/configuration/profiles.enc` 配置库与凭据。两版各自保存，修改不会互相同步。旧版使用「仅 SOCKS5」模式时，若本机代理端口与线路配置不冲突，新版会保留该端口。连接新版还会接管系统流量。
+
+要退回时，在新版「诊断与设置」里展开「系统扩展」，点「准备退回旧版」。等提示可以覆盖后退出，在访达中把旧版 XDial.app 拖到「应用程序」并替换，再打开旧版。按系统提示批准网络扩展和代理设置。如果提示需要重启，先重启再检查。直接打开旧版安装包可能会被它的降级保护拦下。
 
 ## 目录结构
 
@@ -16,11 +30,12 @@ macOS、iOS 与 tvOS 同构的网络场景分流工具。底层仅依赖上游 `
 - `core/compiler`：场景到 `sing-box` v1.14+ 标准配置的同源编译、`explain` 规则归因与实例级校验
 - `core/subscription`：Clash YAML、Surge 配置、URI/Base64 订阅解析与增量刷新合并
 - `core/legacy`：旧版 `~/.xdial/configuration/profiles.enc` 只读解密迁移
-- `core/xdialbox`：桥接 `experimental/libbox` 与 Go 核心导出为 `build/frameworks/<platform>/Libbox.xcframework`
+- `core/xdialbox`：将 Go 核心与 `experimental/libbox` 一起导出为 Apple 端的 `Libbox.xcframework` 或 Android 端的 `libbox.aar`
 - `cmd/xdial`：CLI 工具（全命令支持 `--json` 与 `schema` 自描述）
 - `apple/Shared`：三端共享 Swift 6 模型、存储、钥匙串、隧道控制、状态流与通用 UI 组件
 - `apple/TunnelExtension`：三端共用的 `NEPacketTunnelProvider` 与 `LibboxPlatformInterface`
 - `apple/macos`、`apple/ios`、`apple/tvos`：各端宿主应用与 `xcodegen` 工程定义
+- `android/app`：Android 界面、加密配置存储及系统 VPN 服务
 
 ## 快速开始
 
@@ -36,16 +51,18 @@ make test-macos
 make cli
 ./build/xdial schema --json
 
-# 单独编译各端 Libbox.xcframework
+# 单独编译 Apple 各端 Libbox.xcframework
 make xcframework-macos
 make xcframework-ios
 make xcframework-tvos
 
-# 生成工程并编译三端应用（产物位于 build/）
+# 生成工程并编译 Apple 三端应用（产物位于 build/）
 make build-macos
 make build-ios
 make build-tvos
 ```
+
+Android 单独构建。按 [Android 构建说明](android/README.md#构建) 准备工具，在仓库根目录运行 `./android/build.sh`，签名 APK 输出到 `build/android/`。
 
 ## 命令行（`xdial`）
 
@@ -64,7 +81,7 @@ make build-tvos
 | `xdial sub import <library-file> <文件或URL> [--credentials-out <file>]` | 把订阅合并进配置库 JSON；凭据**明文**只写进 `--credentials-out` 指定的 0600 文件，不带该参数时凭据不会保存 |
 | `xdial import-legacy [--output <file>] [--credentials-out <file>] [--sync-keychain] [--dry-run]` | 只读迁移旧版配置库；不带任何输出参数时只是预览 |
 
-在线命令（经控制 socket 调用正在运行的 App）：
+在线命令通过本机控制接口与 Mac 应用通信。
 
 | 命令 | 作用 |
 |---|---|

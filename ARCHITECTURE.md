@@ -2,7 +2,7 @@
 
 ## 1. 目标与边界
 
-**XDial 负责表达场景模型与原生交互；上游 `sing-box`（含 `experimental/libbox`）独占隧道、DNS、规则匹配、出口连接与实时状态流；Apple `NetworkExtension` 独占虚拟网卡与系统 DNS 生命周期。**
+**XDial 负责表达场景模型与原生交互。上游 `sing-box`（含 `experimental/libbox`）负责隧道、DNS、规则匹配、出口连接与实时状态流。虚拟网卡与系统 DNS 生命周期由 Apple `NetworkExtension` 或 Android `VpnService` 管理。**
 
 | 层 | 职责 | 明确不做 |
 |---|---|---|
@@ -10,6 +10,7 @@
 | `core/compiler` | 按活动场景求最小有效依赖闭包，注入凭据后同源生成 `sing-box` v1.14+ 标准 JSON 配置，并提供 `explain` 归因与 `sing-box` 实例级校验 | 不自建运行时状态机、不手写 `.srs` 二进制解析器 |
 | `core/subscription` & `core/legacy` | 解析 Clash / Surge / URI 订阅并支持保序保选择刷新（保留用户停用的节点与用户改过的节点名称；线路的其余字段（服务器、端口、凭据、TLS、传输、前置代理、附加参数）以订阅为准，刷新时覆盖本机修改，三端编辑订阅线路时如实提示；新节点增量追加进订阅自带的静态组；重复导入同一来源只补缺、不覆盖用户改过的组与场景，用户删掉的自带场景不重建、其规则集原样保留；已有来源的 ID 原样沿用、绝不截断；从旧库迁移来的订阅线路与组使用与直接导入相同的稳定 ID，早先已迁移的库在刷新时按“名称 + 类型”把旧 ID 对应到稳定 ID 并改写全部引用（名称对不上时再按“类型 + 服务器 + 端口 + 传输/TLS 等身份字段”唯一补配，补配结果作为警告请用户核对），停用状态与用户改过的组成员都保留；订阅里同名节点不止一个时按节点本身配对（先严格比对服务器、端口、身份字段与密钥，再依次只比服务器 + 端口、只比显式身份字段、只比密钥摘要，每轮只认唯一对应，不看排列位置），用户的名字、停用状态与引用跟着节点本身走，配不上的新节点不继承任何旧状态、旧节点按移除处理并警告；选择型线路组原选中的节点被移除或停用时警告改选结果（每组每次刷新只报一条“原选中 → 最终选中”）；线路的前置代理在订阅里消失或目标不可用时取消前置代理并警告（只在这次刷新让它从有到无时报一次；目标只是暂时停用时说明启用目标后下次刷新订阅（没有链接的来源为用同一个来源名称再次导入）会恢复）；其他来源的线路只在目标被这次合并弄得不可用时才取消前置代理，用户事先停用的目标原样保留，除非合并让这条线路变得能被场景用到；SOCKS 节点带 TLS 时按明文 SOCKS 导入、不写 TLS 设置；Clash `tfo` / `mptcp`、Surge `tfo` 导入为 `tcp_fast_open` / `tcp_multi_path`，显式 `udp: false`（及 Surge `udp-relay=false`）导入为只走 TCP；导入时生成的内联规则集命名为“来源名 · 出口名”（如“机场 A · 直连”，同一出口多段时依次加“ 2”“ 3”），刷新或再次导入时把与旧格式“订阅规则 -> X (#n)”一字不差的旧名换成新名，用户改过的名字不动；导入警告用对象名称而非内部 ID，需要用户注意的警告与“已更新 / 已加入新节点”之类的说明分开返回（`warnings` / `notes`）；刷新只清理本来源造成的失效引用）；支持 Hysteria2 端口跳跃（`server_ports` / `hop_interval`），上游不支持的参数（如 WireGuard `dns-server`、TUIC 端口跳跃）点名警告；支持 Clash `dialer-proxy` / Surge `underlying-proxy` 链式代理（映射为 `extra.detour`）与 Mihomo `include-all` / `filter` / `exclude-filter` 分组；导入时用 `sing-box` 引擎实例探测，把引擎不接受的节点停用并给出原因，不让单个坏节点拖垮整个场景，节点全部被停用时给出排在最前的总括警告；只读解密迁移旧 `~/.xdial/configuration/profiles.enc`，迁移时同样先用引擎实例探测停用坏线路，编译不过的线路/规则/场景再逐级降级（实例级校验），全部记入迁移报告 | 不回写或删除旧版配置文件与旧钥匙串项；不导入引擎无法表达的传输方式（跳过并警告） |
 | `apple/TunnelExtension` | 三端共用一份 `NEPacketTunnelProvider`，桥接 `NEPacketTunnelNetworkSettings`、`NWPathMonitor` 与 `LibboxCommandServer` | 不使用 `NETransparentProxyProvider`、不调 `scutil`、不拆分子进程 |
+| `android/app` | `ProfileStore` 通过 `core/xdialbox` 校验和编译场景，使用 Android Keystore 与 AES-GCM 原子保存配置、凭据和当前选择。`TunnelService` 把系统 VPN 接口交给 libbox，`Underlay` 跟踪物理网络。切换组成员和测速走 libbox 命令通道 | 不另写分流、DNS 或协议实现。Tailscale 预登录不接管设备流量 |
 | `apple/Shared` & 各端 App | 管理配置库与钥匙串凭据，经 `NETunnelProviderManager` 控制连接，经 `LibboxCommandClient` 订阅实时流量、组选线、测速、Tailscale 与 OpenConnect 认证挑战；`AppStore` 负责“已保存 / 已应用”对账、订阅自动更新调度与加载失败恢复，`NetworkRecoveryCoordinator` 负责掉线后的有限退避重连、睡眠唤醒与物理 IPv6 变化 | 不在 Swift 侧重复实现路由匹配与配置编译；运行指纹由 Go 编译器产出，Swift 只做比对 |
 | `cmd/xdial` | 离线直接调用 `core/*`（校验、编译、解释、订阅预览、旧库迁移），只读写用户指定的明文 JSON 文件；在线经宿主控制 socket 查询状态、切换场景/节点、触发测速、输出结构化日志，并通过 `library export / import` 与宿主的加密配置库互通 | 不引入独立 root 守护进程；不直接读写宿主的 `library.enc` |
 
@@ -57,6 +58,8 @@
 
 ## 4. 跨端进程与控制协议
 
+Android 将同一版上游 libbox 和 `core/xdialbox` 绑定到一个 AAR，界面与 VPN 服务运行在同一应用进程。选择全局出口时，只在编译副本里建立临时场景。编辑、刷新或删除配置时，先检查当前场景的规则和兜底出口，防止所用线路停用后线路组自动改走直连。第一版和第二版沿用相同的密钥别名和加密文件格式。第一版没有记录导入来源与组、场景的归属关系，升级后仅恢复可由来源标识和生成规则验证的归属。
+
 ### 4.1 扩展与宿主通信及冷启动信封
 - **冷启动加密信封（`TunnelEnvelopeStore`）**：`PacketTunnelProvider` 与宿主 App 共享 `TunnelStartEnvelope`（AES-256-GCM 加密，AAD 为 `"XDial Tunnel Start Envelope v3"`）。iOS / tvOS 宿主在启动隧道前将配置写入 App Group 容器内的 `tunnel-envelope.enc`（密钥存于钥匙串 `com.kafeifei.xdial.v3.tunnel-envelope`）；三端扩展启动或重载成功后均在扩展私有工作目录保存一份本地密封快照 `last_envelope.enc`（密钥 `.tunnel-local.key`），供用户从系统设置里直接开启 VPN、或系统重新拉起扩展时冷启动使用（XDial 不配置 On-Demand 规则）。扩展按“启动参数 → 共享信封与本地快照取较新者（macOS 只有本地快照）”取配置。断开状态下配置库有变化时，iOS / tvOS 宿主会刷新共享信封；若新配置编译不过，则撤回共享信封并在共享容器里留下撤回标记（`tunnel-envelope.enc.withdrawn`），扩展冷启动时发现所有可用快照都早于撤回时间就拒绝启动并报明确原因，不让系统用过期的配置和凭据起隧道（macOS 扩展的本地快照宿主无法撤回，属已知限制）。
 - **统一环回控制通道（`LibboxCommandServer`）**：扩展启动时优先通过 `LibboxAvailablePort` 在 `127.0.0.1` 分配临时端口并生成 32 位随机密钥 `LibboxRandomHex(32)`（macOS 强制要求环回端口分配成功；iOS / tvOS 若端口分配不可用则回落监听 App Group `BasePath/command.sock`）。宿主 App 通过内核鉴权的 `sendProviderMessage(.handshake)` 获取端口与密钥后，由 `LibboxCommandClient` 订阅实时流量、组状态、日志、Tailscale 状态与 OpenConnect 认证挑战。
@@ -86,6 +89,7 @@
   - **iOS**：`com.kafeifei.xdial.ios`（隧道扩展 `com.kafeifei.xdial.ios.tunnel`，App Group `group.com.kafeifei.xdial.ios`）。
   - **tvOS**：`com.kafeifei.xdialtv`（隧道扩展 `com.kafeifei.xdialtv.tunnel`，App Group `group.com.kafeifei.xdialtv`）。
 - **旧库只读迁移**：首次启动若新配置库不存在且检测到 `~/.xdial/configuration/profiles.enc`，从用户钥匙串读取 `com.kafeifei.xdial.configuration`（account `profile-library-key-v1`）以 AES-256-GCM（AAD `"XDial Profile Library v1"`）只读解密并转换为新配置库与凭据项；旧文件与旧钥匙串项保持原样不写回、不删除。迁移报告（计数与全部警告 / 跳过项，不含密钥）落盘在配置库旁，每次启动都能查看，直到用户确认关闭。
+- **macOS 正式版覆盖与退回** 从下载目录启动 v3 覆盖 0.9.12 时，安装器校验签名并暂存新版，调用旧版清理其网络配置和后台服务，再原子替换应用。首次迁移沿用更新通道和已启用且无冲突的本机代理端口，此后两版配置独立保存。「准备退回旧版」暂停扩展自动激活，断开并移除 v3 的 VPN 配置，确认新版扩展不再阻碍退回后才提示退出。用访达换回旧版后，旧版继续读取原库。
 - **存储位置**：macOS 在 `~/.xdial/v3/`；iOS 在 App Group 容器根目录；tvOS 真机上容器根目录不可写，统一放在 `<App Group 容器>/Library/Caches`（与上游 `sing-box-for-apple` 一致）。tvOS 的缓存目录可能在存储紧张时被系统清理，因此每次保存后把加密的配置库压缩镜像到钥匙串（上限 1 MiB，写失败不影响保存但会在界面提示），启动时发现库文件不在而镜像在就自动恢复；扩展工作目录（规则集缓存、Tailscale 登录状态）同在缓存目录下，被清理后需要重新下载 / 重新登录，这是平台限制。tvOS 的命令通道只用环回 TCP 端口（缓存目录下的 unix socket 路径超出系统长度上限）。三端配置库各自独立，彼此之间没有同步或导入通道，界面上不会让用户去别的设备修改本机的配置。
 
 ### 4.4 宿主生命周期、恢复与后台任务
