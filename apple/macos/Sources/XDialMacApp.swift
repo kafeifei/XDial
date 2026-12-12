@@ -186,7 +186,7 @@ public final class LibraryRecoveryModel {
                 followMissingCredentials()
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 
@@ -313,7 +313,7 @@ struct CredentialResetFollowUp: Equatable {
     }
 
     var backupNote: String {
-        "原数据另存为钥匙串条目「\(backupAccount)」。"
+        AppStore.unreadableCredentialsBackupNote() + "。"
     }
 }
 

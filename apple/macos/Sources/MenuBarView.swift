@@ -258,12 +258,14 @@ public struct MenuBarView: View {
                     HStack(spacing: 6) {
                         Text(BuildIdentity.tunnelDisplayName)
                             .font(.headline)
-                        Text(BuildIdentity.isDevelopmentIdentity ? "Debug" : "v3")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.secondary)
+                        if BuildIdentity.isDevelopmentIdentity {
+                            Text("Debug")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     HStack(spacing: 6) {
                         Circle()
@@ -583,13 +585,6 @@ public struct MenuBarView: View {
                     .foregroundStyle(extensionInstaller.needsApprovalHint ? XDialTheme.connecting : .secondary)
                     .lineLimit(1)
                     .help(extensionInstaller.statusDetail)
-                Text("·")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                Text(BuildIdentity.versionDisplayString)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
                 Spacer()
                 Button("退出") {
                     MacHostTerminationPolicy.shared.markExplicitQuitRequested()
@@ -665,7 +660,7 @@ public struct MenuBarView: View {
     /// that is not an error worth showing.
     private func reportConnectFailure(_ error: Error) {
         guard !AppStoreError.isUserCancellation(error) else { return }
-        localActionError = error.localizedDescription
+        localActionError = SystemErrorText.describe(error)
     }
 
     private func togglePrimaryConnection() async {
@@ -729,7 +724,7 @@ public struct MenuBarView: View {
         do {
             try await store.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
         } catch {
-            localActionError = error.localizedDescription
+            localActionError = SystemErrorText.describe(error)
         }
     }
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 public struct TVRootView: View {
     @Bindable var store: AppStore
@@ -44,8 +45,8 @@ public struct TVRootView: View {
         } else {
             // 配置库还没加载成功：`store.library` 只是占位的默认库，
             // 连接、场景切换和所有编辑 / 导入入口都不能露出来。
-            TVLibraryGateView(store: store) { backupAccount, notice in
-                credentialReset = TVCredentialResetFollowUp(backupAccount: backupAccount, notice: notice)
+            TVLibraryGateView(store: store) { notice in
+                credentialReset = TVCredentialResetFollowUp(notice: notice)
             }
         }
     }
@@ -507,7 +508,7 @@ public struct TVRootView: View {
             try await store.switchScenario(scenario.id)
         } catch {
             guard !AppStoreError.isUserCancellation(error) else { return }
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -529,7 +530,7 @@ public struct TVRootView: View {
                 store.clearError()
                 presentDialogAfterCurrent(.deleteSource(source, impact: impact, force: true))
             } else {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
             }
         }
     }
@@ -548,7 +549,7 @@ public struct TVRootView: View {
         do {
             try store.deleteScenario(id: scenario.id)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -558,7 +559,7 @@ public struct TVRootView: View {
             try store.deleteLine(id: line.id)
         } catch {
             // 线路没有强制删除；被引用时错误信息里已写明是谁在用。
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -570,7 +571,7 @@ public struct TVRootView: View {
             try await store.reconnect()
         } catch {
             guard !AppStoreError.isUserCancellation(error) else { return }
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 }
@@ -580,8 +581,8 @@ public struct TVRootView: View {
 /// 配置库还没加载成功时的全屏界面：加载中显示进度，加载失败时给出原因与恢复办法。
 private struct TVLibraryGateView: View {
     let store: AppStore
-    /// 损坏的凭据重置成功后调用：备份条目名，以及 store 随之发出的通知（配置库没加载成功时为 nil）。
-    let onCredentialsReset: (_ backupAccount: String, _ notice: String?) -> Void
+    /// 损坏的凭据重置成功后调用，带上 store 随之发出的通知（配置库没加载成功时为 nil）。
+    let onCredentialsReset: (_ notice: String?) -> Void
 
     @State private var isWorking = false
     @State private var showsSkipMigrationConfirm = false
@@ -705,7 +706,7 @@ private struct TVLibraryGateView: View {
                     }
                     Button("取消", role: .cancel) {}
                 } message: {
-                    Text("钥匙串里保存的密码和密钥数据已损坏，重试也读不出来。\n来源、线路、线路组、场景和规则都会原样保留；所有保存的密码、密钥和令牌会被清空，用到它们的线路要重新填写才能连接。\n损坏的原始数据会先另存为钥匙串里的一份备份，不会直接丢弃。")
+                    Text("钥匙串里保存的密码和密钥数据已损坏，重试也读不出来。\n来源、线路、线路组、场景和规则都会原样保留；所有保存的密码、密钥和令牌会被清空，用到它们的线路要重新填写才能连接。\n损坏的原始数据会先另存一份备份，不会直接丢弃。")
                 }
             }
         }
@@ -774,11 +775,24 @@ private struct TVLibraryGateView: View {
         }
     }
 
+    /// 提示里只说原配置库另存了一份备份：电视上用户打不开备份所在的目录，文件名对用户没用，只记进系统日志。
+    /// 共享层成功后的默认通知带文件名，这里换成 tvOS 自己的说法（iOS、macOS 也各自换掉了那条通知）。
     private func backupAndReset() async {
+        var didBackUp = false
         await runRecovery {
-            try await store.backupUnreadableLibraryAndReset()
+            guard let backupURL = try await store.backupUnreadableLibraryAndReset() else { return }
+            didBackUp = true
+            Self.libraryLog.notice("Unreadable library set aside at \(backupURL.path, privacy: .public)")
+            if store.isBootstrapped {
+                store.postNotice("无法读取的配置库已另存一份备份，并已重置为全新配置库")
+            }
+        }
+        if didBackUp, store.bootstrapFailure != nil, recoveryError == nil {
+            attemptNote = "原配置库已另存一份备份，但新配置库仍未加载成功，原因见上。"
         }
     }
+
+    private static let libraryLog = Logger(subsystem: BuildIdentity.appBundleID, category: "library")
 
     /// 成功后配置库接着加载，本页随之消失；后续指引（备份存在哪、哪些线路要重填密码、怎么补）由根层交给
     /// 主界面常驻的卡片（`TVCredentialResetFollowUp`），不会被下一条通知盖掉。
@@ -787,12 +801,14 @@ private struct TVLibraryGateView: View {
         await runRecovery {
             backupAccount = try await store.resetUnreadableCredentials()
         }
-        // 空的备份名表示其实没有重置（数据刚好又读得出来了，或已经不在）。
-        if !backupAccount.isEmpty {
-            onCredentialsReset(backupAccount, store.isBootstrapped ? store.lastNotice : nil)
+        // 返回的是备份条目名，只用来判断有没有重置（空 = 其实没有重置：数据刚好又读得出来了，或已经不在）；
+        // 条目名不给用户看（共享层记在系统日志里），备份怎么说统一用 `unreadableCredentialsBackupNote()`。
+        let didReset = !backupAccount.isEmpty
+        if didReset {
+            onCredentialsReset(store.isBootstrapped ? store.lastNotice : nil)
         }
-        if store.bootstrapFailure != nil, !backupAccount.isEmpty, recoveryError == nil {
-            attemptNote = "已清除损坏的凭据（原数据另存为钥匙串条目「\(backupAccount)」），但配置库仍未加载成功，原因见上。"
+        if store.bootstrapFailure != nil, didReset, recoveryError == nil {
+            attemptNote = "已清除损坏的凭据（\(AppStore.unreadableCredentialsBackupNote())），但配置库仍未加载成功，原因见上。"
         }
     }
 
@@ -807,7 +823,7 @@ private struct TVLibraryGateView: View {
                 attemptNote = "操作已执行，但配置库仍未加载成功，原因见上。"
             }
         } catch {
-            recoveryError = error.localizedDescription
+            recoveryError = SystemErrorText.describe(error)
         }
         isWorking = false
     }
@@ -1184,8 +1200,6 @@ private func tvOpenConnectDetailText(_ endpoint: OpenConnectRuntimeSnapshot) -> 
 /// 损坏的凭据被重置之后的后续指引。常驻在各页的横幅区，直到用户点「知道了」或缺密码的线路都补齐（与 iOS 一致）；
 /// 线路列表与来源列表里另有逐条标记（`store.linesMissingCredentials`），不依赖这张卡片。
 private struct TVCredentialResetFollowUp: Equatable {
-    /// 损坏的原始数据另存成的钥匙串条目名。
-    let backupAccount: String
     /// store 随重置发出的那条通知：卡片在时不再重复显示，卡片收起时一并清掉。
     let notice: String?
 }
@@ -1404,7 +1418,7 @@ private struct TVSharedBannersView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("\(missing.count) 条线路需要重新填写密码或密钥")
                         .font(.callout.weight(.semibold))
-                    Text("钥匙串里损坏的凭据已清除，线路本身都还在。原数据另存为钥匙串条目「\(followUp.backupAccount)」。")
+                    Text("钥匙串里损坏的凭据已清除，线路本身都还在。\(AppStore.unreadableCredentialsBackupNote())。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     if !fillable.isEmpty {
@@ -1497,7 +1511,7 @@ private struct TVSharedBannersView: View {
         } catch {
             // 应用途中被用户主动断开不算错误。
             guard !AppStoreError.isUserCancellation(error) else { return }
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 }
@@ -2169,7 +2183,7 @@ private struct TVDashboardTabView: View {
         } catch {
             // 连接途中被用户自己断开 / 取消，不当成错误显示。
             guard !AppStoreError.isUserCancellation(error) else { return }
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -2181,7 +2195,7 @@ private struct TVDashboardTabView: View {
             try await store.reconnect()
         } catch {
             guard !AppStoreError.isUserCancellation(error) else { return }
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -2200,7 +2214,7 @@ private struct TVDashboardTabView: View {
         do {
             try store.selectScenario(scenario.id)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -2209,7 +2223,7 @@ private struct TVDashboardTabView: View {
         do {
             try await store.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -2218,7 +2232,7 @@ private struct TVDashboardTabView: View {
         do {
             try await store.triggerURLTest(groupTag: groupTag)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 }
@@ -2630,7 +2644,7 @@ private struct TVSubscriptionsTabView: View {
                             do {
                                 try store.selectScenario(scenario.id)
                             } catch {
-                                actionError = error.localizedDescription
+                                actionError = SystemErrorText.describe(error)
                             }
                         }
                         .buttonStyle(.bordered)
@@ -2826,7 +2840,7 @@ private struct TVSubscriptionsTabView: View {
                 subscriptionText = ""
             }
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -2835,7 +2849,7 @@ private struct TVSubscriptionsTabView: View {
         do {
             _ = try await store.refreshSubscription(sourceID: source.id)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -2935,7 +2949,7 @@ private struct TVDiagnosticsTabView: View {
                                 do {
                                     try store.updateSettings { $0.normalizedIPv6Mode = next }
                                 } catch {
-                                    actionError = error.localizedDescription
+                                    actionError = SystemErrorText.describe(error)
                                 }
                             }
                         )) {
@@ -3126,7 +3140,7 @@ private struct TVDiagnosticsTabView: View {
                 store.postNotice("远端加密 DNS 设置已保存。")
             }
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 }
@@ -3134,7 +3148,7 @@ private struct TVDiagnosticsTabView: View {
 // MARK: - Supporting tvOS Sheets & Pickers
 
 /// 电视端的对象 ID 都是自动生成的，用户没法自己换一个；撞上已有对象时请他重试（会重新生成）。
-private let tvObjectIDConflictMessage = "自动生成的 ID 与已有对象冲突，没有保存任何内容。请再点一次重试。"
+private let tvObjectIDConflictMessage = "保存时刚好和已有的对象冲突，没有保存任何内容。请再点一次重试。"
 
 /// 电视上做不到的事。三台设备的配置库互不同步，所以只说「本机不能」，不指去别的设备；办法只写电视上做得到的。
 private let tvCannotEnableLine = "本机不能启用线路"
@@ -3877,11 +3891,11 @@ private struct TVNewScenarioSheet: View {
             if case .objectIDConflict = error {
                 errorMessage = tvObjectIDConflictMessage
             } else {
-                errorMessage = error.localizedDescription
+                errorMessage = SystemErrorText.describe(error)
             }
             return
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
             return
         }
         if setAsActive {
@@ -4235,7 +4249,7 @@ private struct TVScenarioEditorSheet: View {
                     try store.deleteScenario(id: initialScenario.id)
                     close()
                 } catch {
-                    feedback = Feedback(place: .delete, message: error.localizedDescription)
+                    feedback = Feedback(place: .delete, message: SystemErrorText.describe(error))
                 }
             }
             Button("取消", role: .cancel) {}
@@ -4439,7 +4453,7 @@ private struct TVScenarioEditorSheet: View {
             try store.upsertScenario(candidate)
             return true
         } catch {
-            feedback = Feedback(place: place, message: error.localizedDescription)
+            feedback = Feedback(place: place, message: SystemErrorText.describe(error))
             return false
         }
     }
@@ -4522,7 +4536,7 @@ private struct TVScenarioEditorSheet: View {
                 feedback = Feedback(place: .settings, message: "名称和兜底出口已保存。" + applyHint, style: .success)
             }
         } catch {
-            feedback = Feedback(place: .settings, message: error.localizedDescription)
+            feedback = Feedback(place: .settings, message: SystemErrorText.describe(error))
         }
     }
 }
@@ -5592,7 +5606,7 @@ private struct TVNewLineSheet: View {
                     } else if isDeletedElsewhere {
                         Section {
                             Label(
-                                "这条线路已在别处被删除。点保存将另存为一条新的手动线路（新的 ID，密码等凭据复制一份，不再属于原来的来源）；不需要了就返回放弃。",
+                                "这条线路已在别处被删除。点保存将另存为一条新的手动线路（密码等凭据复制一份，不再属于原来的来源）；不需要了就返回放弃。",
                                 systemImage: "exclamationmark.triangle"
                             )
                             .font(.callout)
@@ -6084,11 +6098,11 @@ private struct TVNewLineSheet: View {
             if case .objectIDConflict = error {
                 errorMessage = tvObjectIDConflictMessage
             } else {
-                errorMessage = error.localizedDescription
+                errorMessage = SystemErrorText.describe(error)
             }
             return false
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
             return false
         }
 
@@ -6137,11 +6151,11 @@ private struct TVNewLineSheet: View {
                 // 另存的新 ID 刚好被占了：再点一次会重新生成。
                 errorMessage = tvObjectIDConflictMessage
             } else {
-                errorMessage = error.localizedDescription
+                errorMessage = SystemErrorText.describe(error)
             }
             return false
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
             return false
         }
 

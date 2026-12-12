@@ -260,7 +260,7 @@ struct IOSConfigView: View {
                                 do {
                                     _ = try await store.refreshSubscription(sourceID: source.id)
                                 } catch {
-                                    actionError = error.localizedDescription
+                                    actionError = SystemErrorText.describe(error)
                                 }
                             }
                         }
@@ -587,7 +587,7 @@ struct IOSConfigView: View {
             try store.createScenario(sc)
             actionError = nil
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -619,11 +619,11 @@ struct IOSConfigView: View {
                         data: data
                     )
                 } catch {
-                    actionError = "读取文件失败：\(error.localizedDescription)"
+                    actionError = "读取文件失败：\(SystemErrorText.describe(error))"
                 }
             }
         case .failure(let error):
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -736,7 +736,7 @@ struct IOSConfigView: View {
             }
         } catch {
             guard !isFollowUp, let impact = AppStoreError.blockedDeletionImpact(from: error) else {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
                 return
             }
             // The library changed between the preview and the confirmation (subscription refresh, another
@@ -1463,7 +1463,7 @@ private struct IOSScenarioEditorView: View {
             try store.deleteScenario(id: scenarioID)
             close()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
             showSaveFailure = true
         }
     }
@@ -1508,7 +1508,7 @@ private struct IOSScenarioEditorView: View {
                 ? "场景已保存。当前连接仍在用旧配置，点底部「立即应用」后生效。"
                 : "场景已保存"
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
             showSaveFailure = true
         }
     }
@@ -1635,7 +1635,6 @@ private struct IOSSourceEditorSheet: View {
                     IOSUpdatedElsewhereNotice(subject: "这个来源", example: nil, onLoadLatest: loadLatest)
                 }
                 Section {
-                    LabeledContent("来源 ID", value: source.id)
                     LabeledContent(
                         "类型",
                         value: XDialConstants.sourceKindDisplayName(Self.resolvedKind(shown.kind, hasURL: hasURL), hasURL: hasURL)
@@ -1837,7 +1836,7 @@ private struct IOSSourceEditorSheet: View {
             try store.upsertSource(updated)
             close()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 }
@@ -2072,7 +2071,7 @@ private struct IOSSubscriptionImportSheet: View {
             isClosing = true
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 }
@@ -2095,7 +2094,6 @@ private struct IOSLineEditorSheet: View {
     @State private var loadedPeerSignatures: [XDialEditorReload.PeerSignature]
     @Environment(\.dismiss) private var dismiss
 
-    @State private var id: String
     @State private var name: String
     @State private var type: String
     @State private var enabled: Bool
@@ -2369,7 +2367,7 @@ private struct IOSLineEditorSheet: View {
     /// Every input of the form (secrets included), as a fresh form shows a line: what "unsaved" is measured against,
     /// and what tells that the library's copy of the line changed under the form (`libraryUpdate`).
     private struct FormValues: Equatable {
-        var id = "", name = "", type = "", server = "", serverPortText = "", username = "", secretInput = ""
+        var name = "", type = "", server = "", serverPortText = "", username = "", secretInput = ""
         var uuid = "", method = "", flow = ""
         var tlsServerName = "", utlsFingerprint = "", transportType = "", transportPath = "", transportServiceName = ""
         var ocFlavor = "", ocAuthGroup = "", ocTokenMode = "", ocDomainsText = "", totpSecretInput = "", ocCookieInput = ""
@@ -2384,7 +2382,7 @@ private struct IOSLineEditorSheet: View {
     /// Each text input of `FormValues` with its state.
     private static var textInputs: [(WritableKeyPath<FormValues, String>, ReferenceWritableKeyPath<IOSLineEditorSheet, String>)] {
         [
-            (\.id, \.id), (\.name, \.name), (\.type, \.type), (\.server, \.server),
+            (\.name, \.name), (\.type, \.type), (\.server, \.server),
             (\.serverPortText, \.serverPortText), (\.username, \.username), (\.secretInput, \.secretInput),
             (\.uuid, \.uuid), (\.method, \.method), (\.flow, \.flow), (\.tlsServerName, \.tlsServerName),
             (\.utlsFingerprint, \.utlsFingerprint), (\.transportType, \.transportType),
@@ -2414,7 +2412,6 @@ private struct IOSLineEditorSheet: View {
     private static func formValues(for line: XDialLine?, credentials: [String: String]) -> FormValues {
         var form = FormValues()
         let initialType = line?.type ?? XDialConstants.lineTypeVLESS
-        form.id = line?.id ?? ""
         form.name = line?.name ?? ""
         form.type = initialType
         form.enabled = line?.enabled ?? true
@@ -2476,7 +2473,6 @@ private struct IOSLineEditorSheet: View {
             initialValue: XDialEditorReload.otherPeerSignatures(of: existingLine, credentials: store.credentials)
         )
         let form = Self.formValues(for: existingLine, credentials: store.credentials)
-        _id = State(initialValue: form.id)
         _name = State(initialValue: form.name)
         _type = State(initialValue: form.type)
         _enabled = State(initialValue: form.enabled)
@@ -2534,7 +2530,7 @@ private struct IOSLineEditorSheet: View {
                 if existingLine != nil, currentLine == nil {
                     IOSDeletedElsewhereNotice(
                         kindName: "线路",
-                        message: "这条线路已经不在配置库里了（被订阅刷新或重新导入移除，或在别处删掉了）。保存时将另存为一条新的手动线路：换一个新的 ID，不再属于原来的来源，填写的内容和密码都会带过去。"
+                        message: "这条线路已经不在配置库里了（被订阅刷新或重新导入移除，或在别处删掉了）。保存时将另存为一条新的手动线路：不再属于原来的来源，填写的内容和密码都会带过去。"
                             + (openedWithLostSecrets ? "钥匙串里已经丢失的密码或密钥带不过去，仍要重新填写（可选的也可以点「不再使用」）。" : "")
                     )
                 } else if hasLibraryUpdate {
@@ -2570,13 +2566,9 @@ private struct IOSLineEditorSheet: View {
                 }
                 refreshNotesSection
                 Section("基本信息") {
-                    TextField(existingLine == nil ? "线路 ID（留空自动生成）" : "线路 ID", text: $id)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .disabled(existingLine != nil)
-                    IOSFieldProblemRows(problems: problems, fields: [.objectID])
                     TextField("显示名称", text: $name)
-                    IOSFieldProblemRows(problems: problems, fields: [.name])
+                    // A new line's ID comes from its name: what is wrong with it is fixed by another name.
+                    IOSFieldProblemRows(problems: problems, fields: [.objectID, .name])
                     Picker("协议", selection: $type) {
                         ForEach(Self.supportedLineTypes, id: \.self) { lineType in
                             Text(XDialConstants.lineTypeDisplayName(lineType)).tag(lineType)
@@ -3179,7 +3171,7 @@ private struct IOSLineEditorSheet: View {
             return XDialEditorInputs.messageAfterRefresh(lineRemoved: false, sourceName: after.sourceName)
         }
         return XDialEditorInputs.remedy(
-            for: currentLine ?? XDialLine(id: id, name: name, type: type),
+            for: currentLine ?? XDialLine(id: existingLine?.id ?? "", name: name, type: type),
             in: store.library,
             on: .iPhone
         ).message
@@ -3313,7 +3305,7 @@ private struct IOSLineEditorSheet: View {
                 lineAfterFormRefresh = (after, sourceName)
             } catch {
                 guard !isClosing else { return }
-                errorMessage = "刷新订阅「\(sourceName)」失败：\(error.localizedDescription)"
+                errorMessage = "刷新订阅「\(sourceName)」失败：\(SystemErrorText.describe(error))"
             }
         }
     }
@@ -4026,8 +4018,8 @@ private struct IOSLineEditorSheet: View {
                 }
             }
         } else {
-            // New line: an ID typed by the user is used as is (the shared rules check its form and that it is free);
-            // left empty, a free ID is derived from the name.
+            // New line: its ID derives from the final name, before anything else (the secret references are made
+            // from it, and the shared rules check the draft with it).
             line = XDialLine(id: newLineID(name: cleanName), name: cleanName, type: type)
         }
         line.name = cleanName
@@ -4053,10 +4045,10 @@ private struct IOSLineEditorSheet: View {
         return line
     }
 
-    /// The ID a new line is saved under: what was typed, or one derived from the name.
+    /// The ID a new line is saved under, derived from its name (the same name gives the same ID in the same library,
+    /// so the checked draft and the saved line agree). Never shown or typed on the iPhone.
     private func newLineID(name cleanName: String) -> String {
-        let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        return typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .line) : typedID
+        store.suggestedObjectID(basedOn: cleanName, kind: .line)
     }
 
     /// What goes to the keychain for a secret input: the trimmed text, except that an input still holding exactly
@@ -4391,7 +4383,6 @@ private struct IOSGroupEditorSheet: View {
     private var existingGroup: XDialLineGroup? { openedGroup }
     @Environment(\.dismiss) private var dismiss
 
-    @State private var id: String
     @State private var name: String
     @State private var mode: String
     @State private var members: [String]
@@ -4420,7 +4411,6 @@ private struct IOSGroupEditorSheet: View {
     @State private var isClosing = false
 
     private struct GroupForm: Equatable {
-        var id: String
         var name: String
         var mode: String
         var members: [String]
@@ -4433,7 +4423,7 @@ private struct IOSGroupEditorSheet: View {
 
     private var currentForm: GroupForm {
         GroupForm(
-            id: id, name: name, mode: mode, members: members, followSourceID: followSourceID,
+            name: name, mode: mode, members: members, followSourceID: followSourceID,
             selectedDefault: selectedDefault, testURL: testURL, interval: interval, toleranceText: toleranceText
         )
     }
@@ -4447,7 +4437,6 @@ private struct IOSGroupEditorSheet: View {
     private static func groupForm(for group: XDialLineGroup?) -> GroupForm {
         let isNew = group == nil
         return GroupForm(
-            id: group?.id ?? "",
             name: group?.name ?? "",
             mode: group?.mode ?? XDialConstants.groupModeSelector,
             members: uniqued(group?.members ?? []),
@@ -4464,7 +4453,6 @@ private struct IOSGroupEditorSheet: View {
         self.store = store
         _openedGroup = State(initialValue: existingGroup)
         let form = Self.groupForm(for: existingGroup)
-        _id = State(initialValue: form.id)
         _name = State(initialValue: form.name)
         _mode = State(initialValue: form.mode)
         _members = State(initialValue: form.members)
@@ -4550,14 +4538,13 @@ private struct IOSGroupEditorSheet: View {
         }
     }
 
-    /// The ID this group has (or, new, will get).
+    /// The ID this group has (or, new, will get: derived from its name, never shown or typed on the iPhone).
     private var groupID: String {
         if let existingGroup {
             return existingGroup.id
         }
-        let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .group) : typedID
+        return store.suggestedObjectID(basedOn: cleanName, kind: .group)
     }
 
     /// What the shared group rules say about `memberID` as a member of this group, on its own: a url-test group
@@ -4598,7 +4585,7 @@ private struct IOSGroupEditorSheet: View {
                 if existingGroup != nil, currentGroup == nil {
                     IOSDeletedElsewhereNotice(
                         kindName: "线路组",
-                        message: "这个线路组已经不在配置库里了（被订阅刷新移除，或在别处删掉了）。保存时将另存为一个新的线路组：按名称换一个未被占用的 ID，成员和设置都按现在填写的内容。"
+                        message: "这个线路组已经不在配置库里了（被订阅刷新移除，或在别处删掉了）。保存时将另存为一个新的线路组：成员和设置都按现在填写的内容。"
                     )
                 } else if hasLibraryUpdate {
                     IOSUpdatedElsewhereNotice(subject: "这个线路组", onLoadLatest: loadLatest)
@@ -4676,13 +4663,9 @@ private struct IOSGroupEditorSheet: View {
 
     private func infoSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("线路组信息") {
-            TextField(existingGroup == nil ? "组 ID（留空自动生成）" : "组 ID", text: $id)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(existingGroup != nil)
-            IOSFieldProblemRows(problems: problems, fields: [.objectID])
             TextField("名称", text: $name)
-            IOSFieldProblemRows(problems: problems, fields: [.name])
+            // A new group's ID comes from its name: what is wrong with it is fixed by another name.
+            IOSFieldProblemRows(problems: problems, fields: [.objectID, .name])
             Picker("模式", selection: $mode) {
                 if mode != XDialConstants.groupModeSelector && mode != XDialConstants.groupModeURLTest {
                     Text("\(XDialConstants.groupModeDisplayName(mode))（原值）").tag(mode)
@@ -5082,7 +5065,6 @@ private struct IOSRuleSetEditorSheet: View {
     private var existingRuleSet: XDialRuleSet? { openedRuleSet }
     @Environment(\.dismiss) private var dismiss
 
-    @State private var id: String
     @State private var name: String
     @State private var kind: String
     @State private var domainsText: String
@@ -5118,7 +5100,7 @@ private struct IOSRuleSetEditorSheet: View {
     /// Every input of the form, as a fresh form shows a rule set: what "unsaved" is measured against, and what tells
     /// that the library's copy changed under the form (`hasLibraryUpdate`).
     private struct RuleSetForm: Equatable {
-        var id = "", name = "", kind = "", domainsText = "", suffixesText = "", keywordsText = "", regexesText = ""
+        var name = "", kind = "", domainsText = "", suffixesText = "", keywordsText = "", regexesText = ""
         var ipCIDRsText = "", portsText = "", portRangesText = "", remoteURL = "", remoteFormat = ""
         var downloadDetour = "", updateInterval = ""
     }
@@ -5126,7 +5108,7 @@ private struct IOSRuleSetEditorSheet: View {
     /// Each input of `RuleSetForm` with its state.
     private static var inputs: [(WritableKeyPath<RuleSetForm, String>, ReferenceWritableKeyPath<IOSRuleSetEditorSheet, String>)] {
         [
-            (\.id, \.id), (\.name, \.name), (\.kind, \.kind), (\.domainsText, \.domainsText),
+            (\.name, \.name), (\.kind, \.kind), (\.domainsText, \.domainsText),
             (\.suffixesText, \.suffixesText), (\.keywordsText, \.keywordsText), (\.regexesText, \.regexesText),
             (\.ipCIDRsText, \.ipCIDRsText), (\.portsText, \.portsText), (\.portRangesText, \.portRangesText),
             (\.remoteURL, \.remoteURL), (\.remoteFormat, \.remoteFormat), (\.downloadDetour, \.downloadDetour),
@@ -5137,7 +5119,6 @@ private struct IOSRuleSetEditorSheet: View {
     /// What a fresh form shows for `ruleSet` (`nil`: a new rule set).
     private static func ruleSetForm(for ruleSet: XDialRuleSet?) -> RuleSetForm {
         RuleSetForm(
-            id: ruleSet?.id ?? "",
             name: ruleSet?.name ?? "",
             kind: ruleSet?.kind ?? XDialConstants.ruleSetInline,
             domainsText: (ruleSet?.domains ?? []).joined(separator: "\n"),
@@ -5218,7 +5199,6 @@ private struct IOSRuleSetEditorSheet: View {
         self.store = store
         _openedRuleSet = State(initialValue: existingRuleSet)
         let form = Self.ruleSetForm(for: existingRuleSet)
-        _id = State(initialValue: form.id)
         _name = State(initialValue: form.name)
         _kind = State(initialValue: form.kind)
         _domainsText = State(initialValue: form.domainsText)
@@ -5248,13 +5228,9 @@ private struct IOSRuleSetEditorSheet: View {
                     IOSReloadNotice(text: reloadNotice)
                 }
                 Section("规则集基本信息") {
-                    TextField(existingRuleSet == nil ? "规则集 ID（留空自动生成）" : "规则集 ID", text: $id)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .disabled(existingRuleSet != nil)
-                    IOSFieldProblemRows(problems: problems, fields: [.objectID])
                     TextField("名称", text: $name)
-                    IOSFieldProblemRows(problems: problems, fields: [.name])
+                    // A new rule set's ID comes from its name: what is wrong with it is fixed by another name.
+                    IOSFieldProblemRows(problems: problems, fields: [.objectID, .name])
                     Picker("类型", selection: $kind) {
                         Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetInline)).tag(XDialConstants.ruleSetInline)
                         Text(XDialConstants.ruleSetKindDisplayName(XDialConstants.ruleSetRemote)).tag(XDialConstants.ruleSetRemote)
@@ -5426,12 +5402,9 @@ private struct IOSRuleSetEditorSheet: View {
             }
             rs = opened
         } else {
-            // New rule set: a typed ID is used as is (the shared rules check it); empty derives a free one.
-            let typedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
-            rs = XDialRuleSet(
-                id: typedID.isEmpty ? store.suggestedObjectID(basedOn: cleanName, kind: .ruleSet) : typedID,
-                name: cleanName
-            )
+            // New rule set: its ID derives from the final name (never shown or typed on the iPhone), before the
+            // shared rules check the draft.
+            rs = XDialRuleSet(id: store.suggestedObjectID(basedOn: cleanName, kind: .ruleSet), name: cleanName)
         }
         rs.name = cleanName
         rs.kind = kind
@@ -6006,7 +5979,7 @@ private func editorSaveFailureMessage(_ error: Error, store: AppStore) -> String
             break
         }
     }
-    return error.localizedDescription
+    return SystemErrorText.describe(error)
 }
 
 private func formattedSourceUpdateTime(_ source: XDialSource) -> String? {

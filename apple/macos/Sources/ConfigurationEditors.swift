@@ -204,7 +204,7 @@ struct SubscriptionImportSheet: View {
             }
             close()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 
@@ -251,9 +251,6 @@ struct LineEditorSheet: View {
     @State private var isClosing = false
     @Environment(\.dismiss) private var dismiss
 
-    @State private var id: String
-    /// A new line's ID is derived from its name until the user types one of their own.
-    @State private var idFollowsName: Bool
     @State private var name: String
     @State private var type: String
     @State private var enabled: Bool
@@ -512,10 +509,6 @@ struct LineEditorSheet: View {
         _loadedPeerSignatures = State(initialValue: XDialEditorReload.otherPeerSignatures(of: existingLine, credentials: store.credentials))
         _openedSecretInput = State(initialValue: fields.secretInput)
         _exits = State(initialValue: ExitAvailabilityTable(library: store.library))
-        // A new line starts without an ID: it follows the name as that is typed, and one left empty is
-        // generated when saving. The store rejects a taken ID again when the line is created.
-        _id = State(initialValue: existingLine?.id ?? "")
-        _idFollowsName = State(initialValue: existingLine == nil)
         _name = State(initialValue: fields.name)
         _type = State(initialValue: fields.type)
         _enabled = State(initialValue: fields.enabled)
@@ -1348,24 +1341,8 @@ struct LineEditorSheet: View {
     @ViewBuilder
     private func basicSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("基本信息") {
-            if existingLine == nil {
-                TextField(
-                    "线路 ID",
-                    text: EditorNewObjectID.typedBinding(id: $id, followsName: $idFollowsName),
-                    prompt: Text(EditorNewObjectID.prompt)
-                )
-                .autocorrectionDisabled()
-            } else {
-                TextField("线路 ID", text: $id)
-                    .disabled(true)
-            }
-            EditorProblemCaption(problems, .objectID)
             TextField("显示名称", text: $name)
-                .onChange(of: name) { _, nextName in
-                    if existingLine == nil, idFollowsName {
-                        id = EditorNewObjectID.followingName(nextName, kind: .line, store: store)
-                    }
-                }
+                .help(existingLine.map { "线路 ID：\($0.id)" } ?? "")
             EditorProblemCaption(problems, .name)
             Picker("协议", selection: $type) {
                 ForEach(Self.supportedLineTypes, id: \.self) { lineType in
@@ -1380,11 +1357,6 @@ struct LineEditorSheet: View {
             }
             EditorProblemCaption(problems, .type)
             Toggle("启用该线路", isOn: $enabled)
-            if existingLine == nil {
-                Text(EditorNewObjectID.footnote)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -2584,7 +2556,7 @@ struct LineEditorSheet: View {
             }
             close()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 
@@ -2600,7 +2572,6 @@ struct LineEditorSheet: View {
     private func makeDraft() -> DraftResult {
         var inputProblems: [XDialEditorProblem] = []
         var redundant: Set<XDialEditorProblem> = []
-        let typedID = id.trimmed
         let cleanName = name.trimmed
         let cleanServer = server.trimmed
 
@@ -2629,10 +2600,8 @@ struct LineEditorSheet: View {
             line = XDialLine(id: existingLine.id, name: cleanName, sourceID: existingLine.sourceID, type: type)
             line.enabled = existingLine.enabled
         } else {
-            // A taken or malformed typed ID is reported by the shared rules (`isNew`), and refused again
-            // by `createLine`.
-            let newID = EditorNewObjectID.resolved(typed: typedID, name: cleanName, kind: .line, store: store)
-            line = XDialLine(id: newID, name: cleanName, type: type)
+            // The ID comes from the final name, before validation and the credential references use it.
+            line = XDialLine(id: store.suggestedObjectID(basedOn: cleanName, kind: .line), name: cleanName, type: type)
         }
         line.name = cleanName
         line.type = type
@@ -3074,9 +3043,6 @@ struct GroupEditorSheet: View {
     @State private var isClosing = false
     @Environment(\.dismiss) private var dismiss
 
-    @State private var id: String
-    /// A new group's ID is derived from its name until the user types one of their own.
-    @State private var idFollowsName: Bool
     @State private var name: String
     @State private var mode: String
     /// Explicit members in the order they are saved; a selector falls back to the first one.
@@ -3122,9 +3088,6 @@ struct GroupEditorSheet: View {
         let fields = Self.formFields(for: existingGroup)
         _loadedFields = State(initialValue: fields)
 
-        // A new group starts without an ID: it follows the name, and one left empty is generated on save.
-        _id = State(initialValue: existingGroup?.id ?? "")
-        _idFollowsName = State(initialValue: existingGroup == nil)
         _name = State(initialValue: fields.name)
         _mode = State(initialValue: fields.mode)
         _memberOrder = State(initialValue: fields.memberOrder)
@@ -3440,24 +3403,8 @@ struct GroupEditorSheet: View {
     @ViewBuilder
     private func infoSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("线路组信息") {
-            if existingGroup == nil {
-                TextField(
-                    "组 ID",
-                    text: EditorNewObjectID.typedBinding(id: $id, followsName: $idFollowsName),
-                    prompt: Text(EditorNewObjectID.prompt)
-                )
-                .autocorrectionDisabled()
-            } else {
-                TextField("组 ID", text: $id)
-                    .disabled(true)
-            }
-            EditorProblemCaption(problems, .objectID)
             TextField("名称", text: $name)
-                .onChange(of: name) { _, nextName in
-                    if existingGroup == nil, idFollowsName {
-                        id = EditorNewObjectID.followingName(nextName, kind: .group, store: store)
-                    }
-                }
+                .help(existingGroup.map { "线路组 ID：\($0.id)" } ?? "")
             EditorProblemCaption(problems, .name)
             // Set this way only by the user (a load sets `mode` directly): their own pick makes what
             // the load said about the mode it brought past.
@@ -3490,11 +3437,6 @@ struct GroupEditorSheet: View {
             if mode == XDialConstants.groupModeSelector {
                 defaultSelectedPicker
                 EditorProblemCaption(problems, .selected)
-            }
-            if existingGroup == nil {
-                Text(EditorNewObjectID.footnote)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -3707,9 +3649,7 @@ struct GroupEditorSheet: View {
         }
 
         let cleanName = name.trimmed
-        let newID = existingGroup == nil
-            ? EditorNewObjectID.resolved(typed: id.trimmed, name: cleanName, kind: .group, store: store)
-            : ""
+        let newID = existingGroup == nil ? store.suggestedObjectID(basedOn: cleanName, kind: .group) : ""
         let group = draftGroup(id: newID, name: cleanName, tolerance: tolerance)
 
         let write: SaveWrite
@@ -3774,7 +3714,7 @@ struct GroupEditorSheet: View {
             }
             close()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 
@@ -3805,9 +3745,6 @@ struct RuleSetEditorSheet: View {
     @State private var isClosing = false
     @Environment(\.dismiss) private var dismiss
 
-    @State private var id: String
-    /// A new rule set's ID is derived from its name until the user types one of their own.
-    @State private var idFollowsName: Bool
     @State private var name: String
     @State private var kind: String
     @State private var domainsText: String
@@ -3835,9 +3772,6 @@ struct RuleSetEditorSheet: View {
         _baseRuleSet = State(initialValue: existingRuleSet)
         let fields = Self.formFields(for: existingRuleSet)
         _loadedFields = State(initialValue: fields)
-        // A new rule set starts without an ID: it follows the name, and one left empty is generated on save.
-        _id = State(initialValue: existingRuleSet?.id ?? "")
-        _idFollowsName = State(initialValue: existingRuleSet == nil)
         _name = State(initialValue: fields.name)
         _kind = State(initialValue: fields.kind)
         _domainsText = State(initialValue: fields.domainsText)
@@ -4009,24 +3943,8 @@ struct RuleSetEditorSheet: View {
                     }
                 }
                 Section("规则集基本信息") {
-                    if existingRuleSet == nil {
-                        TextField(
-                            "规则集 ID",
-                            text: EditorNewObjectID.typedBinding(id: $id, followsName: $idFollowsName),
-                            prompt: Text(EditorNewObjectID.prompt)
-                        )
-                        .autocorrectionDisabled()
-                    } else {
-                        TextField("规则集 ID", text: $id)
-                            .disabled(true)
-                    }
-                    EditorProblemCaption(problems, .objectID)
                     TextField("名称", text: $name)
-                        .onChange(of: name) { _, nextName in
-                            if existingRuleSet == nil, idFollowsName {
-                                id = EditorNewObjectID.followingName(nextName, kind: .ruleSet, store: store)
-                            }
-                        }
+                        .help(existingRuleSet.map { "规则集 ID：\($0.id)" } ?? "")
                     EditorProblemCaption(problems, .name)
                     // Set this way only by the user (a load sets `kind` directly): their own pick makes
                     // what the load said about the type it brought past.
@@ -4047,11 +3965,6 @@ struct RuleSetEditorSheet: View {
                     }
                     .pickerStyle(.segmented)
                     EditorProblemCaption(problems, .kind)
-                    if existingRuleSet == nil {
-                        Text(EditorNewObjectID.footnote)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                 }
 
                 if kind == XDialConstants.ruleSetRemote {
@@ -4195,7 +4108,7 @@ struct RuleSetEditorSheet: View {
         let cleanName = name.trimmed
 
         var rs = existingRuleSet ?? XDialRuleSet(
-            id: EditorNewObjectID.resolved(typed: id.trimmed, name: cleanName, kind: .ruleSet, store: store),
+            id: store.suggestedObjectID(basedOn: cleanName, kind: .ruleSet),
             name: cleanName,
             kind: kind
         )
@@ -4297,7 +4210,7 @@ struct RuleSetEditorSheet: View {
             }
             close()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 
@@ -4406,8 +4319,8 @@ struct SourceEditorSheet: View {
                     EditorExternalUpdateNotice(objectNoun: "这个来源", example: nil, onLoadLatest: loadLatestValues)
                 }
                 Section("来源配置") {
-                    LabeledContent("来源 ID", value: existingSource.id)
                     TextField("显示名称", text: $name)
+                        .help("来源 ID：\(existingSource.id)")
                     EditorProblemCaption(problems, .name)
                     TextField("订阅 URL（可选，https://...）", text: $urlString)
                         .autocorrectionDisabled()
@@ -4581,7 +4494,7 @@ struct SourceEditorSheet: View {
             }
             close()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SystemErrorText.describe(error)
         }
     }
 
@@ -4590,50 +4503,6 @@ struct SourceEditorSheet: View {
         guard !isClosing else { return }
         isClosing = true
         dismiss()
-    }
-}
-
-// MARK: - New Object IDs
-
-/// The ID field of a new object: it follows the name until the user types one of their own. Whether an
-/// ID can be used (shape, reserved, taken) is the shared rule `XDialEditorValidation.newObjectIDProblem`,
-/// checked with everything else when saving (`isNew: true`).
-enum EditorNewObjectID {
-    /// Placeholder of a new object's ID field.
-    static let prompt = "留空则按名称自动生成"
-    /// Shown under the fields of a new object.
-    static let footnote = "ID 默认随名称生成，也可以自己填写，保存后不能再改；日志和命令行输出都用它来指代这个对象。"
-
-    /// The ID a new object takes from its name while the user has not typed one: the same derivation
-    /// iOS and tvOS use (`line-hk-01` for "HK 01"). Empty when the name has no ID-safe characters (all
-    /// CJK, or still blank): the field then stays empty and the ID is generated on save, instead of a
-    /// different random one appearing with every keystroke.
-    @MainActor
-    static func followingName(_ name: String, kind: XDialObjectKind, store: AppStore) -> String {
-        guard !XDialLibrary.slugifiedID(from: name).isEmpty else {
-            return ""
-        }
-        return store.suggestedObjectID(basedOn: name, kind: kind)
-    }
-
-    /// The ID to create a new object with: the one typed, or one derived from the name.
-    @MainActor
-    static func resolved(typed: String, name: String, kind: XDialObjectKind, store: AppStore) -> String {
-        typed.isEmpty ? store.suggestedObjectID(basedOn: name, kind: kind) : typed
-    }
-
-    /// Binding for the ID field of a new object. Typing an ID ends its link to the name; emptying the
-    /// field hands it back to the name.
-    @MainActor
-    static func typedBinding(id: Binding<String>, followsName: Binding<Bool>) -> Binding<String> {
-        Binding(
-            get: { id.wrappedValue },
-            set: { typed in
-                guard typed != id.wrappedValue else { return }
-                id.wrappedValue = typed
-                followsName.wrappedValue = typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-        )
     }
 }
 

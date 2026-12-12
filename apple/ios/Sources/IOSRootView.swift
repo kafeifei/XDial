@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 public struct IOSRootView: View {
     @Bindable var store: AppStore
@@ -29,9 +30,9 @@ public struct IOSRootView: View {
     @State private var actionError: String?
     /// Outcome of a library recovery action, shown once the tabs are back.
     @State private var recoveryOutcome: String?
-    /// The unreadable credentials were reset (keychain item holding the backup): the home tab keeps a card up until
-    /// the user closes it or no line lacks its password / key any more.
-    @State private var credentialResetBackupAccount: String?
+    /// The unreadable credentials were reset: the home tab keeps a card up until the user closes it or no line lacks
+    /// its password / key any more.
+    @State private var showsCredentialResetCard = false
     /// Bumped by that card's "去填写": the config tab shows the lines concerned.
     @State private var missingCredentialsFocusRequest = 0
 
@@ -82,8 +83,8 @@ public struct IOSRootView: View {
                     onRecovered: { outcome in
                         recoveryOutcome = outcome
                     },
-                    onCredentialsReset: { backupAccount in
-                        credentialResetBackupAccount = backupAccount
+                    onCredentialsReset: {
+                        showsCredentialResetCard = true
                     }
                 )
             }
@@ -97,7 +98,7 @@ public struct IOSRootView: View {
         .onChange(of: store.linesMissingCredentials.isEmpty) { _, isEmpty in
             // Every line has its password / key again: the follow-up card has done its job.
             if isEmpty {
-                credentialResetBackupAccount = nil
+                showsCredentialResetCard = false
             }
         }
         .onChange(of: pendingOpenConnectChallengeKeys) { _, _ in
@@ -165,7 +166,7 @@ public struct IOSRootView: View {
                 onOpenConnectAuth: { endpointTag in
                     openOpenConnectAuthManually(endpointTag: endpointTag)
                 },
-                credentialResetBackupAccount: $credentialResetBackupAccount,
+                showsCredentialResetCard: $showsCredentialResetCard,
                 onFillMissingCredentials: {
                     missingCredentialsFocusRequest += 1
                     selectedTab = .config
@@ -429,9 +430,9 @@ private struct IOSLibraryRecoveryView: View {
     let store: AppStore
     /// Called with a message worth keeping on screen after the tabs are back (backup file name, …).
     let onRecovered: (String) -> Void
-    /// Called after the unreadable credentials were reset and some lines now lack their password / key, with the
-    /// keychain item holding the backup. The follow-up stays on the home tab instead of a one-off alert.
-    let onCredentialsReset: (String) -> Void
+    /// Called after the unreadable credentials were reset and some lines now lack their password / key. The
+    /// follow-up stays on the home tab instead of a one-off alert.
+    let onCredentialsReset: () -> Void
 
     /// Last failure seen, kept on screen while a retry clears and re-evaluates `store.bootstrapFailure`.
     @State private var shownFailure: BootstrapFailure?
@@ -480,7 +481,7 @@ private struct IOSLibraryRecoveryView: View {
                 Task { await backupAndReset() }
             }
         } message: {
-            Text("无法读取的配置库文件会改名保留为备份，然后创建一个全新的空白配置库。原来的线路、订阅和场景不会出现在新库里，需要重新导入。备份留在 App 的数据目录中，供日后排查或恢复。")
+            Text("无法读取的配置库会先另存一份备份，然后创建一个全新的空白配置库。原来的线路、订阅和场景不会出现在新库里，需要重新导入。备份留着供日后排查或恢复。")
         }
         .alert("清除已保存的密码并继续？", isPresented: $confirmResetCredentials) {
             Button("取消", role: .cancel) {}
@@ -488,7 +489,7 @@ private struct IOSLibraryRecoveryView: View {
                 Task { await resetCredentials() }
             }
         } message: {
-            Text("钥匙串里保存的密码和密钥数据已损坏，重试也读不出来。清除后：线路、订阅、场景和规则都会保留；用到密码或密钥的线路需要重新填写；损坏的原始数据会先另存为钥匙串里的一个备份条目，不会直接丢掉。")
+            Text("钥匙串里保存的密码和密钥数据已损坏，重试也读不出来。清除后：线路、订阅、场景和规则都会保留；用到密码或密钥的线路需要重新填写；损坏的原始数据会先另存一份备份，不会直接丢掉。")
         }
     }
 
@@ -657,9 +658,11 @@ private struct IOSLibraryRecoveryView: View {
             store.clearNotice()
             onRecovered("已跳过旧版迁移，现在是全新的空白配置库。旧版配置库文件没有被改动。")
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
+
+    private static let libraryLog = Logger(subsystem: BuildIdentity.appBundleID, category: "library")
 
     private func backupAndReset() async {
         actionError = nil
@@ -667,20 +670,28 @@ private struct IOSLibraryRecoveryView: View {
         defer { isWorking = false }
         do {
             let backupURL = try await store.backupUnreadableLibraryAndReset()
+            // The backup's file name goes to the system log only: nothing on the iPhone opens the app's data
+            // directory, so the screen just says a backup was kept.
+            if let backupURL {
+                Self.libraryLog.notice(
+                    "Unreadable library set aside; backup file=\(backupURL.lastPathComponent, privacy: .public)"
+                )
+            }
             guard store.isBootstrapped else {
-                if let backupURL {
-                    actionError = "原配置库已备份为 \(backupURL.lastPathComponent)，但重新加载仍然失败，原因见上。"
+                if backupURL != nil {
+                    actionError = "原配置库已另存一份备份，但重新加载仍然失败，原因见上。"
                 }
                 return
             }
+            // The store's notice names the backup file: not for the screen.
             store.clearNotice()
-            if let backupURL {
-                onRecovered("无法读取的配置库已备份为 \(backupURL.lastPathComponent)，现在是全新的空白配置库。")
+            if backupURL != nil {
+                onRecovered("无法读取的配置库已另存一份备份，现在是全新的空白配置库。")
             } else {
                 onRecovered("这次配置库读取成功了，没有备份也没有重置，原来的配置都还在。")
             }
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -689,10 +700,13 @@ private struct IOSLibraryRecoveryView: View {
         isWorking = true
         defer { isWorking = false }
         do {
-            let backupAccount = try await store.resetUnreadableCredentials()
+            // The backup's keychain item name (empty: nothing was reset) only goes to the system log, never on screen;
+            // what the screen says is the shared `unreadableCredentialsBackupNote()`.
+            let didReset = !(try await store.resetUnreadableCredentials()).isEmpty
+            let backupNote = AppStore.unreadableCredentialsBackupNote()
             guard store.isBootstrapped else {
-                if !backupAccount.isEmpty {
-                    actionError = "损坏的凭据已另存为钥匙串条目「\(backupAccount)」并清除，但配置库仍然没有加载成功，原因见上。"
+                if didReset {
+                    actionError = "损坏的凭据已清除（\(backupNote)），但配置库仍然没有加载成功，原因见上。"
                 }
                 return
             }
@@ -700,15 +714,15 @@ private struct IOSLibraryRecoveryView: View {
             // after one look, so the home tab carries a card for them instead (and the config tab marks them).
             let outcome = store.lastNotice
             store.clearNotice()
-            if backupAccount.isEmpty {
+            if !didReset {
                 onRecovered(outcome ?? "这次凭据读取成功了，没有清除任何内容，原来的密码都还在。")
             } else if store.linesMissingCredentials.isEmpty {
-                onRecovered(outcome ?? "损坏的凭据已清除，原数据另存为钥匙串条目「\(backupAccount)」。当前没有线路需要重新填写密码。")
+                onRecovered(outcome ?? "损坏的凭据已清除，\(backupNote)。当前没有线路需要重新填写密码。")
             } else {
-                onCredentialsReset(backupAccount)
+                onCredentialsReset()
             }
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 }
@@ -960,7 +974,7 @@ private struct IOSGlobalStatusBar: View {
             try await store.applyPendingChanges()
         } catch {
             if !AppStoreError.isUserCancellation(error) {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
             }
         }
     }
@@ -1026,8 +1040,8 @@ private struct IOSHomeTabView: View {
     /// Endpoints whose "去认证" was pressed while the gateway had nothing to ask (see `IOSRootView`).
     let openConnectAwaitingChallengeTags: Set<String>
     let onOpenConnectAuth: (String) -> Void
-    /// Set after the unreadable credentials were reset (keychain item holding the backup); nil once closed.
-    @Binding var credentialResetBackupAccount: String?
+    /// Set after the unreadable credentials were reset; false once closed.
+    @Binding var showsCredentialResetCard: Bool
     let onFillMissingCredentials: () -> Void
 
     @State private var migrationReport: IOSMigrationReportPresentation?
@@ -1051,10 +1065,10 @@ private struct IOSHomeTabView: View {
                         commandStreamUnavailableCard
                     }
 
-                    if let backupAccount = credentialResetBackupAccount {
+                    if showsCredentialResetCard {
                         let missing = store.linesMissingCredentials
                         if !missing.isEmpty {
-                            credentialResetCard(missing: missing, backupAccount: backupAccount)
+                            credentialResetCard(missing: missing)
                         }
                     }
 
@@ -1337,7 +1351,7 @@ private struct IOSHomeTabView: View {
     /// list follows what is still missing. Says what to do by where the lines come from, as the Mac's card does:
     /// a line of a subscription with a link gets its secrets back when that subscription is refreshed (the source
     /// list's "刷新"; `XDialLineRefresh.Overwriter.subscription`), every other one is filled in again ("去填写").
-    private func credentialResetCard(missing: [XDialLine], backupAccount: String) -> some View {
+    private func credentialResetCard(missing: [XDialLine]) -> some View {
         let preview = missing.prefix(5).map { "「\($0.name)」" }.joined(separator: "、")
         let tail = missing.count > 5 ? " 等" : ""
         var subscriptionIDs: Set<String> = []
@@ -1370,17 +1384,17 @@ private struct IOSHomeTabView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("原数据另存为钥匙串条目「\(backupAccount)」。")
+                    // Not the keychain item's name: nothing on the iPhone can look it up (it is in the system log).
+                    Text(AppStore.unreadableCredentialsBackupNote() + "。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
                 }
                 Spacer(minLength: 0)
             }
             HStack(spacing: 12) {
                 Spacer()
                 Button("知道了") {
-                    credentialResetBackupAccount = nil
+                    showsCredentialResetCard = false
                 }
                 .buttonStyle(.bordered)
                 // The missing lines on the config page (a subscription line's editor offers "刷新订阅" under its lost
@@ -1759,7 +1773,7 @@ private struct IOSHomeTabView: View {
     /// A connect cancelled by the user's own later disconnect is an outcome they asked for, not an error.
     private func report(_ error: Error) {
         if !AppStoreError.isUserCancellation(error) {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -1783,7 +1797,7 @@ private struct IOSHomeTabView: View {
         do {
             try await store.selectOutbound(groupTag: groupTag, outboundTag: outboundTag)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -1792,7 +1806,7 @@ private struct IOSHomeTabView: View {
         do {
             try await store.triggerURLTest(groupTag: groupTag)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 }
@@ -2011,7 +2025,7 @@ private struct IOSSettingsTabView: View {
                             do {
                                 try store.updateSettings { $0.normalizedIPv6Mode = next }
                             } catch {
-                                settingsError = error.localizedDescription
+                                settingsError = SystemErrorText.describe(error)
                             }
                         }
                     )) {
@@ -2166,7 +2180,7 @@ private struct IOSSettingsTabView: View {
                 ? "远端加密 DNS 设置已保存；当前连接仍在用原来的设置，点底部「立即应用」后生效。"
                 : "远端加密 DNS 设置已保存"
         } catch {
-            settingsError = error.localizedDescription
+            settingsError = SystemErrorText.describe(error)
             settingsNotice = nil
         }
     }

@@ -204,9 +204,9 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                         pendingOperation = nil
                         state = .activated
                         if installedBuild > bundledBuild {
-                            statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)，已安装构建 \(installedBuild) ≥ 当前 \(bundledBuild)）"
+                            statusDetail = "系统扩展已激活并就绪（已安装构建 \(installedBuild) ≥ 当前 \(bundledBuild)）"
                         } else {
-                            statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)）"
+                            statusDetail = "系统扩展已激活并就绪"
                         }
                         resumeActivationWaiters(throwing: nil)
                     } else {
@@ -256,7 +256,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             if case .activated = state {
                 state = .unknown
             }
-            statusDetail = "系统扩展状态查询失败：\(error.localizedDescription)"
+            statusDetail = "系统扩展状态查询失败：\(SystemErrorText.describe(error))"
         }
     }
 
@@ -292,7 +292,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         pendingOperation = .activation
         needsApprovalHint = false
         state = .activating
-        statusDetail = "正在向 macOS 提交系统扩展激活请求（\(BuildIdentity.tunnelBundleID)）"
+        statusDetail = "正在向 macOS 提交系统扩展激活请求"
         OSSystemExtensionManager.shared.submitRequest(request)
     }
 
@@ -447,7 +447,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             case .completed:
                 downgradeWarning = nil
                 state = .activated
-                statusDetail = "系统扩展已激活并就绪（\(BuildIdentity.tunnelBundleID)）"
+                statusDetail = "系统扩展已激活并就绪"
                 resumeActivationWaiters(throwing: nil)
             case .willCompleteAfterReboot:
                 let msg = "系统扩展更新已登记，需重启 Mac 后生效"
@@ -491,7 +491,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             let notInstalled = nsError.domain == OSSystemExtensionErrorDomain
                 && nsError.code == OSSystemExtensionError.extensionNotFound.rawValue
             let outcome = DeactivationOutcome.failed(
-                notInstalled ? "系统里没有找到已安装的扩展（可能本来就没有激活，或已经停用）" : error.localizedDescription
+                notInstalled ? "系统里没有找到已安装的扩展（可能本来就没有激活，或已经停用）" : SystemErrorText.describe(error)
             )
             lastDeactivationOutcome = outcome
             // Nothing was removed, so what the extension really is right now has to be asked again;
@@ -526,8 +526,10 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
             return
         }
 
-        state = .failed(error.localizedDescription)
-        statusDetail = "系统扩展请求失败：\(error.localizedDescription)"
+        // System extension errors often carry no text ("OSSystemExtensionErrorDomain error 8").
+        let reason = SystemErrorText.describe(error)
+        state = .failed(reason)
+        statusDetail = "系统扩展请求失败：\(reason)"
         // Surface the failure under the same wording: a rejected activation request is not something
         // a blind retry fixes, and the prefix lets the recovery coordinator treat it as terminal.
         resumeActivationWaiters(throwing: NSError(

@@ -1009,13 +1009,11 @@ public struct WorkspaceWindowView: View {
                     .help("在“诊断与通用”里查看全部编译警告")
                 }
             }
-            Text("版本：\(BuildIdentity.versionDisplayString)")
+            // The build number stays on the diagnostics page.
+            Text("版本：v\(BuildIdentity.appMarketingVersion)\(BuildIdentity.isDevelopmentIdentity ? " · Debug" : "")")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            Text("身份：\(BuildIdentity.isDevelopmentIdentity ? "Debug" : "正式版")")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
         }
         .padding(12)
     }
@@ -1545,9 +1543,9 @@ public struct WorkspaceWindowView: View {
             .buttonStyle(.borderless)
         }
 
-        // One line when the pickers can show their whole names. Otherwise (imported rule sets share a long
-        // prefix, "订阅规则 -> …", and narrow pickers all read "订阅规则 -…") the exit goes to a second line
-        // and the rule set picker has the first to itself.
+        // One line when the pickers can show their whole names. Otherwise (imported rule sets of a source
+        // share its name as a prefix, "Lab · …", and narrow pickers cut off what follows) the exit goes to
+        // a second line and the rule set picker has the first to itself.
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
                 number
@@ -2040,7 +2038,7 @@ public struct WorkspaceWindowView: View {
                                                     do {
                                                         try await store.selectOutbound(groupTag: group.id, outboundTag: member.tag)
                                                     } catch {
-                                                        actionError = error.localizedDescription
+                                                        actionError = SystemErrorText.describe(error)
                                                     }
                                                 }
                                             } label: {
@@ -2088,7 +2086,7 @@ public struct WorkspaceWindowView: View {
                                                         do {
                                                             try await store.selectOutbound(groupTag: group.id, outboundTag: memberID)
                                                         } catch {
-                                                            actionError = error.localizedDescription
+                                                            actionError = SystemErrorText.describe(error)
                                                         }
                                                     }
                                                 } label: {
@@ -2159,7 +2157,7 @@ public struct WorkspaceWindowView: View {
 
                 if !store.library.ruleSets.isEmpty {
                     HStack(spacing: 10) {
-                        TextField("搜索规则集（名称、ID、URL）", text: $ruleSetSearchText)
+                        TextField("搜索规则集（名称、URL）", text: $ruleSetSearchText)
                             .textFieldStyle(.roundedBorder)
                         Picker("类型", selection: $ruleSetKindFilter) {
                             Text("全部类型").tag("")
@@ -2292,7 +2290,7 @@ public struct WorkspaceWindowView: View {
                                         do {
                                             try store.updateSettings { $0.normalizedIPv6Mode = next }
                                         } catch {
-                                            actionError = error.localizedDescription
+                                            actionError = SystemErrorText.describe(error)
                                         }
                                     }
                                 )) {
@@ -2390,6 +2388,7 @@ public struct WorkspaceWindowView: View {
                 HStack {
                     Text("状态：\(extensionInstaller.state.summaryLabel)")
                         .font(.callout.weight(.semibold))
+                        .help("扩展 ID：\(BuildIdentity.tunnelBundleID)")
                     Spacer()
                 }
                 Text(extensionInstaller.statusDetail)
@@ -2404,9 +2403,11 @@ public struct WorkspaceWindowView: View {
                         .foregroundStyle(outcome.isFailure ? XDialTheme.failed : XDialTheme.connecting)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("Bundle ID: \(BuildIdentity.tunnelBundleID)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                if !extensionInstaller.state.isReady {
+                    Text("扩展 ID：\(BuildIdentity.tunnelBundleID)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("激活 / 更新扩展") {
                         extensionInstaller.activateExtension()
@@ -2448,7 +2449,7 @@ public struct WorkspaceWindowView: View {
                             do {
                                 try store.updateSettings { $0.updateChannel = next.rawValue }
                             } catch {
-                                actionError = error.localizedDescription
+                                actionError = SystemErrorText.describe(error)
                                 return
                             }
                             // "已是最新", a download offer or an error on record describe the previous
@@ -2470,7 +2471,7 @@ public struct WorkspaceWindowView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text("当前版本：\(BuildIdentity.versionDisplayString) · 身份：\(BuildIdentity.appBundleID)")
+                Text("当前版本：\(BuildIdentity.versionDisplayString)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -2782,7 +2783,7 @@ public struct WorkspaceWindowView: View {
                 store.clearError()
                 forcedDeletionOffer = blocked
             } else {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
             }
         }
     }
@@ -3026,7 +3027,7 @@ public struct WorkspaceWindowView: View {
         do {
             try LaunchAtLoginController.setEnabled(enabled)
         } catch {
-            launchAtLoginError = "\(enabled ? "登记" : "取消")登录项失败：\(error.localizedDescription)"
+            launchAtLoginError = "\(enabled ? "登记" : "取消")登录项失败：\(SystemErrorText.describe(error))"
         }
         refreshLaunchAtLoginStatus()
     }
@@ -3045,7 +3046,7 @@ public struct WorkspaceWindowView: View {
                     settings.localMixedPort = parsedPort
                 }
             } catch {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
             }
         } else {
             do {
@@ -3053,7 +3054,7 @@ public struct WorkspaceWindowView: View {
                     settings.localMixedPort = nil
                 }
             } catch {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
             }
         }
     }
@@ -3077,7 +3078,7 @@ public struct WorkspaceWindowView: View {
                 remoteDNSServer = setting.server ?? ""
                 remoteDNSPath = setting.path ?? ""
             } catch {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
             }
         }
     }
@@ -3216,7 +3217,7 @@ public struct WorkspaceWindowView: View {
     /// (the "取消" button, or disconnecting from the menu bar); that is not an error worth showing.
     private func reportConnectFailure(_ error: Error) {
         guard !AppStoreError.isUserCancellation(error) else { return }
-        actionError = error.localizedDescription
+        actionError = SystemErrorText.describe(error)
     }
 
     private func toggleConnection() async {
@@ -3244,7 +3245,7 @@ public struct WorkspaceWindowView: View {
         do {
             try store.selectScenario(scenarioID)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -3282,7 +3283,7 @@ public struct WorkspaceWindowView: View {
         } catch {
             // The popover would cover the error bar, so close it.
             closeNewScenarioPopover()
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -3296,7 +3297,7 @@ public struct WorkspaceWindowView: View {
             try store.deleteScenario(id: id)
             selectedScenarioID = store.activeScenarioID
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -3347,7 +3348,7 @@ public struct WorkspaceWindowView: View {
         do {
             try store.upsertScenario(scenario)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -3399,7 +3400,7 @@ public struct WorkspaceWindowView: View {
         do {
             _ = try await store.refreshSubscription(sourceID: sourceID)
         } catch {
-            actionError = error.localizedDescription
+            actionError = SystemErrorText.describe(error)
         }
     }
 
@@ -3462,7 +3463,7 @@ public struct WorkspaceWindowView: View {
                     activateAfterImport: true
                 )
             } catch {
-                actionError = error.localizedDescription
+                actionError = SystemErrorText.describe(error)
             }
         }
     }
