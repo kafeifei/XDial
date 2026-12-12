@@ -127,6 +127,81 @@ final class XDialSharedTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: legacyURL), legacyCiphertext)
     }
 
+    #if os(macOS)
+    func testLegacyMacOSPreferencesReadOnlyAndIdentityScoped() throws {
+        let single = Data("legacy-profile".utf8)
+        let domains: [String: [String: Any]] = [
+            "com.kafeifei.xdial": [
+                "xdial.update.channel": "beta",
+                "xdial.localSOCKSShare.enabled": true,
+                "xdial.localSOCKSShare.port": 1088,
+                "xdial.profile": single
+            ],
+            "com.kafeifei.xdial.debug": [
+                "xdial.localSOCKSShare.port": 24301,
+                "xdial.profile": "debug-profile"
+            ],
+            "com.kafeifei.xdial.app": ["xdial.localSOCKSShare.port": 12345]
+        ]
+        var reads: [String] = []
+        func read(_ domain: String) -> [String: Any]? {
+            reads.append(domain)
+            return domains[domain]
+        }
+        let formal = LegacyMacOSPreferences(isDevelopment: false, home: tempDirectory, read: read)
+        var summary = MigrationSummary(library: .defaultLibrary())
+        formal.apply(to: &summary, using: LibboxCoreBridge())
+        XCTAssertEqual(reads, ["com.kafeifei.xdial"])
+        XCTAssertEqual(formal.singleProfile, single)
+        XCTAssertEqual(formal.directory.lastPathComponent, ".xdial")
+        XCTAssertEqual(summary.library.settings.updateChannel, "beta")
+        XCTAssertEqual(summary.library.settings.localMixedPort, 1088)
+        XCTAssertTrue(summary.warnings.isEmpty)
+
+        reads = []
+        let debug = LegacyMacOSPreferences(isDevelopment: true, home: tempDirectory, read: read)
+        var debugSummary = MigrationSummary(library: .defaultLibrary())
+        debug.apply(to: &debugSummary, using: LibboxCoreBridge())
+        XCTAssertEqual(reads, ["com.kafeifei.xdial.debug"])
+        XCTAssertEqual(debug.singleProfile, Data("debug-profile".utf8))
+        XCTAssertEqual(debug.directory.lastPathComponent, ".xdial-debug")
+        XCTAssertEqual(debugSummary.library.settings.updateChannel, "stable")
+        XCTAssertNil(debugSummary.library.settings.localMixedPort)
+    }
+
+    func testLegacyMacOSPortRequiresOptInAndUsesOldDefault() {
+        func migrated(_ values: [String: Any]) -> MigrationSummary {
+            var summary = MigrationSummary(library: .defaultLibrary())
+            LegacyMacOSPreferences(read: { _ in values }).apply(to: &summary, using: LibboxCoreBridge())
+            return summary
+        }
+        let enabled = "xdial.localSOCKSShare.enabled"
+        let port = "xdial.localSOCKSShare.port"
+        XCTAssertNil(migrated([:]).library.settings.localMixedPort)
+        XCTAssertNil(migrated([enabled: false, port: 1080]).library.settings.localMixedPort)
+        XCTAssertEqual(migrated([enabled: true]).library.settings.localMixedPort, 5181)
+        XCTAssertEqual(migrated([enabled: true, port: 80]).library.settings.localMixedPort, 5181)
+        XCTAssertEqual(migrated([enabled: true, port: 65536]).library.settings.localMixedPort, 5181)
+        let only = migrated(["xdial.connectionIngress.mode": "local-socks", enabled: false, port: 12080])
+        XCTAssertEqual(only.library.settings.localMixedPort, 12080)
+        XCTAssertTrue(only.warnings.first?.contains("接管系统流量") == true)
+    }
+
+    func testLegacyMacOSConflictingListenerDoesNotBreakMigratedLibrary() throws {
+        var summary = MigrationSummary(library: .defaultLibrary())
+        summary.library.lines = [
+            XDialLine(id: "local", name: "Local", type: "socks", server: "localhost", serverPort: 5181)
+        ]
+        let core = LibboxCoreBridge()
+        try core.validateLibrary(summary.library)
+        LegacyMacOSPreferences(read: { _ in ["xdial.localSOCKSShare.enabled": true] })
+            .apply(to: &summary, using: core)
+        XCTAssertNil(summary.library.settings.localMixedPort)
+        XCTAssertTrue(summary.warnings.first?.contains("5181") == true)
+        try core.validateLibrary(summary.library)
+    }
+    #endif
+
     func testTunnelIPCRoundTrip() throws {
         let messages: [TunnelIPCMessage] = [
             .handshake,

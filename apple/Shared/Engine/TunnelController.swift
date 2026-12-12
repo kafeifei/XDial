@@ -468,6 +468,14 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     /// has seen.
     private var configurationChangeCount = 0
 
+    #if os(macOS)
+    // A cancelled connect or background save may still be awaiting a system preferences call.
+    // Drain those calls before removing profiles so a late save cannot resurrect one.
+    private var preferenceOperations = 0
+    private var rollbackInProgress = false
+    var rollbackPreferences = RollbackPreferences()
+    #endif
+
     // Test seams (the system's VPN preferences cannot be used from unit tests).
     /// Answers "does the system still hold this app's VPN configuration?" instead of the system.
     var configurationPresenceOverride: (@MainActor () async -> Bool?)?
@@ -491,6 +499,11 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func prepare() async {
+        #if os(macOS)
+        guard !rollbackInProgress else { return }
+        preferenceOperations += 1
+        defer { preferenceOperations -= 1 }
+        #endif
         registerStatusObserverIfNeeded()
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -540,6 +553,9 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 
     public func startTunnel(singBoxJSON: String, scenarioID: String, runtimeFingerprint: String?) async throws {
+        #if os(macOS)
+        guard !rollbackInProgress else { throw RollbackError.busy }
+        #endif
         // Takes over from an unfinished stop as well: "stopping" belongs to that stop's attempt.
         let attemptID = beginStartAttempt()
         defer { self.ledger.finishStart(attemptID) }
@@ -552,6 +568,10 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         // "add VPN configuration" dialog) rather than updating the one that exists.
         var isCreatingConfiguration = false
         do {
+            #if os(macOS)
+            preferenceOperations += 1
+            defer { preferenceOperations -= 1 }
+            #endif
             let ensured = try await ensureManager(scenarioID: scenarioID, creating: &isCreatingConfiguration)
             guard self.ledger.isCurrent(attemptID) else { return }
             if ensured.freshlySaved {
@@ -730,6 +750,11 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
         scenarioID: String,
         runtimeFingerprint: String?
     ) async {
+        #if os(macOS)
+        guard !rollbackInProgress else { return }
+        preferenceOperations += 1
+        defer { preferenceOperations -= 1 }
+        #endif
         activeScenarioID = scenarioID
         persistStartEnvelopeIfSupported(
             singBoxJSON: singBoxJSON,
@@ -975,13 +1000,17 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
 
     private func managerMatchesIdentity(_ manager: NETunnelProviderManager) -> Bool {
         #if os(macOS)
-        if NSStringFromClass(type(of: manager)).contains("TransparentProxy") {
+        if manager is NEAppProxyProviderManager || NSStringFromClass(type(of: manager)).contains("TransparentProxy") {
             return false
         }
         #endif
         guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
             return false
         }
+        #if os(macOS)
+        // v0.9.12 shares the extension identifier and tags its transparent proxy with schema 1.
+        if proto.providerConfiguration?["schema_version"] as? Int == 1 { return false }
+        #endif
         return proto.providerBundleIdentifier == BuildIdentity.tunnelBundleID
     }
 
@@ -1138,6 +1167,123 @@ public final class NetworkExtensionTunnelBackend: TunnelBackendControlling {
     }
 }
 
+#if os(macOS)
+extension NetworkExtensionTunnelBackend {
+    enum RollbackError: LocalizedError {
+        case unavailable, busy, timeout, unidentified, onDemand, stillPresent
+
+        var errorDescription: String? {
+            switch self {
+            case .unavailable: return "模拟连接无法检查系统中的 VPN 配置"
+            case .busy: return "正在准备退回旧版，请稍候"
+            case .timeout: return "等待系统断开或移除 VPN 配置超时，请检查系统设置后重试"
+            case .unidentified: return "无法确认 VPN 配置属于当前版本，已停止清理"
+            case .onDemand: return "未能关闭 VPN 按需连接，请在系统设置中关闭后重试"
+            case .stillPresent: return "系统中仍有当前版本的 VPN 配置，请重试"
+            }
+        }
+    }
+
+    /// All preferences I/O can be replaced in tests without reading or changing system VPNs.
+    struct RollbackPreferences {
+        var load: @MainActor () async throws -> [NETunnelProviderManager] = {
+            try await NETunnelProviderManager.loadAllFromPreferences()
+        }
+        var saveAndReload: (@MainActor (NETunnelProviderManager) async throws -> Void)?
+        var status: @MainActor (NETunnelProviderManager) -> NEVPNStatus = { $0.connection.status }
+        var stop: @MainActor (NETunnelProviderManager) -> Void = { $0.connection.stopVPNTunnel() }
+        var remove: @MainActor (NETunnelProviderManager) async throws -> Void = { try await $0.removeFromPreferences() }
+        var timeout: Duration = .seconds(20)
+    }
+
+    /// A system preferences callback may arrive late, even after cancellation. Bound the caller's
+    /// wait, keep other writers out until the outstanding call returns and never issue a subsequent
+    /// mutation from a cancelled task.
+    func removeConfigurationsForLegacyRollback() async throws {
+        guard !rollbackInProgress else { throw RollbackError.busy }
+        try Task.checkCancellation()
+        rollbackInProgress = true
+        let deadline = ContinuousClock.now + rollbackPreferences.timeout
+        var result: Result<Void, Error>?
+        let work = Task { @MainActor in
+            defer { rollbackInProgress = false }
+            do {
+                try await removePacketTunnelConfigurations()
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+        }
+        defer { work.cancel() }
+        while true {
+            try Task.checkCancellation()
+            if let result { return try result.get() }
+            guard ContinuousClock.now < deadline else { throw RollbackError.timeout }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private func removePacketTunnelConfigurations() async throws {
+        let preferences = rollbackPreferences
+        func requireV3(_ profile: NETunnelProviderManager) throws {
+            guard managerMatchesIdentity(profile),
+                  let proto = profile.protocolConfiguration as? NETunnelProviderProtocol,
+                  proto.providerConfiguration?[TunnelProviderOptionKey.scenarioID] is String else {
+                throw RollbackError.unidentified
+            }
+        }
+        func stopped(_ profile: NETunnelProviderManager) -> Bool {
+            let status = preferences.status(profile)
+            return status == .invalid || status == .disconnected
+        }
+
+        while preferenceOperations > 0 { try await Task.sleep(for: .milliseconds(100)) }
+        try Task.checkCancellation()
+        let profiles = try await preferences.load().filter { managerMatchesIdentity($0) }
+        try Task.checkCancellation()
+        for profile in profiles { try requireV3(profile) }
+        for profile in profiles {
+            try Task.checkCancellation()
+            if profile.isOnDemandEnabled {
+                profile.isOnDemandEnabled = false
+                if let save = preferences.saveAndReload {
+                    try await save(profile)
+                } else {
+                    try await saveAndReload(profile)
+                }
+                try Task.checkCancellation()
+                try requireV3(profile)
+                guard !profile.isOnDemandEnabled else { throw RollbackError.onDemand }
+            }
+            if !stopped(profile) { preferences.stop(profile) }
+        }
+        // Ordinary stopTunnel() may have settled its UI phase after five seconds. Only the
+        // actual session statuses, including the previously cached one, count here.
+        var sessions = profiles
+        if let manager, managerMatchesIdentity(manager) { sessions.append(manager) }
+        while sessions.contains(where: { !stopped($0) }) { try await Task.sleep(for: .milliseconds(100)) }
+
+        // Even partial removal invalidates the cached manager. Never save it back on a retry.
+        forgetCachedManager()
+        for profile in profiles {
+            try Task.checkCancellation()
+            try requireV3(profile)
+            guard stopped(profile), !profile.isOnDemandEnabled else { throw RollbackError.stillPresent }
+            try await preferences.remove(profile)
+        }
+        try Task.checkCancellation()
+        let remaining = try await preferences.load()
+        guard !remaining.contains(where: { managerMatchesIdentity($0) }) else {
+            throw RollbackError.stillPresent
+        }
+        try Task.checkCancellation()
+        activeScenarioID = nil
+        lastDisconnectError = nil
+        phase = .disconnected
+    }
+}
+#endif
+
 /// Cross-platform tunnel lifecycle controller with hot scenario reload and simulator fallback.
 @MainActor
 @Observable
@@ -1291,6 +1437,18 @@ public final class TunnelController {
         phase = backend.phase
         lastHandshake = nil
     }
+
+    #if os(macOS)
+    func removeConfigurationsForLegacyRollback() async throws {
+        guard let system = backend as? NetworkExtensionTunnelBackend else {
+            throw NetworkExtensionTunnelBackend.RollbackError.unavailable
+        }
+        try await system.removeConfigurationsForLegacyRollback()
+        phase = system.phase
+        activeScenarioID = nil
+        lastHandshake = nil
+    }
+    #endif
 
     @discardableResult
     public func requestHandshake() async throws -> TunnelHandshakeResponse? {

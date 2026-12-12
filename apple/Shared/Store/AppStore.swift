@@ -2546,6 +2546,17 @@ public final class AppStore {
         clearAppliedRuntimeState()
     }
 
+    #if os(macOS)
+    /// Works even when the library failed to load. A disconnected display does not rule out
+    /// a queued connect, a scheduled retry or a second VPN configuration in System Settings.
+    public func prepareForLegacyRollback() async throws {
+        await disconnect()
+        envelopeRefreshTask?.cancel()
+        envelopeRefreshTask = nil
+        try await tunnelController.removeConfigurationsForLegacyRollback()
+    }
+    #endif
+
     /// The main button: stops when the tunnel is up or a connect is in flight, connects otherwise.
     /// "In flight" includes a connect queued behind a disconnect that is still settling
     /// (`isConnectInFlight`), the same test the hosts use to show "取消": pressing it then stops

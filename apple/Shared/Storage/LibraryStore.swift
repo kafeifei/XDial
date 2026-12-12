@@ -177,6 +177,58 @@ public struct MigrationReportRecord: Codable, Sendable, Hashable {
     }
 }
 
+#if os(macOS)
+/// v0.9.12 shared profiles.enc between builds but kept preferences in separate data
+/// domains. Read only that persistent domain, without adding a suite to v3's search list.
+struct LegacyMacOSPreferences {
+    let domain: String
+    let directory: URL
+    private let values: [String: Any]
+
+    init(
+        isDevelopment: Bool = BuildIdentity.isDevelopmentIdentity,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        read: (String) -> [String: Any]? = { UserDefaults.standard.persistentDomain(forName: $0) }
+    ) {
+        domain = isDevelopment ? "com.kafeifei.xdial.debug" : "com.kafeifei.xdial"
+        directory = home.appendingPathComponent(isDevelopment ? ".xdial-debug" : ".xdial", isDirectory: true)
+        values = read(domain) ?? [:]
+    }
+
+    var singleProfile: Data? {
+        let value = values["xdial.profile"]
+        if let text = value as? String, !text.isEmpty { return Data(text.utf8) }
+        return value as? Data
+    }
+
+    func apply(to summary: inout MigrationSummary, using core: any CoreDriving) {
+        // Only an explicit "beta" opted in. Login items remain under system control.
+        if values["xdial.update.channel"] as? String == "beta" {
+            summary.library.settings.updateChannel = "beta"
+        }
+        // Mirror LocalSOCKSShareController.socksRequested and storedPort. A saved
+        // port by itself is not an opt-in, and the old default was never persisted.
+        let socksOnly = values["xdial.connectionIngress.mode"] as? String == "local-socks"
+        guard socksOnly || values["xdial.localSOCKSShare.enabled"] as? Bool == true else { return }
+        if socksOnly {
+            summary.warnings.append("旧版仅使用 SOCKS5，当前版本连接后也会接管系统流量")
+        }
+        let saved = values["xdial.localSOCKSShare.port"] as? Int ?? 0
+        let port = (1024...65535).contains(saved) ? UInt16(saved) : 5181
+        var candidate = summary.library
+        candidate.settings.localMixedPort = port
+        do {
+            // The Go migration already validated the library without this port. Recheck
+            // the new listener so a loopback line cannot make the migrated library invalid.
+            try core.validateLibrary(candidate)
+            summary.library = candidate
+        } catch {
+            summary.warnings.append("本机代理端口 \(port) 与线路配置冲突，已跳过，请在设置中更换端口")
+        }
+    }
+}
+#endif
+
 /// Encrypted local persistence for `XDialLibrary` using AES-256-GCM (AAD `"XDial Library v3"`),
 /// advisory `flock` locking, atomic writes, and optional one-shot read-only legacy vault migration.
 public final class LibraryStore: @unchecked Sendable {
@@ -292,6 +344,12 @@ public final class LibraryStore: @unchecked Sendable {
             throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
         }
         if let legacySummary {
+            #if os(macOS)
+            var legacySummary = legacySummary
+            if allowHostLegacyFallbacks {
+                LegacyMacOSPreferences().apply(to: &legacySummary, using: coreBridge)
+            }
+            #endif
             return try persistMigratedSummary(legacySummary)
         }
 
@@ -628,16 +686,11 @@ public final class LibraryStore: @unchecked Sendable {
                 throw LibraryStoreError.legacyKeyMissing
             }
 
-            var summary: MigrationSummary
             do {
-                summary = try coreBridge.migrateLegacyVault(encryptedData: encryptedData, keyData: legacyKeyData)
+                return try coreBridge.migrateLegacyVault(encryptedData: encryptedData, keyData: legacyKeyData)
             } catch {
                 throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
             }
-            if allowHostLegacyFallbacks {
-                applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
-            }
-            return summary
         }
 
         if allowHostLegacyFallbacks {
@@ -681,68 +734,27 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    /// Carries over the two preferences the legacy macOS app kept in its defaults instead of in the
-    /// library and that still mean something here: the update channel and the local SOCKS/HTTP
-    /// port. Its "launch at login" preference is deliberately NOT carried over: that is a system
-    /// login item now and `XDialSettings.launchAtLogin` is no longer used.
-    private func applyLegacyMacOSDefaultsIfPresent(to settings: inout XDialSettings, defaults: UserDefaults = .standard) {
-        #if os(macOS)
-        if let rawChannel = defaults.string(forKey: "xdial.update.channel")?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           rawChannel == "beta" || rawChannel == "stable" {
-            settings.updateChannel = rawChannel
-        }
-        if defaults.object(forKey: "xdial.localSOCKSShare.enabled") != nil,
-           defaults.bool(forKey: "xdial.localSOCKSShare.enabled") {
-            let port = defaults.integer(forKey: "xdial.localSOCKSShare.port")
-            if (1...65535).contains(port) {
-                settings.localMixedPort = UInt16(port)
-            }
-        }
-        #else
-        _ = (settings, defaults)
-        #endif
-    }
-
     #if os(macOS)
     private func attemptMacOSFallbackVaultMigration(using coreBridge: any CoreDriving) throws -> MigrationSummary? {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let releaseCandidate = (
-            url: home.appendingPathComponent(".xdial/profiles.enc", isDirectory: false),
-            service: "com.kafeifei.xdial"
+        let legacy = LegacyMacOSPreferences()
+        let url = legacy.directory.appendingPathComponent("profiles.enc")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let encryptedData = try Data(contentsOf: url)
+        let keyData = try secretStore.loadSecretData(
+            service: legacy.domain,
+            account: BuildIdentity.legacyKeychainAccount,
+            accessGroup: nil
+        ) ?? secretStore.loadSecretData(
+            service: BuildIdentity.legacyKeychainService,
+            account: BuildIdentity.legacyKeychainAccount,
+            accessGroup: nil
         )
-        let debugCandidate = (
-            url: home.appendingPathComponent(".xdial-debug/profiles.enc", isDirectory: false),
-            service: "com.kafeifei.xdial.debug"
-        )
-        let candidates = BuildIdentity.isDevelopmentIdentity
-            ? [debugCandidate, releaseCandidate]
-            : [releaseCandidate, debugCandidate]
-
-        for candidate in candidates where FileManager.default.fileExists(atPath: candidate.url.path) {
-            let encryptedData = try Data(contentsOf: candidate.url)
-            let keyData = try secretStore.loadSecretData(
-                service: candidate.service,
-                account: BuildIdentity.legacyKeychainAccount,
-                accessGroup: nil
-            ) ?? secretStore.loadSecretData(
-                service: BuildIdentity.legacyKeychainService,
-                account: BuildIdentity.legacyKeychainAccount,
-                accessGroup: nil
-            )
-            guard let keyData else {
-                continue
-            }
-            do {
-                var summary = try coreBridge.migrateLegacyVault(encryptedData: encryptedData, keyData: keyData)
-                applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
-                return summary
-            } catch {
-                throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
-            }
+        guard let keyData else { throw LibraryStoreError.legacyKeyMissing }
+        do {
+            return try coreBridge.migrateLegacyVault(encryptedData: encryptedData, keyData: keyData)
+        } catch {
+            throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
         }
-        return nil
     }
     #endif
 
@@ -753,7 +765,10 @@ public final class LibraryStore: @unchecked Sendable {
            !profileStr.isEmpty {
             profileData = Data(profileStr.utf8)
         }
-        #if !os(macOS)
+        #if os(macOS)
+        let legacy = LegacyMacOSPreferences()
+        profileData = legacy.singleProfile ?? profileData
+        #else
         if profileData == nil,
            let groupID = BuildIdentity.appGroupID,
            let groupDefaults = UserDefaults(suiteName: groupID) {
@@ -766,12 +781,21 @@ public final class LibraryStore: @unchecked Sendable {
             return nil
         }
 
+        #if os(macOS)
+        // As in the old ExistingXDialProfileReader, the file supersedes its
+        // keychain predecessor. Don't use a stale credential if the file can't be read.
+        let vaultURL = legacy.directory.appendingPathComponent("vault.json")
+        var vaultData = FileManager.default.fileExists(atPath: vaultURL.path)
+            ? try Data(contentsOf: vaultURL)
+            : try secretStore.loadSecretData(service: legacy.domain, account: "xdial-vault", accessGroup: nil)
+        #else
         var vaultData = try? secretStore.loadSecretData(
             service: "com.kafeifei.xdial",
             account: "xdial-vault",
             accessGroup: nil
         )
-        if vaultData == nil || vaultData?.isEmpty == true {
+        #endif
+        if (vaultData == nil || vaultData?.isEmpty == true), !BuildIdentity.isDevelopmentIdentity {
             var fallbackVaultURLs: [URL] = []
             if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
                 fallbackVaultURLs.append(appSupport.appendingPathComponent("xdial/vault.json", isDirectory: false))
@@ -788,14 +812,13 @@ public final class LibraryStore: @unchecked Sendable {
             }
         }
 
-        var summary: MigrationSummary
+        let summary: MigrationSummary
         do {
             summary = try coreBridge.migrateLegacySingleProfile(profileData: profileData, vaultData: vaultData)
         } catch {
             throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
         }
 
-        applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
         preserveLegacyIOSTailscaleStateIfApplicable(for: summary.library)
         return summary
     }
