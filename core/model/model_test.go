@@ -46,7 +46,7 @@ func TestValidateCycleAndEndpointConstraints(t *testing.T) {
 		t.Fatal("expected validation errors, got nil")
 	}
 	msg := err.Error()
-	for _, want := range []string{"循环引用", "自动测速组不能包含「直连」", "不能包含端点线路", "最多只能使用 1 条 OpenConnect"} {
+	for _, want := range []string{"循环引用：「Group 1」→「Group 2」→「Group 1」", "自动测速组不能包含「直连」", "不能包含端点线路", "最多只能使用 1 条 OpenConnect"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("expected validation error containing %q, got: %s", want, msg)
 		}
@@ -230,7 +230,7 @@ func TestValidateDisabledLineDetourCyclePortRangeAndWireGuard(t *testing.T) {
 	msg := err.Error()
 	for _, want := range []string{
 		`"tun-in" 是系统保留 ID`,
-		"循环引用：hop-a -> hop-b -> hop-a",
+		"循环引用：「Hop A」→「Hop B」→「Hop A」",
 		"无效的本机地址",
 		"WireGuard Peer 服务器地址不能为空",
 		"WireGuard Peer 端口不能为 0",

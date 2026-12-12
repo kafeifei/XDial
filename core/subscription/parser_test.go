@@ -3,6 +3,7 @@ package subscription
 import (
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1182,7 +1183,7 @@ Surge SOCKS TLS = socks5-tls, 1.2.3.4, 1080, username=u, password=p
 	}
 
 	// 4. ruleAggregator O(1) dedup preserves domain vs domain-suffix while deduplicating repeats
-	agg := newRuleAggregator("sub-perf", newStableIDTracker("sub-perf"))
+	agg := newRuleAggregator("sub-perf", "", newStableIDTracker("sub-perf"))
 	for i := 0; i < 2000; i++ {
 		agg.addInlineRule("DOMAIN", "dup.example.com", model.LineDirect, func(string) {})
 		agg.addInlineRule("DOMAIN-SUFFIX", "dup.example.com", model.LineDirect, func(string) {})
@@ -1307,6 +1308,10 @@ rules:
 	if len(partRes.Groups) != 1 || partRes.Groups[0].Name != "G1" || len(partRes.Groups[0].Members) != 1 || partRes.Groups[0].Selected != partRes.Lines[0].ID {
 		t.Fatalf("expected G1 to survive with [Node 1] and Selected=%q, got %+v", partRes.Lines[0].ID, partRes.Groups)
 	}
+	// The warning names the groups as the subscription calls them, not by their generated IDs.
+	if !slices.Contains(partRes.Source.ImportWarnings, "已自动打破线路组循环引用：「G2」不再包含「G1」") {
+		t.Fatalf("expected the cycle warning to name the groups, got %q", partRes.Source.ImportWarnings)
+	}
 	partLib, _, err := ApplyToLibrary(nil, nil, partRes)
 	if err != nil {
 		t.Fatalf("ApplyToLibrary partial cycle failed: %v", err)
@@ -1362,15 +1367,15 @@ rules:
 	if len(clashRes.RuleSets) != 3 || len(clashRes.Scenario.Rules) != 3 {
 		t.Fatalf("expected 3 inline rule sets and 3 scenario rules, got rs=%d rules=%d", len(clashRes.RuleSets), len(clashRes.Scenario.Rules))
 	}
-	if clashRes.RuleSets[0].Name != "订阅规则 -> AutoSelect (#1)" || clashRes.RuleSets[0].ID != wantRS1ID || clashRes.Scenario.Rules[0].LineID != clashGroup.ID {
+	if clashRes.RuleSets[0].Name != "ClashNames · AutoSelect" || clashRes.RuleSets[0].ID != wantRS1ID || clashRes.Scenario.Rules[0].LineID != clashGroup.ID {
 		t.Fatalf("unexpected Clash group rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
 			clashRes.RuleSets[0], clashRes.Scenario.Rules[0], wantRS1ID, clashGroup.ID)
 	}
-	if clashRes.RuleSets[1].Name != "订阅规则 -> HK Node 1 (#2)" || clashRes.RuleSets[1].ID != wantRS2ID || clashRes.Scenario.Rules[1].LineID != clashLine.ID {
+	if clashRes.RuleSets[1].Name != "ClashNames · HK Node 1" || clashRes.RuleSets[1].ID != wantRS2ID || clashRes.Scenario.Rules[1].LineID != clashLine.ID {
 		t.Fatalf("unexpected Clash line rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
 			clashRes.RuleSets[1], clashRes.Scenario.Rules[1], wantRS2ID, clashLine.ID)
 	}
-	if clashRes.RuleSets[2].Name != "订阅规则 -> direct (#3)" || clashRes.RuleSets[2].ID != wantRS3ID || clashRes.Scenario.Rules[2].LineID != model.LineDirect {
+	if clashRes.RuleSets[2].Name != "ClashNames · 直连" || clashRes.RuleSets[2].ID != wantRS3ID || clashRes.Scenario.Rules[2].LineID != model.LineDirect {
 		t.Fatalf("unexpected Clash direct rule set: rs=%+v scenRule=%+v wantID=%s",
 			clashRes.RuleSets[2], clashRes.Scenario.Rules[2], wantRS3ID)
 	}
@@ -1412,11 +1417,11 @@ FINAL,ProxyGroup
 	if len(surgeRes.RuleSets) != 2 || len(surgeRes.Scenario.Rules) != 2 {
 		t.Fatalf("expected 2 inline rule sets and 2 scenario rules, got rs=%d rules=%d", len(surgeRes.RuleSets), len(surgeRes.Scenario.Rules))
 	}
-	if surgeRes.RuleSets[0].Name != "订阅规则 -> ProxyGroup (#1)" || surgeRes.RuleSets[0].ID != wantSurgeRS1ID || surgeRes.Scenario.Rules[0].LineID != surgeGroup.ID {
+	if surgeRes.RuleSets[0].Name != "SurgeNames · ProxyGroup" || surgeRes.RuleSets[0].ID != wantSurgeRS1ID || surgeRes.Scenario.Rules[0].LineID != surgeGroup.ID {
 		t.Fatalf("unexpected Surge group rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
 			surgeRes.RuleSets[0], surgeRes.Scenario.Rules[0], wantSurgeRS1ID, surgeGroup.ID)
 	}
-	if surgeRes.RuleSets[1].Name != "订阅规则 -> US Edge (#2)" || surgeRes.RuleSets[1].ID != wantSurgeRS2ID || surgeRes.Scenario.Rules[1].LineID != surgeLine.ID {
+	if surgeRes.RuleSets[1].Name != "SurgeNames · US Edge" || surgeRes.RuleSets[1].ID != wantSurgeRS2ID || surgeRes.Scenario.Rules[1].LineID != surgeLine.ID {
 		t.Fatalf("unexpected Surge line rule set: rs=%+v scenRule=%+v wantID=%s wantLineID=%s",
 			surgeRes.RuleSets[1], surgeRes.Scenario.Rules[1], wantSurgeRS2ID, surgeLine.ID)
 	}

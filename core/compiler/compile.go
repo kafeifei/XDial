@@ -563,7 +563,7 @@ func (c *compilerState) compileProxyOutbound(ln model.Line) (map[string]any, err
 
 	case model.LineTypeSOCKS:
 		if ln.TLS != nil && ln.TLS.Enabled {
-			c.warnings = append(c.warnings, fmt.Sprintf("线路 %s (socks) 配置了 TLS，但上游 sing-box socks 出站不支持 TLS，已按明文 SOCKS 编译", ln.ID))
+			c.warnings = append(c.warnings, fmt.Sprintf("线路 %q (socks) 配置了 TLS，但上游 sing-box socks 出站不支持 TLS，已按明文 SOCKS 编译", ln.Name))
 		}
 		if ln.Username != "" {
 			out["username"] = ln.Username

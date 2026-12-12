@@ -66,11 +66,15 @@ func ImportAndApplyWithNotes(lib *model.Library, creds model.Credentials, conten
 	// groups it generated earlier still have to pick up newly appeared nodes (same as a refresh), and
 	// groups migrated from the legacy library are matched to them by name.
 	var groupHints []model.LineGroup
+	var full *ParseResult
 	if opts.LinesOnly && hasSource(lib, res.Source.ID) {
 		fullOpts := opts
 		fullOpts.LinesOnly = false
-		if full, fullErr := parseWithSourceID(content, fullOpts, res.Source.ID); fullErr == nil && !full.defaultGroups {
-			groupHints = full.Groups
+		if parsed, fullErr := parseWithSourceID(content, fullOpts, res.Source.ID); fullErr == nil {
+			full = parsed
+			if !full.defaultGroups {
+				groupHints = full.Groups
+			}
 		}
 	}
 
@@ -78,6 +82,8 @@ func ImportAndApplyWithNotes(lib *model.Library, creds model.Credentials, conten
 	if err != nil {
 		return nil, nil, nil, MergeReport{}, err
 	}
+	// Only names change, which the validation applyParseResult ran does not depend on.
+	renameLegacyRuleSets(outLib, res.Source.ID, full)
 	return outLib, outCreds, res, report, nil
 }
 
@@ -302,6 +308,10 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 		}
 	}
 
+	if sourceExisted {
+		renameLegacyRuleSets(outLib, src.ID, res)
+	}
+
 	chainWarnings, pruneWarnings, err := settleMergedLibrary(outLib, outCreds, state)
 	if err != nil {
 		return nil, nil, MergeReport{}, fmt.Errorf("合并订阅后配置校验失败：%w", err)
@@ -457,7 +467,11 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 	fullOpts := parseOpts
 	fullOpts.LinesOnly = false
 	var declaredGroups []model.LineGroup
-	if full, fullErr := parseWithSourceID(newContent, fullOpts, existingSrc.ID); fullErr == nil && !full.defaultGroups {
+	full, fullErr := parseWithSourceID(newContent, fullOpts, existingSrc.ID)
+	if fullErr != nil {
+		full = nil
+	}
+	if full != nil && !full.defaultGroups {
 		declaredGroups = full.Groups
 	}
 
@@ -515,6 +529,7 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 		groupNotes = appendNewLinesToExistingGroups(outLib, declaredGroups, newLines, oldSourceLineIDs)
 	}
 	detourWarnings := settleNewLineDetours(outLib, res.pendingGroupDetours, state.newLineIDs)
+	renameLegacyRuleSets(outLib, sourceID, full)
 
 	// Prune stale references and credentials, validate, and check front-proxy chains.
 	chainWarnings, pruneWarnings, err := settleMergedLibrary(outLib, outCreds, state)
@@ -847,6 +862,29 @@ func generatedScenarioIndex(lib *model.Library, sourceID, parsedID string, ownsT
 		}
 	}
 	return -1
+}
+
+// renameLegacyRuleSets gives the inline rule sets of sourceID that still carry the name an earlier
+// build generated for them ("订阅规则 -> direct (#3)") the name parsed now ("Lab · 直连"). Only a
+// name that reads exactly as generated for the same segment is replaced: any other name is the
+// user's. parsed must be a full (not lines-only) parse of the source; nil does nothing.
+func renameLegacyRuleSets(lib *model.Library, sourceID string, parsed *ParseResult) {
+	if lib == nil || parsed == nil || len(parsed.legacyRuleSetNames) == 0 {
+		return
+	}
+	current := make(map[string]string, len(parsed.RuleSets))
+	for _, rs := range parsed.RuleSets {
+		current[rs.ID] = rs.Name
+	}
+	for i := range lib.RuleSets {
+		rs := &lib.RuleSets[i]
+		if rs.SourceID != sourceID || rs.Kind != model.RuleSetInline {
+			continue
+		}
+		if legacy, ok := parsed.legacyRuleSetNames[rs.ID]; ok && rs.Name == legacy && current[rs.ID] != "" {
+			rs.Name = current[rs.ID]
+		}
+	}
 }
 
 // replaceSourceRuleSets swaps in the rule sets parsed for sourceID. The source's rule sets are never

@@ -40,6 +40,10 @@ type ParseResult struct {
 	// this (lines-only) parse did not import. The merge points those lines at the group when the
 	// library already holds it; Parse itself turns what is left into import warnings.
 	pendingGroupDetours []pendingGroupDetour
+
+	// legacyRuleSetNames maps each generated inline rule set ID to the name earlier builds gave it
+	// ("订阅规则 -> <exit> (#n)"), so that a later merge can rename the ones nobody has renamed.
+	legacyRuleSetNames map[string]string
 }
 
 // pendingGroupDetour is a front proxy (Clash dialer-proxy / Surge underlying-proxy) whose target is
@@ -471,26 +475,36 @@ func legacyGeneratedScenarioID(sourceID string) string {
 // ruleAggregator merges adjacent inline rules with the same target into clean RuleSets.
 type ruleAggregator struct {
 	sourceID    string
+	sourceName  string
 	tracker     *stableIDTracker
 	ruleSets    []model.RuleSet
 	scenRules   []model.ScenarioRule
 	remoteByID  map[string]string // cacheKey (url) -> ruleSetID
 	targetNames map[string]string // target line/group ID -> human-readable display name
 
+	// inlineByName counts the inline rule sets kept so far per name, to number the later ones.
+	inlineByName map[string]int
+	// legacyNames maps each inline rule set ID to the name earlier builds gave the same segment.
+	legacyNames map[string]string
+
 	// Current inline buffer
 	curTarget string
+	curSeg    int
 	curBuf    *model.RuleSet
 	seen      map[string]struct{}
 	seenPorts map[uint16]struct{}
 	segCount  int
 }
 
-func newRuleAggregator(sourceID string, tracker *stableIDTracker) *ruleAggregator {
+func newRuleAggregator(sourceID, sourceName string, tracker *stableIDTracker) *ruleAggregator {
 	return &ruleAggregator{
-		sourceID:    sourceID,
-		tracker:     tracker,
-		remoteByID:  map[string]string{},
-		targetNames: map[string]string{},
+		sourceID:     sourceID,
+		sourceName:   strings.TrimSpace(sourceName),
+		tracker:      tracker,
+		remoteByID:   map[string]string{},
+		targetNames:  map[string]string{},
+		inlineByName: map[string]int{},
+		legacyNames:  map[string]string{},
 	}
 }
 
@@ -513,20 +527,54 @@ func (a *ruleAggregator) ensureInline(target string) *model.RuleSet {
 	a.flush()
 	a.segCount++
 	a.curTarget = target
+	a.curSeg = a.segCount
 	hint := fmt.Sprintf("%s-%d", target, a.segCount)
-	displayTarget := target
-	if n, ok := a.targetNames[target]; ok && strings.TrimSpace(n) != "" {
-		displayTarget = strings.TrimSpace(n)
-	}
 	a.curBuf = &model.RuleSet{
 		ID:       a.tracker.ruleSetID(hint),
-		Name:     fmt.Sprintf("订阅规则 -> %s (#%d)", displayTarget, a.segCount),
 		SourceID: a.sourceID,
 		Kind:     model.RuleSetInline,
 	}
 	a.seen = make(map[string]struct{})
 	a.seenPorts = make(map[uint16]struct{})
 	return a.curBuf
+}
+
+// unnamedSourceRuleSetPrefix leads the inline rule set names of a source without a name.
+const unnamedSourceRuleSetPrefix = "订阅规则"
+
+// inlineRuleSetName names the next inline rule set that goes to target: "<source> · <exit>" for
+// the first one, then "<source> · <exit> 2", "<source> · <exit> 3" …
+func (a *ruleAggregator) inlineRuleSetName(target string) string {
+	prefix := a.sourceName
+	if prefix == "" {
+		prefix = unnamedSourceRuleSetPrefix
+	}
+	exit := target
+	switch {
+	case a.targetNames[target] != "":
+		exit = a.targetNames[target]
+	case target == model.LineDirect:
+		exit = "直连"
+	case target == model.LineBlock:
+		exit = "阻断"
+	}
+	name := prefix + " · " + exit
+	a.inlineByName[name]++
+	if n := a.inlineByName[name]; n > 1 {
+		name += " " + strconv.Itoa(n)
+	}
+	return name
+}
+
+// legacyInlineRuleSetName is the name earlier builds gave the inline rule set of segment seg (the
+// running count over all inline segments) that goes to target. A refresh only replaces a name that
+// still reads exactly like this; any other name is the user's.
+func (a *ruleAggregator) legacyInlineRuleSetName(target string, seg int) string {
+	exit := target
+	if n := a.targetNames[target]; n != "" {
+		exit = n
+	}
+	return fmt.Sprintf("订阅规则 -> %s (#%d)", exit, seg)
 }
 
 func (a *ruleAggregator) flush() {
@@ -543,6 +591,9 @@ func (a *ruleAggregator) flush() {
 	if !rs.HasDomainConditions() && !rs.HasIPConditions() && len(rs.Ports) == 0 && len(rs.PortRanges) == 0 {
 		return
 	}
+	// Named once kept, so that a segment left empty does not leave a gap in the numbering.
+	rs.Name = a.inlineRuleSetName(target)
+	a.legacyNames[rs.ID] = a.legacyInlineRuleSetName(target, a.curSeg)
 	a.ruleSets = append(a.ruleSets, rs)
 	a.scenRules = append(a.scenRules, model.ScenarioRule{
 		RuleSetID: rs.ID,

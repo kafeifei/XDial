@@ -472,7 +472,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	}
 
 	// Parse rules
-	agg := newRuleAggregator(src.ID, tracker)
+	agg := newRuleAggregator(src.ID, src.Name, tracker)
 	for _, ln := range lines {
 		agg.registerTargetName(ln.ID, ln.Name)
 	}
@@ -619,6 +619,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 
 	res.Groups = groups
 	res.RuleSets = ruleSets
+	res.legacyRuleSetNames = agg.legacyNames
 	if len(scenRules) > 0 || finalLineID != "" {
 		res.Scenario = &model.Scenario{
 			ID:          tracker.scenarioID(),
@@ -784,7 +785,7 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 		for _, mem := range groups[idx].Members {
 			if _, isGrp := idxByID[mem]; isGrp {
 				if state[mem] == 1 {
-					addWarning(fmt.Sprintf("已自动打破线路组循环引用 %s -> %s", id, mem))
+					addWarning(fmt.Sprintf("已自动打破线路组循环引用：「%s」不再包含「%s」", groups[idx].Name, groups[idxByID[mem]].Name))
 					continue
 				}
 				if state[mem] == 0 {

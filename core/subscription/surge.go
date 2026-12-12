@@ -299,7 +299,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	}
 
 	// Parse [Rule]
-	agg := newRuleAggregator(src.ID, tracker)
+	agg := newRuleAggregator(src.ID, src.Name, tracker)
 	for _, ln := range lines {
 		agg.registerTargetName(ln.ID, ln.Name)
 	}
@@ -403,6 +403,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	ruleSets, scenRules := agg.finish()
 	res.Groups = groups
 	res.RuleSets = ruleSets
+	res.legacyRuleSetNames = agg.legacyNames
 	if len(scenRules) > 0 || finalLineID != "" {
 		res.Scenario = &model.Scenario{
 			ID:          tracker.scenarioID(),

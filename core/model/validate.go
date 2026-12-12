@@ -253,6 +253,20 @@ func (lib *Library) Validate() error {
 	}
 
 	// Unified cycle detection across groups and line extra.detour chains.
+	// The cycle is reported by name ("「A」→「B」→「A」"), as people read it; an object without a
+	// name shows its ID.
+	cycleLabel := func(id string) string {
+		name := ""
+		if grp, isGrp := groupByID[id]; isGrp {
+			name = grp.Name
+		} else if ln, isLine := lineByID[id]; isLine {
+			name = ln.Name
+		}
+		if name = strings.TrimSpace(name); name == "" {
+			name = id
+		}
+		return "「" + name + "」"
+	}
 	visiting := map[string]int{} // 0=unvisited, 1=visiting, 2=done
 	var dfsTarget func(id string, stack []string) bool
 	dfsTarget = func(id string, stack []string) bool {
@@ -260,7 +274,12 @@ func (lib *Library) Validate() error {
 			return false
 		}
 		if visiting[id] == 1 {
-			add("groups", fmt.Sprintf("线路或线路组存在循环引用：%s -> %s", strings.Join(stack, " -> "), id))
+			chain := make([]string, 0, len(stack)+1)
+			for _, s := range stack {
+				chain = append(chain, cycleLabel(s))
+			}
+			chain = append(chain, cycleLabel(id))
+			add("groups", "线路或线路组存在循环引用："+strings.Join(chain, "→"))
 			return true
 		}
 		if visiting[id] == 2 {

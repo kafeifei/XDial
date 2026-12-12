@@ -1855,9 +1855,9 @@ func TestLayer1TSRouteSymmetryDetourDirectInvertAndSOCKSWarn(t *testing.T) {
 		t.Fatalf("fingerprint mismatch: got %q, want %q (err=%v)", res.RuntimeFingerprint, wantFP, err)
 	}
 
-	// 2. SOCKS TLS warning emitted
-	if !strings.Contains(strings.Join(res.Warnings, "\n"), "sing-box socks 出站不支持 TLS") {
-		t.Fatalf("expected SOCKS TLS warning, got %v", res.Warnings)
+	// 2. SOCKS TLS warning emitted, naming the line by its name rather than its ID
+	if !slices.Contains(res.Warnings, `线路 "SOCKS TLS Direct Detour" (socks) 配置了 TLS，但上游 sing-box socks 出站不支持 TLS，已按明文 SOCKS 编译`) {
+		t.Fatalf("expected SOCKS TLS warning by line name, got %v", res.Warnings)
 	}
 
 	// 3. direct detour stripped from both proxy outbound and endpoint
