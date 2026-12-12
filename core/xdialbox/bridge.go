@@ -63,6 +63,20 @@ func ValidateLibrary(libraryJSON string) error {
 	return lib.Validate()
 }
 
+// GeneratedSourceOwners returns a JSON object mapping "groups:<id>" and
+// "scenarios:<id>" to the source that generated each verified object.
+func GeneratedSourceOwners(libraryJSON string) (string, error) {
+	lib, err := model.ParseLibrary([]byte(libraryJSON))
+	if err != nil {
+		return "", fmt.Errorf("解析配置失败: %w", err)
+	}
+	if err := lib.Validate(); err != nil {
+		return "", err
+	}
+	out, err := json.Marshal(subscription.GeneratedSourceOwners(lib))
+	return string(out), err
+}
+
 func parseLibraryAndCreds(libraryJSON, credentialsJSON string) (*model.Library, model.Credentials, error) {
 	lib, err := model.ParseLibrary([]byte(libraryJSON))
 	if err != nil {
