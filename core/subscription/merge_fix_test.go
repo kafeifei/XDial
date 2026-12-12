@@ -269,6 +269,31 @@ func TestImportDisablesNodesTheEngineRejects(t *testing.T) {
 	}
 }
 
+func TestImportIsolatesOverlongRealityShortIDAndRefreshRecovers(t *testing.T) {
+	const maxID = "0123456789ABCDEF"
+	const warning = "节点「Repair」已停用：它的配置无法使用（REALITY Short ID 最多 16 个十六进制字符）"
+	content := func(id string) []byte {
+		const prefix = "vless://" + engineTestUUID + "@edge.example.com:443?security=reality&sni=edge.example.com&pbk=Z1XXLsKYkYxuiYjJIkRvtIKFepCYHTgON-GwPq7SOV4&sid="
+		return []byte(prefix + maxID + "#Ready\n" + prefix + id + "#Repair")
+	}
+	lib, creds, parsed, warnings, err := ImportAndApply(nil, nil, content(maxID+"0"), ParseOptions{
+		SourceName: "机场", SourceURL: "https://sub.example.com/nodes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mustLine(t, lib, "Ready").IsEnabled() || mustLine(t, lib, "Repair").IsEnabled() || !containsWarning(warnings, warning) {
+		t.Fatalf("expected just Repair disabled with its own warning, got %v", warnings)
+	}
+	fixed, _, warnings, err := RefreshWithWarnings(lib, creds, parsed.Source.ID, content("01"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mustLine(t, fixed, "Ready").IsEnabled() || !mustLine(t, fixed, "Repair").IsEnabled() || containsWarning(warnings, warning) {
+		t.Fatalf("both nodes should be enabled after correction, got %v", warnings)
+	}
+}
+
 func engineRejectClashSub(flow string) string {
 	return `
 proxies:

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kafeifei/xdial/core/model"
+	"github.com/sagernet/sing-box/option"
 )
 
 const (
@@ -94,6 +95,23 @@ func TestCheckSingBoxConfigRejectsURLTestIntervalAboveIdleTimeout(t *testing.T) 
 	}
 }
 
+func TestCheckSingBoxConfigNegativeIntervals(t *testing.T) {
+	const group = `{"outbounds":[{"type":"direct","tag":"d"},{"type":"urltest","tag":"auto","outbounds":["d"],"interval":"-1s"}]}`
+	if err := CheckSingBoxConfig([]byte(group)); err == nil || !strings.Contains(err.Error(), "测速间隔不能为负数") {
+		t.Fatalf("negative URLTest interval must be rejected before the first connection: %v", err)
+	}
+	for _, interval := range []string{"0", "0s", "3m"} {
+		if err := CheckSingBoxConfig([]byte(strings.Replace(group, "-1s", interval, 1))); err != nil {
+			t.Errorf("URLTest interval %q must remain valid: %v", interval, err)
+		}
+	}
+	// NewRemoteRuleSet maps every non-positive interval to 24 hours.
+	const remote = `{"route":{"rule_set":[{"type":"remote","tag":"r","url":"https://example.org/test.srs","update_interval":"-1s"}]}}`
+	if err := CheckSingBoxConfig([]byte(remote)); err != nil {
+		t.Fatalf("remote ruleset must retain its default update interval: %v", err)
+	}
+}
+
 // WireGuard local addresses and allowed IPs may be bare addresses in the library; sing-box only
 // reads prefixes.
 func TestWireGuardBareAddressesBecomeHostPrefixes(t *testing.T) {
@@ -171,6 +189,33 @@ func TestRealityWithoutFingerprintDefaultsToChrome(t *testing.T) {
 	}
 	if got := fingerprint("plain"); got != nil {
 		t.Errorf("plain TLS must not get uTLS, got %v", got)
+	}
+}
+
+func TestRealityShortIDBoundAppliesOnlyToEnabledClients(t *testing.T) {
+	// Exercise the preflight directly, independently of the engine's TLS decoder.
+	reality := &option.OutboundRealityOptions{Enabled: true}
+	tls := &option.OutboundTLSOptions{Enabled: true, Reality: reality}
+	out := &option.TrojanOutboundOptions{}
+	out.ReplaceOutboundTLSOptions(tls)
+	options := option.Options{Outbounds: []option.Outbound{{Type: "trojan", Options: out}}}
+	for _, id := range []string{"", "01", "0123456789ABCDEF"} {
+		reality.ShortID = id
+		if err := checkStartTimeConstraints(options); err != nil {
+			t.Fatalf("valid %d-character short ID rejected: %v", len(id), err)
+		}
+	}
+	reality.ShortID = strings.Repeat("ab", 9)
+	if err := checkStartTimeConstraints(options); err == nil || !strings.Contains(err.Error(), "Short ID") {
+		t.Fatalf("expected a short ID length error, got %v", err)
+	}
+	reality.Enabled = false
+	if err := checkStartTimeConstraints(options); err != nil {
+		t.Fatalf("disabled REALITY must ignore its short ID: %v", err)
+	}
+	reality.Enabled, tls.Enabled = true, false
+	if err := checkStartTimeConstraints(options); err != nil {
+		t.Fatalf("disabled TLS must ignore REALITY options: %v", err)
 	}
 }
 

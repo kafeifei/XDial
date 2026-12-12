@@ -71,11 +71,18 @@ func CheckSingBoxConfig(rawJSON []byte) error {
 	return instance.Close()
 }
 
-// checkStartTimeConstraints checks what sing-box itself only checks when the box starts, which a
-// configuration check (box.New without Start) never reaches: a urltest group whose interval exceeds
-// its idle_timeout (protocol/group/urltest.go NewURLTestGroup, defaults 3m and 30m).
+// checkStartTimeConstraints runs before box.New, including during subscription probes.
 func checkStartTimeConstraints(options option.Options) error {
-	for _, ob := range options.Outbounds {
+	for i, ob := range options.Outbounds {
+		// The REALITY client in sing-box 1.14.8 decodes directly into an 8-byte buffer.
+		// Bound the encoded length first. Leave hex syntax checks to sing-box.
+		if wrapper, ok := ob.Options.(option.OutboundTLSOptionsWrapper); ok {
+			tls := wrapper.TakeOutboundTLSOptions()
+			if tls != nil && tls.Enabled && tls.Reality != nil && tls.Reality.Enabled && len(tls.Reality.ShortID) > 16 {
+				return fmt.Errorf("outbounds[%d]: REALITY Short ID 最多 16 个十六进制字符", i)
+			}
+		}
+		// NewURLTestGroup only checks interval against idle_timeout during Start.
 		if ob.Type != C.TypeURLTest {
 			continue
 		}
@@ -84,6 +91,11 @@ func checkStartTimeConstraints(options option.Options) error {
 			continue
 		}
 		interval := time.Duration(opts.Interval)
+		// In 1.14.8 URLTestGroup.Touch passes negative intervals straight to
+		// time.NewTicker on the first connection. Only zero selects the default.
+		if interval < 0 {
+			return fmt.Errorf("outbounds[%d]: 测速间隔不能为负数", i)
+		}
 		if interval == 0 {
 			interval = urlTestIntervalDefault
 		}
