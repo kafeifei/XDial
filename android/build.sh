@@ -2,6 +2,7 @@
 # Builds the personal arm64 preview. Keep the signing key for in-place updates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash scripts/check-purity.sh
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/28.0.13004108}"
 if [[ -z "${JAVA_HOME:-}" && -x /usr/libexec/java_home ]]; then
@@ -39,7 +40,8 @@ keys="${XDIAL_ANDROID_KEYS:-$HOME/.android/xdial-preview}"
     fi
 )
 signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-apk="$out/XDial-3.0.0-preview.1-arm64.apk"
+version="$(sed -n "s/^[[:space:]]*versionName '\\([^']*\\)'.*/\\1/p" android/app/build.gradle)"
+apk="$out/XDial-${version:?missing versionName}-arm64.apk"
 "$signer" sign --ks "$keys/release.p12" --ks-pass "file:$keys/password" --ks-key-alias xdial \
     --out "$apk" android/app/build/outputs/apk/release/app-release-unsigned.apk
 "$signer" verify --verbose "$apk"

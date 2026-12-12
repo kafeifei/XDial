@@ -21,11 +21,14 @@ import java.io.InputStream;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.UUID;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -129,6 +132,21 @@ public final class ProfileStore {
         KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
         keys.load(null);
         keys.deleteEntry(KEY);
+        eraseState(new File(context.getNoBackupFilesDir(), "tailscale"));
+    }
+
+    private static void eraseState(File file) throws IOException {
+        // Never follow a link out of this app's state directory.
+        try {
+            if (!Files.isSymbolicLink(file.toPath()) && file.isDirectory()) {
+                File[] entries = file.listFiles();
+                if (entries == null) throw new IOException();
+                for (File entry : entries) eraseState(entry);
+            }
+            Files.deleteIfExists(file.toPath());
+        } catch (IOException e) {
+            throw new IOException("配置已更新，但未能清除设备登录状态");
+        }
     }
 
     private static JSONArray objects(JSONObject library, String field) {
@@ -209,8 +227,358 @@ public final class ProfileStore {
         save(context, snapshot);
     }
 
-    public static String compile(Context context) throws Exception {
+    private static final String[] COLLECTIONS = {"sources", "lines", "groups", "rule_sets", "scenarios"};
+
+    private static void editable(String field, String id) throws IOException {
+        if (!Arrays.asList(COLLECTIONS).contains(field)) throw new IOException("无法修改此项");
+        if ("scenarios".equals(field) && "default".equals(id)) throw new IOException("默认直连场景不能修改");
+    }
+
+    private static void validate(JSONObject library, boolean removing) throws IOException {
+        try {
+            Xdialbox.validateLibrary(library.toString());
+        } catch (Exception e) {
+            // A Go error may contain values from an untrusted subscription. Only expose our copy.
+            if (removing) throw new IOException("还有其他配置在使用，请先更换相关线路、组或规则");
+            String reason = String.valueOf(e.getMessage());
+            if (reason.contains("循环")) throw new IOException("线路或线路组不能相互引用");
+            if (reason.contains("已停用") || reason.contains("没有可用"))
+                throw new IOException("场景仍在使用，请先更换出口或启用线路");
+            if (reason.contains("规则集") || reason.contains("rule_sets"))
+                throw new IOException("请检查规则集的条件、网段、端口或链接");
+            if (reason.contains("OpenConnect") || reason.contains("Tailscale"))
+                throw new IOException("请检查网关地址，同一场景只能使用一个同类企业网络");
+            throw new IOException("保存失败，请检查服务器、线路组成员和场景规则");
+        }
+    }
+
+    private static void collectRefs(Object value, Set<String> refs) throws JSONException {
+        if (value instanceof JSONArray) {
+            JSONArray array = (JSONArray) value;
+            for (int i = 0; i < array.length(); i++) collectRefs(array.get(i), refs);
+        } else if (value instanceof JSONObject) {
+            JSONObject object = (JSONObject) value;
+            for (Iterator<String> it = object.keys(); it.hasNext();) {
+                String key = it.next();
+                if (key.endsWith("_ref")) refs.add(object.optString(key));
+                else if (!"extra".equals(key)) collectRefs(object.get(key), refs);
+            }
+        }
+    }
+
+    private static void pruneCredentials(JSONObject snapshot) throws JSONException {
+        Set<String> refs = new HashSet<>();
+        collectRefs(objects(snapshot.getJSONObject("library"), "lines"), refs);
+        JSONObject secrets = snapshot.getJSONObject("credentials");
+        for (Iterator<String> it = secrets.keys(); it.hasNext();) {
+            if (!refs.contains(it.next())) it.remove();
+        }
+    }
+
+    private static JSONObject options(JSONObject line, String name) {
+        JSONObject value = line.optJSONObject(name);
+        return value == null ? new JSONObject() : value;
+    }
+
+    private static boolean differs(JSONObject a, JSONObject b, String... keys) {
+        for (String key : keys) if (!a.optString(key).equals(b.optString(key))) return true;
+        return false;
+    }
+
+    private static String hostHeader(JSONObject transport) {
+        JSONObject headers = options(transport, "headers");
+        for (Iterator<String> it = headers.keys(); it.hasNext();) {
+            String key = it.next();
+            if ("host".equalsIgnoreCase(key)) return headers.optString(key);
+        }
+        return "";
+    }
+
+    private static boolean identityChanged(JSONObject old, JSONObject line) {
+        if (differs(old, line, "server", "server_port", "username", "method", "security") ||
+                old.optInt("alter_id") != line.optInt("alter_id")) return true;
+        JSONObject a = options(old, "tls"), b = options(line, "tls");
+        JSONObject ar = options(a, "reality"), br = options(b, "reality");
+        JSONObject at = options(old, "transport"), bt = options(line, "transport");
+        return differs(a, b, "server_name", "certificate_pem")
+                || a.optBoolean("enabled") && !b.optBoolean("enabled")
+                || !a.optBoolean("insecure") && b.optBoolean("insecure")
+                || ar.optBoolean("enabled") != br.optBoolean("enabled")
+                || differs(ar, br, "public_key", "short_id")
+                || differs(at, bt, "type", "host", "path", "service_name")
+                || !hostHeader(at).equals(hostHeader(bt))
+                || !options(old, "openconnect").optString("auth_group")
+                        .equals(options(line, "openconnect").optString("auth_group"))
+                || !options(old, "tailscale").optString("control_url")
+                        .equals(options(line, "tailscale").optString("control_url"));
+    }
+
+    private static void putSecret(JSONObject target, String key, String value, JSONObject secrets)
+            throws JSONException {
+        if (value == null || value.isEmpty()) {
+            target.remove(key);
+            return;
+        }
+        String ref = "secret-" + UUID.randomUUID();
+        target.put(key, ref);
+        secrets.put(ref, value);
+    }
+
+    private static void prepareWireGuard(JSONObject old, JSONObject line, String secret, String psk,
+                                         JSONObject secrets) throws Exception {
+        JSONObject before = old == null ? new JSONObject() : options(old, "wireguard");
+        JSONObject wg = line.getJSONObject("wireguard");
+        JSONArray peers = wg.getJSONArray("peers"), prior = objects(before, "peers");
+        if (peers.length() == 0) throw new IOException("请填写 WireGuard 对端");
+        if (old != null && prior.length() != peers.length()) throw new IOException("对端已改变，请重新打开线路");
+        JSONObject first = peers.getJSONObject(0);
+        if (old != null) {
+            JSONObject original = prior.getJSONObject(0);
+            if (differs(before, wg, "private_key_ref") || differs(original, first, "pre_shared_key_ref"))
+                throw new IOException("密钥已改变，请重新打开线路");
+            if (differs(original, first, "server", "server_port", "public_key")
+                    && !original.optString("pre_shared_key_ref").isEmpty() && "".equals(psk))
+                throw new IOException("对端已改变，请重填预共享密钥或选择不再使用");
+            // The editor only owns the first peer. Never persist a stale copy of the others.
+            for (int i = 1; i < prior.length(); i++) peers.put(i, prior.get(i));
+        }
+        if (!"".equals(secret)) putSecret(wg, "private_key_ref", secret == null ? null : secret.trim(), secrets);
+        if (!"".equals(psk)) putSecret(first, "pre_shared_key_ref", psk == null ? null : psk.trim(), secrets);
+        if (secrets.optString(wg.optString("private_key_ref")).isEmpty())
+            throw new IOException("请填写 WireGuard 私钥");
+    }
+
+    private static void prepareTuic(JSONObject old, JSONObject line, String uuid, String password,
+                                    JSONObject secrets) throws Exception {
+        JSONObject previous = old == null ? new JSONObject() : old;
+        String saved = previous.optString("uuid");
+        String prior = secrets.optString(previous.optString("credential_ref"));
+        String priorUUID = saved.isEmpty() ? prior : saved;
+        String priorPassword = saved.isEmpty() ? "" : prior;
+        if (old != null && differs(old, line, "credential_ref", "uuid"))
+            throw new IOException("凭据已改变，请重新打开线路");
+        if (old != null && identityChanged(old, line) &&
+                ("".equals(uuid) || "".equals(password) && !priorPassword.isEmpty()))
+            throw new IOException("服务器或认证设置有变，请重新填写凭据");
+        if (uuid == null) throw new IOException("请填写 UUID");
+        String id = uuid.isEmpty() ? priorUUID : uuid.trim();
+        if (id.isEmpty()) throw new IOException("请填写 UUID");
+        if (!id.equals(priorUUID) && !priorPassword.isEmpty() && "".equals(password))
+            throw new IOException("UUID 已改变，请重填密码或选择不再使用");
+        if (!id.equals(priorUUID) || !"".equals(password)) {
+            String pwd = "".equals(password) ? priorPassword : password;
+            boolean hasPassword = pwd != null && !pwd.isEmpty();
+            // The shared compiler reads credential_ref as UUID only when uuid is absent.
+            if (hasPassword) line.put("uuid", id);
+            else line.remove("uuid");
+            putSecret(line, "credential_ref", hasPassword ? pwd : id, secrets);
+        }
+    }
+
+    // Empty means keep. A null is sent only after the user explicitly asks to clear a secret.
+    private static void prepareLine(JSONObject old, JSONObject line, String secret, String secondary, JSONObject secrets)
+            throws Exception {
+        String type = line.getString("type");
+        boolean ts = "tailscale".equals(type);
+        boolean uuid = "vless".equals(type) || "vmess".equals(type);
+        if (old != null && !type.equals(old.getString("type"))) throw new IOException("更改协议请新建线路");
+        if ("wireguard".equals(type)) {
+            prepareWireGuard(old, line, secret, secondary, secrets);
+            return;
+        }
+        if ("tuic".equals(type)) {
+            prepareTuic(old, line, secret, secondary, secrets);
+            return;
+        }
+        JSONObject target = ts ? options(line, "tailscale") : line;
+        if (ts) line.put("tailscale", target);
+        String key = ts ? "auth_key_ref" : "credential_ref";
+        String existing = old == null ? "" : (ts ? options(old, "tailscale") : old).optString(key);
+        boolean keep = "".equals(secret);
+        if (old != null && identityChanged(old, line)) {
+            if (keep && (!existing.isEmpty() || uuid && !old.optString("uuid").isEmpty()))
+                throw new IOException("服务器或认证设置有变，请重新填写凭据");
+            JSONObject oc = options(old, "openconnect");
+            if (oc.has("cookie_ref") || oc.has("totp_credential_ref") || old.has("obfs_password_ref"))
+                throw new IOException("此线路还有其他凭据，请新建线路或重新导入");
+        }
+        if (!keep) {
+            if (uuid) line.remove("uuid");
+            putSecret(target, key, uuid && secret != null ? secret.trim() : secret, secrets);
+        } else if (!existing.equals(target.optString(key))) {
+            throw new IOException("凭据已更改，请重新打开线路");
+        }
+        if ("shadowsocks".equals(type) && line.optString("method").trim().isEmpty())
+            throw new IOException("请填写加密方式");
+        boolean required = uuid || "anytls".equals(type) || "trojan".equals(type) ||
+                "shadowsocks".equals(type) && !"none".equalsIgnoreCase(line.optString("method"));
+        if (required && secrets.optString(target.optString(key)).isEmpty() && !(uuid && !line.optString("uuid").isEmpty()))
+            throw new IOException(uuid ? "请填写 UUID" : "请填写密码");
+    }
+
+    public static synchronized String upsert(Context context, String field, JSONObject draft, String secret)
+            throws Exception {
+        return upsert(context, field, draft, secret, "");
+    }
+
+    public static synchronized String upsert(Context context, String field, JSONObject draft, String secret,
+                                              String secondary) throws Exception {
         JSONObject snapshot = read(context);
+        JSONObject library = snapshot.getJSONObject("library");
+        String selection = snapshot.getString("selection");
+        Set<String> routed = protectedExits(library, selection);
+        String id = draft.optString("id");
+        editable(field, id);
+        JSONArray entries = objects(library, field);
+        String name = draft.optString("name").trim();
+        if (name.isEmpty()) throw new IOException("请填写名称");
+        int position = -1;
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject other = entries.getJSONObject(i);
+            if (other.getString("id").equals(id)) position = i;
+            else if (name.equals(other.optString("name")) && ("sources".equals(field) ||
+                    id.isEmpty() || other.optString("source_id").isEmpty()))
+                throw new IOException("已有同名项，请换一个名称");
+        }
+        if (!id.isEmpty() && position < 0) throw new IOException("这项配置已删除，请重新打开");
+        JSONObject old = position < 0 ? null : entries.getJSONObject(position);
+        JSONObject value = new JSONObject(draft.toString()).put("name", name);
+        if (old == null) value.put("id", field + "-" + UUID.randomUUID());
+        switch (field) {
+            case "sources":
+                if (old == null) throw new IOException("请从导入入口添加来源");
+                value = old.put("name", name);
+                break;
+            case "lines":
+                prepareLine(old, value, secret, secondary, snapshot.getJSONObject("credentials"));
+                if (entries.length() == 0 && value.optBoolean("enabled", true)
+                        && objects(library, "scenarios").length() == 1 && "scenario:default".equals(selection))
+                    selection = TARGET + value.getString("id");
+                break;
+            case "groups":
+                if (members(library, value).length() == 0) throw new IOException("请至少选择一个可用成员");
+                break;
+        }
+        if (position < 0) entries.put(value);
+        else entries.put(position, value);
+        library.put(field, entries);
+        validate(library, false);
+        applySelection(snapshot, selection);
+        if (!"scenarios".equals(field) && fallsBackToDirect(library, selection, routed))
+            throw new IOException("修改会把当前出口切成直连，请先选择其他出口");
+        if ("lines".equals(field)) pruneCredentials(snapshot);
+        checkEdit(context, snapshot, field, value);
+        save(context, snapshot);
+        if ("lines".equals(field) && "tailscale".equals(value.optString("type"))
+                && old != null && !"".equals(secret)) eraseLogin(context, id);
+        return "已保存「" + name + "」";
+    }
+
+    // Validate the edited route even if it isn't selected. Avoid writing a temporary
+    // scenario, creating a TUN or changing the running app's endpoint directories.
+    private static void checkEdit(Context context, JSONObject snapshot, String field, JSONObject value)
+            throws Exception {
+        boolean scenario = "scenarios".equals(field);
+        boolean ruleSet = "rule_sets".equals(field);
+        if (!scenario && !ruleSet && !"groups".equals(field)
+                && !("lines".equals(field) && value.optBoolean("enabled", true))) return;
+        JSONObject current = snapshot.getJSONObject("library");
+        JSONObject probe = new JSONObject();
+        for (Iterator<String> iterator = current.keys(); iterator.hasNext();) {
+            String key = iterator.next();
+            probe.put(key, current.get(key));
+        }
+        String id = value.getString("id");
+        if (!scenario) {
+            JSONObject test = new JSONObject().put("id", "android-check").put("name", "检查")
+                    .put("final_line_id", id);
+            if (ruleSet) {
+                test.put("final_line_id", "direct").put("rules", new JSONArray().put(
+                        new JSONObject().put("line_id", "block").put("rule_set_id", id)));
+            }
+            probe.put("scenarios", new JSONArray().put(test));
+            id = test.getString("id");
+        }
+        probe.put("settings", new JSONObject(current.getJSONObject("settings").toString())
+                .put("active_scenario_id", id));
+        try {
+            Xdialbox.compileScenarioWithOptions(probe.toString(), id, snapshot.getJSONObject("credentials").toString(),
+                    context.getCacheDir().getAbsolutePath(), "", false, false, false);
+        } catch (Exception e) {
+            if (ruleSet) throw new IOException("请检查规则集内容、下载地址和更新间隔");
+            if ("lines".equals(field)) throw new IOException("此线路无法使用，请检查协议参数和凭据");
+            throw new IOException("无法使用这个出口，请检查所选线路、规则和凭据");
+        }
+    }
+
+    public static synchronized String remove(Context context, String field, String id) throws Exception {
+        editable(field, id);
+        JSONObject snapshot = read(context);
+        JSONObject library = snapshot.getJSONObject("library");
+        JSONObject current = find(library, field, id);
+        if (current == null) throw new IOException("这项配置已删除");
+        String selection = snapshot.getString("selection");
+        Set<String> routed = protectedExits(library, selection);
+        boolean source = "sources".equals(field);
+        JSONObject owners = source ? sourceOwners(snapshot) : options(snapshot, "owners");
+        Set<String> states = new HashSet<>();
+        for (String kind : COLLECTIONS) {
+            JSONArray array = objects(library, kind);
+            for (int i = array.length() - 1; i >= 0; i--) {
+                JSONObject item = array.getJSONObject(i);
+                String key = item.getString("id");
+                boolean owned = source && (id.equals(item.optString("source_id"))
+                        || id.equals(owners.optString(kind + ":" + key)));
+                if (!owned && !(field.equals(kind) && id.equals(key))) continue;
+                if (("scenarios".equals(kind) && selection.equals(SCENARIO + key)) ||
+                        (("lines".equals(kind) || "groups".equals(kind)) && selection.equals(TARGET + key)))
+                    throw new IOException("正在使用此配置，请先选择其他场景或线路");
+                if ("lines".equals(kind) && "tailscale".equals(item.optString("type"))) states.add(key);
+                owners.remove(kind + ":" + key);
+                array.remove(i);
+            }
+        }
+        JSONObject settings = library.getJSONObject("settings");
+        if (find(library, "scenarios", settings.optString("active_scenario_id")) == null)
+            settings.put("active_scenario_id", "default");
+        validate(library, true);
+        applySelection(snapshot, selection);
+        if (fallsBackToDirect(library, selection, routed))
+            throw new IOException("删除会把当前出口切成直连，请先选择其他出口");
+        pruneCredentials(snapshot);
+        save(context, snapshot);
+        for (String key : states) eraseLogin(context, key);
+        return "已删除「" + current.getString("name") + "」";
+    }
+
+    private static void eraseLogin(Context context, String id) throws IOException {
+        File root = new File(context.getNoBackupFilesDir(), "tailscale");
+        if (!id.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}") || Files.isSymbolicLink(root.toPath()))
+            throw new IOException("无法清除设备登录状态，请检查应用存储");
+        eraseState(new File(root, id));
+    }
+
+    public static synchronized String settings(Context context, JSONObject draft) throws Exception {
+        JSONObject snapshot = read(context);
+        JSONObject library = snapshot.getJSONObject("library");
+        JSONObject settings = library.getJSONObject("settings");
+        String server = draft.optString("remote_dns_server").trim();
+        String path = draft.optString("remote_dns_path").trim();
+        if (server.contains("://")) {
+            URL url = parseURL(server);
+            if (!"https".equals(url.getProtocol()) || url.getUserInfo() != null ||
+                    url.getQuery() != null || url.getRef() != null) throw new IOException("请使用 HTTPS 的 DNS 地址");
+        } else if (server.matches(".*[\\s/?#@].*")) throw new IOException("请检查 DNS 服务器地址");
+        if (path.matches(".*[\\s#].*")) throw new IOException("请检查 DNS 路径");
+        settings.put("ipv6_mode", draft.optString("ipv6_mode", "auto"))
+                .put("remote_dns_server", server.isEmpty() ? "1.1.1.1" : server)
+                .put("remote_dns_path", path.isEmpty() ? "/dns-query" : path);
+        validate(library, false);
+        save(context, snapshot);
+        return "已保存网络设置";
+    }
+
+    private static String effectiveScenario(JSONObject snapshot) throws Exception {
         String selected = snapshot.getString("selection");
         applySelection(snapshot, selected);
         JSONObject library = snapshot.getJSONObject("library");
@@ -225,10 +593,39 @@ public final class ProfileStore {
         } else {
             id = selected.substring(SCENARIO.length());
         }
+        return id;
+    }
+
+    public static JSONObject explain(Context context, String target) throws Exception {
+        JSONObject snapshot = read(context);
+        String id = effectiveScenario(snapshot);
         try {
-            String payload = Xdialbox.compileScenario(library.toString(),
-                    snapshot.getJSONObject("credentials").toString(), id,
-                    context.getNoBackupFilesDir().getAbsolutePath(), false);
+            return new JSONObject(Xdialbox.explainTarget(snapshot.getJSONObject("library").toString(), id, target.trim()));
+        } catch (Exception e) {
+            throw new IOException("无法测试，请检查网址、IP 或当前场景");
+        }
+    }
+
+    public static String compile(Context context) throws Exception {
+        return compile(context, read(context), true);
+    }
+
+    public static String compileLogin(Context context, String lineID) throws Exception {
+        JSONObject snapshot = read(context);
+        JSONObject line = find(snapshot.getJSONObject("library"), "lines", lineID);
+        if (line == null || !"tailscale".equals(line.optString("type")) || !line.optBoolean("enabled", true))
+            throw new IOException("请先启用要登录的 Tailscale 线路");
+        snapshot.put("selection", TARGET + lineID);
+        return compile(context, snapshot, false);
+    }
+
+    private static String compile(Context context, JSONObject snapshot, boolean enableTun) throws Exception {
+        String id = effectiveScenario(snapshot);
+        JSONObject library = snapshot.getJSONObject("library");
+        try {
+            String payload = Xdialbox.compileScenarioWithOptions(library.toString(), id,
+                    snapshot.getJSONObject("credentials").toString(),
+                    context.getNoBackupFilesDir().getAbsolutePath(), "", enableTun, false, true);
             return new JSONObject(payload).getString("sing_box_json");
         } catch (Exception e) {
             throw new IOException("当前配置无法连接，请检查线路和凭据或换一个出口");
@@ -237,7 +634,7 @@ public final class ProfileStore {
 
     // A single HTTPS link fetches a subscription. Authenticated HTTP(S) proxy URIs are
     // passed unchanged to the core, as are URI lists, Base64, Clash and Surge text.
-    public static String add(Context context, String name, String textOrUrl) throws Exception {
+    public static String add(Context context, String name, String textOrUrl, boolean linesOnly) throws Exception {
         String text = textOrUrl.trim();
         if (text.isEmpty()) throw new IOException("请填写订阅链接或节点内容");
         String link = "";
@@ -249,19 +646,35 @@ public final class ProfileStore {
                     url.getQuery() != null || url.getPath().length() > 1)) link = text;
         }
         byte[] content = link.isEmpty() ? text.getBytes(StandardCharsets.UTF_8) : download(link);
-        return merge(context, name.trim(), link, content, null);
+        return merge(context, name.trim(), link, content, null, linesOnly);
     }
 
     public static String refresh(Context context, String sourceID) throws Exception {
         JSONObject source = find(read(context).getJSONObject("library"), "sources", sourceID);
         if (source == null || source.optString("url").isEmpty()) throw new IOException("此来源没有订阅链接");
         String link = source.getString("url");
-        return merge(context, source.getString("name"), link, download(link), sourceID);
+        return merge(context, source.getString("name"), link, download(link), sourceID, true);
     }
 
-    private static String sourceName(JSONObject library, String name, String url) throws IOException {
+    public static String replaceSource(Context context, String id, String input) throws Exception {
+        return merge(context, "", "", input.trim().getBytes(StandardCharsets.UTF_8), id, true);
+    }
+
+    // The first preview had no ownership index. Only use source-derived IDs which
+    // the shared parser can actually prove. User-created groups can also follow a source.
+    private static JSONObject sourceOwners(JSONObject snapshot) throws Exception {
+        JSONObject owners = snapshot.optJSONObject("owners");
+        if (owners == null) {
+            JSONObject library = snapshot.getJSONObject("library");
+            owners = objects(library, "sources").length() == 0 ? new JSONObject()
+                    : new JSONObject(Xdialbox.generatedSourceOwners(library.toString()));
+            snapshot.put("owners", owners);
+        }
+        return owners;
+    }
+
+    private static String sourceName(JSONObject library, String name, String url, Set<String> names) throws IOException {
         JSONArray sources = objects(library, "sources");
-        Set<String> names = new HashSet<>();
         for (int i = 0; i < sources.length(); i++) {
             JSONObject current = sources.optJSONObject(i);
             if (!url.isEmpty() && url.equals(current.optString("url"))) return current.optString("name");
@@ -277,31 +690,50 @@ public final class ProfileStore {
         return candidate;
     }
 
-    private static synchronized String merge(Context context, String name, String url, byte[] content, String sourceID)
+    private static synchronized String merge(Context context, String name, String url, byte[] content,
+                                              String sourceID, boolean linesOnly)
             throws Exception {
         if (content.length == 0) throw new IOException("订阅内容为空");
         if (content.length > MAX_BODY) throw new IOException("订阅内容超过 8 MB");
         JSONObject previous = read(context);
         JSONObject library = previous.getJSONObject("library");
         String credentials = previous.getJSONObject("credentials").toString();
+        if (sourceID == null && !url.isEmpty()) {
+            JSONArray sources = objects(library, "sources");
+            for (int i = 0; i < sources.length(); i++) {
+                JSONObject saved = sources.getJSONObject(i);
+                if (url.equals(saved.optString("url"))) sourceID = saved.getString("id");
+            }
+        }
         boolean refresh = sourceID != null;
         if (refresh) {
             JSONObject current = find(library, "sources", sourceID);
             if (current == null || !url.equals(current.optString("url"))) throw new IOException("来源已更改，请重试");
-        } else {
-            name = sourceName(library, name, url);
+            name = current.getString("name");
         }
         JSONObject payload;
-        try {
-            String merged = refresh
-                    ? Xdialbox.refreshSubscription(library.toString(), credentials, sourceID, content)
-                    : Xdialbox.importSubscriptionToLibrary(library.toString(), credentials, content, name, url, false);
-            payload = new JSONObject(merged);
-        } catch (Exception e) {
-            // Parser diagnostics can include submitted URIs. Never pass them through to the UI.
-            throw new IOException("无法导入，请检查链接或内容是否为 Clash、Surge、节点链接或 Base64 订阅");
+        Set<String> unavailable = new HashSet<>();
+        String proposed = name;
+        while (true) {
+            if (!refresh) name = sourceName(library, proposed, url, unavailable);
+            try {
+                String merged = refresh
+                        ? Xdialbox.refreshSubscription(library.toString(), credentials, sourceID, content)
+                        : Xdialbox.importSubscriptionToLibrary(library.toString(), credentials, content, name, url, linesOnly);
+                payload = new JSONObject(merged);
+            } catch (Exception e) {
+                // Parser diagnostics can include submitted URIs. Never pass them through to the UI.
+                throw new IOException("无法导入，请检查链接或内容是否为 Clash、Surge、节点链接或 Base64 订阅");
+            }
+            if (refresh) break;
+            sourceID = payload.getJSONObject("source").getString("id");
+            if (find(library, "sources", sourceID) == null) break;
+            // Renaming a source preserves its ID. The original name may still map
+            // to that ID, in which case the core would return an in-place refresh.
+            if (!url.isEmpty() || !proposed.isEmpty() || unavailable.size() > objects(library, "sources").length() + 3)
+                throw new IOException("与已有来源冲突，未覆盖任何配置。请换个名称或从原来源更新");
+            unavailable.add(name);
         }
-        if (!refresh) sourceID = payload.getJSONObject("source").getString("id");
         JSONObject updated = payload.getJSONObject("library");
         JSONArray lines = objects(updated, "lines");
         String first = null;
@@ -315,22 +747,34 @@ public final class ProfileStore {
         }
         if (first == null) throw new IOException("未找到可用线路，原配置已保留");
 
-        JSONObject snapshot = new JSONObject().put("library", updated).put("credentials",
+        // Groups and scenarios in the portable model have no source_id. Record only objects
+        // actually created by this import. Never infer ownership from a user-chosen name.
+        JSONObject owners = sourceOwners(previous);
+        for (String field : new String[]{"groups", "scenarios"}) {
+            JSONArray items = objects(updated, field);
+            for (int i = 0; i < items.length(); i++) {
+                String key = items.getJSONObject(i).getString("id");
+                if (find(library, field, key) == null) owners.put(field + ":" + key, sourceID);
+            }
+        }
+        JSONObject snapshot = previous.put("owners", owners).put("library", updated).put("credentials",
                 payload.optJSONObject("credentials") != null ? payload.getJSONObject("credentials") : new JSONObject());
         String selection = previous.getString("selection");
         if (!refresh) {
             String id = payload.optString("scenario_id");
             JSONObject scenario = find(updated, "scenarios", id);
             // An import with no usable scenario must not silently activate the default direct route.
-            selection = scenario != null && !isDirect(updated, scenario.optString("final_line_id"))
+            selection = scenario != null && (objects(scenario, "rules").length() > 0 ||
+                    !isDirect(updated, scenario.optString("final_line_id")))
                     ? SCENARIO + id : TARGET + first;
-        } else if (!isDirect(library, exit(library, selection)) && isDirect(updated, exit(updated, selection))) {
+        } else if (fallsBackToDirect(updated, selection, protectedExits(library, selection))) {
             throw new IOException("刷新会将当前出口改成直连，请先换一个出口");
         }
         applySelection(snapshot, selection);
         save(context, snapshot);
         int warnings = objects(payload, "warnings").length();
-        String message = refresh ? "已刷新「" + name + "」" : "已导入 " + count + " 条可用线路";
+        String message = refresh ? (url.isEmpty() ? "已更新「" : "已刷新「") + name + "」"
+                : "已导入 " + count + " 条可用线路";
         return warnings == 0 ? message : message + "，有 " + warnings + " 条警告";
     }
 
@@ -338,6 +782,32 @@ public final class ProfileStore {
         if (selection.startsWith(TARGET)) return selection.substring(TARGET.length());
         JSONObject scenario = find(library, "scenarios", selection.substring(SCENARIO.length()));
         return scenario == null ? "" : scenario.optString("final_line_id");
+    }
+
+    // A group referenced by a rule can silently fall back to its first enabled
+    // member even when the scenario's final outbound itself did not change.
+    private static Set<String> protectedExits(JSONObject library, String selection) {
+        Set<String> exits = new HashSet<>();
+        if (!isDirect(library, exit(library, selection))) exits.add("");
+        if (selection.startsWith(SCENARIO)) {
+            JSONObject scene = find(library, "scenarios", selection.substring(SCENARIO.length()));
+            if (scene != null) {
+                JSONArray rules = objects(scene, "rules");
+                for (int i = 0; i < rules.length(); i++) {
+                    JSONObject rule = rules.optJSONObject(i);
+                    if (rule.optBoolean("enabled", true)) exits.add(rule.optString("line_id"));
+                }
+                exits.removeIf(id -> !id.isEmpty() && isDirect(library, id));
+            }
+        }
+        return exits;
+    }
+
+    private static boolean fallsBackToDirect(JSONObject library, String selection, Set<String> protectedExits) {
+        for (String id : protectedExits) {
+            if (isDirect(library, id.isEmpty() ? exit(library, selection) : id)) return true;
+        }
+        return false;
     }
 
     // The Go merger has already rejected cycles. A selector whose chosen member is unavailable

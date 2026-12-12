@@ -32,7 +32,7 @@ ambiguous_phrase="$(printf '\346\261\241\346\237\223')"
 
 forbidden_regex="${policy_term}|${policy_list}|${policy_geo}|${community_source}|${enterprise_domain}|${enterprise_address}|${private_hosts}|${private_lab_ips}|${restricted_phrase}|${misleading_phrase}|${ambiguous_phrase}"
 
-scan_targets=(core cmd apple tools .github AGENTS.md ARCHITECTURE.md README.md Makefile go.mod)
+scan_targets=(core cmd apple android tools .github AGENTS.md ARCHITECTURE.md README.md Makefile go.mod)
 existing_targets=()
 for t in "${scan_targets[@]}"; do
   if [ -e "$t" ]; then
@@ -44,7 +44,9 @@ set +e
 matches="$(
   grep -R -I -n -i -E \
     --exclude='go.sum' \
+    --exclude='local.properties' \
     --exclude-dir='build' \
+    --exclude-dir='.gradle' \
     --exclude-dir='.git' \
     --exclude-dir='*.xcodeproj' \
     --exclude-dir='*.xcworkspace' \
@@ -77,7 +79,7 @@ geo_matches="$(
     --exclude-dir='*.xcodeproj' \
     --exclude-dir='*.xcframework' \
     -e "$public_geo_source" \
-    core cmd apple 2>/dev/null
+    core cmd apple android/app/src 2>/dev/null
 )"
 geo_rc=$?
 set -e
