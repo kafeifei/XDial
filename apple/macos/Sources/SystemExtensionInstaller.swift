@@ -118,7 +118,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
 
     public private(set) var state: SystemExtensionState = .unknown
     /// Names the buttons of the workspace window's extension card ("激活 / 更新扩展", "刷新状态").
-    public private(set) var statusDetail: String = "尚未查询系统扩展状态。在“诊断与通用”点“激活 / 更新扩展”可注册或更新网络扩展，点“刷新状态”只做查询。"
+    public private(set) var statusDetail: String = "尚未查询系统扩展状态。在“诊断与设置”点“激活 / 更新扩展”可注册或更新网络扩展，点“刷新状态”只做查询。"
     public private(set) var needsApprovalHint: Bool = false
     public private(set) var downgradeWarning: String?
     /// How the most recent deactivation request ended. `state` and `statusDetail` move on with the next

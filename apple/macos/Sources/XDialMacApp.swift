@@ -125,22 +125,20 @@ final class MenuBarPresenceController {
 public final class LibraryRecoveryModel {
     public enum Action: Equatable, Sendable {
         case retry
-        case skipLegacyMigration
-        case backupAndReset
-        /// The saved credentials cannot be decoded (`BootstrapFailure.canResetCredentials`): set them
-        /// aside in the keychain, start without them and keep the library.
-        case resetCredentials
+        /// One of the irreversible ways out (`LibraryRecoveryCopy.actions(for:)`).
+        case recover(LibraryRecoveryCopy.Action)
     }
 
     @ObservationIgnored private let store: AppStore
     private(set) var runningAction: Action?
     private(set) var errorMessage: String?
+    /// The action went through but the library still did not load (`LibraryRecoveryCopy.retryFailed` /
+    /// `actionDidNotLoad`).
+    private(set) var resultMessage: String?
     /// Where the unreadable library file was moved to. Kept until the user dismisses the notice.
     private(set) var backupURL: URL?
-    /// Set by `resetCredentials`: the keychain item the damaged credential data was set aside as. While
-    /// set, `credentialResetFollowUp` reports the lines still missing a secret. Cleared when the user
-    /// dismisses the follow-up or once every line has its secrets again.
-    private(set) var credentialResetBackupAccount: String?
+    /// The damaged credentials were set aside this run: the "需要重新填写密码" prompt says where.
+    private(set) var didResetCredentials = false
 
     public init(store: AppStore) {
         self.store = store
@@ -154,36 +152,33 @@ public final class LibraryRecoveryModel {
         guard runningAction == nil else { return }
         runningAction = action
         errorMessage = nil
+        resultMessage = nil
         defer { runningAction = nil }
         do {
             switch action {
             case .retry:
                 // A failed retry simply leaves `bootstrapFailure` set (possibly with a new reason).
                 await store.retryBootstrap()
-            case .skipLegacyMigration:
+            case .recover(.skipLegacyMigration):
                 try await store.skipLegacyMigrationAndStartFresh()
-            case .backupAndReset:
+            case .recover(.backupAndReset):
                 if let url = try await store.backupUnreadableLibraryAndReset() {
                     backupURL = url
-                    // The standing notice built from `backupURL` shows the full path; the store's
-                    // one-line notice (file name only) would just say the same thing twice.
+                    // The prompt built from `backupURL` says it; the store's notice would say it again.
                     store.clearNotice()
                 }
-            case .resetCredentials:
-                let backupAccount = try await store.resetUnreadableCredentials()
+            case .recover(.resetCredentials):
                 // Empty: the credentials turned out readable (or gone) and loading simply went on.
+                let backupAccount = try await store.resetUnreadableCredentials()
                 guard !backupAccount.isEmpty else { break }
-                if store.isBootstrapped, store.linesMissingCredentials.isEmpty {
-                    // The store's own notice says that no line needs anything; it stays as it is.
-                    break
-                }
-                credentialResetBackupAccount = backupAccount
-                // The store's notice is a snapshot of the lines to fix (only written once loading went
-                // through). The follow-up says the same and keeps up with the lines filled in since.
-                if store.isBootstrapped {
+                didResetCredentials = true
+                // The store's notice lists the lines to fix; the prompt keeps up with them instead.
+                if store.isBootstrapped, !store.linesMissingCredentials.isEmpty {
                     store.clearNotice()
                 }
-                followMissingCredentials()
+            }
+            if !store.isBootstrapped {
+                resultMessage = action == .retry ? LibraryRecoveryCopy.retryFailed : LibraryRecoveryCopy.actionDidNotLoad
             }
         } catch {
             errorMessage = SystemErrorText.describe(error)
@@ -194,126 +189,9 @@ public final class LibraryRecoveryModel {
         backupURL = nil
     }
 
-    /// What is left to do after `resetCredentials`, computed from the lines as they are now: `nil` when
-    /// there is no reset to follow up, the library is not loaded, or no line is missing a secret.
-    var credentialResetFollowUp: CredentialResetFollowUp? {
-        guard let backupAccount = credentialResetBackupAccount, store.isBootstrapped else {
-            return nil
-        }
-        return CredentialResetFollowUp(
-            backupAccount: backupAccount,
-            missing: store.linesMissingCredentials,
-            library: store.library
-        )
-    }
-
-    func dismissCredentialResetFollowUp() {
-        credentialResetBackupAccount = nil
-    }
-
-    /// Ends the follow-up for good once every line has its secrets again, whether or not a window is
-    /// open to see it: a secret lost later for another reason is not "the reset" any more.
-    private func followMissingCredentials() {
-        guard credentialResetBackupAccount != nil else {
-            return
-        }
-        if store.isBootstrapped, store.linesMissingCredentials.isEmpty {
-            credentialResetBackupAccount = nil
-            return
-        }
-        withObservationTracking {
-            _ = store.isBootstrapped
-            _ = store.linesMissingCredentials
-        } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.followMissingCredentials()
-            }
-        }
-    }
-
     func revealBackupInFinder() {
         guard let backupURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([backupURL])
-    }
-}
-
-/// The lines still missing a secret after the damaged credentials were reset, and how to get each kind
-/// back. Built from `AppStore.linesMissingCredentials` every time it is shown, so it shrinks as lines are
-/// filled in. Sorted by the shared remedy on the Mac (`XDialEditorInputs.remedy(for:in:on: .mac)`): a line
-/// of a subscription with a link gets its secret back when that subscription is refreshed, which also
-/// puts back what was changed on this Mac in that subscription's lines (the shared caveat). Every other
-/// line (added by hand, imported from text or a file, migrated from the old app) is filled in again in its
-/// editor: the Mac edits every field, and importing again would make another source or bring nothing.
-struct CredentialResetFollowUp: Equatable {
-    let backupAccount: String
-    let missing: [XDialLine]
-    /// Names of the subscriptions (sources with a link) the lines refreshed back come from, in library order.
-    let subscriptionNames: [String]
-    /// What refreshing those subscriptions also does (the shared `LineRemedy.caveat`), `nil` for none.
-    let refreshCaveat: String?
-    /// Lines a refresh of their subscription gets back.
-    let subscriptionCount: Int
-    /// Lines filled in again in the line editor.
-    let fillInCount: Int
-
-    init?(backupAccount: String, missing: [XDialLine], library: XDialLibrary) {
-        guard !missing.isEmpty else {
-            return nil
-        }
-        self.backupAccount = backupAccount
-        self.missing = missing
-        var subscriptionIDs: Set<String> = []
-        var caveat: String?
-        var refreshed = 0
-        for line in missing {
-            let remedy = XDialEditorInputs.remedy(for: line, in: library, on: .mac)
-            if case .updateSubscription(let sourceID, _) = remedy {
-                subscriptionIDs.insert(sourceID)
-                caveat = caveat ?? remedy.caveat
-                refreshed += 1
-            }
-        }
-        subscriptionNames = library.sources.filter { subscriptionIDs.contains($0.id) }.map(\.name)
-        subscriptionCount = refreshed
-        fillInCount = missing.count - refreshed
-        // "…本机对这个订阅里各条线路的修改也会恢复", said of every subscription refreshed when there are several.
-        refreshCaveat = subscriptionIDs.count > 1
-            ? caveat?.replacingOccurrences(of: "这个订阅", with: "这些订阅")
-            : caveat
-    }
-
-    var title: String {
-        "\(missing.count) 条线路需要重新填写密码或密钥"
-    }
-
-    /// Which lines, and what to do for each kind.
-    var detail: String {
-        let preview = missing.prefix(5).map { "「\($0.name)」" }.joined(separator: "、")
-        var parts = ["钥匙串里损坏的凭据已清除，线路本身都还在：\(preview)\(missing.count > 5 ? " 等" : "")。"]
-        if subscriptionCount > 0 {
-            let names = subscriptionNames.map { "「\($0)」" }.joined(separator: "、")
-            parts.append("来自订阅的 \(subscriptionCount) 条：刷新订阅\(names)即可从订阅里重新取回"
-                + (refreshCaveat.map { "；\($0)。" } ?? "。"))
-        }
-        if fillInCount > 0 {
-            let lead = subscriptionCount > 0 ? "其余 \(fillInCount) 条：" : ""
-            parts.append("\(lead)在线路列表里编辑它（已标“需重新填写密码”），重新填写即可。")
-        }
-        return parts.joined(separator: "\n")
-    }
-
-    /// The help of the workspace banner's "查看线路".
-    var viewLinesHelp: String {
-        var text = "线路列表里标着“需重新填写密码”的就是要补填的线路，编辑它重新填写即可"
-        if subscriptionCount > 0 {
-            text += "；来自订阅的也可以刷新订阅取回"
-                + (refreshCaveat.map { "，但\($0)" } ?? "")
-        }
-        return text
-    }
-
-    var backupNote: String {
-        AppStore.unreadableCredentialsBackupNote() + "。"
     }
 }
 
@@ -575,6 +453,8 @@ final class MacAppRuntimeCoordinator {
     @ObservationIgnored let controlServer: ControlSocketServer
     /// Whether the control socket is listening, for the diagnostics page and the menu bar.
     @ObservationIgnored let controlService: ControlServiceStatus
+    /// The banner slot of the menu bar and the window: one per run, it remembers what was closed.
+    @ObservationIgnored let prompts: MacPromptCenter
     @ObservationIgnored let singleInstanceLock = HostSingleInstanceLock()
     @ObservationIgnored let windowLifecycle = WorkspaceWindowLifecycleController()
     let menuBarPresence = MenuBarPresenceController()
@@ -602,6 +482,9 @@ final class MacAppRuntimeCoordinator {
         let controlServer = ControlSocketServer(store: store, extensionStatusProvider: installer)
         self.controlServer = controlServer
         self.controlService = ControlServiceStatus(server: controlServer)
+        self.prompts = MacPromptCenter(
+            store: store, recovery: libraryRecovery, updateManager: updateManager, controlService: controlService
+        )
     }
 
     func startIfNeeded() {
@@ -820,20 +703,14 @@ struct XDialMacApp: App {
             MenuBarView(
                 store: coordinator.store,
                 extensionInstaller: coordinator.extensionInstaller,
-                updateManager: coordinator.updateManager,
                 recovery: coordinator.libraryRecovery,
-                controlService: coordinator.controlService,
-                onOpenWorkspace: openWorkspaceWindow,
+                prompts: coordinator.prompts,
+                onOpenWorkspace: { link in
+                    coordinator.pendingDeepLink = link
+                    openWorkspaceWindow()
+                },
                 onOpenOpenConnectAuth: { endpointTag in
                     coordinator.requestOpenConnectAuthentication(endpointTag: endpointTag)
-                },
-                onOpenTailscaleAuth: { endpointTag in
-                    coordinator.pendingDeepLink = .tailscale(endpointTag)
-                    openWorkspaceWindow()
-                },
-                onOpenLines: {
-                    coordinator.pendingDeepLink = .lines
-                    openWorkspaceWindow()
                 }
             )
         } label: {
@@ -851,6 +728,7 @@ struct XDialMacApp: App {
                 extensionInstaller: coordinator.extensionInstaller,
                 updateManager: coordinator.updateManager,
                 recovery: coordinator.libraryRecovery,
+                prompts: coordinator.prompts,
                 openConnectAuth: coordinator.openConnectAuth,
                 controlService: coordinator.controlService,
                 deepLink: $coordinator.pendingDeepLink,

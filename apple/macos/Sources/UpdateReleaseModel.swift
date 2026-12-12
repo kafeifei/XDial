@@ -11,9 +11,9 @@ public enum UpdateChannel: String, Codable, Sendable, CaseIterable, Identifiable
     public var displayName: String {
         switch self {
         case .stable:
-            return "稳定通道 (Stable)"
+            return "稳定"
         case .beta:
-            return "测试通道 (Beta)"
+            return "测试"
         }
     }
 
@@ -105,7 +105,10 @@ public struct UpdateChannelFeed: Codable, Sendable, Equatable {
         case buildNumberCamel = "buildNumber"
         case downloadURLCamel = "downloadURL"
         case url
+        /// The single-channel feed of the live update source names these two this way.
+        case archiveURL
         case sha256Hex
+        case archiveSHA256
         case notes
         case releaseNotesCamel = "releaseNotes"
         case minimumMacOSCamel = "minimumMacOS"
@@ -161,6 +164,7 @@ public struct UpdateChannelFeed: Codable, Sendable, Equatable {
         var rawDownloadURL = try container.decodeIfPresent(String.self, forKey: .downloadURL)
         if rawDownloadURL == nil { rawDownloadURL = try alt.decodeIfPresent(String.self, forKey: .downloadURLCamel) }
         if rawDownloadURL == nil { rawDownloadURL = try alt.decodeIfPresent(String.self, forKey: .url) }
+        if rawDownloadURL == nil { rawDownloadURL = try alt.decodeIfPresent(String.self, forKey: .archiveURL) }
         if let dl = rawDownloadURL?.trimmingCharacters(in: .whitespacesAndNewlines), !dl.isEmpty {
             self.downloadURL = dl
         } else {
@@ -174,6 +178,7 @@ public struct UpdateChannelFeed: Codable, Sendable, Equatable {
             self.sha256 = sha
         } else {
             self.sha256 = try alt.decodeIfPresent(String.self, forKey: .sha256Hex)
+                ?? alt.decodeIfPresent(String.self, forKey: .archiveSHA256)
         }
 
         var rawNotes = try container.decodeIfPresent(String.self, forKey: .releaseNotes)
@@ -532,19 +537,19 @@ public enum UpdateDecision: Sendable, Equatable {
         }
     }
 
+    /// One sentence for the diagnostics page and the banner slot.
     public var statusSummary: String {
         switch self {
-        case .upToDate(let current, let channel):
-            return "当前版本 \(current) 已是 \(channel.rawValue) 通道最新健康版本"
-        case .updateAvailable(let current, let target, _, _, _, let channel):
-            return "发现 \(channel.rawValue) 通道新版本 \(target)（当前 \(current)）"
-        case .rollbackRequired(let current, let target, let reason, _, _, _):
-            let suffix = reason.map { "（\($0)）" } ?? ""
-            return "当前版本 \(current) 已被撤回，需回退至健康版本 \(target)\(suffix)"
-        case .identityIsolated(let currentBundleID, let manifestBundleID, let reason):
-            return "已启用身份隔离（\(currentBundleID) ≠ \(manifestBundleID)）：\(reason)"
+        case .upToDate:
+            return "已是最新"
+        case .updateAvailable(_, let target, _, _, _, _):
+            return "发现新版本 \(target)"
+        case .rollbackRequired(_, let target, _, _, _, _):
+            return "这个版本已撤回，请回退到 \(target)"
+        case .identityIsolated:
+            return BuildIdentity.isDevelopmentIdentity ? "开发版不检查更新" : "更新包不属于这个应用，已忽略"
         case .channelUnavailable(let channel):
-            return "更新清单未包含 \(channel.rawValue) 通道"
+            return "更新源里没有「\(channel.displayName)」通道"
         }
     }
 }
@@ -716,7 +721,11 @@ public final class UpdateReleaseManager {
     public private(set) var lastDecision: UpdateDecision?
     public private(set) var lastCheckedAt: Date?
     public private(set) var isChecking = false
+    /// Why the last check the user asked for failed. A background check that fails leaves no message:
+    /// there is nothing to do about it, and "上次检查" simply keeps its time.
     public private(set) var checkError: String?
+    /// The conclusion on record comes from a check the user asked for ("已是最新" is only said then).
+    public private(set) var lastCheckWasUserInitiated = false
     /// Advanced whenever the conclusion on record stops describing what the user is looking at (the
     /// channel changed). A check that was already on the wire then discards its answer.
     @ObservationIgnored private var checkEpoch = 0
@@ -803,15 +812,20 @@ public final class UpdateReleaseManager {
         }
         // The channel was switched again while waiting: that switch runs its own check.
         guard epoch == checkEpoch else { return }
-        await checkForUpdates(channel: channel)
+        // The user just picked the channel and is looking at the answer.
+        await checkForUpdates(channel: channel, userInitiated: true)
     }
 
+    /// `userInitiated`: the user pressed "检查更新" (or changed the channel); only such a check reports
+    /// a failure.
     public func checkForUpdates(
         manifestURL: URL? = nil,
-        channel: UpdateChannel
+        channel: UpdateChannel,
+        userInitiated: Bool = false
     ) async {
         guard !isChecking else { return }
         let epoch = checkEpoch
+        lastCheckWasUserInitiated = userInitiated
 
         if BuildIdentity.isDevelopmentIdentity {
             self.lastDecision = .identityIsolated(
@@ -850,9 +864,21 @@ public final class UpdateReleaseManager {
             self.lastCheckedAt = Date()
             self.checkError = nil
         } catch {
-            guard epoch == checkEpoch else { return }
-            checkError = error.localizedDescription
+            guard epoch == checkEpoch, userInitiated else { return }
+            checkError = Self.failureText(error)
         }
+    }
+
+    /// A failed check in words: a manifest that does not read as one is "更新源格式不对", not
+    /// Foundation's "未能读取数据，因为数据丢失。".
+    static func failureText(_ error: Error) -> String {
+        if error is DecodingError {
+            return "更新源格式不对"
+        }
+        if let urlError = error as? URLError {
+            return urlError.code == .notConnectedToInternet ? "没有网络连接" : "连不上更新源"
+        }
+        return SystemErrorText.describe(error)
     }
 
     private func fetchManifestBytes(from url: URL) async throws -> Data {

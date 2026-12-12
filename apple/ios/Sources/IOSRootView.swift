@@ -17,9 +17,6 @@ public struct IOSRootView: View {
     @State private var submittedOpenConnectChallengeKey: String?
     /// From the sheet's "取消" until the sheet is gone. The store records that postponement itself.
     @State private var isCancellingOpenConnectAuth = false
-    /// Endpoints the user asked to authenticate while their gateway had no challenge pending: the next challenge
-    /// presents itself, and the status card says so until it arrives.
-    @State private var openConnectAwaitingChallengeTags: Set<String> = []
     /// How many copies of the form are on screen right now (onAppear +1, onDisappear -1). A count rather than a
     /// flag: when the form is rebuilt for another endpoint, "new one appeared" and "old one went" may come in
     /// either order.
@@ -27,20 +24,22 @@ public struct IOSRootView: View {
     /// Checks that a requested sheet really came up, see `verifyOpenConnectSheetAppears()`.
     @State private var openConnectPresentationCheck: Task<Void, Never>?
     @State private var inspectingTailscale: TailscaleRuntimeSnapshot?
+    /// What the user's last action on the current tab failed with; a prompt of its own (cleared on a tab switch).
     @State private var actionError: String?
-    /// Outcome of a library recovery action, shown once the tabs are back.
-    @State private var recoveryOutcome: String?
-    /// The unreadable credentials were reset: the home tab keeps a card up until the user closes it or no line lacks
-    /// its password / key any more.
-    @State private var showsCredentialResetCard = false
-    /// Bumped by that card's "去填写": the config tab shows the lines concerned.
+    /// The prompt slot's prompts, worded and ordered by the shared list; one per app run (it remembers ✕).
+    @State private var promptList: XDialPromptList
+    /// What the prompt slot opened: the full list, a source's warnings, the migration report.
+    @State private var promptSheet: IOSPromptSheet?
+    /// Only while the slot's own "立即应用" runs.
+    @State private var isApplyingChanges = false
+    /// Bumped by the missing-password prompt's "查看": the config tab shows the lines concerned.
     @State private var missingCredentialsFocusRequest = 0
+    @Environment(\.openURL) private var openURL
 
     enum IOSTab: Hashable {
         case home
         case config
         case diagnostics
-        case settings
     }
 
     private struct ShownOpenConnectChallenge {
@@ -54,6 +53,7 @@ public struct IOSRootView: View {
 
     public init(store: AppStore) {
         self.store = store
+        _promptList = State(initialValue: XDialPromptList(store: store))
     }
 
     /// Live challenge of the endpoint the auth sheet was opened for.
@@ -78,15 +78,7 @@ public struct IOSRootView: View {
                 tabs
             } else {
                 // The store only holds a placeholder library: show nothing of it and allow no edits.
-                IOSLibraryRecoveryView(
-                    store: store,
-                    onRecovered: { outcome in
-                        recoveryOutcome = outcome
-                    },
-                    onCredentialsReset: {
-                        showsCredentialResetCard = true
-                    }
-                )
+                IOSLibraryRecoveryView(store: store)
             }
         }
         .onAppear {
@@ -95,21 +87,12 @@ public struct IOSRootView: View {
         .onChange(of: selectedTab) { _, _ in
             actionError = nil
         }
-        .onChange(of: store.linesMissingCredentials.isEmpty) { _, isEmpty in
-            // Every line has its password / key again: the follow-up card has done its job.
-            if isEmpty {
-                showsCredentialResetCard = false
-            }
-        }
         .onChange(of: pendingOpenConnectChallengeKeys) { _, _ in
             syncOpenConnectAuthPresentation()
         }
         .onChange(of: store.deferredOpenConnectAuthEndpointTags) { _, _ in
             // The store ends a postponement on its own too (a new connect / apply): the waiting challenge is due.
             syncOpenConnectAuthPresentation()
-        }
-        .onChange(of: store.openConnectEndpoints) { _, _ in
-            pruneOpenConnectAwaitingChallenge()
         }
         .sheet(isPresented: openConnectSheetBinding, onDismiss: openConnectSheetDismissed) {
             openConnectSheetContent
@@ -138,22 +121,6 @@ public struct IOSRootView: View {
                 }
             )
         }
-        .alert(
-            "配置库已就绪",
-            isPresented: Binding(
-                get: { recoveryOutcome != nil },
-                set: { isPresented in
-                    if !isPresented {
-                        recoveryOutcome = nil
-                    }
-                }
-            ),
-            presenting: recoveryOutcome
-        ) { _ in
-            Button("好", role: .cancel) {}
-        } message: { outcome in
-            Text(outcome)
-        }
     }
 
     private var tabs: some View {
@@ -162,17 +129,11 @@ public struct IOSRootView: View {
                 store: store,
                 inspectingTailscale: $inspectingTailscale,
                 actionError: $actionError,
-                openConnectAwaitingChallengeTags: openConnectAwaitingChallengeTags,
                 onOpenConnectAuth: { endpointTag in
                     openOpenConnectAuthManually(endpointTag: endpointTag)
-                },
-                showsCredentialResetCard: $showsCredentialResetCard,
-                onFillMissingCredentials: {
-                    missingCredentialsFocusRequest += 1
-                    selectedTab = .config
                 }
             )
-            .modifier(IOSGlobalStatusInset(store: store, actionError: $actionError))
+            .modifier(promptSlot(on: .home))
             .tabItem {
                 Label("连接", systemImage: "dial.high.fill")
             }
@@ -183,25 +144,150 @@ public struct IOSRootView: View {
                 actionError: $actionError,
                 missingCredentialsFocusRequest: missingCredentialsFocusRequest
             )
-                .modifier(IOSGlobalStatusInset(store: store, actionError: $actionError))
+                .modifier(promptSlot(on: .config))
                 .tabItem {
                     Label("配置", systemImage: "slider.horizontal.3")
                 }
                 .tag(IOSTab.config)
 
             IOSDiagnosticsTabView(store: store)
-                .modifier(IOSGlobalStatusInset(store: store, actionError: $actionError))
+                .modifier(promptSlot(on: .diagnostics))
                 .tabItem {
-                    Label("诊断", systemImage: "stethoscope")
+                    Label("诊断与设置", systemImage: "stethoscope")
                 }
                 .tag(IOSTab.diagnostics)
+        }
+        .sheet(item: $promptSheet) { sheet in
+            switch sheet {
+            case .list:
+                IOSPromptListSheet(
+                    prompts: prompts(on: selectedTab),
+                    isApplying: isApplyingChanges,
+                    onAction: perform,
+                    onClose: closePrompt
+                )
+            case .warnings(let report):
+                IOSWarningListSheet(title: XDialCopy.warningsListTitle(sourceName: report.sourceName), warnings: report.warnings)
+                    .onDisappear {
+                        // Seen in full: drop what it showed; the next source's warnings (if any) take the slot.
+                        store.clearSubscriptionWarningReport(report)
+                    }
+            case .migrationReport(let report):
+                IOSMigrationReportSheet(report: report)
+            }
+        }
+    }
 
-            IOSSettingsTabView(store: store)
-                .modifier(IOSGlobalStatusInset(store: store, actionError: $actionError))
-                .tabItem {
-                    Label("设置", systemImage: "gearshape")
-                }
-                .tag(IOSTab.settings)
+    // MARK: Prompt slot
+
+    /// The prompt slot of `tab` (spec 3.C.2): the shared prompts, the tab's own failed action as an error of its own
+    /// (then the store's error, most likely the same failure, is left out). "连接" leaves out the logins: its endpoint
+    /// cards carry "去认证"; "配置" lists the lines itself, so the missing-password prompt has no "查看" there.
+    private func prompts(on tab: IOSTab) -> [XDialPrompt] {
+        let ownError = (actionError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var extra: [XDialPrompt] = []
+        if !ownError.isEmpty {
+            extra.append(XDialPrompt(
+                id: Self.actionErrorPromptID, rank: .error, level: .error,
+                systemImage: "exclamationmark.octagon.fill", text: ownError
+            ))
+        }
+        return promptList.prompts(on: tab == .config ? .lines : .all, adding: extra).filter { prompt in
+            if prompt.rank == .error, prompt.id != Self.actionErrorPromptID, !ownError.isEmpty {
+                return false
+            }
+            return tab != .home || prompt.rank != .authentication
+        }
+    }
+
+    private static let actionErrorPromptID = "ios-action-error"
+
+    private func promptSlot(on tab: IOSTab) -> IOSPromptSlotInset {
+        IOSPromptSlotInset(
+            store: store,
+            prompts: prompts(on: tab),
+            isApplying: isApplyingChanges,
+            onAction: perform,
+            onShowAll: { promptSheet = .list },
+            onClose: closePrompt
+        )
+    }
+
+    /// ✕: the tab's own error goes with the store's; anything else is the shared list's to dismiss.
+    private func closePrompt(_ prompt: XDialPrompt) {
+        if prompt.id == Self.actionErrorPromptID {
+            actionError = nil
+            store.clearError()
+        } else {
+            promptList.dismiss(prompt)
+        }
+    }
+
+    private func perform(_ action: XDialPrompt.Action) {
+        switch action {
+        case .applyChanges:
+            Task { await applyPendingChanges() }
+        case .reconnect:
+            Task { await reconnect() }
+        case .stopReconnecting:
+            Task { await store.disconnect() }
+        case .authenticate(let endpointTag):
+            afterPromptSheet { openOpenConnectAuthManually(endpointTag: endpointTag) }
+        case .openLogin(_, let url):
+            openURL(url)
+        case .viewLines:
+            promptSheet = nil
+            missingCredentialsFocusRequest += 1
+            selectedTab = .config
+        case .viewWarnings(let sourceID):
+            if let report = store.subscriptionWarningReports.first(where: { $0.sourceID == sourceID }) {
+                promptSheet = .warnings(report)
+            }
+        case .viewMigrationReport:
+            if let summary = store.migrationSummary {
+                promptSheet = .migrationReport(IOSMigrationReportPresentation(summary: summary, date: store.migrationSummaryDate))
+            }
+        case .custom:
+            break
+        }
+    }
+
+    /// Runs `body` once the slot's sheet is out of the way (another sheet cannot come up while it is).
+    private func afterPromptSheet(_ body: @escaping @MainActor () -> Void) {
+        guard promptSheet != nil else {
+            return body()
+        }
+        promptSheet = nil
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            body()
+        }
+    }
+
+    /// With a scenario switch pending this also switches scenarios; when the saved configuration does not compile
+    /// (`store.pendingRuntimeChangesError`) it fails and the reason becomes the slot's error.
+    private func applyPendingChanges() async {
+        guard !isApplyingChanges else { return }
+        actionError = nil
+        isApplyingChanges = true
+        defer { isApplyingChanges = false }
+        do {
+            try await store.applyPendingChanges()
+        } catch {
+            if !AppStoreError.isUserCancellation(error) {
+                actionError = SystemErrorText.describe(error)
+            }
+        }
+    }
+
+    private func reconnect() async {
+        actionError = nil
+        do {
+            try await store.connect()
+        } catch {
+            if !AppStoreError.isUserCancellation(error) {
+                actionError = SystemErrorText.describe(error)
+            }
         }
     }
 
@@ -288,7 +374,6 @@ public struct IOSRootView: View {
     /// here when its challenge is really gone: a challenge the store keeps across a trip to the background
     /// (authenticator app) leaves the keys, and with them the sheet, untouched.
     private func syncOpenConnectAuthPresentation() {
-        pruneOpenConnectAwaitingChallenge()
         if showOpenConnectSheet {
             if let shown = sheetChallenge {
                 // Still up, possibly advanced to the next step (the form records that step as shown itself).
@@ -330,7 +415,6 @@ public struct IOSRootView: View {
     private func presentOpenConnectAuth(endpointTag: String, challenge: OpenConnectAuthChallengeSnapshot) {
         openConnectSheetEndpointTag = endpointTag
         lastShownOpenConnectChallenge = ShownOpenConnectChallenge(endpointTag: endpointTag, challenge: challenge)
-        openConnectAwaitingChallengeTags.remove(endpointTag)
         if !showOpenConnectSheet {
             showOpenConnectSheet = true
             verifyOpenConnectSheetAppears()
@@ -395,52 +479,32 @@ public struct IOSRootView: View {
         guard let challenge = store.openConnectEndpoints
             .first(where: { $0.endpointTag == endpointTag })?.authChallenge else {
             // Nothing to fill in right now: after a cancel the gateway asks again a little later, and with the
-            // postponement lifted that challenge presents itself. The status card says so until it arrives.
-            openConnectAwaitingChallengeTags.insert(endpointTag)
+            // postponement lifted that challenge presents itself.
+            let name = store.openConnectEndpoints.first(where: { $0.endpointTag == endpointTag })?.lineName
+                ?? store.library.lines.first(where: { $0.id == endpointTag })?.name ?? "这条线路"
+            store.postNotice("网关下次发起认证时会自动弹出「\(name)」的认证")
             return
         }
         // With a sheet still on its way out the challenge comes up by itself once that one is gone.
         guard !isOpenConnectSheetLeaving else { return }
         presentOpenConnectAuth(endpointTag: endpointTag, challenge: challenge)
     }
-
-    private func pruneOpenConnectAwaitingChallenge() {
-        guard !openConnectAwaitingChallengeTags.isEmpty else { return }
-        let endpoints = store.openConnectEndpoints
-        let stillWaiting = openConnectAwaitingChallengeTags.filter { tag in
-            guard let endpoint = endpoints.first(where: { $0.endpointTag == tag }) else {
-                return false
-            }
-            return endpoint.authChallenge == nil
-                && endpoint.state.lowercased() != "connected"
-                && !store.isOpenConnectAuthDeferred(endpointTag: tag)
-        }
-        if stillWaiting != openConnectAwaitingChallengeTags {
-            openConnectAwaitingChallengeTags = stillWaiting
-        }
-    }
 }
 
 // MARK: - Library Recovery (replaces the tabs until the library is loaded)
 
 /// While the library is not loaded the store only holds a placeholder default library. Showing it as the user's
-/// configuration, connecting with it or editing it would be wrong, so this screen stands in for all four tabs and
-/// offers the recovery actions that fit the failure.
+/// configuration, connecting with it or editing it would be wrong, so this screen stands in for the tabs and offers
+/// the ways out that fit the failure, worded as on the Mac and the TV (`LibraryRecoveryCopy`).
 private struct IOSLibraryRecoveryView: View {
     let store: AppStore
-    /// Called with a message worth keeping on screen after the tabs are back (backup file name, …).
-    let onRecovered: (String) -> Void
-    /// Called after the unreadable credentials were reset and some lines now lack their password / key. The
-    /// follow-up stays on the home tab instead of a one-off alert.
-    let onCredentialsReset: () -> Void
 
     /// Last failure seen, kept on screen while a retry clears and re-evaluates `store.bootstrapFailure`.
     @State private var shownFailure: BootstrapFailure?
     @State private var isWorking = false
-    @State private var actionError: String?
-    @State private var confirmSkipMigration = false
-    @State private var confirmBackupAndReset = false
-    @State private var confirmResetCredentials = false
+    /// What the last attempt came to while the library is still not loaded, under the buttons.
+    @State private var outcome: String?
+    @State private var confirming: LibraryRecoveryCopy.Action?
 
     var body: some View {
         let failure = store.bootstrapFailure ?? shownFailure
@@ -467,29 +531,17 @@ private struct IOSLibraryRecoveryView: View {
                 shownFailure = next
             }
         }
-        .alert("跳过旧版迁移？", isPresented: $confirmSkipMigration) {
+        .alert(
+            confirming?.confirmationTitle ?? "",
+            isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+            presenting: confirming
+        ) { action in
             Button("取消", role: .cancel) {}
-            Button("跳过并新建") {
-                Task { await skipLegacyMigration() }
+            Button(action.buttonTitle, role: action == .skipLegacyMigration ? nil : .destructive) {
+                Task { await run(action) }
             }
-        } message: {
-            Text("会创建一个全新的空白配置库，旧版里的线路、订阅和场景不会带过来，需要重新导入。旧版配置库文件不会被改动，但之后不会再自动迁移它。")
-        }
-        .alert("备份并重置配置库？", isPresented: $confirmBackupAndReset) {
-            Button("取消", role: .cancel) {}
-            Button("备份并重置", role: .destructive) {
-                Task { await backupAndReset() }
-            }
-        } message: {
-            Text("无法读取的配置库会先另存一份备份，然后创建一个全新的空白配置库。原来的线路、订阅和场景不会出现在新库里，需要重新导入。备份留着供日后排查或恢复。")
-        }
-        .alert("清除已保存的密码并继续？", isPresented: $confirmResetCredentials) {
-            Button("取消", role: .cancel) {}
-            Button("清除并继续", role: .destructive) {
-                Task { await resetCredentials() }
-            }
-        } message: {
-            Text("钥匙串里保存的密码和密钥数据已损坏，重试也读不出来。清除后：线路、订阅、场景和规则都会保留；用到密码或密钥的线路需要重新填写；损坏的原始数据会先另存一份备份，不会直接丢掉。")
+        } message: { action in
+            Text(action.confirmationMessage)
         }
     }
 
@@ -512,46 +564,39 @@ private struct IOSLibraryRecoveryView: View {
                     .foregroundStyle(XDialTheme.failed)
                     .padding(.top, 12)
 
-                Text(failure.title)
+                Text(LibraryRecoveryCopy.title(for: failure))
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
 
-                Text("配置库没有加载成功。在它恢复之前，这里不显示线路、订阅和场景，连接、切换场景、编辑和导入也都不可用，以免把空白配置当成你的配置。")
+                Text(LibraryRecoveryCopy.consequence(for: failure))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("原因")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(failure.message)
-                        .font(.footnote.monospaced())
-                        .textSelection(.enabled)
-                    Divider()
-                    Text(failure.recoveryHint)
-                        .font(.footnote)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                recoveryButtons(failure, isReloading: isReloading)
 
-                if store.connectionPhase.isActive {
-                    runningTunnelCard
-                }
-
-                if let actionError {
-                    Label(actionError, systemImage: "exclamationmark.triangle.fill")
+                if let outcome {
+                    Label(outcome, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(XDialTheme.failed)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                recoveryButtons(failure, isReloading: isReloading)
+                if store.connectionPhase.isActive {
+                    runningTunnelRow
+                }
 
-                Text("应用版本 \(BuildIdentity.versionDisplayString)")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                VStack(spacing: 4) {
+                    Text(failure.message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Text("应用版本 \(BuildIdentity.versionDisplayString)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .multilineTextAlignment(.center)
+                .padding(.top, 8)
             }
             .padding()
             .frame(maxWidth: 560)
@@ -559,17 +604,13 @@ private struct IOSLibraryRecoveryView: View {
         }
     }
 
-    private var runningTunnelCard: some View {
+    private var runningTunnelRow: some View {
         HStack(spacing: 10) {
-            Image(systemName: "bolt.horizontal.circle.fill")
-                .foregroundStyle(XDialTheme.phaseColor(store.connectionPhase))
-            VStack(alignment: .leading, spacing: 2) {
-                Text("隧道仍在运行")
-                    .font(.subheadline.weight(.semibold))
-                Text("它用的是上次启动时的配置。配置库恢复前无法重新连接，断开后要等恢复才能再连。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Circle()
+                .fill(XDialTheme.phaseColor(store.connectionPhase))
+                .frame(width: 9, height: 9)
+            Text("仍在用之前的配置连接")
+                .font(.subheadline)
             Spacer(minLength: 8)
             Button(store.isDisconnecting ? "正在断开…" : "断开") {
                 Task { await store.disconnect() }
@@ -602,33 +643,11 @@ private struct IOSLibraryRecoveryView: View {
                 .buttonStyle(.borderedProminent)
             }
 
-            if failure.canSkipLegacyMigration {
-                Button {
-                    confirmSkipMigration = true
+            ForEach(LibraryRecoveryCopy.actions(for: failure), id: \.self) { action in
+                Button(role: action == .skipLegacyMigration ? nil : .destructive) {
+                    confirming = action
                 } label: {
-                    Text("跳过旧版迁移，从全新配置开始")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.bordered)
-            }
-
-            if failure.canBackupAndReset {
-                Button(role: .destructive) {
-                    confirmBackupAndReset = true
-                } label: {
-                    Text("备份损坏的配置库并重置")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.bordered)
-            }
-
-            if failure.canResetCredentials {
-                Button(role: .destructive) {
-                    confirmResetCredentials = true
-                } label: {
-                    Text("清除已保存的密码并继续")
+                    Text(action.buttonTitle)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                 }
@@ -641,361 +660,276 @@ private struct IOSLibraryRecoveryView: View {
     // MARK: Actions
 
     private func retry() async {
-        actionError = nil
+        outcome = nil
         isWorking = true
         defer { isWorking = false }
         await store.retryBootstrap()
-    }
-
-    private func skipLegacyMigration() async {
-        actionError = nil
-        isWorking = true
-        defer { isWorking = false }
-        do {
-            try await store.skipLegacyMigrationAndStartFresh()
-            guard store.isBootstrapped else { return }
-            // The alert carries the outcome; the store's own notice would only repeat it.
-            store.clearNotice()
-            onRecovered("已跳过旧版迁移，现在是全新的空白配置库。旧版配置库文件没有被改动。")
-        } catch {
-            actionError = SystemErrorText.describe(error)
+        if !store.isBootstrapped {
+            outcome = LibraryRecoveryCopy.retryFailed
         }
     }
 
     private static let libraryLog = Logger(subsystem: BuildIdentity.appBundleID, category: "library")
 
-    private func backupAndReset() async {
-        actionError = nil
+    /// Once the library is back the tabs replace this screen, and what happened is the success notice (the store's own
+    /// names a backup file nothing on the iPhone can open); the missing-password prompt follows a credential reset by
+    /// itself. Still not loaded: said under the buttons.
+    private func run(_ action: LibraryRecoveryCopy.Action) async {
+        outcome = nil
         isWorking = true
         defer { isWorking = false }
         do {
-            let backupURL = try await store.backupUnreadableLibraryAndReset()
-            // The backup's file name goes to the system log only: nothing on the iPhone opens the app's data
-            // directory, so the screen just says a backup was kept.
-            if let backupURL {
-                Self.libraryLog.notice(
-                    "Unreadable library set aside; backup file=\(backupURL.lastPathComponent, privacy: .public)"
-                )
+            var notice: String?
+            switch action {
+            case .resetCredentials:
+                // The backup's keychain item name only goes to the system log.
+                _ = try await store.resetUnreadableCredentials()
+            case .skipLegacyMigration:
+                try await store.skipLegacyMigrationAndStartFresh()
+                notice = "已跳过旧版配置迁移"
+            case .backupAndReset:
+                let backupURL = try await store.backupUnreadableLibraryAndReset()
+                if let backupURL {
+                    Self.libraryLog.notice(
+                        "Unreadable library set aside; backup file=\(backupURL.lastPathComponent, privacy: .public)"
+                    )
+                    notice = "无法读取的配置库已备份，现在是新的配置库"
+                }
             }
             guard store.isBootstrapped else {
-                if backupURL != nil {
-                    actionError = "原配置库已另存一份备份，但重新加载仍然失败，原因见上。"
-                }
+                outcome = LibraryRecoveryCopy.actionDidNotLoad
                 return
             }
-            // The store's notice names the backup file: not for the screen.
-            store.clearNotice()
-            if backupURL != nil {
-                onRecovered("无法读取的配置库已另存一份备份，现在是全新的空白配置库。")
+            if let notice {
+                store.postNotice(notice)
             } else {
-                onRecovered("这次配置库读取成功了，没有备份也没有重置，原来的配置都还在。")
+                store.clearNotice()
             }
         } catch {
-            actionError = SystemErrorText.describe(error)
-        }
-    }
-
-    private func resetCredentials() async {
-        actionError = nil
-        isWorking = true
-        defer { isWorking = false }
-        do {
-            // The backup's keychain item name (empty: nothing was reset) only goes to the system log, never on screen;
-            // what the screen says is the shared `unreadableCredentialsBackupNote()`.
-            let didReset = !(try await store.resetUnreadableCredentials()).isEmpty
-            let backupNote = AppStore.unreadableCredentialsBackupNote()
-            guard store.isBootstrapped else {
-                if didReset {
-                    actionError = "损坏的凭据已清除（\(backupNote)），但配置库仍然没有加载成功，原因见上。"
-                }
-                return
-            }
-            // The store's notice names the lines that need their secrets again. With lines to fix it would be gone
-            // after one look, so the home tab carries a card for them instead (and the config tab marks them).
-            let outcome = store.lastNotice
-            store.clearNotice()
-            if !didReset {
-                onRecovered(outcome ?? "这次凭据读取成功了，没有清除任何内容，原来的密码都还在。")
-            } else if store.linesMissingCredentials.isEmpty {
-                onRecovered(outcome ?? "损坏的凭据已清除，\(backupNote)。当前没有线路需要重新填写密码。")
-            } else {
-                onCredentialsReset()
-            }
-        } catch {
-            actionError = SystemErrorText.describe(error)
+            outcome = SystemErrorText.describe(error)
         }
     }
 }
 
-// MARK: - Global Status Bar (visible on every tab)
+// MARK: - Prompt Slot (above the tab bar, on every tab)
 
-/// Pins the pending-changes banner, subscription warnings and `store.lastError` / `store.lastNotice` above the tab
-/// bar of every tab, so edits made under "配置" / "设置" never look applied while the tunnel still runs the old config.
-private struct IOSGlobalStatusInset: ViewModifier {
+/// What the prompt slot opened.
+private enum IOSPromptSheet: Identifiable {
+    /// Every prompt of the tab ("另有 N 条", or the sentence itself).
+    case list
+    case warnings(SubscriptionWarningReport)
+    case migrationReport(IOSMigrationReportPresentation)
+
+    var id: String {
+        switch self {
+        case .list: return "list"
+        case .warnings(let report): return "warnings-\(report.sourceID)"
+        case .migrationReport(let report): return "migration-\(report.id)"
+        }
+    }
+}
+
+/// Pins the prompt slot above the tab bar of every tab (spec 3.C.2): one line, `[icon] sentence [action] [另有 N 条] [✕]`,
+/// nothing at all without prompts. The success notice floats above it: it does not change the safe area, so the page
+/// does not jump when it comes and goes.
+private struct IOSPromptSlotInset: ViewModifier {
     let store: AppStore
-    @Binding var actionError: String?
+    let prompts: [XDialPrompt]
+    let isApplying: Bool
+    let onAction: (XDialPrompt.Action) -> Void
+    let onShowAll: () -> Void
+    let onClose: (XDialPrompt) -> Void
 
     func body(content: Content) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
-            IOSGlobalStatusBar(store: store, actionError: $actionError)
+            VStack(spacing: 0) {
+                if let prompt = prompts.first {
+                    IOSPromptRow(
+                        prompt: prompt,
+                        isApplying: isApplying,
+                        moreTitle: XDialPromptList.moreTitle(prompts.count - 1),
+                        onAction: onAction,
+                        onOpenList: onShowAll,
+                        onClose: { onClose(prompt) }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+                    .overlay(alignment: .top) {
+                        Divider()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .overlay(alignment: .top) {
+                IOSNoticeOverlay(store: store)
+                    .alignmentGuide(.top) { $0[.bottom] + 10 }
+            }
         }
     }
 }
 
-private struct IOSGlobalStatusBar: View {
-    let store: AppStore
-    @Binding var actionError: String?
-
-    /// Set only while this bar's own "应用" is running; `store.isBusy` alone also covers imports and refreshes.
-    @State private var isApplying = false
-    @State private var shownWarningReport: IOSSubscriptionWarningPresentation?
-    /// The report the open sheet is showing, so closing it only clears what it showed (not another source's report,
-    /// nor warnings an automatic update added meanwhile).
-    @State private var viewedWarningReport: SubscriptionWarningReport?
-    /// Same for the notes ("提示") of an import / refresh, shown in the same sheet.
-    @State private var viewedNotesReport: SubscriptionNotesReport?
-
-    private static let noticeAutoDismissSeconds: UInt64 = 8
+/// One prompt. In the slot: one line (an error two), the sentence opens the full list. In the list (`showsDetail`):
+/// the whole sentence with its `detail` under it.
+private struct IOSPromptRow: View {
+    let prompt: XDialPrompt
+    let isApplying: Bool
+    var moreTitle: String?
+    let onAction: (XDialPrompt.Action) -> Void
+    var onOpenList: (() -> Void)?
+    let onClose: () -> Void
+    var showsDetail = false
 
     var body: some View {
-        let showsPending = store.connectionPhase.isConnected && store.hasPendingRuntimeChanges
-        let errorText = actionError ?? store.lastError
-        let noticeText = errorText == nil ? store.lastNotice : nil
-        let warningReport = store.lastSubscriptionWarningReport
-        // What the import / refresh did, for information only: its own row, never counted with the warnings.
-        let notesReport = store.lastSubscriptionNotes.flatMap { $0.notes.isEmpty ? nil : $0 }
-
-        // The container is always there (empty = no height) so the warning sheet outlives the rows that opened it.
-        return VStack(spacing: 0) {
-            if showsPending || errorText != nil || noticeText != nil || warningReport != nil || notesReport != nil {
-                VStack(spacing: 8) {
-                    if let errorText {
-                        messageRow(errorText, symbol: "exclamationmark.triangle.fill", tint: XDialTheme.failed) {
-                            actionError = nil
-                            store.clearError()
-                        }
-                    } else if let noticeText {
-                        messageRow(noticeText, symbol: "checkmark.circle.fill", tint: XDialTheme.connected) {
-                            store.clearNotice()
-                        }
-                        .task(id: noticeText) {
-                            try? await Task.sleep(nanoseconds: Self.noticeAutoDismissSeconds * 1_000_000_000)
-                            if !Task.isCancelled, store.lastNotice == noticeText {
-                                store.clearNotice()
-                            }
-                        }
-                    }
-
-                    if let warningReport {
-                        subscriptionWarningRow(warningReport)
-                    }
-
-                    if let notesReport {
-                        subscriptionNotesRow(notesReport)
-                    }
-
-                    if showsPending {
-                        PendingRuntimeChangesBanner(
-                            compact: true,
-                            isApplying: isApplying,
-                            scenarioSwitch: store.pendingScenarioSwitch,
-                            errorMessage: store.pendingRuntimeChangesError,
-                            onApply: {
-                                Task { await applyPendingChanges() }
-                            }
-                        )
-                    }
+        let tint = prompt.level == .error ? XDialTheme.failed : XDialTheme.connecting
+        HStack(spacing: 8) {
+            Image(systemName: prompt.systemImage)
+                .font(.footnote)
+                .foregroundStyle(tint)
+            sentence
+            if let action = prompt.action {
+                let applying = action == .applyChanges && isApplying
+                Button(applying ? "应用中…" : action.title) {
+                    onAction(action)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity)
-                .background(.bar)
-                .overlay(alignment: .top) {
-                    Divider()
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(applying)
+            }
+            if let moreTitle, let onOpenList {
+                Button(moreTitle, action: onOpenList)
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+            }
+            if prompt.isDismissible {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
-            }
-        }
-        .sheet(item: $shownWarningReport, onDismiss: {
-            // Seen in full: drop what it showed; the next source's report (if any) takes the row.
-            if let viewed = viewedWarningReport {
-                store.clearSubscriptionWarningReport(viewed)
-            }
-            if let viewed = viewedNotesReport, store.lastSubscriptionNotes == viewed {
-                store.clearSubscriptionNotes()
-            }
-            viewedWarningReport = nil
-            viewedNotesReport = nil
-        }) { presentation in
-            switch presentation.content {
-            case .warnings(let report):
-                IOSWarningListSheet(
-                    title: isSubscription(report.sourceID) ? "订阅警告" : "导入警告",
-                    summary: warningHeadline(report),
-                    warnings: report.warnings
-                )
-            case .notes(let report):
-                IOSWarningListSheet(
-                    title: isSubscription(report.sourceID) ? "订阅提示" : "导入提示",
-                    summary: notesHeadline(report),
-                    warnings: report.notes
-                )
+                .buttonStyle(.borderless)
+                .accessibilityLabel("关闭")
             }
         }
     }
 
-    private static func operationName(_ operation: SubscriptionWarningReport.Operation) -> String {
-        switch operation {
-        case .imported: return "导入"
-        case .refreshed: return "刷新"
-        case .autoUpdated: return "自动更新"
-        }
-    }
-
-    /// The source has a subscription link: only then is it a "订阅" (refreshed, updated automatically). A text or file
-    /// import is a "来源", as everywhere else; one gone from the library meanwhile too.
-    private func isSubscription(_ sourceID: String) -> Bool {
-        guard let source = store.library.sources.first(where: { $0.id == sourceID }) else { return false }
-        return !(source.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// "订阅「X」" / "来源「X」".
-    private func sourceTitle(_ sourceID: String, _ sourceName: String) -> String {
-        (isSubscription(sourceID) ? "订阅" : "来源") + "「\(sourceName)」"
-    }
-
-    private func warningHeadline(_ report: SubscriptionWarningReport) -> String {
-        "\(sourceTitle(report.sourceID, report.sourceName))\(Self.operationName(report.operation))时有 \(report.warnings.count) 条警告"
-    }
-
-    private func notesHeadline(_ report: SubscriptionNotesReport) -> String {
-        "\(sourceTitle(report.sourceID, report.sourceName))\(Self.operationName(report.operation))时有 \(report.notes.count) 条提示"
-    }
-
-    /// The notes of the last import / refresh: neutral (nothing to fix), until looked at or dismissed.
-    private func subscriptionNotesRow(_ report: SubscriptionNotesReport) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "info.circle")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(notesHeadline(report))
+    @ViewBuilder
+    private var sentence: some View {
+        let text = VStack(alignment: .leading, spacing: 2) {
+            Text(prompt.text)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .lineLimit(showsDetail ? nil : (prompt.level == .error ? 2 : 1))
+            if showsDetail, let detail = prompt.detail {
+                Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Button("查看 \(report.notes.count) 条提示") {
-                    viewedNotesReport = report
-                    shownWarningReport = IOSSubscriptionWarningPresentation(content: .notes(report))
-                }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderless)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button("关闭") {
-                store.clearSubscriptionNotes()
-            }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.borderless)
-            .accessibilityLabel("关闭\(sourceTitle(report.sourceID, report.sourceName))的提示")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    /// The notice only quotes the first two warnings and fades after a few seconds; this row stays until the
-    /// user has looked at the full list or dismisses it. One source's report at a time (the newest); closing it
-    /// brings up the next source's, and the row says how many more sources have warnings.
-    private func subscriptionWarningRow(_ report: SubscriptionWarningReport) -> some View {
-        let otherSources = max(0, store.subscriptionWarningReports.count - 1)
-        return HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "exclamationmark.bubble.fill")
-                .font(.caption)
-                .foregroundStyle(XDialTheme.connecting)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(warningHeadline(report))
-                    .font(.caption)
-                    .lineLimit(2)
-                if otherSources > 0 {
-                    Text("另有 \(otherSources) 个来源有警告，关掉这条后接着显示。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Button(report.warnings.count > 1 ? "查看全部 \(report.warnings.count) 条警告" : "查看警告") {
-                    viewedWarningReport = report
-                    shownWarningReport = IOSSubscriptionWarningPresentation(content: .warnings(report))
-                }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderless)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        if let onOpenList, !showsDetail {
+            Button(action: onOpenList) {
+                text.contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button("关闭") {
-                store.clearSubscriptionWarningReport(report)
+            .buttonStyle(.plain)
+            .accessibilityHint("显示全部提醒")
+        } else {
+            text
+        }
+    }
+}
+
+/// "另有 N 条": every prompt of the tab, each with its own action and ✕; closes itself once none is left.
+private struct IOSPromptListSheet: View {
+    let prompts: [XDialPrompt]
+    let isApplying: Bool
+    let onAction: (XDialPrompt.Action) -> Void
+    let onClose: (XDialPrompt) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(prompts) { prompt in
+                IOSPromptRow(
+                    prompt: prompt,
+                    isApplying: isApplying,
+                    onAction: onAction,
+                    onClose: { onClose(prompt) },
+                    showsDetail: true
+                )
             }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.borderless)
-            .accessibilityLabel("关闭\(sourceTitle(report.sourceID, report.sourceName))的警告")
+            .navigationTitle("提醒（\(prompts.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") {
+                        dismiss()
+                    }
+                }
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func messageRow(
-        _ text: String,
-        symbol: String,
-        tint: Color,
-        onDismiss: @escaping () -> Void
-    ) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: symbol)
-                .font(.caption)
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.caption)
-                .lineLimit(4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button("关闭", action: onDismiss)
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderless)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    /// With a scenario switch pending this also switches scenarios; when the saved configuration does not compile
-    /// (`store.pendingRuntimeChangesError`) it fails and the reason lands in the error row above.
-    private func applyPendingChanges() async {
-        guard !isApplying else { return }
-        actionError = nil
-        isApplying = true
-        defer { isApplying = false }
-        do {
-            try await store.applyPendingChanges()
-        } catch {
-            if !AppStoreError.isUserCancellation(error) {
-                actionError = SystemErrorText.describe(error)
+        .presentationDetents([.medium, .large])
+        .onChange(of: prompts.isEmpty) { _, isEmpty in
+            if isEmpty {
+                dismiss()
             }
         }
     }
 }
 
-private struct IOSSubscriptionWarningPresentation: Identifiable {
-    enum Content {
-        /// What needs attention (`AppStore.lastSubscriptionWarningReport`).
-        case warnings(SubscriptionWarningReport)
-        /// What the import / refresh did, for information only (`AppStore.lastSubscriptionNotes`).
-        case notes(SubscriptionNotesReport)
+/// The success notice (`store.lastNotice`) as a capsule above the slot: one at a time, a new one replaces it, gone after
+/// 4 seconds. Not tappable; read out to VoiceOver when it appears.
+private struct IOSNoticeOverlay: View {
+    let store: AppStore
+
+    /// The store's "已从旧版配置库迁移…" says what the slot's "已从旧版迁移" says: not twice.
+    private var visibleNotice: String? {
+        guard let notice = store.lastNotice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty else {
+            return nil
+        }
+        if store.migrationSummary != nil, notice.hasPrefix(MigrationSummary.migrationNoticePrefix) {
+            return nil
+        }
+        return notice
     }
 
-    let id = UUID()
-    let content: Content
+    var body: some View {
+        if let notice = visibleNotice {
+            Label {
+                Text(notice)
+            } icon: {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(XDialTheme.connected)
+            }
+            .font(.footnote.weight(.semibold))
+            .lineLimit(2)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+            .padding(.horizontal, 24)
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("success-notice")
+            .task(id: notice) {
+                AccessibilityNotification.Announcement(notice).post()
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled, store.lastNotice?.trimmingCharacters(in: .whitespacesAndNewlines) == notice else {
+                    return
+                }
+                store.clearNotice()
+            }
+        }
+    }
 }
 
-/// Full list behind a "查看全部 N 条警告" / "查看 N 条提示" entry.
+/// A source's warnings, numbered (the prompt's "查看").
 private struct IOSWarningListSheet: View {
     let title: String
-    let summary: String
     let warnings: [String]
 
     @Environment(\.dismiss) private var dismiss
@@ -1003,26 +937,22 @@ private struct IOSWarningListSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    ForEach(Array(warnings.enumerated()), id: \.offset) { index, warning in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("\(index + 1)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Text(warning)
-                                .font(.callout)
-                                .textSelection(.enabled)
-                        }
+                ForEach(Array(warnings.enumerated()), id: \.offset) { index, warning in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(index + 1)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Text(warning)
+                            .font(.callout)
+                            .textSelection(.enabled)
                     }
-                } header: {
-                    Text(summary)
                 }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("知道了") {
+                    Button("关闭") {
                         dismiss()
                     }
                 }
@@ -1037,14 +967,8 @@ private struct IOSHomeTabView: View {
     let store: AppStore
     @Binding var inspectingTailscale: TailscaleRuntimeSnapshot?
     @Binding var actionError: String?
-    /// Endpoints whose "去认证" was pressed while the gateway had nothing to ask (see `IOSRootView`).
-    let openConnectAwaitingChallengeTags: Set<String>
     let onOpenConnectAuth: (String) -> Void
-    /// Set after the unreadable credentials were reset; false once closed.
-    @Binding var showsCredentialResetCard: Bool
-    let onFillMissingCredentials: () -> Void
 
-    @State private var migrationReport: IOSMigrationReportPresentation?
     /// Last error seen per OpenConnect endpoint, kept until that endpoint connects or the tunnel goes away,
     /// so a retry that flips the state back to "connecting" does not hide why the previous attempt failed.
     @State private var openConnectLastErrors: [String: String] = [:]
@@ -1055,26 +979,9 @@ private struct IOSHomeTabView: View {
         return NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
+                    // Stopped / waiting reconnects, live status, missing passwords and the migration report are
+                    // prompts of the slot above the tab bar.
                     heroConnectionCard
-
-                    if let reason = store.automaticReconnectStoppedReason {
-                        reconnectStoppedCard(reason)
-                    }
-
-                    if store.isCommandStreamUnavailable {
-                        commandStreamUnavailableCard
-                    }
-
-                    if showsCredentialResetCard {
-                        let missing = store.linesMissingCredentials
-                        if !missing.isEmpty {
-                            credentialResetCard(missing: missing)
-                        }
-                    }
-
-                    if let summary = store.migrationSummary {
-                        migrationCard(summary)
-                    }
 
                     if !store.openConnectEndpoints.isEmpty {
                         ForEach(store.openConnectEndpoints) { endpoint in
@@ -1093,7 +1000,7 @@ private struct IOSHomeTabView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("Tailscale · \(Self.endpointLineName(ts.lineName))")
                                             .font(.subheadline.weight(.semibold))
-                                        Text(ts.authURL != nil ? "需要登录授权（点击查看链接或二维码）" : ts.statusDescription)
+                                        Text(ts.authURL != nil ? "需要授权" : ts.statusDescription)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -1109,14 +1016,20 @@ private struct IOSHomeTabView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("网络场景")
+                        Text("场景")
                             .font(.headline)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
-                            ForEach(store.library.scenarios) { scenario in
+                        // One compact row each: icon, name, mark (current ✓ / ● 运行中 / 待应用). The rule count and the
+                        // fallback exit are on the "配置" page's scenario rows.
+                        VStack(spacing: 0) {
+                            ForEach(Array(store.library.scenarios.enumerated()), id: \.element.id) { index, scenario in
                                 let isSelected = scenario.id == store.activeScenarioID
-                                ScenarioOrbCard(
+                                if index > 0 {
+                                    Divider()
+                                        .padding(.leading, 34)
+                                }
+                                ScenarioCompactRow(
                                     scenario: scenario,
                                     // An empty fallback is "direct"; one that left the library has no name to show.
                                     finalLineName: targetNames[scenario.finalLineID.isEmpty ? XDialConstants.lineDirect : scenario.finalLineID]
@@ -1129,6 +1042,8 @@ private struct IOSHomeTabView: View {
                                 }
                             }
                         }
+                        .padding(.horizontal, 6)
+                        .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
 
                     if !store.runtimeGroups.isEmpty || !scenarioGroups.isEmpty {
@@ -1145,11 +1060,6 @@ private struct IOSHomeTabView: View {
         }
         .onChange(of: store.openConnectEndpoints) { _, endpoints in
             rememberOpenConnectErrors(endpoints)
-        }
-        .sheet(item: $migrationReport) { report in
-            IOSMigrationReportSheet(report: report) {
-                store.dismissMigrationSummary()
-            }
         }
     }
 
@@ -1213,7 +1123,7 @@ private struct IOSHomeTabView: View {
         if store.isConnectInFlight {
             switch phase {
             case .connected, .reasserting:
-                return "正在重载隧道…"
+                return "正在重新连接…"
             case .connecting, .disconnecting:
                 return phase.localizedLabel
             case .disconnected, .failed:
@@ -1276,20 +1186,6 @@ private struct IOSHomeTabView: View {
                 .disabled(action == .disconnecting || (!action.stopsTunnel && store.isBusy))
             }
 
-            if store.isAutomaticReconnectScheduled, action == .connect {
-                HStack(spacing: 8) {
-                    Text("网络恢复或等待时间到了会自动重连，也可以现在点「连接」。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("停止自动重连") {
-                        Task { await store.disconnect() }
-                    }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderless)
-                }
-            }
-
             LiveTrafficRateBadge(store: store, compact: false, fillsLeadingWidth: true)
         }
         .padding(16)
@@ -1298,149 +1194,6 @@ private struct IOSHomeTabView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(phaseColor.opacity(store.connectionPhase.isActive ? 0.5 : 0.15), lineWidth: 1.5)
         )
-    }
-
-    // MARK: Connection hints
-
-    private func reconnectStoppedCard(_ reason: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "arrow.clockwise.circle.fill")
-                .foregroundStyle(XDialTheme.failed)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("已停止自动重连")
-                    .font(.subheadline.weight(.semibold))
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(5)
-            }
-            Spacer(minLength: 8)
-            Button("重新连接") {
-                Task { await connect() }
-            }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(store.isConnectInFlight)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XDialTheme.failed.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private var commandStreamUnavailableCard: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "antenna.radiowaves.left.and.right.slash")
-                .foregroundStyle(XDialTheme.connecting)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("实时状态暂不可用（流量、线路状态与认证提示可能不更新）")
-                    .font(.subheadline.weight(.semibold))
-                Text("隧道本身仍在运行，App 会在后台继续重试。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    // MARK: Credentials reset follow-up
-
-    /// Stays up after "清除已保存的密码并继续" until closed or until every line has its password / key again; the
-    /// list follows what is still missing. Says what to do by where the lines come from, as the Mac's card does:
-    /// a line of a subscription with a link gets its secrets back when that subscription is refreshed (the source
-    /// list's "刷新"; `XDialLineRefresh.Overwriter.subscription`), every other one is filled in again ("去填写").
-    private func credentialResetCard(missing: [XDialLine]) -> some View {
-        let preview = missing.prefix(5).map { "「\($0.name)」" }.joined(separator: "、")
-        let tail = missing.count > 5 ? " 等" : ""
-        var subscriptionIDs: Set<String> = []
-        var fromSubscriptions = 0
-        for line in missing {
-            if case .subscription(let sourceID, _) = XDialLineRefresh.overwriter(of: line, in: store.library) {
-                subscriptionIDs.insert(sourceID)
-                fromSubscriptions += 1
-            }
-        }
-        let others = missing.count - fromSubscriptions
-        let subscriptionNames = store.library.sources.filter { subscriptionIDs.contains($0.id) }.map { "「\($0.name)」" }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "key.slash")
-                    .foregroundStyle(XDialTheme.connecting)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(missing.count) 条线路需要重新填写密码或密钥")
-                        .font(.subheadline.weight(.semibold))
-                    Text("钥匙串里损坏的凭据已清除，线路本身都还在：\(preview)\(tail)。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if fromSubscriptions > 0 {
-                        Text("来自订阅的 \(fromSubscriptions) 条：在「配置」的「来源」里刷新\(subscriptionNames.joined(separator: "、"))，即可从订阅里重新取回；除名称和启用状态外，本机对这些订阅里线路的修改也会恢复。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if others > 0 {
-                        Text(fromSubscriptions > 0 ? "其余 \(others) 条：点「去填写」逐条重新填写。" : "点「去填写」逐条重新填写。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    // Not the keychain item's name: nothing on the iPhone can look it up (it is in the system log).
-                    Text(AppStore.unreadableCredentialsBackupNote() + "。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            HStack(spacing: 12) {
-                Spacer()
-                Button("知道了") {
-                    showsCredentialResetCard = false
-                }
-                .buttonStyle(.bordered)
-                // The missing lines on the config page (a subscription line's editor offers "刷新订阅" under its lost
-                // secret too).
-                Button("去填写") {
-                    onFillMissingCredentials()
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .font(.caption.weight(.semibold))
-            .controlSize(.small)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XDialTheme.connecting.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    // MARK: Legacy migration report
-
-    private func migrationCard(_ summary: MigrationSummary) -> some View {
-        let warningText = summary.warnings.isEmpty ? "没有警告" : "\(summary.warnings.count) 条警告"
-        let dateText = store.migrationSummaryDate.map { " · " + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
-        return Button {
-            migrationReport = IOSMigrationReportPresentation(summary: summary, date: store.migrationSummaryDate)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "shippingbox.fill")
-                    .foregroundStyle(summary.warnings.isEmpty ? XDialTheme.connected : XDialTheme.connecting)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(MigrationSummary.migrationNoticePrefix)
-                        .font(.subheadline.weight(.semibold))
-                    Text("\(summary.countsDescription) · \(warningText)\(dateText)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("点开查看完整迁移报告")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
-            .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: Endpoint cards
@@ -1527,7 +1280,6 @@ private struct IOSHomeTabView: View {
         let isDeferred = store.isOpenConnectAuthDeferred(endpointTag: endpoint.endpointTag)
         let hasChallenge = endpoint.authChallenge != nil
         let wantsAuth = isDeferred || hasChallenge
-        let isAwaitingChallenge = !wantsAuth && openConnectAwaitingChallengeTags.contains(endpoint.endpointTag)
         let presentation = Self.openConnectPresentation(for: endpoint, isDeferred: isDeferred)
         // While put off, the "error" on record is the cancelled login itself: nothing the user has to read.
         let currentError = isDeferred ? nil : Self.currentOpenConnectError(endpoint)
@@ -1541,17 +1293,10 @@ private struct IOSHomeTabView: View {
                 statusParts.append("内网地址 \(address)")
             }
         }
-        let hint: String?
-        if isDeferred {
-            hint = "认证弹窗被关掉了。点「去认证」之前不会再自动弹出，这条线路在认证完成前也连不上。"
-        } else if let challenge = endpoint.authChallenge {
-            let message = challenge.message.trimmingCharacters(in: .whitespacesAndNewlines)
-            hint = message.isEmpty ? "网关在等你完成登录，点「去认证」继续" : message
-        } else if isAwaitingChallenge {
-            hint = "已恢复认证：网关下次发起认证时会自动弹出（通常一分钟内）。"
-        } else {
-            hint = nil
-        }
+        // The state line and "去认证" say what to do; only what the gateway itself says is added. After "去认证" with
+        // nothing to answer yet, the success notice said the next challenge comes up by itself.
+        let gatewayMessage = endpoint.authChallenge?.message.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hint: String? = isDeferred || gatewayMessage.isEmpty ? nil : gatewayMessage
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
@@ -1588,7 +1333,7 @@ private struct IOSHomeTabView: View {
                     .foregroundStyle(XDialTheme.failed)
                     .lineLimit(4)
             } else if let previousError {
-                Text("最近一次错误：\(previousError)")
+                Text("上次失败：\(previousError)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(4)
@@ -1604,6 +1349,19 @@ private struct IOSHomeTabView: View {
 
     // MARK: Quick groups
 
+    /// A group's title line: the name and, in grey, the mode; an automatic-test group adds how many lines it tests
+    /// (they are not listed under it). Same words as the Mac and the TV.
+    private func groupTitle(_ name: String, isAutomatic: Bool, memberCount: Int) -> some View {
+        HStack(spacing: 8) {
+            Text(name)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Text(isAutomatic ? "自动测速 · \(memberCount) 条" : "手动选择")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private func quickGroupsSection(targetNames: [String: String], scenarioGroups: [XDialLineGroup]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("线路组")
@@ -1616,8 +1374,11 @@ private struct IOSHomeTabView: View {
                         HStack {
                             // Tags are library IDs; one the library no longer has (removed while the tunnel still runs
                             // the old configuration) is never shown raw.
-                            Text("\(targetNames[group.tag] ?? "已删除的线路组") (\(group.members.count))")
-                                .font(.subheadline.weight(.semibold))
+                            groupTitle(
+                                targetNames[group.tag] ?? "已删除的线路组",
+                                isAutomatic: !group.selectable,
+                                memberCount: group.members.count
+                            )
                             Spacer()
                             if store.connectionPhase.isConnected {
                                 Button {
@@ -1667,37 +1428,20 @@ private struct IOSHomeTabView: View {
                 ForEach(scenarioGroups) { group in
                     let members = store.library.effectiveGroupMembers(group)
                     let isSelector = group.mode == XDialConstants.groupModeSelector
-                    let statusHint: String = {
-                        if store.connectionPhase.isConnected {
-                            return "同步中…"
-                        }
-                        if store.connectionPhase.isActive {
-                            return store.connectionPhase.localizedLabel
-                        }
-                        return isSelector ? "手动选择 · 待连接可预设" : "自动测速 · 连接后可用"
-                    }()
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("\(group.name) (\(members.count))")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text(statusHint)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+                        groupTitle(group.name, isAutomatic: !isSelector, memberCount: members.count)
 
                         if isSelector {
                             if members.isEmpty {
-                                Text("暂无可用成员")
+                                Text("没有可用成员")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
                                 let offlineList = LazyVStack(spacing: 0) {
                                     ForEach(members, id: \.self) { memberID in
                                         let isPicked = (group.selected ?? members.first) == memberID
-                                        // A stopped line or a group without a usable member cannot carry
-                                        // traffic: shown, greyed, with the reason; the current pick stays
-                                        // visible and is marked as no longer valid.
+                                        // A stopped line or a group without a usable member cannot carry traffic:
+                                        // shown greyed with the reason; the current pick stays and says "已失效".
                                         let unavailableReason = store.library.exitAvailability(forTargetID: memberID).reason
                                         Button {
                                             Task { await selectOutbound(groupTag: group.id, outboundTag: memberID) }
@@ -1710,13 +1454,9 @@ private struct IOSHomeTabView: View {
                                                     .lineLimit(1)
                                                 Spacer()
                                                 if let unavailableReason {
-                                                    Text(isPicked ? "已失效（\(unavailableReason)）" : unavailableReason)
+                                                    Text(isPicked ? "已失效" : unavailableReason)
                                                         .font(.caption2)
-                                                        .foregroundStyle(isPicked ? XDialTheme.failed : Color.secondary)
-                                                } else if group.selected == nil && memberID == members.first {
-                                                    Text("默认")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
+                                                        .foregroundStyle(isPicked ? XDialTheme.connecting : Color.secondary)
                                                 }
                                             }
                                             .padding(.vertical, 6)
@@ -1734,12 +1474,9 @@ private struct IOSHomeTabView: View {
                                     offlineList
                                 }
                             }
-                        } else {
-                            Text("\(group.modeDisplayName) · \(members.count) 个成员")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
                     .background(XDialTheme.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
@@ -1813,7 +1550,7 @@ private struct IOSHomeTabView: View {
 
 // MARK: - Legacy Migration Report Sheet
 
-/// Value snapshot of `store.migrationSummary`, so the sheet keeps its content while "知道了" clears the store's copy.
+/// Value snapshot of `store.migrationSummary`, so the sheet keeps its content when the slot's ✕ clears the store's copy.
 private struct IOSMigrationReportPresentation: Identifiable {
     let id = UUID()
     /// A legacy "profile" becomes a source in this library.
@@ -1822,7 +1559,7 @@ private struct IOSMigrationReportPresentation: Identifiable {
     let importedGroups: Int
     let importedRuleSets: Int
     let importedScenarios: Int
-    /// Passwords, keys and tokens moved into the keychain.
+    /// Passwords, keys and tokens carried over.
     let importedSecrets: Int
     let warnings: [String]
     let date: Date?
@@ -1839,10 +1576,9 @@ private struct IOSMigrationReportPresentation: Identifiable {
     }
 }
 
+/// The migration report ("查看报告"). Only "关闭": the report stays until the slot's ✕ dismisses it.
 private struct IOSMigrationReportSheet: View {
     let report: IOSMigrationReportPresentation
-    /// "知道了": hide the report for good.
-    let onAcknowledge: () -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -1855,15 +1591,15 @@ private struct IOSMigrationReportSheet: View {
                     LabeledContent("线路组", value: "\(report.importedGroups) 个")
                     LabeledContent("规则集", value: "\(report.importedRuleSets) 个")
                     LabeledContent("场景", value: "\(report.importedScenarios) 个")
-                    LabeledContent("密码与密钥", value: "\(report.importedSecrets) 个（已存入钥匙串）")
+                    LabeledContent("密码与密钥", value: "\(report.importedSecrets) 个")
                     if let date = report.date {
                         LabeledContent("迁移时间", value: date.formatted(date: .abbreviated, time: .shortened))
                     }
                 }
 
-                Section {
+                Section("警告与跳过项（\(report.warnings.count)）") {
                     if report.warnings.isEmpty {
-                        Text("没有警告，旧版配置库里的内容都已迁移。")
+                        Text("没有警告")
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(report.warnings.enumerated()), id: \.offset) { _, warning in
@@ -1872,23 +1608,13 @@ private struct IOSMigrationReportSheet: View {
                                 .textSelection(.enabled)
                         }
                     }
-                } header: {
-                    Text("警告与跳过项（\(report.warnings.count)）")
-                } footer: {
-                    Text("这里列出的项目没有迁移过来或迁移时做了调整，需要的话请手动补上。点「知道了」后这份报告不再显示；点「以后再看」会保留首页的入口。旧版配置库文件没有被改动。")
                 }
             }
             .navigationTitle("旧版迁移报告")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("以后再看") {
-                        dismiss()
-                    }
-                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("知道了") {
-                        onAcknowledge()
+                    Button("关闭") {
                         dismiss()
                     }
                 }
@@ -1897,8 +1623,9 @@ private struct IOSMigrationReportSheet: View {
     }
 }
 
-// MARK: - 3. Diagnostics Tab
+// MARK: - 3. Diagnostics & Settings Tab
 
+/// "诊断与设置" (as on the TV): compile warnings, the routing test, the general settings, the run log.
 private struct IOSDiagnosticsTabView: View {
     let store: AppStore
 
@@ -1916,15 +1643,13 @@ private struct IOSDiagnosticsTabView: View {
                                     .textSelection(.enabled)
                             }
                         } label: {
-                            Label("配置编译警告 \(store.lastCompileWarnings.count) 条", systemImage: "exclamationmark.triangle.fill")
+                            Label("编译警告 \(store.lastCompileWarnings.count) 条", systemImage: "exclamationmark.triangle.fill")
                                 .foregroundStyle(XDialTheme.connecting)
                         }
-                    } footer: {
-                        Text("来自最近一次成功编译。连接不受影响，但警告提到的配置项可能没有按你写的方式生效。")
                     }
                 }
 
-                Section("路由与 DNS 归因分析 (Explain)") {
+                Section(ExplainInspectorView.title) {
                     ExplainInspectorView(
                         // Explain answers for the selected scenario (`explainAsync`).
                         scenarioName: store.activeScenario?.name ?? "未选择场景",
@@ -1935,9 +1660,11 @@ private struct IOSDiagnosticsTabView: View {
                     .padding(.vertical, 4)
                 }
 
+                IOSGeneralSettingsSections(store: store)
+
                 IOSLogsSectionView(store: store)
             }
-            .navigationTitle("诊断")
+            .navigationTitle("诊断与设置")
         }
     }
 }
@@ -1947,13 +1674,8 @@ private struct IOSLogsSectionView: View {
 
     var body: some View {
         Section {
-            if store.isCommandStreamUnavailable {
-                Label("实时状态通道暂不可用，日志可能没有更新。", systemImage: "antenna.radiowaves.left.and.right.slash")
-                    .font(.caption)
-                    .foregroundStyle(XDialTheme.connecting)
-            }
             if store.logs.isEmpty {
-                Text("暂无运行日志，连接隧道后自动接收实时日志。")
+                Text(store.connectionPhase.isConnected ? "还没有日志" : "连接后显示日志")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(Array(store.logs.suffix(120).reversed())) { entry in
@@ -1977,9 +1699,9 @@ private struct IOSLogsSectionView: View {
     }
 }
 
-// MARK: - 4. Settings Tab
-
-private struct IOSSettingsTabView: View {
+/// IPv6, the remote DNS and the app's identity, within "诊断与设置". The DNS inputs are drafts: written on return, on
+/// leaving the field or on "保存", through the shared rule; a draft in the wrong format is not written and says why.
+private struct IOSGeneralSettingsSections: View {
     let store: AppStore
 
     private enum DNSField: Hashable {
@@ -1989,11 +1711,10 @@ private struct IOSSettingsTabView: View {
 
     @State private var remoteDNSServerDraft = ""
     @State private var remoteDNSPathDraft = ""
-    @State private var settingsError: String?
-    @State private var settingsNotice: String?
+    @State private var dnsError: String?
+    @State private var ipv6Error: String?
     @FocusState private var focusedDNSField: DNSField?
 
-    private static let defaultDNSServer = "1.1.1.1"
     private static let defaultDNSPath = "/dns-query"
 
     private var storedDNSServer: String {
@@ -2010,125 +1731,105 @@ private struct IOSSettingsTabView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("IPv6", selection: Binding(
-                        get: { store.library.settings.normalizedIPv6Mode },
-                        set: { next in
-                            // Same option as what is already shown (a stored legacy `prefer_ipv4` reads as "自动"): no write-back.
-                            guard next != store.library.settings.normalizedIPv6Mode else {
-                                return
-                            }
-                            settingsError = nil
-                            settingsNotice = nil
-                            do {
-                                try store.updateSettings { $0.normalizedIPv6Mode = next }
-                            } catch {
-                                settingsError = SystemErrorText.describe(error)
-                            }
-                        }
-                    )) {
-                        ForEach(XDialIPv6Mode.selectableModes) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
+        Section("通用") {
+            Picker("IPv6", selection: Binding(
+                get: { store.library.settings.normalizedIPv6Mode },
+                set: { next in
+                    // Same option as what is already shown (a stored legacy `prefer_ipv4` reads as "自动"): no write-back.
+                    guard next != store.library.settings.normalizedIPv6Mode else {
+                        return
                     }
-                } header: {
-                    Text("网络")
-                } footer: {
-                    Text(XDialIPv6Mode.selectableModes.map { "\($0.displayName)：\($0.detail)。" }.joined(separator: "\n"))
+                    ipv6Error = nil
+                    do {
+                        try store.updateSettings { $0.normalizedIPv6Mode = next }
+                    } catch {
+                        ipv6Error = SystemErrorText.describe(error)
+                    }
                 }
-
-                Section {
-                    LabeledContent("DoH 服务器") {
-                        TextField(Self.defaultDNSServer, text: $remoteDNSServerDraft)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .submitLabel(.done)
-                            .focused($focusedDNSField, equals: .server)
-                            .onSubmit { commitDNSSettings() }
-                    }
-
-                    LabeledContent("DoH 路径") {
-                        TextField(Self.defaultDNSPath, text: $remoteDNSPathDraft)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .submitLabel(.done)
-                            .focused($focusedDNSField, equals: .path)
-                            .onSubmit { commitDNSSettings() }
-                    }
-
-                    if isDNSDraftDirty {
-                        HStack {
-                            Button("保存 DNS 设置") {
-                                commitDNSSettings()
-                                focusedDNSField = nil
-                            }
-                            Spacer()
-                            Button("还原") {
-                                focusedDNSField = nil
-                                syncDNSDrafts()
-                                settingsError = nil
-                            }
-                            .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-
-                    if let settingsError {
-                        Text(settingsError)
-                            .foregroundStyle(XDialTheme.failed)
-                            .font(.callout)
-                    } else if let settingsNotice {
-                        Text(settingsNotice)
-                            .foregroundStyle(XDialTheme.connected)
-                            .font(.callout)
-                    }
-                } header: {
-                    Text("远端加密 DNS（DoH）")
-                } footer: {
-                    Text("留空使用默认 \(Self.defaultDNSServer) 与 \(Self.defaultDNSPath)。输入完按回车、离开输入框或点「保存 DNS 设置」才会写入；格式不对不会保存。")
-                }
-
-                Section("应用与扩展信息") {
-                    LabeledContent("应用版本", value: BuildIdentity.versionDisplayString)
-                    LabeledContent("Bundle ID", value: BuildIdentity.appBundleID)
-                    LabeledContent("Tunnel ID", value: BuildIdentity.tunnelBundleID)
-                    if let groupID = BuildIdentity.appGroupID {
-                        LabeledContent("App Group", value: groupID)
-                    }
-                    LabeledContent("核心引擎", value: "sing-box + libbox")
-                    LabeledContent("Schema 版本", value: "v\(XDialConstants.currentSchemaVersion)")
+            )) {
+                ForEach(XDialIPv6Mode.selectableModes) { mode in
+                    Text(mode.displayName).tag(mode)
                 }
             }
-            .navigationTitle("设置")
-            .onAppear {
-                syncDNSDrafts()
-                settingsError = nil
+            if let ipv6Error {
+                Text(ipv6Error)
+                    .font(.footnote)
+                    .foregroundStyle(XDialTheme.failed)
             }
-            .onDisappear {
-                settingsNotice = nil
+        }
+
+        Section("远端 DNS") {
+            LabeledContent("DNS 服务器") {
+                TextField("DNS 服务器", text: $remoteDNSServerDraft, prompt: Text("默认 1.1.1.1"))
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.done)
+                    .focused($focusedDNSField, equals: .server)
+                    .onSubmit { commitDNSSettings() }
             }
-            .onChange(of: focusedDNSField) { previous, _ in
-                // Leaving a DNS field commits the draft (validated); an invalid draft is reported and not written.
-                if previous != nil {
+
+            LabeledContent("DNS 路径") {
+                TextField("DNS 路径", text: $remoteDNSPathDraft, prompt: Text("默认 \(Self.defaultDNSPath)"))
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.done)
+                    .focused($focusedDNSField, equals: .path)
+                    .onSubmit { commitDNSSettings() }
+            }
+
+            if let dnsError {
+                Text(dnsError)
+                    .font(.footnote)
+                    .foregroundStyle(XDialTheme.failed)
+            }
+
+            HStack(spacing: 20) {
+                Spacer()
+                if isDNSDraftDirty {
+                    Button("还原") {
+                        focusedDNSField = nil
+                        syncDNSDrafts()
+                        dnsError = nil
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                Button("保存") {
                     commitDNSSettings()
+                    focusedDNSField = nil
                 }
+                .disabled(!isDNSDraftDirty)
             }
-            .onChange(of: store.library.settings.remoteDNSServer) { _, _ in
-                if focusedDNSField == nil {
-                    remoteDNSServerDraft = storedDNSServer
-                }
+            .buttonStyle(.borderless)
+        }
+        .onAppear {
+            syncDNSDrafts()
+            dnsError = nil
+        }
+        .onChange(of: focusedDNSField) { previous, _ in
+            // Leaving a DNS field commits the draft (validated); an invalid draft is reported and not written.
+            if previous != nil {
+                commitDNSSettings()
             }
-            .onChange(of: store.library.settings.remoteDNSPath) { _, _ in
-                if focusedDNSField == nil {
-                    remoteDNSPathDraft = storedDNSPath
-                }
+        }
+        .onChange(of: store.library.settings.remoteDNSServer) { _, _ in
+            if focusedDNSField == nil {
+                remoteDNSServerDraft = storedDNSServer
             }
+        }
+        .onChange(of: store.library.settings.remoteDNSPath) { _, _ in
+            if focusedDNSField == nil {
+                remoteDNSPathDraft = storedDNSPath
+            }
+        }
+
+        Section {
+            LabeledContent("应用版本", value: BuildIdentity.versionDisplayString)
+            LabeledContent("Bundle ID", value: BuildIdentity.appBundleID)
+            LabeledContent("Tunnel ID", value: BuildIdentity.tunnelBundleID)
         }
     }
 
@@ -2142,19 +1843,19 @@ private struct IOSSettingsTabView: View {
     /// Writes the drafts through the shared rule (`XDialEditorValidation.normalizedRemoteDNS`), the same one
     /// the macOS and tvOS settings use: empty = default, a host name / IP / `host:port` / `https://` URL
     /// otherwise, the path gets its leading "/". What is stored is the normalised form, shown back afterwards.
+    /// Saved: the success notice; while connected the slot's "改动尚未生效" says the rest.
     private func commitDNSSettings() {
         let draftServer = remoteDNSServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftPath = remoteDNSPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard draftServer != storedDNSServer || draftPath != storedDNSPath else {
-            settingsError = nil
+            dnsError = nil
             return
         }
 
         let setting: XDialRemoteDNSSetting
         switch XDialEditorValidation.normalizedRemoteDNS(server: remoteDNSServerDraft, path: remoteDNSPathDraft) {
         case .failure(let problem):
-            settingsError = problem.message
-            settingsNotice = nil
+            dnsError = problem.message
             return
         case .success(let normalized):
             setting = normalized
@@ -2165,7 +1866,7 @@ private struct IOSSettingsTabView: View {
             || setting.path != Self.storedValue(current.remoteDNSPath, isPath: true) else {
             // Only spelled differently from what is stored (e.g. "dns.google:443" for "dns.google").
             syncDNSDrafts()
-            settingsError = nil
+            dnsError = nil
             return
         }
 
@@ -2175,13 +1876,10 @@ private struct IOSSettingsTabView: View {
                 settings.remoteDNSPath = setting.path
             }
             syncDNSDrafts()
-            settingsError = nil
-            settingsNotice = store.connectionPhase.isConnected
-                ? "远端加密 DNS 设置已保存；当前连接仍在用原来的设置，点底部「立即应用」后生效。"
-                : "远端加密 DNS 设置已保存"
+            dnsError = nil
+            store.postNotice("已保存")
         } catch {
-            settingsError = SystemErrorText.describe(error)
-            settingsNotice = nil
+            dnsError = SystemErrorText.describe(error)
         }
     }
 

@@ -40,26 +40,18 @@ struct SubscriptionImportSheet: View {
 
                 LabeledContent("来源名称") {
                     VStack(alignment: .leading, spacing: 4) {
-                        TextField("", text: $sourceName, prompt: Text("例如 公司线路 / 机场 A"))
+                        TextField("", text: $sourceName, prompt: Text("留空自动命名"))
                             .labelsHidden()
                             .multilineTextAlignment(.leading)
                             .textFieldStyle(.roundedBorder)
                         EditorProblemCaption(problems, .name)
-                        if let existing = existingSourceImport {
-                            Label(existing.note, systemImage: "arrow.triangle.2.circlepath")
-                                .font(.caption)
-                                .foregroundStyle(XDialTheme.connecting)
-                                // The form right-aligns what sits beside a label; wrapped lines start on the left.
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
                     }
                 }
 
                 if mode == .url {
-                    LabeledContent("订阅 URL") {
+                    LabeledContent("订阅链接") {
                         VStack(alignment: .leading, spacing: 4) {
-                            TextField("", text: $urlString, prompt: Text("https://..."))
+                            TextField("", text: $urlString, prompt: Text("https://…"))
                                 .labelsHidden()
                                 .multilineTextAlignment(.leading)
                                 .textFieldStyle(.roundedBorder)
@@ -69,12 +61,12 @@ struct SubscriptionImportSheet: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("粘贴 Clash YAML、Surge 配置，或 URI / Base64 格式的分享链接")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         TextEditor(text: $rawContent)
                             .font(.system(.callout, design: .monospaced))
                             .frame(minHeight: 160)
+                        Text("支持 Clash、Surge 配置和分享链接")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         EditorProblemCaption(problems, .extra)
                     }
                 }
@@ -83,19 +75,11 @@ struct SubscriptionImportSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("仅导入线路")
                         // What a lines-only import really creates, named after the source (shared wording).
-                        Text(XDialImportCopy.linesOnlyNote(sourceName: sourceName))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if isImporting {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("正在导入…完成前不能取消。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                        if linesOnly {
+                            Text(XDialImportCopy.linesOnlyNote(sourceName: importName, in: store.library))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -110,7 +94,13 @@ struct SubscriptionImportSheet: View {
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
             .textFieldStyle(.roundedBorder)
-            .navigationTitle("导入订阅")
+            // Pinned like the line editor's revert notice: it does not push the fields around.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let existing = existingSourceImport {
+                    EditorNoticeBar(text: existing.note, systemImage: "arrow.triangle.2.circlepath")
+                }
+            }
+            .navigationTitle("导入")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     // Closing would not stop the import: it is not offered while one runs.
@@ -133,13 +123,18 @@ struct SubscriptionImportSheet: View {
         .interactiveDismissDisabled(isImporting)
     }
 
-    /// The source this import creates, checked with the same rules as the source editor; an import by
-    /// link needs the link, an import of text needs the text.
-    private var currentProblems: [XDialEditorProblem] {
+    /// The name the source gets: the one typed, or the core's own for an import without one.
+    private var importName: String {
         let cleanName = sourceName.trimmed
+        return cleanName.isEmpty ? "订阅导入" : cleanName
+    }
+
+    /// The source this import creates, checked with the same rules as the source editor; an import by
+    /// link needs the link, an import of text needs the text. A name left empty is the core's.
+    private var currentProblems: [XDialEditorProblem] {
         let cleanURL = urlString.trimmed
         var problems: [XDialEditorProblem] = []
-        if mode == .url, let problem = XDialEditorValidation.httpURLProblem(cleanURL, label: "订阅地址") {
+        if mode == .url, let problem = XDialEditorValidation.httpURLProblem(cleanURL, label: "订阅链接") {
             problems.append(XDialEditorProblem(.url, problem))
         }
         if mode == .text, rawContent.trimmed.isEmpty {
@@ -147,7 +142,7 @@ struct SubscriptionImportSheet: View {
         }
         let source = XDialSource(
             id: "import",
-            name: cleanName,
+            name: importName,
             kind: mode == .url ? XDialConstants.sourceSubscription : XDialConstants.sourceImported,
             url: mode == .url ? cleanURL.nilIfEmpty : nil
         )
@@ -158,7 +153,7 @@ struct SubscriptionImportSheet: View {
     /// The source in the library this import would UPDATE instead of making a new one, with what that does
     /// (`XDialImportCopy.existingSource`), from the name and link exactly as `performImport` hands them on.
     /// By link: only once one is typed (the import needs it, and it alone decides the source). Pasted
-    /// text: by the name, only once one is typed (the import needs a name here).
+    /// text: by the name (an empty one is the core's "订阅导入"), once there is text to import.
     private var existingSourceImport: XDialImportCopy.ExistingSourceImport? {
         let cleanName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         switch mode {
@@ -167,7 +162,7 @@ struct SubscriptionImportSheet: View {
             guard !cleanURL.isEmpty else { return nil }
             return XDialImportCopy.existingSource(forImportNamed: cleanName, url: cleanURL, in: store.library)
         case .text:
-            guard !cleanName.isEmpty else { return nil }
+            guard !cleanName.isEmpty || !rawContent.trimmed.isEmpty else { return nil }
             return XDialImportCopy.existingSource(forImportNamed: cleanName, url: nil, in: store.library)
         }
     }
@@ -398,12 +393,12 @@ struct LineEditorSheet: View {
     }
 
     private static let openConnectFlavorTitles: [String: String] = [
-        "anyconnect": "Cisco AnyConnect (anyconnect)",
-        "gp": "GlobalProtect (gp)",
-        "fortinet": "Fortinet (fortinet)",
-        "f5": "F5 (f5)",
-        "pulse": "Pulse Secure (pulse)",
-        "nc": "Juniper Network Connect (nc)"
+        "anyconnect": "Cisco AnyConnect",
+        "gp": "GlobalProtect",
+        "fortinet": "Fortinet",
+        "f5": "F5",
+        "pulse": "Pulse Secure",
+        "nc": "Juniper Network Connect"
     ]
 
     /// How `core/compiler` treats TLS for each proxy protocol; drives the TLS section's visibility.
@@ -1161,12 +1156,6 @@ struct LineEditorSheet: View {
         return base
     }
 
-    /// At the top of the form: the line comes from a subscription (or an import a same-name import lands
-    /// in again) and a refresh puts back everything but its name and enabled state.
-    private var refreshOverwriteNote: String? {
-        lineOverwrittenByRefresh.flatMap { XDialLineRefresh.overwriteNote(for: $0, in: store.library) }
-    }
-
     /// Pinned to the bottom of the sheet, live: "你改的「服务器、密码」会在下次刷新订阅「机场」时恢复成订阅里的内容". The form is compared
     /// with the line it was filled from (`baseLine`, which "载入最新值" moves) as saving would write it
     /// over that line (`XDialEditorMerge.lineUpdate` with `current` the same line): an untouched empty
@@ -1194,15 +1183,6 @@ struct LineEditorSheet: View {
         )
     }
 
-    /// Under the front proxy picker, once the front proxy differs from the line's: the next refresh
-    /// takes it back to the subscription's (the top of the form says so for every field already).
-    private var refreshDetourNote: String? {
-        guard let base = lineOverwrittenByRefresh, detourID != (base.detourTargetID ?? "") else {
-            return nil
-        }
-        return XDialLineRefresh.detourNote(for: base, in: store.library)
-    }
-
     var body: some View {
         // Until the first press of "保存" nothing is flagged; from then on the marks follow the form.
         let prepared = hasAttemptedSave ? prepareSave(recreatingDeletedLine: false) : nil
@@ -1217,14 +1197,6 @@ struct LineEditorSheet: View {
                         Label(reloadCredentialNotice, systemImage: "exclamationmark.triangle")
                             .font(.callout)
                             .foregroundStyle(XDialTheme.connecting)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                if let overwriteNote = refreshOverwriteNote {
-                    Section {
-                        Label(overwriteNote, systemImage: "arrow.triangle.2.circlepath")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -1265,17 +1237,7 @@ struct LineEditorSheet: View {
                 VStack(spacing: 0) {
                     // Live, at the bottom: shown at the top it pushed every field down while typing.
                     if let revertNotice = refreshRevertNotice {
-                        Label(revertNotice, systemImage: "arrow.uturn.backward")
-                            .font(.callout)
-                            .foregroundStyle(XDialTheme.connecting)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(XDialTheme.elevatedSurface)
-                            .overlay(alignment: .top) {
-                                Divider()
-                            }
+                        EditorNoticeBar(text: revertNotice, systemImage: "arrow.uturn.backward")
                     }
                     EditorSaveProblemsBar(
                         problems: prepared.map { problemsForBar($0.problems, savedLine: $0.edit.line) } ?? [],
@@ -1341,7 +1303,7 @@ struct LineEditorSheet: View {
     @ViewBuilder
     private func basicSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("基本信息") {
-            TextField("显示名称", text: $name)
+            TextField("名称", text: $name)
                 .help(existingLine.map { "线路 ID：\($0.id)" } ?? "")
             EditorProblemCaption(problems, .name)
             Picker("协议", selection: $type) {
@@ -1395,13 +1357,7 @@ struct LineEditorSheet: View {
             return
         }
         secretInput = ""
-        let clearedLabel = previousMeaning.label ?? "密码"
-        let nextTitle = Self.title(for: nextType)
-        if let nextLabel = nextMeaning.label {
-            secretClearedNotice = "已清空刚才填写的\(clearedLabel)：切换到 \(nextTitle) 后，这一栏要填的是\(nextLabel)，请重新填写。"
-        } else {
-            secretClearedNotice = "已清空刚才填写的\(clearedLabel)：\(nextTitle) 不使用它。"
-        }
+        secretClearedNotice = XDialEditorInputs.secretClearedNotice(old: previousMeaning, new: nextMeaning)
     }
 
     @ViewBuilder
@@ -1423,15 +1379,15 @@ struct LineEditorSheet: View {
         switch type {
         case XDialConstants.lineTypeShadowsocks:
             // Encryption "none" takes no password (`mainSecretIsOptional`, the shared rules).
-            return method.trimmed.lowercased() == "none" ? "密码（可选，存于钥匙串）" : "密码（存于钥匙串）"
+            return method.trimmed.lowercased() == "none" ? "密码（可选）" : "密码"
         case XDialConstants.lineTypeTUIC,
              XDialConstants.lineTypeSOCKS,
              XDialConstants.lineTypeHTTP,
              XDialConstants.lineTypeHysteria2,
              XDialConstants.lineTypeSSH:
-            return "密码（可选，存于钥匙串）"
+            return "密码（可选）"
         default:
-            return "密码（存于钥匙串）"
+            return "密码"
         }
     }
 
@@ -1524,7 +1480,7 @@ struct LineEditorSheet: View {
                     }
                     .buttonStyle(.borderless)
                 } else if optional {
-                    Label("钥匙串里已没有之前保存的\(label)，请重新填写", systemImage: "key.slash")
+                    Label("需重新填写", systemImage: "key.slash")
                         .font(.caption)
                         .foregroundStyle(XDialTheme.connecting)
                     Spacer(minLength: 8)
@@ -1532,10 +1488,10 @@ struct LineEditorSheet: View {
                         clearedSecretRefs.insert(ref)
                     }
                     .buttonStyle(.borderless)
-                    .help("不再需要它就点这里：保存后这条线路不再引用它")
+                    .help("保存后这条线路不再使用它")
                 } else {
                     Label(
-                        "钥匙串里已没有之前保存的\(label)，请重新填写" + (withoutIt.map { "；\($0)" } ?? ""),
+                        "需重新填写" + (withoutIt.map { "；\($0)" } ?? ""),
                         systemImage: "key.slash"
                     )
                     .font(.caption)
@@ -1544,14 +1500,6 @@ struct LineEditorSheet: View {
                 }
             }
         }
-    }
-
-    /// The opened VMess / VLESS line keeps its UUID in plain text on the line (no keychain reference).
-    private var hasPlainUUIDOnLine: Bool {
-        guard let existingLine, existingLine.type == type else {
-            return false
-        }
-        return existingLine.uuid?.trimmed.nilIfEmpty != nil && existingLine.credentialRef?.trimmed.nilIfEmpty == nil
     }
 
     /// Whether the line can do without its main secret under the current protocol (the shared rules
@@ -1590,7 +1538,7 @@ struct LineEditorSheet: View {
     @ViewBuilder
     private func proxySection(_ problems: [XDialEditorProblem]) -> some View {
         Section("服务器与凭据") {
-            TextField("服务器地址", text: $server)
+            TextField("服务器", text: $server)
             EditorProblemCaption(problems, .server)
             TextField("端口", text: $serverPortText)
             EditorProblemCaption(problems, .port)
@@ -1613,12 +1561,13 @@ struct LineEditorSheet: View {
                 EditorProblemCaption(problems, .flow)
             }
             if type == XDialConstants.lineTypeShadowsocks {
-                Picker("加密方式 (method)", selection: $method) {
+                Picker("加密方式", selection: $method) {
                     if method.isEmpty {
                         Text("请选择").tag("")
                     }
                     choiceOptions(XDialEditorValidation.shadowsocksMethods, current: method)
                 }
+                .help("method")
                 EditorProblemCaption(problems, .method)
             }
             if type == XDialConstants.lineTypeSOCKS || type == XDialConstants.lineTypeHTTP || type == XDialConstants.lineTypeSSH {
@@ -1642,18 +1591,6 @@ struct LineEditorSheet: View {
                 optional: mainSecretIsOptional
             )
             secretClearedNoticeText
-            if type == XDialConstants.lineTypeVMess || type == XDialConstants.lineTypeVLESS {
-                // `XDialEditorMerge.lineUpdate` leaves a plain UUID where it is unless it is changed.
-                Text(hasPlainUUIDOnLine
-                    ? "这条线路的 UUID 原本明文记在配置库里：不改动就原样保留；改了之后存到钥匙串。"
-                    : "UUID 保存在钥匙串，不写入配置库明文。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if type == XDialConstants.lineTypeTUIC {
-                Text("未填密码时 UUID 保存在钥匙串；同时填了密码时，钥匙串存密码，UUID 记在配置库里。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
 
         protocolOptionsSection(problems)
@@ -1689,13 +1626,13 @@ struct LineEditorSheet: View {
                     }
                 }
             if storedSSHPrivateKey != nil {
-                Text("保存后，钥匙串里现有的私钥会被这里的密码取代。")
+                Text("保存后，已保存的私钥会被这里的密码取代")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         } else if let stored = storedSSHPrivateKey, !sshReplacingStoredKey {
             HStack(spacing: 8) {
-                Label("私钥已保存在钥匙串", systemImage: "key.fill")
+                Label("私钥已保存", systemImage: "key.fill")
                 Spacer(minLength: 8)
                 Button("替换…") {
                     sshPrivateKeyDraft = ""
@@ -1706,24 +1643,19 @@ struct LineEditorSheet: View {
                 Text("已保存的私钥不完整（旧版的单行输入框会丢掉换行），用它无法连接。请点“替换…”重新粘贴。")
                     .font(.caption)
                     .foregroundStyle(XDialTheme.failed)
-            } else {
-                Text("已保存的私钥不会显示出来；要更换请点“替换…”重新粘贴。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Text("粘贴私钥文件全文（PEM）：从 -----BEGIN … PRIVATE KEY----- 到 -----END … PRIVATE KEY-----，保留每一行。")
+                Text("粘贴私钥文件全文")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .help("PEM 格式：从 -----BEGIN … PRIVATE KEY----- 到 -----END … PRIVATE KEY-----，保留每一行")
                 TextEditor(text: $sshPrivateKeyDraft)
                     .font(.system(.caption, design: .monospaced))
                     .autocorrectionDisabled()
                     .frame(minHeight: 130)
                 HStack {
-                    Text(storedSSHPrivateKey == nil
-                        ? "存于钥匙串。需要不带口令保护的私钥（这里没有填写私钥口令的地方）。"
-                        : "存于钥匙串。需要不带口令保护的私钥；留空则保留已保存的私钥。")
+                    Text("需不带口令的私钥")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
@@ -1743,33 +1675,37 @@ struct LineEditorSheet: View {
     private func protocolOptionsSection(_ problems: [XDialEditorProblem]) -> some View {
         if type == XDialConstants.lineTypeShadowsocks {
             Section("Shadowsocks 选项") {
-                Picker("插件 (plugin)", selection: $ssPlugin) {
+                Picker("插件", selection: $ssPlugin) {
                     Text("不使用").tag("")
                     choiceOptions(XDialEditorValidation.shadowsocksPlugins, current: ssPlugin)
                 }
+                .help("plugin")
                 if !ssPlugin.isEmpty || !ssPluginOpts.trimmed.isEmpty {
-                    TextField("插件参数 (plugin_opts)", text: $ssPluginOpts, prompt: Text("可选，如 obfs=http;obfs-host=example.com"))
+                    TextField("插件参数", text: $ssPluginOpts, prompt: Text("可选，如 obfs=http;obfs-host=example.com"))
                         .autocorrectionDisabled()
+                        .help("plugin_opts")
                 }
                 EditorProblemCaption(problems, .plugin)
             }
         } else if type == XDialConstants.lineTypeVMess {
             Section("VMess 选项") {
-                Picker("加密方式 (security)", selection: $vmessSecurity) {
-                    Text("默认 (auto)").tag("")
+                Picker("加密方式", selection: $vmessSecurity) {
+                    Text("默认").tag("")
                     choiceOptions(XDialEditorValidation.vmessSecurities, current: vmessSecurity)
                 }
+                .help("security，默认 auto")
                 TextField("Alter ID", text: $vmessAlterIDText, prompt: Text("留空为 0（AEAD）"))
                 EditorProblemCaption(problems, .security)
             }
         } else if type == XDialConstants.lineTypeHysteria2 {
             Section("Hysteria2 选项") {
-                Picker("混淆 (obfs)", selection: $obfsType) {
+                Picker("混淆", selection: $obfsType) {
                     Text("不使用").tag("")
                     choiceOptions(XDialEditorValidation.hysteria2ObfsTypes, current: obfsType)
                 }
+                .help("obfs")
                 if !obfsType.isEmpty {
-                    SecureField("混淆密码（存于钥匙串）", text: $obfsPasswordInput)
+                    SecureField("混淆密码", text: $obfsPasswordInput)
                     // Required while obfuscation is on; switching it off drops the lost password.
                     lostSecretNote(
                         existingLine?.obfsPasswordRef,
@@ -1786,17 +1722,21 @@ struct LineEditorSheet: View {
             }
         } else if type == XDialConstants.lineTypeTUIC {
             Section("TUIC 选项") {
-                Picker("拥塞控制 (congestion_control)", selection: $tuicCongestionControl) {
-                    Text("默认 (cubic)").tag("")
+                Picker("拥塞控制", selection: $tuicCongestionControl) {
+                    Text("默认").tag("")
                     choiceOptions(XDialEditorValidation.tuicCongestionControls, current: tuicCongestionControl)
                 }
+                .help("congestion_control，默认 cubic")
                 EditorProblemCaption(problems, .congestionControl)
-                Picker("UDP 中继模式 (udp_relay_mode)", selection: $tuicUDPRelayMode) {
-                    Text("默认 (native)").tag("")
+                Picker("UDP 中继模式", selection: $tuicUDPRelayMode) {
+                    Text("默认").tag("")
                     choiceOptions(Self.tuicUDPRelayChoices, current: tuicUDPRelayMode)
                 }
-                Toggle("0-RTT 握手 (zero_rtt_handshake)", isOn: $tuicZeroRTT)
-                Toggle("UDP over Stream (udp_over_stream)", isOn: $udpOverTCP)
+                .help("udp_relay_mode，默认 native")
+                Toggle("0-RTT 握手", isOn: $tuicZeroRTT)
+                    .help("zero_rtt_handshake")
+                Toggle("UDP over Stream", isOn: $udpOverTCP)
+                    .help("udp_over_stream")
                 EditorProblemCaption(problems, .udpRelay)
             }
         }
@@ -1811,13 +1751,14 @@ struct LineEditorSheet: View {
                     Toggle("启用 TLS", isOn: $tlsEnabled)
                 }
                 if mode == .forced || tlsEnabled {
-                    TextField("SNI (server_name)", text: $tlsServerName)
+                    TextField("SNI", text: $tlsServerName)
+                        .help("server_name")
                     TextField("ALPN", text: $alpnText, prompt: Text("可选，逗号分隔，如 h2, http/1.1"))
                         .autocorrectionDisabled()
                     if Self.supportsUTLS(type) {
                         Picker("uTLS 指纹", selection: $utlsFingerprint) {
                             // With Reality on, an empty fingerprint is not "none": the compiler uses chrome.
-                            Text(realityEnabled ? "默认 (chrome)" : "不使用").tag("")
+                            Text(realityEnabled ? "默认" : "不使用").tag("")
                             choiceOptions(XDialEditorValidation.utlsFingerprints, current: utlsFingerprint)
                         }
                         EditorProblemCaption(problems, .tls)
@@ -1826,12 +1767,13 @@ struct LineEditorSheet: View {
                             .font(.caption)
                             .foregroundStyle(XDialTheme.connecting)
                     }
-                    Toggle("跳过证书校验 (insecure)", isOn: $tlsInsecure)
+                    Toggle("跳过证书校验", isOn: $tlsInsecure)
+                        .help("insecure")
                     if Self.supportsUTLS(type), Self.offersReality(type) || realityEnabled {
                         realityFields
                         EditorProblemCaption(problems, .reality)
                     }
-                    certificateField(title: "自定义证书 (certificate，PEM，可选)", text: $certificatePEMText)
+                    certificateField(title: "自定义证书（可选）", help: "certificate，PEM 格式", text: $certificatePEMText)
                 }
             }
         }
@@ -1843,21 +1785,26 @@ struct LineEditorSheet: View {
         // which the uTLS picker above says.
         Toggle("Reality", isOn: $realityEnabled)
         if realityEnabled {
-            TextField("Reality 公钥 (public_key)", text: $realityPublicKey, prompt: Text("必填"))
+            TextField("Reality 公钥", text: $realityPublicKey, prompt: Text("必填"))
                 .autocorrectionDisabled()
-            TextField("Short ID (short_id)", text: $realityShortID, prompt: Text("可选"))
+                .help("public_key")
+            TextField("Short ID", text: $realityShortID, prompt: Text("可选"))
                 .autocorrectionDisabled()
-            Text("Reality 需要 uTLS 指纹；上面留空时连接会默认用 chrome。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .help("short_id")
+            if utlsFingerprint.isEmpty {
+                Text("未选指纹时用 chrome")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
-    private func certificateField(title: String, text: Binding<String>) -> some View {
+    private func certificateField(title: String, help: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .help(help)
             TextEditor(text: text)
                 .font(.system(.caption, design: .monospaced))
                 .autocorrectionDisabled()
@@ -1882,9 +1829,9 @@ struct LineEditorSheet: View {
     }
 
     private static let transportTitles: [String: String] = [
-        "ws": "WebSocket (ws)",
-        "grpc": "gRPC (grpc)",
-        "http": "HTTP/2 (http)",
+        "ws": "WebSocket",
+        "grpc": "gRPC",
+        "http": "HTTP/2",
         "httpupgrade": "HTTPUpgrade",
         "quic": "QUIC"
     ]
@@ -1899,8 +1846,9 @@ struct LineEditorSheet: View {
                 }
                 EditorProblemCaption(problems, .transport)
                 if Self.transportUsesHTTPFields(transportType) {
-                    TextField("路径 (path)", text: $transportPath)
+                    TextField("路径", text: $transportPath)
                         .autocorrectionDisabled()
+                        .help("path")
                     TextField(
                         "Host",
                         text: $transportHostText,
@@ -1913,22 +1861,21 @@ struct LineEditorSheet: View {
                             .foregroundStyle(XDialTheme.connecting)
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("请求头 (headers) · 可选，每行一条，格式 Name: Value")
+                        Text("请求头（可选）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .help("headers，每行一条，格式 Name: Value")
                         TextEditor(text: $transportHeadersText)
                             .font(.system(.caption, design: .monospaced))
                             .autocorrectionDisabled()
                             .frame(minHeight: 44)
                     }
                     if transportType == "ws" {
-                        TextField("Early Data 上限 (max_early_data)", text: $wsMaxEarlyDataText, prompt: Text("可选，字节数，如 2048"))
-                        TextField(
-                            "Early Data 请求头 (early_data_header_name)",
-                            text: $wsEarlyDataHeaderName,
-                            prompt: Text("可选，如 Sec-WebSocket-Protocol")
-                        )
-                        .autocorrectionDisabled()
+                        TextField("Early Data 上限", text: $wsMaxEarlyDataText, prompt: Text("可选，字节数，如 2048"))
+                            .help("max_early_data")
+                        TextField("Early Data 请求头", text: $wsEarlyDataHeaderName, prompt: Text("可选，如 Sec-WebSocket-Protocol"))
+                            .autocorrectionDisabled()
+                            .help("early_data_header_name")
                     }
                 } else if transportType == "grpc" {
                     TextField("Service Name", text: $transportServiceName)
@@ -1958,7 +1905,7 @@ struct LineEditorSheet: View {
     private func advancedSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("高级") {
             if Self.readsNetwork(type) {
-                Picker("网络 (network)", selection: $network) {
+                Picker("网络", selection: $network) {
                     Text("默认（TCP 和 UDP）").tag("")
                     ForEach(Self.networkChoices, id: \.id) { choice in
                         Text(choice.title).tag(choice.id)
@@ -1967,20 +1914,26 @@ struct LineEditorSheet: View {
                         Text(network).tag(network)
                     }
                 }
+                .help("network")
                 EditorProblemCaption(problems, .network)
             }
             if type == XDialConstants.lineTypeShadowsocks || type == XDialConstants.lineTypeSOCKS {
-                Toggle("UDP over TCP (udp_over_tcp)", isOn: $udpOverTCP)
+                Toggle("UDP over TCP", isOn: $udpOverTCP)
+                    .help("udp_over_tcp")
             }
             if Self.readsMultiplex(type) {
-                Toggle("多路复用 (multiplex)", isOn: $muxEnabled)
+                Toggle("多路复用", isOn: $muxEnabled)
+                    .help("multiplex")
                 if muxEnabled {
-                    Picker("复用协议 (protocol)", selection: $muxProtocol) {
-                        Text("默认 (h2mux)").tag("")
+                    Picker("复用协议", selection: $muxProtocol) {
+                        Text("默认").tag("")
                         choiceOptions(XDialEditorValidation.multiplexProtocols, current: muxProtocol)
                     }
-                    TextField("最大连接数 (max_connections)", text: $muxMaxConnectionsText, prompt: Text("可选"))
-                    Toggle("填充 (padding)", isOn: $muxPadding)
+                    .help("protocol，默认 h2mux")
+                    TextField("最大连接数", text: $muxMaxConnectionsText, prompt: Text("可选"))
+                        .help("max_connections")
+                    Toggle("填充", isOn: $muxPadding)
+                        .help("padding")
                 }
                 EditorProblemCaption(problems, .multiplex)
             }
@@ -2002,18 +1955,8 @@ struct LineEditorSheet: View {
                     Text(staleTitle).tag(detourID)
                 }
             }
+            .help("此线路的连接先经过所选线路或线路组，再到达它自己的服务器")
             EditorProblemCaption(problems, .detour)
-            if !detourID.isEmpty {
-                Text("此线路的连接先经过所选线路或线路组，再到达它自己的服务器。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if let detourNote = refreshDetourNote {
-                Label(detourNote, systemImage: "arrow.uturn.backward")
-                    .font(.caption)
-                    .foregroundStyle(XDialTheme.connecting)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 
@@ -2049,12 +1992,12 @@ struct LineEditorSheet: View {
     @ViewBuilder
     private func openConnectSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("OpenConnect / AnyConnect") {
-            TextField("网关地址 (server)", text: $server)
+            TextField("网关地址", text: $server)
             EditorProblemCaption(problems, .server)
-            TextField("端口（留空默认 443）", text: $serverPortText)
+            TextField("端口", text: $serverPortText, prompt: Text("默认 443"))
             EditorProblemCaption(problems, .port)
             TextField("用户名（可选）", text: $username)
-            SecureField("密码（可选，存于钥匙串）", text: $secretInput)
+            SecureField("密码（可选）", text: $secretInput)
                 .onChange(of: secretInput) { _, typed in
                     if !typed.isEmpty {
                         secretClearedNotice = nil
@@ -2063,17 +2006,21 @@ struct LineEditorSheet: View {
             EditorProblemCaption(problems, .secret)
             lostSecretNote(existingLine?.credentialRef, label: "登录密码", fieldText: secretInput)
             secretClearedNoticeText
-            Picker("网关类型 (flavor)", selection: $ocFlavor) {
-                Text("默认 (anyconnect)").tag("")
+            Picker("网关类型", selection: $ocFlavor) {
+                Text("默认").tag("")
                 choiceOptions(XDialEditorValidation.openConnectFlavors, current: ocFlavor, titles: Self.openConnectFlavorTitles)
             }
+            .help("flavor，默认 Cisco AnyConnect")
             EditorProblemCaption(problems, .openConnectFlavor)
-            TextField("认证组 (auth_group)", text: $ocAuthGroup)
-            Picker("令牌模式 (token_mode)", selection: $ocTokenMode) {
+            TextField("认证组", text: $ocAuthGroup)
+                .help("auth_group")
+            Picker("令牌模式", selection: $ocTokenMode) {
                 Text("不使用软件令牌").tag("")
                 choiceOptions(XDialEditorValidation.openConnectTokenModes, current: ocTokenMode)
             }
-            SecureField("令牌密钥（TOTP 等，可选，存于钥匙串）", text: $totpSecretInput)
+            .help("token_mode")
+            SecureField("令牌密钥（可选）", text: $totpSecretInput)
+                .help("TOTP 等")
             EditorProblemCaption(problems, .openConnectToken)
             // Required while a token mode is chosen (the engine refuses a software token without one).
             lostSecretNote(
@@ -2086,24 +2033,28 @@ struct LineEditorSheet: View {
             SecureField("Cookie（SSO 可选）", text: $ocCookieInput)
             EditorProblemCaption(problems, .openConnectCookie)
             lostSecretNote(existingLine?.openconnect?.cookieRef, label: "Cookie", fieldText: ocCookieInput)
-            Toggle("禁用 UDP (no_udp)", isOn: $ocNoUDP)
-            TextField("内网域名后缀（逗号分隔）", text: $ocDomainsText)
+            Toggle("禁用 UDP", isOn: $ocNoUDP)
+                .help("no_udp")
+            TextField("内网域名后缀", text: $ocDomainsText, prompt: Text("逗号分隔"))
         }
 
         Section("客户端标识与保活") {
-            TextField("上报的系统 (reported_os)", text: $ocReportedOS, prompt: Text("可选，如 mac-intel / win / linux-64"))
+            TextField("上报的系统", text: $ocReportedOS, prompt: Text("可选，如 mac-intel / win / linux-64"))
                 .autocorrectionDisabled()
-            TextField("User-Agent", text: $ocUserAgent, prompt: Text("可选，留空使用引擎默认值"))
+                .help("reported_os")
+            TextField("User-Agent", text: $ocUserAgent, prompt: Text("可选"))
                 .autocorrectionDisabled()
-            TextField("DPD 间隔 (dpd_interval)", text: $ocDPDInterval, prompt: Text("可选，如 30s"))
+            TextField("DPD 间隔", text: $ocDPDInterval, prompt: Text("可选，如 30s"))
                 .autocorrectionDisabled()
+                .help("dpd_interval")
             EditorProblemCaption(problems, .openConnectDPD)
         }
 
         Section("网关证书") {
-            Toggle("跳过证书校验（自签证书网关）", isOn: $ocTLSInsecure)
-            TextField("SNI（可选，证书域名与网关地址不同时填写）", text: $ocTLSServerName)
-            certificateField(title: "自定义 CA 证书 (PEM，可选)", text: $ocCACertificatePEMText)
+            Toggle("跳过证书校验", isOn: $ocTLSInsecure)
+                .help("网关用自签证书时打开")
+            TextField("SNI", text: $ocTLSServerName, prompt: Text("与网关地址不同时填写"))
+            certificateField(title: "自定义 CA 证书（可选）", help: "PEM 格式", text: $ocCACertificatePEMText)
         }
     }
 
@@ -2111,9 +2062,9 @@ struct LineEditorSheet: View {
     private func tailscaleSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("Tailscale 端点") {
             TextField("设备主机名（可选）", text: $tsHostname)
-            TextField("Control URL（留空使用官方）", text: $tsControlURL)
+            TextField("Control URL", text: $tsControlURL, prompt: Text("留空使用官方"))
             EditorProblemCaption(problems, .tailscaleControlURL)
-            SecureField("Auth Key（留空则走浏览器扫码登录）", text: $secretInput)
+            SecureField("Auth Key", text: $secretInput, prompt: Text("留空则用浏览器或扫码登录"))
                 .onChange(of: secretInput) { _, typed in
                     if !typed.isEmpty {
                         secretClearedNotice = nil
@@ -2122,16 +2073,18 @@ struct LineEditorSheet: View {
             EditorProblemCaption(problems, .tailscaleAuthKey)
             lostSecretNote(existingLine?.tailscale?.authKeyRef, label: "Auth Key", fieldText: secretInput)
             secretClearedNoticeText
-            TextField("Exit Node（可选，填节点的 Tailscale IP 或主机名）", text: $tsExitNode)
+            TextField("出口节点", text: $tsExitNode, prompt: Text("Tailscale IP 或主机名"))
             if let hint = tailscaleExitNodeHint {
                 Text(hint.text)
                     .font(.caption)
                     .foregroundStyle(hint.isProblem ? XDialTheme.connecting : .secondary)
             }
-            Toggle("接受子网路由 (accept_routes)", isOn: $tsAcceptRoutes)
-            Toggle("Exit Node 允许访问局域网", isOn: $tsExitNodeAllowLAN)
-            Toggle("临时节点 (ephemeral)", isOn: $tsEphemeral)
-            TextField("附加内网后缀（逗号分隔）", text: $tsDomainsText)
+            Toggle("接受子网路由", isOn: $tsAcceptRoutes)
+                .help("accept_routes")
+            Toggle("出口节点允许访问局域网", isOn: $tsExitNodeAllowLAN)
+            Toggle("临时节点", isOn: $tsEphemeral)
+                .help("ephemeral")
+            TextField("附加内网后缀", text: $tsDomainsText, prompt: Text("逗号分隔"))
         }
     }
 
@@ -2158,26 +2111,28 @@ struct LineEditorSheet: View {
     @ViewBuilder
     private func wireGuardSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("WireGuard 端点") {
-            TextField("本机地址 CIDR（逗号分隔）", text: $wgLocalAddressText, prompt: Text("服务端分配的地址，如 10.0.0.2/32"))
+            TextField("本机地址", text: $wgLocalAddressText, prompt: Text("10.0.0.2/32"))
                 .autocorrectionDisabled()
+                .help("服务端分配的地址（CIDR），多个用逗号分隔")
             EditorProblemCaption(problems, .wireGuardLocalAddress)
-            SecureField("私钥（存于钥匙串）", text: $wgPrivateKeyInput)
+            SecureField("私钥", text: $wgPrivateKeyInput)
             EditorProblemCaption(problems, .wireGuardPrivateKey)
             lostSecretNote(existingLine?.wireguard?.privateKeyRef, label: "私钥", fieldText: wgPrivateKeyInput, optional: false)
-            TextField("MTU", text: $wgMTUText, prompt: Text("可选，留空使用引擎默认值"))
+            TextField("MTU", text: $wgMTUText, prompt: Text("可选"))
             EditorProblemCaption(problems, .extra)
             secretClearedNoticeText
         }
 
         Section("Peer") {
-            TextField("Peer 服务器地址", text: $wgPeerServer)
+            TextField("Peer 服务器", text: $wgPeerServer)
             TextField("Peer 端口", text: $wgPeerPortText)
             TextField("Peer 公钥", text: $wgPeerPublicKey)
                 .autocorrectionDisabled()
-            SecureField("预共享密钥（可选，存于钥匙串）", text: $wgPeerPSKInput)
+            SecureField("预共享密钥（可选）", text: $wgPeerPSKInput)
             lostSecretNote(existingLine?.wireguard?.peers.first?.preSharedKeyRef, label: "预共享密钥", fieldText: wgPeerPSKInput)
-            TextField("Allowed IPs", text: $wgPeerAllowedIPsText, prompt: Text("逗号分隔，单个地址可不带 /32、/128；全部流量走隧道填 0.0.0.0/0, ::/0"))
+            TextField("Allowed IPs", text: $wgPeerAllowedIPsText, prompt: Text("10.0.0.2/32, fd00::2/128"))
                 .autocorrectionDisabled()
+                .help("逗号分隔，单个地址可不带 /32、/128；全部流量都走它填 0.0.0.0/0, ::/0")
             TextField("Keepalive（秒）", text: $wgPeerKeepaliveText, prompt: Text("可选，如 25"))
             TextField("Reserved", text: $wgPeerReservedText, prompt: Text("可选，0–255 的数字，逗号分隔，如 1, 2, 3"))
             EditorProblemCaption(problems, .wireGuardPeer)
@@ -2187,7 +2142,7 @@ struct LineEditorSheet: View {
            existingLine?.type == XDialConstants.lineTypeWireGuard,
            (existingLine?.wireguard?.peers.count ?? 0) > 1 {
             Section("其余 Peer") {
-                Text("这里只完整编辑第一个 Peer。其余 Peer 保存时原样保留；它们的预共享密钥丢失时可以在下面重新填写或选择不再使用，也可以删掉不用的 Peer。要改它们的其它设置，请通过分享链接或订阅重新导入。")
+                Text("只能编辑第一个 Peer，其余原样保存")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2260,7 +2215,7 @@ struct LineEditorSheet: View {
             if entry.isPreSharedKeyMissing {
                 let input = wgExtraPeerPSKInputs[entry.index] ?? ""
                 SecureField(
-                    "第 \(entry.number) 个 Peer 的预共享密钥（可选，存于钥匙串）",
+                    "第 \(entry.number) 个 Peer 的预共享密钥（可选）",
                     text: Binding(
                         get: { wgExtraPeerPSKInputs[entry.index] ?? "" },
                         set: { wgExtraPeerPSKInputs[entry.index] = $0 }
@@ -2441,12 +2396,16 @@ struct LineEditorSheet: View {
             return problems
         }
         return problems.map { problem in
-            // The shared message for a lost key: "请重新填写第 N 个 Peer 的预共享密钥：之前保存的值已经不在钥匙串里".
-            guard problem.field == .wireGuardPeer,
-                  peersWithoutField.contains(where: { problem.message.hasPrefix("请重新填写第 \($0.number) 个 Peer 的预共享密钥") }) else {
+            // The shared message for a lost key: "请重新填写第 N 个 Peer 的预共享密钥".
+            guard problem.field == .wireGuardPeer, problem.isLostSecret,
+                  peersWithoutField.contains(where: { problem.message.contains("第 \($0.number) 个 Peer 的预共享密钥") }) else {
                 return problem
             }
-            return XDialEditorProblem(.wireGuardPeer, problem.message + "，先点上方「载入最新值」")
+            return XDialEditorProblem(
+                .wireGuardPeer,
+                problem.message + "，先点上方「载入最新值」",
+                isLostSecret: problem.isLostSecret
+            )
         }
     }
 
@@ -3235,7 +3194,7 @@ struct GroupEditorSheet: View {
         var seen: Set<String> = []
         var result: [String: String] = [:]
         for memberID in candidates where seen.insert(memberID).inserted {
-            let probe = XDialLineGroup(id: probeID, name: "probe", mode: mode, members: [memberID])
+            let probe = XDialLineGroup(id: probeID, name: "本组", mode: mode, members: [memberID])
             let messages = XDialEditorValidation.problems(for: probe, in: library)
                 .filter { $0.field == .members }
                 .map(\.message)
@@ -3474,14 +3433,14 @@ struct GroupEditorSheet: View {
 
     @ViewBuilder
     private func testSection(_ problems: [XDialEditorProblem]) -> some View {
-        Section("测速参数（留空使用引擎默认值）") {
-            TextField("Test URL", text: $testURL, prompt: Text("https://www.gstatic.com/generate_204"))
+        Section("测速") {
+            TextField("测速地址", text: $testURL, prompt: Text("https://www.gstatic.com/generate_204"))
                 .autocorrectionDisabled()
             EditorProblemCaption(problems, .testURL)
-            TextField("间隔", text: $interval, prompt: Text("例如 5m"))
+            TextField("间隔", text: $interval, prompt: Text("默认 3m"))
                 .autocorrectionDisabled()
             EditorProblemCaption(problems, .interval)
-            TextField("容差 (ms)", text: $toleranceText, prompt: Text("留空使用默认 50 毫秒"))
+            TextField("容差 (ms)", text: $toleranceText, prompt: Text("默认 50"))
             EditorProblemCaption(problems, .tolerance)
         }
     }
@@ -3491,7 +3450,7 @@ struct GroupEditorSheet: View {
         let breakingRules = memberOrder.filter { memberRuleProblems[$0] != nil }
         Section {
             if memberOrder.isEmpty {
-                Text(followSourceID.isEmpty ? "还没有成员，从下方添加。" : "没有固定成员，仅使用自动收录来源的线路。")
+                Text(followSourceID.isEmpty ? "还没有成员" : "只用自动收录的线路")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -3509,9 +3468,9 @@ struct GroupEditorSheet: View {
         } header: {
             Text("已选成员（\(memberOrder.count)）")
         } footer: {
-            Text(mode == XDialConstants.groupModeSelector
-                ? "按此顺序保存；未指定默认选中项时使用第一个。自动收录来源的线路排在固定成员之后。"
-                : "按此顺序保存；自动收录来源的线路排在固定成员之后。")
+            if !memberOrder.isEmpty, let followed = store.library.sources.first(where: { $0.id == followSourceID }) {
+                Text("另有「\(followed.name)」的线路排在后面")
+            }
         }
     }
 
@@ -3521,19 +3480,17 @@ struct GroupEditorSheet: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 22, alignment: .trailing)
-            VStack(alignment: .leading, spacing: 2) {
-                memberTitle(title: info.title, badge: info.badge)
-                if let problem = info.ruleProblem {
-                    Text(problem)
-                        .font(.caption)
-                        .foregroundStyle(XDialTheme.failed)
-                } else if let reason = info.unavailableReason {
-                    Text("\(reason)：暂时不能承载流量，可以保留在组里")
-                        .font(.caption)
-                        .foregroundStyle(XDialTheme.connecting)
-                }
-            }
+            memberTitle(title: info.title, badge: info.badge)
             Spacer(minLength: 8)
+            // Breaking the group rules stops the save (red); an unusable member may stay (orange).
+            if let short = XDialEditorValidation.memberShortReason(
+                memberID, ruleProblem: info.ruleProblem, unavailableReason: info.unavailableReason, in: store.library
+            ) {
+                Text(short)
+                    .font(.caption)
+                    .foregroundStyle(info.ruleProblem != nil ? XDialTheme.failed : XDialTheme.connecting)
+                    .help(info.ruleProblem ?? "\(short)：暂时不能承载流量，可以留在组里")
+            }
             Button {
                 moveMember(from: index, by: -1)
             } label: {
@@ -3564,7 +3521,8 @@ struct GroupEditorSheet: View {
     private var addMembersSection: some View {
         let candidates = addableCandidates
         Section("添加成员") {
-            TextField("搜索线路或线路组（名称、协议、服务器）", text: $memberSearchText)
+            TextField("", text: $memberSearchText, prompt: Text("搜索"))
+                .labelsHidden()
             if candidates.isEmpty {
                 Text(memberSearchText.trimmed.isEmpty ? "没有可添加的线路或线路组。" : "没有匹配的线路或线路组。")
                     .font(.callout)
@@ -3579,20 +3537,24 @@ struct GroupEditorSheet: View {
                         HStack(spacing: 8) {
                             Image(systemName: "plus.circle")
                                 .foregroundStyle(candidate.reason == nil ? XDialTheme.accent : Color.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                memberTitle(title: candidate.info.title, badge: candidate.info.badge)
-                                if let reason = candidate.reason {
-                                    Text(reason)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                            memberTitle(title: candidate.info.title, badge: candidate.info.badge)
                             Spacer(minLength: 8)
+                            if let short = XDialEditorValidation.memberShortReason(
+                                candidate.id,
+                                ruleProblem: candidate.info.ruleProblem,
+                                unavailableReason: candidate.info.unavailableReason,
+                                in: store.library
+                            ) {
+                                Text(short)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(candidate.reason != nil)
+                    .help(candidate.reason ?? "")
                 }
             }
         }
@@ -4008,21 +3970,24 @@ struct RuleSetEditorSheet: View {
     }
 
     private func inlineSection(_ problems: [XDialEditorProblem]) -> some View {
-        Section("匹配条件（每行一条，也可用逗号分隔；正则只能每行一条）") {
-            multilineField("精确域名 (domains)", text: $domainsText)
-            multilineField("域名后缀 (domain_suffixes)", text: $suffixesText)
-            multilineField("域名关键词 (domain_keywords)", text: $keywordsText)
-            multilineField("域名正则 (domain_regexes) · 每行一条，逗号属于正则本身", text: $regexesText)
-            multilineField("IP / CIDR (ip_cidrs)", text: $ipCIDRsText)
-            TextField("端口（逗号分隔，例如 80, 443）", text: $portsText)
-            TextField("端口范围（逗号分隔，例如 1000:2000）", text: $portRangesText)
+        Section {
+            multilineField("完整域名", help: "domains", text: $domainsText)
+            multilineField("域名后缀", help: "domain_suffixes", text: $suffixesText)
+            multilineField("域名关键词", help: "domain_keywords", text: $keywordsText)
+            multilineField("域名正则", help: "domain_regexes，每行一条，逗号属于正则本身", text: $regexesText)
+            multilineField("IP 段", help: "ip_cidrs", text: $ipCIDRsText)
+            TextField("端口", text: $portsText, prompt: Text("80, 443"))
+            TextField("端口范围", text: $portRangesText, prompt: Text("1000:2000"))
             EditorProblemCaption(problems, .conditions)
+        } header: {
+            Text("匹配条件")
+                .help("每行一条，也可用逗号分隔；正则只能每行一条")
         }
     }
 
     private func remoteSection(_ problems: [XDialEditorProblem]) -> some View {
         Section("远程规则集") {
-            TextField("规则集 URL（.srs / .json）", text: $remoteURL)
+            TextField("规则集链接", text: $remoteURL, prompt: Text("https://…（.srs 或 .json）"))
                 .autocorrectionDisabled()
             EditorProblemCaption(problems, .url)
             Picker("格式", selection: $remoteFormat) {
@@ -4033,12 +3998,8 @@ struct RuleSetEditorSheet: View {
                     Text(remoteFormat).tag(remoteFormat)
                 }
             }
+            .help(remoteFormat.isEmpty ? "按链接的 .srs / .json 扩展名识别；无法识别时按二进制处理" : "")
             EditorProblemCaption(problems, .format)
-            if remoteFormat.isEmpty {
-                Text("按 URL 的 .srs / .json 扩展名识别；扩展名无法识别时按二进制处理。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
             Picker("下载出口", selection: $downloadDetour) {
                 Text("默认").tag("")
                 Text(XDialConstants.lineTypeDisplayName(XDialConstants.lineDirect)).tag(XDialConstants.lineDirect)
@@ -4076,11 +4037,12 @@ struct RuleSetEditorSheet: View {
         return "已删除的出口"
     }
 
-    private func multilineField(_ title: String, text: Binding<String>) -> some View {
+    private func multilineField(_ title: String, help: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .help(help)
             TextEditor(text: text)
                 .font(.system(.caption, design: .monospaced))
                 .frame(minHeight: 54)
@@ -4319,21 +4281,22 @@ struct SourceEditorSheet: View {
                     EditorExternalUpdateNotice(objectNoun: "这个来源", example: nil, onLoadLatest: loadLatestValues)
                 }
                 Section("来源配置") {
-                    TextField("显示名称", text: $name)
+                    TextField("名称", text: $name)
                         .help("来源 ID：\(existingSource.id)")
                     EditorProblemCaption(problems, .name)
-                    TextField("订阅 URL（可选，https://...）", text: $urlString)
+                    TextField("订阅链接", text: $urlString, prompt: Text("https://…（可留空）"))
                         .autocorrectionDisabled()
                     EditorProblemCaption(problems, .url, .kind)
                 }
 
-                Section {
-                    TextField("自动更新间隔（分钟）", text: $autoUpdateMinutesText, prompt: Text("不自动更新"))
-                    EditorProblemCaption(problems, .autoUpdateInterval)
-                } header: {
-                    Text("自动更新")
-                } footer: {
-                    Text("分钟，App 运行期间检查，\(XDialEditorValidation.autoUpdateMinimumMinutes)–\(XDialEditorValidation.autoUpdateMaximumMinutes)；留空或 0 表示不自动更新。")
+                // Without a link there is nothing to update automatically; an interval set anyway stays
+                // visible so that it can be cleared.
+                if !urlString.trimmed.isEmpty || !autoUpdateMinutesText.trimmed.isEmpty {
+                    Section {
+                        TextField("自动更新（分钟）", text: $autoUpdateMinutesText, prompt: Text("不自动更新"))
+                            .help("App 运行时检查，最少 \(XDialEditorValidation.autoUpdateMinimumMinutes) 分钟，最多 \(XDialEditorValidation.autoUpdateMaximumMinutes) 分钟")
+                        EditorProblemCaption(problems, .autoUpdateInterval)
+                    }
                 }
 
                 updateStatusSection
@@ -4344,7 +4307,7 @@ struct SourceEditorSheet: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 EditorSaveProblemsBar(problems: problems, errorMessage: errorMessage)
             }
-            .navigationTitle("编辑订阅来源")
+            .navigationTitle("编辑来源")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { close() }
@@ -4389,10 +4352,6 @@ struct SourceEditorSheet: View {
                 Text(schedule)
                     .font(.callout)
                     .foregroundStyle(status.isScheduleProblem ? XDialTheme.connecting : .secondary)
-            } else {
-                Text("未开启自动更新。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
             }
             if let failure = status.failureText {
                 Text(failure)
@@ -4608,6 +4567,27 @@ struct EditorProblemCaption: View {
     }
 }
 
+/// Pinned to the bottom of an editor sheet, only while it holds: what the input just typed leads to
+/// ("下次刷新「机场 A」会还原你改的端口", an import that updates a source that is already there).
+struct EditorNoticeBar: View {
+    let text: String
+    let systemImage: String
+
+    var body: some View {
+        Label(text, systemImage: systemImage)
+            .font(.callout)
+            .foregroundStyle(XDialTheme.connecting)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(XDialTheme.elevatedSurface)
+            .overlay(alignment: .top) {
+                Divider()
+            }
+    }
+}
+
 /// Pinned to the bottom of an editor sheet while something stops it from saving: every problem the
 /// shared validation found (each is also marked next to its input) and any error the store reported.
 struct EditorSaveProblemsBar: View {
@@ -4732,13 +4712,13 @@ struct SourceAutoUpdateStatus {
     let scheduleText: String?
     /// The schedule is configured but cannot run as it stands.
     let isScheduleProblem: Bool
-    /// "上次自动更新失败：…", `nil` when the last automatic update did not fail.
+    /// "自动更新「机场 A」失败：服务器返回 404", `nil` when the last automatic update did not fail. When
+    /// it is retried is the schedule's to say ("下次重试 …").
     let failureText: String?
 
     @MainActor
     init(source: XDialSource, store: AppStore, now: Date = Date()) {
-        let failure = store.subscriptionAutoUpdateErrors[source.id]
-        failureText = failure.map { "上次自动更新失败：\($0)（会自动重试）" }
+        failureText = store.subscriptionAutoUpdateFailure(sourceID: source.id)
 
         guard let minutes = source.autoUpdateIntervalMinutes, minutes > 0 else {
             scheduleText = nil
