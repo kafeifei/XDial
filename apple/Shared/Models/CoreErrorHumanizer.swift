@@ -37,8 +37,12 @@ public enum CoreErrorHumanizer {
         for segment in segments {
             if let (path, message) = splitPath(segment), let subject = describe(path: path, library: library) {
                 let text = namingQuotedIDs(in: message, names: names)
-                // "场景「工作」：场景「工作」引用的…" says the same thing twice.
-                readable.append(subject.isEmpty || text.hasPrefix(subject) ? text : "\(subject)：\(text)")
+                // "场景「工作」：场景「工作」引用的…" says the same thing twice; so does a bare kind in
+                // front of a sentence that names it ("groups: 线路或线路组存在循环引用：「A」→「B」→「A」",
+                // where A and B may well be lines).
+                let isBareKind = path.count == 1 && path[0].index == nil
+                let repeatsSubject = text.hasPrefix(subject) || (isBareKind && text.contains(subject))
+                readable.append(subject.isEmpty || repeatsSubject ? text : "\(subject)：\(text)")
             } else {
                 readable.append(namingQuotedIDs(in: segment, names: names))
             }
@@ -519,17 +523,24 @@ public enum CoreErrorHumanizer {
         message.contains("不存在") || message.contains("找不到")
     }
 
-    /// Replaces `"id"` (Go's `%q`) by `「name」` wherever the ID names an object of the library.
     /// Replaces `"id"` (Go's `%q`) by `「name」` wherever the ID names an object of the library. In a
-    /// sentence about something missing, a quoted ID the library does not know is left out.
+    /// sentence about something missing, a quoted ID the library does not know is left out. What
+    /// the core already put in 「」 is a name and stays as it is, quotes and all (a line called
+    /// `备用 "hk"` next to a line whose ID is `hk`).
     static func namingQuotedIDs(in message: String, names: NameIndex) -> String {
         let dropsUnknownIDs = isAboutSomethingMissing(message)
         var output = ""
         var index = message.startIndex
         var lastNamedLineID: String?
+        var nameDepth = 0
         while index < message.endIndex {
             let character = message[index]
-            guard character == "\"", let (content, end) = quotedContent(in: message, from: index) else {
+            if character == "「" {
+                nameDepth += 1
+            } else if character == "」" {
+                nameDepth = max(0, nameDepth - 1)
+            }
+            guard character == "\"", nameDepth == 0, let (content, end) = quotedContent(in: message, from: index) else {
                 output.append(character)
                 index = message.index(after: index)
                 continue

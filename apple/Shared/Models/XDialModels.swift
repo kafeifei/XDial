@@ -2484,7 +2484,8 @@ public extension XDialLibrary {
             return sources.first { $0.id == id }.map { "来源「\($0.name)」" }
         case .line, .group:
             if Self.reservedTargetIDs.contains(id) {
-                return "系统保留 ID"
+                // Read in "ID「direct」已被系统占用".
+                return "系统"
             }
             if let line = lines.first(where: { $0.id == id }) {
                 return "线路「\(line.name)」"
@@ -2523,9 +2524,14 @@ public extension XDialLibrary {
     }
 
     /// Returns an ID derived from `name` that does not collide with any existing object of `kind`.
-    /// Falls back to `<prefix>-<random>` when the name has no ID-safe characters, and appends
-    /// `-2`, `-3`, ... on collision. `additionallyReserved` lets a caller reserve IDs it is about to
-    /// create in the same batch.
+    /// This is how a new object gets its ID: users never type one. It is deterministic (the same
+    /// name in the same library always gives the same ID, so checking and saving agree) and readable
+    /// where the name allows: "HK 01" gives `line-hk-01`. A name without ASCII letters or digits
+    /// (all CJK, say) gives `<prefix>-` and 6 hex digits of the name's SHA-256 (`line-3fa2c1`):
+    /// transliteration would depend on the OS's tables and guess at readings. Free of the reserved
+    /// engine IDs and of every ID in the library, whatever its kind (only lines and groups have to
+    /// differ by the model's rules); `-2`, `-3`, ... on collision. `additionallyReserved` lets a
+    /// caller reserve IDs it is about to create in the same batch.
     func uniqueID(
         basedOn name: String,
         kind: XDialObjectKind,
@@ -2535,19 +2541,17 @@ public extension XDialLibrary {
         let resolvedPrefix = (prefix ?? kind.defaultIDPrefix)
         let slug = Self.slugifiedID(from: name)
         let isTaken: (String) -> Bool = { candidate in
-            additionallyReserved.contains(candidate) || self.containsObject(id: candidate, kind: kind)
+            additionallyReserved.contains(candidate)
+                || XDialObjectKind.allCases.contains { self.containsObject(id: candidate, kind: $0) }
         }
 
+        let base: String
         if slug.isEmpty {
-            while true {
-                let candidate = "\(resolvedPrefix)-\(UUID().uuidString.prefix(6).lowercased())"
-                if !isTaken(candidate) {
-                    return candidate
-                }
-            }
+            let hash = XDialLineRefresh.shortHash(name.trimmingCharacters(in: .whitespacesAndNewlines), length: 6)
+            base = resolvedPrefix.isEmpty ? hash : "\(resolvedPrefix)-\(hash)"
+        } else {
+            base = resolvedPrefix.isEmpty || slug.hasPrefix("\(resolvedPrefix)-") ? slug : "\(resolvedPrefix)-\(slug)"
         }
-
-        let base = resolvedPrefix.isEmpty || slug.hasPrefix("\(resolvedPrefix)-") ? slug : "\(resolvedPrefix)-\(slug)"
         if !isTaken(base) {
             return base
         }

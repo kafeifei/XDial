@@ -403,7 +403,9 @@ final class XDialSharedRound2Tests: XCTestCase {
         XCTAssertEqual(Set(second.linesMissingCredentials.map(\.id)), ["hk", "jp"])
         let notice = try XCTUnwrap(second.lastNotice)
         XCTAssertTrue(notice.contains("「香港」") && notice.contains("「日本」"), notice)
-        XCTAssertTrue(notice.contains(backupAccount), notice)
+        // The item name stays out of user text (XDialSharedIDDisplayTests).
+        XCTAssertFalse(notice.contains(backupAccount), notice)
+        XCTAssertTrue(notice.hasPrefix("钥匙串里的凭据数据已损坏，已重置（\(AppStore.unreadableCredentialsBackupNote())）。"), notice)
         // The unreadable bytes are kept, in the keychain, byte for byte.
         XCTAssertEqual(
             try secretStore.loadSecretData(

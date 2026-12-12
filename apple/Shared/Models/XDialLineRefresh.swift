@@ -143,7 +143,7 @@ public enum XDialLineRefresh {
         return slug
     }
 
-    private static func shortHash(_ text: String, length: Int) -> String {
+    static func shortHash(_ text: String, length: Int) -> String {
         let digest = SHA256.hash(data: Data(text.utf8))
         return String(digest.map { String(format: "%02x", $0) }.joined().prefix(length))
     }

@@ -18,9 +18,10 @@ public enum LibraryStoreError: Error, LocalizedError, Sendable {
         case .invalidKeyLength:
             return "配置库密钥长度无效（需要 32 字节）"
         case .corruptedVault(let detail):
-            return "配置库已损坏或无法解密：\(detail)"
+            // The undecryptable file already is a whole sentence about the library.
+            return detail == SystemErrorText.undecryptableLibrary ? detail : "配置库已损坏或无法解密：\(detail)"
         case .lockFailed(let code):
-            return "无法获取配置库文件锁 (errno=\(code))"
+            return "无法获取配置库文件锁（错误码 \(code)）"
         case .legacyKeyMissing:
             return "检测到旧版 profiles.enc，但钥匙串中未找到旧版密钥"
         case .legacyMigrationFailed(let detail):
@@ -288,7 +289,7 @@ public final class LibraryStore: @unchecked Sendable {
         } catch let storeError as LibraryStoreError {
             throw storeError
         } catch {
-            throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
+            throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
         }
         if let legacySummary {
             return try persistMigratedSummary(legacySummary)
@@ -411,7 +412,7 @@ public final class LibraryStore: @unchecked Sendable {
         do {
             compressed = try (plaintext as NSData).compressed(using: .zlib) as Data
         } catch {
-            throw LibraryKeychainMirrorError.compressionFailed(error.localizedDescription)
+            throw LibraryKeychainMirrorError.compressionFailed(SystemErrorText.describe(error))
         }
         var header = keychainMirrorMagic
         header.append(keychainMirrorVersion)
@@ -448,13 +449,14 @@ public final class LibraryStore: @unchecked Sendable {
             let sealedBox = try AES.GCM.SealedBox(combined: body)
             compressed = try AES.GCM.open(sealedBox, using: key, authenticating: keychainMirrorAAD + header)
         } catch {
-            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份无法解密 (\(error.localizedDescription))")
+            SystemErrorText.log(error)
+            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份已损坏，或者和本机保存的密钥对不上")
         }
         let plaintext: Data
         do {
             plaintext = try (compressed as NSData).decompressed(using: .zlib) as Data
         } catch {
-            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份无法解压 (\(error.localizedDescription))")
+            throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份无法解压 (\(SystemErrorText.describe(error)))")
         }
         guard Data(SHA256.hash(data: plaintext)) == expectedDigest else {
             throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份校验不一致")
@@ -494,7 +496,7 @@ public final class LibraryStore: @unchecked Sendable {
         } catch {
             // An older copy, if any, is left in place: restoring a slightly dated library after a
             // purge beats restoring nothing.
-            setMirrorStatus(.failed(error.localizedDescription))
+            setMirrorStatus(.failed(SystemErrorText.describe(error)))
         }
     }
 
@@ -512,7 +514,7 @@ public final class LibraryStore: @unchecked Sendable {
         do {
             updateKeychainMirror(plaintext: plaintext, key: try loadOrCreateSymmetricKey())
         } catch {
-            setMirrorStatus(.failed(error.localizedDescription))
+            setMirrorStatus(.failed(SystemErrorText.describe(error)))
         }
     }
 
@@ -542,7 +544,7 @@ public final class LibraryStore: @unchecked Sendable {
             do {
                 library = try JSONDecoder().decode(XDialLibrary.self, from: plaintext)
             } catch {
-                throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份 JSON 解析失败 (\(error.localizedDescription))")
+                throw LibraryStoreError.corruptedVault("钥匙串中的配置库备份 JSON 解析失败 (\(SystemErrorText.describe(error)))")
             }
             // The copy already holds exactly this content: only the file needs writing.
             try saveUnlocked(plaintext: plaintext, updatesKeychainMirror: false)
@@ -630,7 +632,7 @@ public final class LibraryStore: @unchecked Sendable {
             do {
                 summary = try coreBridge.migrateLegacyVault(encryptedData: encryptedData, keyData: legacyKeyData)
             } catch {
-                throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
+                throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
             }
             if allowHostLegacyFallbacks {
                 applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
@@ -737,7 +739,7 @@ public final class LibraryStore: @unchecked Sendable {
                 applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
                 return summary
             } catch {
-                throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
+                throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
             }
         }
         return nil
@@ -790,7 +792,7 @@ public final class LibraryStore: @unchecked Sendable {
         do {
             summary = try coreBridge.migrateLegacySingleProfile(profileData: profileData, vaultData: vaultData)
         } catch {
-            throw LibraryStoreError.legacyMigrationFailed(error.localizedDescription)
+            throw LibraryStoreError.legacyMigrationFailed(SystemErrorText.describe(error))
         }
 
         applyLegacyMacOSDefaultsIfPresent(to: &summary.library.settings)
@@ -840,7 +842,7 @@ public final class LibraryStore: @unchecked Sendable {
         do {
             data = try Data(contentsOf: fileURL)
         } catch {
-            throw LibraryStoreError.corruptedVault("无法读取配置库文件 (\(error.localizedDescription))")
+            throw LibraryStoreError.corruptedVault("无法读取配置库文件 (\(SystemErrorText.describe(error)))")
         }
         let plaintext = try decryptPlaintext(from: data)
         let library = try decodeLibrary(fromPlaintext: plaintext)
@@ -917,15 +919,19 @@ public final class LibraryStore: @unchecked Sendable {
         }
         let key = SymmetricKey(data: keyData)
         let sealedBox: AES.GCM.SealedBox
+        // Too short for a sealed box (CryptoKitError.incorrectParameterSize) or failing
+        // authentication (.authenticationFailure): cut short, altered, or sealed with another key.
         do {
             sealedBox = try AES.GCM.SealedBox(combined: combined)
         } catch {
-            throw LibraryStoreError.corruptedVault(error.localizedDescription)
+            SystemErrorText.log(error)
+            throw LibraryStoreError.corruptedVault(SystemErrorText.undecryptableLibrary)
         }
         do {
             return try AES.GCM.open(sealedBox, using: key, authenticating: Self.vaultAAD)
         } catch {
-            throw LibraryStoreError.corruptedVault("认证标签校验失败 (\(error.localizedDescription))")
+            SystemErrorText.log(error)
+            throw LibraryStoreError.corruptedVault(SystemErrorText.undecryptableLibrary)
         }
     }
 
@@ -933,7 +939,7 @@ public final class LibraryStore: @unchecked Sendable {
         do {
             return try JSONDecoder().decode(XDialLibrary.self, from: plaintext)
         } catch {
-            throw LibraryStoreError.corruptedVault("JSON 解析失败 (\(error.localizedDescription))")
+            throw LibraryStoreError.corruptedVault("JSON 解析失败 (\(SystemErrorText.describe(error)))")
         }
     }
 

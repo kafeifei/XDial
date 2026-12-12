@@ -396,7 +396,7 @@ final class XDialEditorValidationTests: XCTestCase {
         XCTAssertEqual(problems(socks("有中文")), ["线路 ID 格式不正确：只能用字母、数字和 . _ : -，以字母或数字开头，最长 128 个字符"])
         XCTAssertEqual(problems(socks("taken")), ["线路 ID「taken」已被线路「已有线路」占用，请换一个"])
         XCTAssertEqual(problems(socks("grp")), ["线路 ID「grp」已被线路组「组」占用，请换一个"])
-        XCTAssertEqual(problems(socks("direct")), ["线路 ID「direct」已被系统保留 ID占用，请换一个"])
+        XCTAssertEqual(problems(socks("direct")), ["线路 ID「direct」已被系统占用，请换一个"])
         // Editing an existing line does not check the ID.
         XCTAssertEqual(problems(socks("taken"), isNew: false), [])
 

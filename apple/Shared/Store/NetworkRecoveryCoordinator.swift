@@ -468,7 +468,7 @@ public final class NetworkRecoveryCoordinator {
         "已禁用",
         "成员为空",            // compile.go: "线路组 %q 成员为空"
         "没有可用启用成员",    // validate.go: "场景 %q 引用的线路组 %q 没有可用启用成员"
-        "循环引用",            // validate.go: "线路或线路组存在循环引用：a -> b -> a"
+        "循环引用",            // validate.go: "线路或线路组存在循环引用：「A」→「B」→「A」"
         // compile.go: "%s 缺少凭据 %q", "WireGuard 线路 %s 缺少 wireguard 配置";
         // tunnel extension: "缺少已编译的 sing-box 配置，无法启动隧道".
         "缺少",

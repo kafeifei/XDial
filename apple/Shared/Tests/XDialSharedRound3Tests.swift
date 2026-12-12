@@ -662,7 +662,7 @@ final class XDialSharedRound3Tests: XCTestCase {
             "scenarios[0]: 引用的前置代理或下载出口线路 \"jump-1\" 已停用",
             "scenarios[0]: 场景 \"work\" 引用的线路组 \"grp-1\" 没有可用启用成员",
             "scenarios[0].final_line_id: 兜底出口 \"gone\" 不存在",
-            "groups: 线路或线路组存在循环引用：a -> b -> a",
+            "groups: 线路或线路组存在循环引用：「Hop A」→「Hop B」→「Hop A」",
             "找不到场景 \"work\"",
             "配置中没有可用场景",
             // bridge.go

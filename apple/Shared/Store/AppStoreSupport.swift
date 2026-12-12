@@ -16,7 +16,8 @@ public enum BootstrapFailureKind: String, Sendable, Hashable {
 
 public struct BootstrapFailure: Sendable, Hashable {
     public let kind: BootstrapFailureKind
-    /// Original error text, unmodified.
+    /// The error's own text, shown as the reason. A system error that only names its type and
+    /// code is put in words (`SystemErrorText`); its original text is in the system log.
     public let message: String
     /// The credential blob exists in the keychain but its contents cannot be decoded. Unlike a
     /// keychain that cannot be read right now (locked, access not granted yet), this never clears
@@ -93,7 +94,9 @@ public struct BootstrapFailure: Sendable, Hashable {
     }
 
     static func classify(_ error: Error, whileLoadingCredentials: Bool) -> BootstrapFailure {
-        let message = error.localizedDescription
+        // A system error that only spells out its type and code ("CryptoKit.CryptoKitError 错误 2")
+        // reads as a sentence; the original goes to the system log.
+        let message = SystemErrorText.describe(error)
         if whileLoadingCredentials {
             // The keychain answered and handed over the blob; it is its content that cannot be
             // decoded. Everything else (locked, denied, I/O) may work on the next try.

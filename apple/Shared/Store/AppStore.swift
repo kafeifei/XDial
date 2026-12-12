@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 @MainActor
 @Observable
@@ -964,9 +965,9 @@ public final class AppStore {
     }
 
     /// The keychain account the unreadable credentials are set aside under: "<account>.unreadable-" and
-    /// the time in `timeZone` (this Mac's / device's by default: the name is shown to the user, who
-    /// compares it with the clock), e.g. "credentials-v3.unreadable-20261211-093515". Names made
-    /// earlier in UTC stay as they are.
+    /// the time in `timeZone` (this Mac's / device's by default, as Keychain Access and the system log
+    /// show times), e.g. "credentials-v3.unreadable-20261211-093515". Names made earlier in UTC stay
+    /// as they are. Never shown in the app: see `unreadableCredentialsBackupNote`.
     nonisolated static func unreadableCredentialsBackupAccount(_ account: String, at date: Date, timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -975,6 +976,25 @@ public final class AppStore {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return "\(account).unreadable-\(formatter.string(from: date))"
     }
+
+    #if os(macOS)
+    nonisolated public static let unreadableCredentialsBackupShowsKeychainAccessHint = true
+    #else
+    nonisolated public static let unreadableCredentialsBackupShowsKeychainAccessHint = false
+    #endif
+
+    /// The one sentence any text about `resetUnreadableCredentials()` uses for the backup, without
+    /// final punctuation: 「原数据已另存一份备份」, and on macOS where to find it. Searching "xdial" in
+    /// Keychain Access lists it (its name there is the keychain service,
+    /// `com.kafeifei.xdial.v3.credentials`; checked on macOS 26). iOS and tvOS have no keychain app,
+    /// so no hint there. The item's account name is not for users: it goes to the system log.
+    nonisolated public static func unreadableCredentialsBackupNote(
+        keychainAccessHint: Bool = unreadableCredentialsBackupShowsKeychainAccessHint
+    ) -> String {
+        keychainAccessHint ? "原数据已另存一份备份，可在「钥匙串访问」中搜索 xdial 找到" : "原数据已另存一份备份"
+    }
+
+    private static let credentialsLog = Logger(subsystem: BuildIdentity.appBundleID, category: "credentials")
 
     /// Recovery for a credential blob that exists in the keychain but cannot be decoded
     /// (`BootstrapFailure.canResetCredentials`): retrying can never succeed, and without a way out
@@ -986,7 +1006,8 @@ public final class AppStore {
     /// lines, groups, scenarios and rules are all still there, only the secrets have to be entered
     /// again. `lastNotice` names the lines concerned; `linesMissingCredentials` lists them.
     ///
-    /// Returns the account name of the backup item. Throws
+    /// Returns the account name of the backup item (empty when nothing was reset); it is logged, not
+    /// for display: texts say `unreadableCredentialsBackupNote()` instead. Throws
     /// `AppStoreError.recoveryNotApplicable` for any other failure, in particular for a keychain
     /// that merely cannot be read right now (locked): that one is retried, never reset.
     @discardableResult
@@ -1012,11 +1033,14 @@ public final class AppStore {
         // The backup comes first: if it cannot be written, nothing is reset.
         try secretStore.saveSecretData(rawData, service: service, account: backupAccount, accessGroup: accessGroup)
         try secretStore.saveCredentials([:])
+        Self.credentialsLog.notice(
+            "Unreadable credentials reset; original data kept in keychain item service=\(service, privacy: .public) account=\(backupAccount, privacy: .public)"
+        )
 
         await bootstrap()
         if isBootstrapped {
             let affected = linesMissingCredentials.map(\.name)
-            var notice = "钥匙串里的凭据数据已损坏，已重置（原数据另存为钥匙串条目「\(backupAccount)」）。"
+            var notice = "钥匙串里的凭据数据已损坏，已重置（\(Self.unreadableCredentialsBackupNote())）。"
             if affected.isEmpty {
                 notice += "当前没有线路需要重新填写密码。"
             } else {
@@ -1374,7 +1398,10 @@ public final class AppStore {
         !library.containsObject(id: id, kind: kind)
     }
 
-    /// A collision-free ID derived from `name` for a new object of `kind`.
+    /// The ID to create a new object of `kind` named `name` with; users never type IDs. Readable
+    /// where the name allows (`line-hk-01`), `line-3fa2c1` for an all-CJK name, the same for the
+    /// same name, never one already in the library or reserved (`XDialLibrary.uniqueID`). Take it
+    /// right before checking and saving the new object, from its final name.
     public func suggestedObjectID(basedOn name: String, kind: XDialObjectKind) -> String {
         library.uniqueID(basedOn: name, kind: kind)
     }

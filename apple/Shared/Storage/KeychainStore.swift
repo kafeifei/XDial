@@ -13,7 +13,10 @@ public enum SecretStoreError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unexpectedStatus(let status, let operation):
-            let message = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
+            // For a status it has no words for, the system answers "OSStatus <n>": the code is enough.
+            guard let message = SecCopyErrorMessageString(status, nil) as String?, !message.hasPrefix("OSStatus") else {
+                return "钥匙串\(operation)失败（错误码 \(status)）"
+            }
             return "钥匙串\(operation)失败：\(message) (\(status))"
         case .encodingFailed:
             return "凭据编码失败"
