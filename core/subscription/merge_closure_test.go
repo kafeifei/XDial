@@ -504,7 +504,7 @@ proxies:
 	if i := warningIndex(warnings, "场景「我的场景」原兜底出口"); i < 0 || !strings.Contains(warnings[i], "在订阅里已不存在") {
 		t.Errorf("a node the subscription dropped must be reported as gone from the subscription, got %v", warnings)
 	}
-	if i := warningIndex(warnings, "场景「我的场景」规则"); i < 0 || !strings.Contains(warnings[i], "已被引擎停用") {
+	if i := warningIndex(warnings, "场景「我的场景」规则"); i < 0 || !strings.Contains(warnings[i], "因配置无法使用已停用") {
 		t.Errorf("a node the engine refused must be reported as disabled by the engine, got %v", warnings)
 	}
 	if containsWarning(warnings, "已下线") || containsWarning(warnings, "默认出口") {
@@ -688,7 +688,7 @@ proxies:
 	if !merged.IsEnabled() || detourOf(merged) != "" {
 		t.Errorf("Chained must stay enabled without its unusable front proxy, got enabled=%v detour=%q", merged.IsEnabled(), detourOf(merged))
 	}
-	if i := warningIndex(warnings, "线路「Chained」的前置代理"); i < 0 || !strings.Contains(warnings[i], "已被引擎停用") || !strings.Contains(warnings[i], "该线路将直接连接") {
+	if i := warningIndex(warnings, "线路「Chained」的前置代理"); i < 0 || !strings.Contains(warnings[i], "因配置无法使用已停用") || !strings.Contains(warnings[i], "该线路将直接连接") {
 		t.Errorf("expected a warning about the dropped front proxy, got %v", warnings)
 	}
 	// ... while the caller's parse result still has it, and its lines are still enabled.

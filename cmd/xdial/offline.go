@@ -572,6 +572,7 @@ func (c *execContext) handleSubPreview(args []string) int {
 		RuleSets       []model.RuleSet   `json:"rule_sets,omitempty"`
 		Scenario       *model.Scenario   `json:"scenario,omitempty"`
 		Warnings       []string          `json:"warnings,omitempty"`
+		Notes          []string          `json:"notes,omitempty"`
 	}{
 		Source:         res.Source,
 		LineCount:      len(res.Lines),
@@ -584,6 +585,7 @@ func (c *execContext) handleSubPreview(args []string) int {
 		RuleSets:       res.RuleSets,
 		Scenario:       res.Scenario,
 		Warnings:       res.Source.ImportWarnings,
+		Notes:          res.Notes(),
 	}
 
 	return c.success(cmdName, payload, func(w io.Writer) error {
@@ -593,6 +595,9 @@ func (c *execContext) handleSubPreview(args []string) int {
 		fmt.Fprintf(w, "凭据引用键 (%d 个, 明文已隐藏): %s\n", len(credRefs), strings.Join(credRefs, ", "))
 		for _, ln := range lineSummaries {
 			fmt.Fprintf(w, "  - %-36s [%-12s] %s:%d\n", ln.Name, ln.Type, ln.Server, ln.ServerPort)
+		}
+		for _, note := range res.Notes() {
+			fmt.Fprintf(w, "说明: %s\n", note)
 		}
 		for _, warn := range res.Source.ImportWarnings {
 			fmt.Fprintf(w, "警告: %s\n", warn)

@@ -76,7 +76,7 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("解析远程规则集 (%s) 失败: %w", format, err)
+		return nil, fmt.Errorf("解析远程规则集（%s）失败：%w", format, err)
 	}
 
 	hasDomain, hasIP, hasOther := classifyPlainRuleSet(plain)
@@ -85,14 +85,14 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 	if format == "source" {
 		var srsBuf bytes.Buffer
 		if err := srs.Write(&srsBuf, plain, constant.RuleSetVersionCurrent); err != nil {
-			return nil, fmt.Errorf("编译远程规则集为二进制 .srs 失败: %w", err)
+			return nil, fmt.Errorf("编译远程规则集为二进制 .srs 失败：%w", err)
 		}
 		storedBytes = srsBuf.Bytes()
 		format = "binary"
 	}
 
 	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
-		return nil, fmt.Errorf("创建规则集缓存目录失败: %w", err)
+		return nil, fmt.Errorf("创建规则集缓存目录失败：%w", err)
 	}
 
 	key := ruleSetCacheKey(trimmedURL)
@@ -102,7 +102,7 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 	metaPath := filepath.Join(baseDir, key+".meta.json")
 
 	if err := writeFileAtomic(dataPath, storedBytes, 0o600); err != nil {
-		return nil, fmt.Errorf("写入规则集缓存文件失败: %w", err)
+		return nil, fmt.Errorf("写入规则集缓存文件失败：%w", err)
 	}
 
 	meta := CachedRuleSetMeta{
@@ -117,10 +117,10 @@ func CacheRemoteRuleSet(cacheDir, rawURL, formatHint string, content []byte, max
 	}
 	metaJSON, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		return nil, fmt.Errorf("序列化规则集元数据失败: %w", err)
+		return nil, fmt.Errorf("序列化规则集元数据失败：%w", err)
 	}
 	if err := writeFileAtomic(metaPath, metaJSON, 0o600); err != nil {
-		return nil, fmt.Errorf("写入规则集元数据失败: %w", err)
+		return nil, fmt.Errorf("写入规则集元数据失败：%w", err)
 	}
 	_ = os.Remove(stalePath)
 	return &meta, nil

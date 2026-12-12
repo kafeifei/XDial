@@ -346,7 +346,7 @@ func (lib *Library) Validate() error {
 			}
 			for j, re := range rs.DomainRegexes {
 				if _, err := regexp.Compile(re); err != nil {
-					add(fmt.Sprintf("%s.domain_regexes[%d]", p, j), fmt.Sprintf("无效的正则表达式 %q: %v", re, err))
+					add(fmt.Sprintf("%s.domain_regexes[%d]", p, j), fmt.Sprintf("无效的正则表达式 %q：%v", re, err))
 				}
 			}
 			for j, port := range rs.Ports {

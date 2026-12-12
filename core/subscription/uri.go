@@ -57,6 +57,7 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 	addWarning := func(msg string) {
 		src.ImportWarnings = append(src.ImportWarnings, msg)
 	}
+	var notes []string
 
 	var uris []string
 	for _, rawLine := range strings.Split(strings.ReplaceAll(decodedText, "\r\n", "\n"), "\n") {
@@ -85,12 +86,12 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 		if ok {
 			if isInformationalNode(ln.Name, ln.Server, ln.ServerPort) {
 				deleteLineCredentials(ln, creds)
-				addWarning("已过滤订阅提示项: " + ln.Name)
+				notes = append(notes, informationalNodeNote(ln.Name))
 				continue
 			}
 			if ln.Type == model.LineTypeSOCKS && ln.TLS != nil {
 				if ln.TLS.Enabled {
-					addWarning(fmt.Sprintf("节点 %q (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", ln.Name))
+					addWarning(socksTLSWarning(ln.Name))
 				}
 				// Imported as plain SOCKS, as said: no TLS settings the engine would not use anyway.
 				ln.TLS = nil
@@ -110,6 +111,7 @@ func parseURISubscription(text string, src model.Source, opts ParseOptions) (*Pa
 		Groups:        groups,
 		Credentials:   creds,
 		defaultGroups: true,
+		notes:         notes,
 	}
 
 	if !opts.LinesOnly && len(groups) > 0 {
@@ -260,11 +262,17 @@ func defaultHTTPProxyPort(scheme string) uint16 {
 func splitHostPortStrict(hp string) (string, uint16, error) {
 	host, portStr, err := net.SplitHostPort(hp)
 	if err != nil {
-		return "", 0, fmt.Errorf("无效的主机端口 %q", hp)
+		if strings.TrimSpace(hp) == "" {
+			return "", 0, errors.New("缺少服务器地址和端口")
+		}
+		return "", 0, fmt.Errorf("无效的服务器地址和端口 %s", hp)
 	}
 	p, err := strconv.Atoi(portStr)
 	if err != nil || p <= 0 || p > 65535 {
-		return "", 0, fmt.Errorf("无效的端口号 %q", portStr)
+		if strings.TrimSpace(portStr) == "" {
+			return "", 0, errors.New("缺少端口号")
+		}
+		return "", 0, fmt.Errorf("无效的端口号 %s", portStr)
 	}
 	return strings.TrimSpace(host), uint16(p), nil
 }
@@ -313,7 +321,7 @@ func parseSSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Cred
 		// Legacy whole-URI base64: ss://<base64(method:password@host:port)>#name
 		decoded, err := decodeBase64Flexible(u.userinfo)
 		if err != nil {
-			return model.Line{}, false, fmt.Errorf("ss Base64 解码失败: %w", err)
+			return model.Line{}, false, fmt.Errorf("ss Base64 解码失败：%w", err)
 		}
 		inner := string(decoded)
 		at := strings.LastIndexByte(inner, '@')
@@ -393,7 +401,7 @@ func parseSSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Cred
 func parseTrojanURI(raw, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
 	u, err := splitRawURI(raw)
 	if err != nil || u.host == "" {
-		return model.Line{}, false, fmt.Errorf("trojan URI 无效: %v", err)
+		return model.Line{}, false, fmt.Errorf("trojan URI 无效：%v", err)
 	}
 	pw := u.userinfo
 	if unesc, err := url.PathUnescape(pw); err == nil {
@@ -457,11 +465,11 @@ func parseVMessURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 	if !strings.Contains(payload, "@") {
 		decoded, err := decodeBase64Flexible(payload)
 		if err != nil {
-			return model.Line{}, false, fmt.Errorf("vmess Base64 解码失败: %w", err)
+			return model.Line{}, false, fmt.Errorf("vmess Base64 解码失败：%w", err)
 		}
 		var v vmessV2RayN
 		if err := json.Unmarshal(decoded, &v); err != nil {
-			return model.Line{}, false, fmt.Errorf("vmess JSON 解析失败: %w", err)
+			return model.Line{}, false, fmt.Errorf("vmess JSON 解析失败：%w", err)
 		}
 		portInt := anyToInt(v.Port)
 		if strings.TrimSpace(v.Add) == "" || portInt <= 0 || portInt > 65535 || strings.TrimSpace(v.ID) == "" {
@@ -569,7 +577,7 @@ func vmessJSONTransport(v vmessV2RayN) (tr *model.TransportOptions, unsupported 
 func parseVLESSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
 	u, err := splitRawURI(raw)
 	if err != nil || u.host == "" || strings.TrimSpace(u.userinfo) == "" {
-		return model.Line{}, false, fmt.Errorf("vless URI 无效: %v", err)
+		return model.Line{}, false, fmt.Errorf("vless URI 无效：%v", err)
 	}
 	name := strings.TrimSpace(u.fragment)
 	if name == "" {
@@ -600,7 +608,7 @@ func parseVLESSURI(raw, sourceID string, tracker *stableIDTracker, creds model.C
 func parseHysteria2URI(raw, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
 	u, err := splitRawURI(raw)
 	if err != nil || u.host == "" {
-		return model.Line{}, false, fmt.Errorf("hysteria2 URI 无效: %v", err)
+		return model.Line{}, false, fmt.Errorf("hysteria2 URI 无效：%v", err)
 	}
 	pw := u.userinfo
 	if unesc, err := url.PathUnescape(pw); err == nil {
@@ -644,7 +652,7 @@ func parseHysteria2URI(raw, sourceID string, tracker *stableIDTracker, creds mod
 func parseTUICURI(raw, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
 	u, err := splitRawURI(raw)
 	if err != nil || u.host == "" {
-		return model.Line{}, false, fmt.Errorf("tuic URI 无效: %v", err)
+		return model.Line{}, false, fmt.Errorf("tuic URI 无效：%v", err)
 	}
 	var uuid, pw string
 	if colon := strings.IndexByte(u.userinfo, ':'); colon >= 0 {
@@ -693,7 +701,7 @@ func parseTUICURI(raw, sourceID string, tracker *stableIDTracker, creds model.Cr
 func parseAnyTLSURI(raw, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
 	u, err := splitRawURI(raw)
 	if err != nil || u.host == "" {
-		return model.Line{}, false, fmt.Errorf("anytls URI 无效: %v", err)
+		return model.Line{}, false, fmt.Errorf("anytls URI 无效：%v", err)
 	}
 	pw := u.userinfo
 	if unesc, err := url.PathUnescape(pw); err == nil {
@@ -724,7 +732,7 @@ func parseAnyTLSURI(raw, sourceID string, tracker *stableIDTracker, creds model.
 func parseSocksOrHTTPURI(raw, lineType, sourceID string, tracker *stableIDTracker, creds model.Credentials) (model.Line, bool, error) {
 	u, err := splitRawURI(raw)
 	if err != nil || u.host == "" {
-		return model.Line{}, false, fmt.Errorf("%s URI 无效: %v", lineType, err)
+		return model.Line{}, false, fmt.Errorf("%s URI 无效：%v", lineType, err)
 	}
 	var user, pw string
 	if u.userinfo != "" {

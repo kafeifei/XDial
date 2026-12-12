@@ -29,7 +29,7 @@ func computeConfigFingerprint(config map[string]any) (string, error) {
 	}
 	raw, err := json.Marshal(config)
 	if err != nil {
-		return "", fmt.Errorf("序列化配置计算指纹失败: %w", err)
+		return "", fmt.Errorf("序列化配置计算指纹失败：%w", err)
 	}
 	return computeFingerprintFromJSON(raw)
 }

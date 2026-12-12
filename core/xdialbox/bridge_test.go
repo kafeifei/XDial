@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,8 +206,11 @@ func TestBridgeImportAndRefreshSubscriptionWithWarnings(t *testing.T) {
 	if imported.ImportedLines != 1 || imported.ScenarioID == "" || imported.Source.UpdatedAt == 0 {
 		t.Fatalf("unexpected ImportSubscriptionPayload: %+v", imported)
 	}
-	if len(imported.Warnings) == 0 {
-		t.Fatalf("expected informational node filtering warning, got none")
+	// The remaining-traffic entry is the subscription's own information: a note, not a warning, and
+	// not stored with the source.
+	const infoNote = "已过滤订阅提示项：剩余流量 99 GB"
+	if !slices.Contains(imported.Notes, infoNote) || len(imported.Warnings) != 0 || len(imported.Source.ImportWarnings) != 0 {
+		t.Fatalf("expected the information entry as a note only, got notes %q, warnings %q, source warnings %q", imported.Notes, imported.Warnings, imported.Source.ImportWarnings)
 	}
 
 	// Re-importing the exact same URL deduplicates source & lines instead of duplicating.
@@ -222,6 +226,18 @@ func TestBridgeImportAndRefreshSubscriptionWithWarnings(t *testing.T) {
 	}
 	if len(reimported.Library.Sources) != 1 || len(reimported.Library.Lines) != 1 {
 		t.Fatalf("expected deduplicated 1 source and 1 line, got sources=%d lines=%d", len(reimported.Library.Sources), len(reimported.Library.Lines))
+	}
+
+	refreshedStr, err := RefreshSubscription(string(libAfterFirst), string(credsAfterFirst), imported.Source.ID, subContent)
+	if err != nil {
+		t.Fatalf("RefreshSubscription failed: %v", err)
+	}
+	var refreshed RefreshSubscriptionPayload
+	if err := json.Unmarshal([]byte(refreshedStr), &refreshed); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(refreshed.Notes, infoNote) || len(refreshed.Warnings) != 0 {
+		t.Fatalf("expected the information entry as a note of the refresh only, got notes %q, warnings %q", refreshed.Notes, refreshed.Warnings)
 	}
 
 	// Verify MigrateLegacySingleProfile bridge entry point

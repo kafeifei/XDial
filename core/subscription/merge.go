@@ -14,9 +14,10 @@ import (
 
 // MergeReport is what a merge has to tell the user. Warnings need attention (a node the engine
 // refused, a scenario exit that had to change, a node that could not be matched ...); Notes only say
-// what the merge did (the source already existed and the user's changes were kept, new nodes joined
-// a group, migrated nodes were matched ...). Source.ImportWarnings, stored with the source, holds
-// warnings only.
+// what the merge did or what the subscription itself says (the source already existed and the user's
+// changes were kept, new nodes joined a group, migrated nodes were matched, the remaining traffic and
+// expiry entries the provider lists as nodes were left out ...). Source.ImportWarnings, stored with
+// the source, holds warnings only.
 type MergeReport struct {
 	Warnings []string
 	Notes    []string
@@ -326,7 +327,7 @@ func applyParseResult(lib *model.Library, creds model.Credentials, res *ParseRes
 	}
 	return outLib, outCreds, MergeReport{
 		Warnings: mergeWarnings(importWarnings, remap.warnings, pruneWarnings),
-		Notes:    mergeWarnings(preservedNotice, scenarioNotice, remap.notes, groupNotes),
+		Notes:    mergeWarnings(res.notes, preservedNotice, scenarioNotice, remap.notes, groupNotes),
 	}, nil
 }
 
@@ -542,7 +543,7 @@ func RefreshWithNotes(lib *model.Library, creds model.Credentials, sourceID stri
 
 	return outLib, outCreds, MergeReport{
 		Warnings: mergeWarnings(importWarnings, remap.warnings, pruneWarnings),
-		Notes:    mergeWarnings(remap.notes, groupNotes),
+		Notes:    mergeWarnings(res.notes, remap.notes, groupNotes),
 	}, nil
 }
 
@@ -736,9 +737,9 @@ func restoreFrontProxyHint(st *mergeState, lineID, targetName string, exists, by
 	var condition string
 	switch {
 	case byEngine && st.sourceLinked:
-		condition = fmt.Sprintf("订阅里的「%s」能被引擎加载后", targetName)
+		condition = fmt.Sprintf("订阅里的「%s」配置修好后", targetName)
 	case byEngine:
-		condition = fmt.Sprintf("导入内容里的「%s」能被引擎加载后", targetName)
+		condition = fmt.Sprintf("导入内容里的「%s」配置修好后", targetName)
 	case isGroup:
 		condition = fmt.Sprintf("线路组「%s」里有可用节点后", targetName)
 	default:
@@ -1100,7 +1101,7 @@ func disableEngineRejectedLines(src model.Source, lines []model.Line, creds mode
 		}
 		lines[i].Enabled = model.BoolPtr(false)
 		engineDisabled[lines[i].ID] = true
-		warnings = append(warnings, fmt.Sprintf("节点「%s」已停用：sing-box 引擎不支持其配置（%s）", lines[i].Name, compiler.ShortEngineReason(rejectErr)))
+		warnings = append(warnings, fmt.Sprintf("节点「%s」已停用：它的配置无法使用（%s）", lines[i].Name, compiler.ShortEngineReason(rejectErr)))
 	}
 	return warnings
 }
@@ -1163,7 +1164,7 @@ func disableEngineRejectedChains(lib *model.Library, creds model.Credentials, ca
 		}
 		lib.Lines[i].Enabled = model.BoolPtr(false)
 		engineDisabled[lib.Lines[i].ID] = true
-		warnings = append(warnings, fmt.Sprintf("节点「%s」已停用：sing-box 引擎无法加载它与前置代理的组合（%s）", lib.Lines[i].Name, compiler.ShortEngineReason(rejectErr)))
+		warnings = append(warnings, fmt.Sprintf("节点「%s」已停用：它接上前置代理后无法使用（%s）", lib.Lines[i].Name, compiler.ShortEngineReason(rejectErr)))
 	}
 	return warnings
 }
@@ -1323,7 +1324,7 @@ func pruneStaleReferences(lib *model.Library, st *mergeState) (warnings, reselec
 	unusableReason := func(id string) string {
 		switch {
 		case engineDisabled[id]:
-			return "已被引擎停用"
+			return "因配置无法使用已停用"
 		case isGroupID[id]:
 			return "已没有可用节点"
 		case validTargets[id]:

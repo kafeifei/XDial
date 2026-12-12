@@ -79,13 +79,13 @@ func TestClashIncludeAllAndFilters(t *testing.T) {
 	if lookahead.FollowSourceID != sourceID {
 		t.Errorf("a group whose filter cannot be used must fall back to all nodes, got %+v", lookahead)
 	}
-	if i := warningIndex(warnings, `线路组 "Lookahead" 的 filter 正则`); i < 0 || !strings.Contains(warnings[i], "无法解析") {
+	if i := warningIndex(warnings, `线路组「Lookahead」的 filter 正则`); i < 0 || !strings.Contains(warnings[i], "无法解析") {
 		t.Errorf("expected a warning naming the group, the field and the expression, got %v", warnings)
 	}
-	if !containsWarning(warnings, `线路组 "Lookahead" 的 filter 没有可用的正则，已按包含全部节点导入`) {
+	if !containsWarning(warnings, `线路组「Lookahead」的 filter 没有可用的正则，已按包含全部节点导入`) {
 		t.Errorf("expected the fallback to be spelled out, got %v", warnings)
 	}
-	if i := warningIndex(warnings, `线路组 "BadExclude" 的 exclude-filter 正则`); i < 0 || !strings.Contains(warnings[i], "无法解析") {
+	if i := warningIndex(warnings, `线路组「BadExclude」的 exclude-filter 正则`); i < 0 || !strings.Contains(warnings[i], "无法解析") {
 		t.Errorf("expected a warning for the unusable exclude-filter, got %v", warnings)
 	}
 	if mustGroup(t, lib, "BadExclude").FollowSourceID != sourceID {
@@ -96,7 +96,7 @@ func TestClashIncludeAllAndFilters(t *testing.T) {
 	if hasGroup(lib, "NoMatch") {
 		t.Errorf("NoMatch has no members and must be skipped")
 	}
-	if !containsWarning(warnings, `线路组 "NoMatch" 的 filter / exclude-filter 没有留下任何节点，已跳过`) {
+	if !containsWarning(warnings, `线路组「NoMatch」的 filter / exclude-filter 没有留下任何节点，已跳过`) {
 		t.Errorf("expected a warning for the empty filter result, got %v", warnings)
 	}
 	if got := memberNames(lib, mustGroup(t, lib, "PROXY")); got != "All,HK" {
@@ -105,10 +105,10 @@ func TestClashIncludeAllAndFilters(t *testing.T) {
 
 	// Fields that cannot be honoured are named.
 	for _, want := range []string{
-		`线路组 "Providers" 的 use（proxy-providers: extra）不受支持，未导入其中的节点`,
-		`线路组 "OnlyProviders" 仅通过 include-all-providers 引用 proxy-providers，未生成静态成员，已跳过`,
-		`线路组 "All" 的 include-all 只导入了订阅自带的节点，proxy-providers 中的节点不受支持`,
-		`线路组 "ByType" 的 exclude-type 不受支持，未按协议类型排除节点`,
+		`线路组「Providers」的 use 引用了 proxy-providers（extra），不受支持，未导入其中的节点`,
+		`线路组「OnlyProviders」仅通过 include-all-providers 引用 proxy-providers，未生成静态成员，已跳过`,
+		`线路组「All」的 include-all 只导入了订阅自带的节点，proxy-providers 中的节点不受支持`,
+		`线路组「ByType」的 exclude-type 不受支持，未按协议类型排除节点`,
 	} {
 		if !containsWarning(warnings, want) {
 			t.Errorf("missing warning %q in %v", want, warnings)
@@ -224,7 +224,7 @@ proxies:
 	if p := peerOf("WG Bad"); len(p.Reserved) != 0 {
 		t.Errorf("an unreadable reserved must be left out, got %v", []byte(p.Reserved))
 	}
-	if !containsWarning(warnings, `WireGuard 节点 "WG Bad" 的 reserved 无法解析`) {
+	if !containsWarning(warnings, `WireGuard 节点「WG Bad」的 reserved 无法解析`) {
 		t.Errorf("expected a warning for the unreadable reserved, got %v", warnings)
 	}
 	if p := peerOf("WG Peers"); string(p.Reserved) != string([]byte{0x53, 0x80, 0x27}) || p.PersistentKeepalive != 15 {
@@ -304,10 +304,10 @@ proxies:
 		t.Errorf("a key path next to a password falls back to the password, got %q", creds[both.CredentialRef])
 	}
 	for _, want := range []string{
-		`SSH 节点 "SSH Key Path" 的private-key 是本机文件路径，无法随订阅导入，已跳过`,
-		`SSH 节点 "SSH Path And Password" 的private-key 是本机文件路径，无法随订阅导入，仅使用密码登录`,
-		`SSH 节点 "SSH Passphrase" 的私钥带口令（private-key-passphrase），暂不支持，已跳过`,
-		`SSH 节点 "SSH No Server" 缺少服务器或端口，已跳过`,
+		`SSH 节点「SSH Key Path」的私钥（private-key）是本机文件路径，无法随订阅导入，已跳过`,
+		`SSH 节点「SSH Path And Password」的私钥（private-key）是本机文件路径，无法随订阅导入，仅使用密码登录`,
+		`SSH 节点「SSH Passphrase」的私钥带口令（private-key-passphrase），暂不支持，已跳过`,
+		`SSH 节点「SSH No Server」缺少服务器或端口，已跳过`,
 	} {
 		if !containsWarning(warnings, want) {
 			t.Errorf("missing warning %q in %v", want, warnings)

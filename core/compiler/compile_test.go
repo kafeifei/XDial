@@ -1856,7 +1856,7 @@ func TestLayer1TSRouteSymmetryDetourDirectInvertAndSOCKSWarn(t *testing.T) {
 	}
 
 	// 2. SOCKS TLS warning emitted, naming the line by its name rather than its ID
-	if !slices.Contains(res.Warnings, `线路 "SOCKS TLS Direct Detour" (socks) 配置了 TLS，但上游 sing-box socks 出站不支持 TLS，已按明文 SOCKS 编译`) {
+	if !slices.Contains(res.Warnings, `线路「SOCKS TLS Direct Detour」（socks）配置了 TLS，但上游 sing-box socks 出站不支持 TLS，已按明文 SOCKS 编译`) {
 		t.Fatalf("expected SOCKS TLS warning by line name, got %v", res.Warnings)
 	}
 

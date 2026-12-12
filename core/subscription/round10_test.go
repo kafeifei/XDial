@@ -80,7 +80,7 @@ proxies:
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "线路「Chained」的前置代理「Front」已被引擎停用，已取消前置代理，该线路将直接连接；导入内容里的「Front」能被引擎加载后，用同一个来源名称「链式」再次导入时会恢复前置代理"
+	want := "线路「Chained」的前置代理「Front」因配置无法使用已停用，已取消前置代理，该线路将直接连接；导入内容里的「Front」配置修好后，用同一个来源名称「链式」再次导入时会恢复前置代理"
 	if !containsWarning(warnings, want) {
 		t.Errorf("want %q, got %v", want, warnings)
 	}
@@ -196,11 +196,11 @@ func TestSOCKSWithTLSIsImportedWithoutTLS(t *testing.T) {
 		format, content, warning string
 	}{
 		{"Clash", "proxies:\n  - {name: S, type: socks5, server: s.example.com, port: 1080, username: u, password: p, tls: true, sni: s.example.com}\n",
-			`Clash 节点 "S" (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入`},
+			`「S」是 SOCKS 节点，不支持 TLS，已按不加密导入`},
 		{"Surge", "[Proxy]\nS = socks5-tls, s.example.com, 1080, u, p, sni=s.example.com\n",
-			`Surge 节点 "S" (socks5-tls) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入`},
+			`「S」是 SOCKS 节点，不支持 TLS，已按不加密导入`},
 		{"URI", "socks5://u:p@s.example.com:1080?tls=1&sni=s.example.com#S\n",
-			`节点 "S" (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入`},
+			`「S」是 SOCKS 节点，不支持 TLS，已按不加密导入`},
 	} {
 		lib, creds, res, warnings, err := ImportAndApply(nil, nil, []byte(tc.content), ParseOptions{SourceName: tc.format, SourceURL: "https://example.com/" + tc.format})
 		if err != nil {

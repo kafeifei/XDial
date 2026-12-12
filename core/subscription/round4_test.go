@@ -191,14 +191,14 @@ peer = (public-key = ` + surgeWGPublicKey + `, allowed-ips = 0.0.0.0/0, endpoint
 	if gecko := surgeLineByName(t, res.Lines, "Hy Gecko"); gecko.ObfsType != "gecko" || res.Credentials[gecko.ObfsPasswordRef] != "gk" {
 		t.Errorf("Surge gecko-password: %+v", gecko)
 	}
-	if bad := surgeLineByName(t, res.Lines, "Hy Bad"); bad.Extra != nil || !containsWarning(warnings, `"Hy Bad" 的端口跳跃设置 "abc" 无法识别`) {
+	if bad := surgeLineByName(t, res.Lines, "Hy Bad"); bad.Extra != nil || !containsWarning(warnings, `Hysteria2 节点「Hy Bad」的端口跳跃设置 abc 无法识别，已忽略，该节点只用主端口连接`) {
 		t.Errorf("an unreadable port-hopping must be named: %+v %v", bad.Extra, warnings)
 	}
-	if tuic := surgeLineByName(t, res.Lines, "TUIC Hop"); tuic.Extra != nil || !containsWarning(warnings, `Surge TUIC 节点 "TUIC Hop" 设置了端口跳跃（port-hopping=5000-6000），sing-box 的 TUIC 不支持`) {
+	if tuic := surgeLineByName(t, res.Lines, "TUIC Hop"); tuic.Extra != nil || !containsWarning(warnings, `Surge TUIC 节点「TUIC Hop」设置了端口跳跃（port-hopping=5000-6000），暂不支持，已忽略，该节点只用主端口 443 连接`) {
 		t.Errorf("TUIC port hopping must be named: %+v %v", tuic.Extra, warnings)
 	}
-	if !containsWarning(warnings, `Surge WireGuard 节点 "WG" 的隧道内 DNS（dns-server = 10.0.0.1, 1.1.1.1）sing-box 的 WireGuard 不支持`) ||
-		!containsWarning(warnings, `Surge WireGuard 节点 "WG" 的 prefer-ipv6 设置 sing-box 的 WireGuard 不支持`) {
+	if !containsWarning(warnings, `Surge WireGuard 节点「WG」的隧道内 DNS（dns-server = 10.0.0.1, 1.1.1.1）暂不支持，已忽略`) ||
+		!containsWarning(warnings, `Surge WireGuard 节点「WG」的 prefer-ipv6 设置暂不支持，已忽略`) {
 		t.Errorf("ignored WireGuard settings must be named: %v", warnings)
 	}
 	compileEveryScenario(t, lib, creds)

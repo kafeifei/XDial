@@ -705,15 +705,18 @@ rules:
 	if len(clashRes.Credentials) != 1 {
 		t.Fatalf("expected fake credentials cleaned up (only 1 real credential), got %+v", clashRes.Credentials)
 	}
+	// The information entries are the subscription's own information: notes, not warnings.
 	clashWarns := strings.Join(clashRes.Source.ImportWarnings, "\n")
-	for _, want := range []string{
-		"已过滤订阅提示项: 剩余流量：88.5 GB",
-		"已过滤订阅提示项: 套餐到期：2027-01-01",
-		"已过滤订阅提示项: 官网：https://example.com",
-	} {
-		if !strings.Contains(clashWarns, want) {
-			t.Errorf("expected Clash ImportWarnings to contain %q, got:\n%s", want, clashWarns)
-		}
+	infoNotes := []string{
+		"已过滤订阅提示项：剩余流量 88.5 GB",
+		"已过滤订阅提示项：套餐到期 2027-01-01",
+		"已过滤订阅提示项：官网 https://example.com",
+	}
+	if !slices.Equal(clashRes.Notes(), infoNotes) {
+		t.Errorf("expected Clash notes %q, got %q", infoNotes, clashRes.Notes())
+	}
+	if strings.Contains(clashWarns, "提示项") {
+		t.Errorf("filtered information entries must not be warnings, got:\n%s", clashWarns)
 	}
 	if strings.Contains(clashWarns, "不存在的出口") {
 		t.Errorf("filtered node rule reference should be skipped silently without missing-target warning, got:\n%s", clashWarns)
@@ -743,15 +746,11 @@ rules:
 	if len(uriRes.Credentials) != 2 {
 		t.Fatalf("expected fake URI credentials removed (only 2 real credentials), got %+v", uriRes.Credentials)
 	}
-	uriWarns := strings.Join(uriRes.Source.ImportWarnings, "\n")
-	for _, want := range []string{
-		"已过滤订阅提示项: 剩余流量：88.5 GB",
-		"已过滤订阅提示项: 套餐到期：2027-01-01",
-		"已过滤订阅提示项: 官网：https://example.com",
-	} {
-		if !strings.Contains(uriWarns, want) {
-			t.Errorf("expected URI ImportWarnings to contain %q, got:\n%s", want, uriWarns)
-		}
+	if !slices.Equal(uriRes.Notes(), infoNotes) {
+		t.Errorf("expected URI notes %q, got %q", infoNotes, uriRes.Notes())
+	}
+	if len(uriRes.Source.ImportWarnings) != 0 {
+		t.Errorf("filtered information entries must not be warnings, got %q", uriRes.Source.ImportWarnings)
 	}
 
 	// 3. Surge config with informational node + real node
@@ -779,8 +778,8 @@ FINAL,Proxy
 	if len(surgeRes.Credentials) != 1 {
 		t.Fatalf("expected fake Surge credentials removed, got %+v", surgeRes.Credentials)
 	}
-	if !strings.Contains(strings.Join(surgeRes.Source.ImportWarnings, "\n"), "已过滤订阅提示项: 剩余流量：88.5 GB") {
-		t.Errorf("expected Surge warning for filtered informational node, got %v", surgeRes.Source.ImportWarnings)
+	if !slices.Equal(surgeRes.Notes(), []string{"已过滤订阅提示项：剩余流量 88.5 GB"}) || len(surgeRes.Source.ImportWarnings) != 0 {
+		t.Errorf("expected the filtered Surge entry as a note only, got notes %q, warnings %q", surgeRes.Notes(), surgeRes.Source.ImportWarnings)
 	}
 
 	// 4. Fail parse when 0 valid lines remain after filtering
@@ -815,7 +814,7 @@ rules:
   - DOMAIN-SUFFIX,google.com,HK 01
   - MATCH,SG 01
 `
-	lib, creds, res1, warns1, err := ImportAndApply(nil, nil, []byte(subV1), ParseOptions{
+	lib, creds, res1, report1, err := ImportAndApplyWithNotes(nil, nil, []byte(subV1), ParseOptions{
 		SourceName: "主机场",
 		SourceURL:  subURL,
 	})
@@ -825,8 +824,8 @@ rules:
 	if len(lib.Sources) != 1 || len(lib.Lines) != 2 || len(lib.Scenarios) != 2 { // default + imported scenario
 		t.Fatalf("unexpected initial library counts: sources=%d lines=%d scenarios=%d", len(lib.Sources), len(lib.Lines), len(lib.Scenarios))
 	}
-	if !strings.Contains(strings.Join(warns1, "\n"), "已过滤订阅提示项: 剩余流量：100 GB") {
-		t.Errorf("expected informational warning from first import, got %v", warns1)
+	if !slices.Contains(report1.Notes, "已过滤订阅提示项：剩余流量 100 GB") || slices.ContainsFunc(report1.Warnings, func(w string) bool { return strings.Contains(w, "提示项") }) {
+		t.Errorf("expected the information entry as a note of the first import, got notes %q, warnings %q", report1.Notes, report1.Warnings)
 	}
 	firstSourceID := res1.Source.ID
 
@@ -955,10 +954,11 @@ proxies:
     cipher: aes-256-gcm
     password: pass1
 `
-	libAfter, _, warns, err := RefreshWithWarnings(lib1, creds1, "sub-warn", []byte(refreshedSub))
+	libAfter, _, report, err := RefreshWithNotes(lib1, creds1, "sub-warn", []byte(refreshedSub))
 	if err != nil {
-		t.Fatalf("RefreshWithWarnings failed: %v", err)
+		t.Fatalf("RefreshWithNotes failed: %v", err)
 	}
+	warns := report.Warnings
 	fallbackID := res1.Groups[0].ID
 	if libAfter.Scenarios[0].FinalLineID != fallbackID {
 		t.Errorf("expected FinalLineID fallback to %q, got %q", fallbackID, libAfter.Scenarios[0].FinalLineID)
@@ -967,8 +967,8 @@ proxies:
 		t.Errorf("expected rule LineID fallback to %q, got %+v", fallbackID, libAfter.Scenarios[0].Rules)
 	}
 	joined := strings.Join(warns, "\n")
-	if !strings.Contains(joined, "已过滤订阅提示项: 剩余流量：50 GB") {
-		t.Errorf("expected filtered info warning, got:\n%s", joined)
+	if !slices.Contains(report.Notes, "已过滤订阅提示项：剩余流量 50 GB") || strings.Contains(joined, "提示项") {
+		t.Errorf("expected the filtered entry as a note of the refresh, got notes %q, warnings:\n%s", report.Notes, joined)
 	}
 	if !strings.Contains(joined, "原兜底出口") || !strings.Contains(joined, "已自动切换至") {
 		t.Errorf("expected explicit FinalLineID switch warning, got:\n%s", joined)
@@ -1120,7 +1120,7 @@ func TestURIEdgeCasesSOCKSTLSWarningsAndPerfSafety(t *testing.T) {
 	if gotPW := res.Credentials[byName["SS Pct"].CredentialRef]; gotPW != "pw%25ok" {
 		t.Fatalf("expected SIP002 base64 %% password preserved verbatim as pw%%25ok, got %q", gotPW)
 	}
-	if !strings.Contains(strings.Join(res.Source.ImportWarnings, "\n"), "sing-box socks 出站不支持 TLS") {
+	if !strings.Contains(strings.Join(res.Source.ImportWarnings, "\n"), "是 SOCKS 节点，不支持 TLS，已按不加密导入") {
 		t.Fatalf("expected SOCKS TLS warning in URI parse, got %v", res.Source.ImportWarnings)
 	}
 
@@ -1137,7 +1137,7 @@ proxies:
 	if err != nil {
 		t.Fatalf("Parse Clash SOCKS TLS failed: %v", err)
 	}
-	if !strings.Contains(strings.Join(clashRes.Source.ImportWarnings, "\n"), "sing-box socks 出站不支持 TLS") {
+	if !slices.Contains(clashRes.Source.ImportWarnings, "「Clash SOCKS TLS」是 SOCKS 节点，不支持 TLS，已按不加密导入") {
 		t.Fatalf("expected Clash SOCKS TLS warning, got %v", clashRes.Source.ImportWarnings)
 	}
 
@@ -1149,7 +1149,7 @@ Surge SOCKS TLS = socks5-tls, 1.2.3.4, 1080, username=u, password=p
 	if err != nil {
 		t.Fatalf("Parse Surge SOCKS TLS failed: %v", err)
 	}
-	if !strings.Contains(strings.Join(surgeRes.Source.ImportWarnings, "\n"), "sing-box socks 出站不支持 TLS") {
+	if !strings.Contains(strings.Join(surgeRes.Source.ImportWarnings, "\n"), "是 SOCKS 节点，不支持 TLS，已按不加密导入") {
 		t.Fatalf("expected Surge SOCKS TLS warning, got %v", surgeRes.Source.ImportWarnings)
 	}
 
@@ -1219,7 +1219,7 @@ proxies:
 	if err != nil {
 		t.Fatalf("Parse Clash trojan+http failed: %v", err)
 	}
-	if warns := strings.Join(clashRes.Source.ImportWarnings, "\n"); strings.Contains(warns, "sing-box socks 出站不支持 TLS") {
+	if warns := strings.Join(clashRes.Source.ImportWarnings, "\n"); strings.Contains(warns, "是 SOCKS 节点，不支持 TLS，已按不加密导入") {
 		t.Fatalf("expected ZERO false SOCKS TLS warnings for Clash trojan/http, got: %v", clashRes.Source.ImportWarnings)
 	}
 
@@ -1236,7 +1236,7 @@ Surge SOCKS TLS = socks5-tls, socks.example.com, 1080, username=u, password=p
 	if err != nil {
 		t.Fatalf("Parse Surge https+socks5-tls failed: %v", err)
 	}
-	if len(surgeRes.Source.ImportWarnings) != 1 || !strings.Contains(surgeRes.Source.ImportWarnings[0], "Surge SOCKS TLS") || !strings.Contains(surgeRes.Source.ImportWarnings[0], "sing-box socks 出站不支持 TLS") {
+	if len(surgeRes.Source.ImportWarnings) != 1 || !strings.Contains(surgeRes.Source.ImportWarnings[0], "Surge SOCKS TLS") || !strings.Contains(surgeRes.Source.ImportWarnings[0], "是 SOCKS 节点，不支持 TLS，已按不加密导入") {
 		t.Fatalf("expected exactly 1 SOCKS TLS warning only for socks5-tls, got: %v", surgeRes.Source.ImportWarnings)
 	}
 

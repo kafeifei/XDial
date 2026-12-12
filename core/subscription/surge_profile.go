@@ -83,11 +83,11 @@ func surgeWireGuardKey(s string) string {
 func convertSurgeWireGuard(name string, args []string, sourceID string, tracker *stableIDTracker, creds model.Credentials, profile surgeProfile) (model.Line, bool, string) {
 	sectionName := surgeProxyOption(args, "section-name")
 	if sectionName == "" {
-		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点 %q 缺少 section-name，已跳过", name)
+		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点「%s」缺少 section-name，已跳过", name)
 	}
 	body, ok := profile.section("wireguard " + sectionName)
 	if !ok {
-		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点 %q 引用的段 [WireGuard %s] 不存在，已跳过", name, sectionName)
+		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点「%s」引用的段 [WireGuard %s] 不存在，已跳过", name, sectionName)
 	}
 
 	settings := map[string]string{}
@@ -123,7 +123,7 @@ func convertSurgeWireGuard(name string, args []string, sourceID string, tracker 
 		}
 	}
 	if len(localAddrs) == 0 || privKey == "" {
-		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点 %q 缺少有效的 self-ip/self-ip-v6 或私钥，已跳过", name)
+		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点「%s」缺少有效的 self-ip/self-ip-v6 或私钥，已跳过", name)
 	}
 
 	lineID := tracker.lineID(name, model.LineTypeWireGuard)
@@ -147,7 +147,7 @@ func convertSurgeWireGuard(name string, args []string, sourceID string, tracker 
 		}
 	}
 	if len(peers) == 0 {
-		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点 %q 没有可用的 peer（需要 public-key 与 endpoint），已跳过", name)
+		return model.Line{}, false, fmt.Sprintf("Surge WireGuard 节点「%s」没有可用的 peer（需要 public-key 与 endpoint），已跳过", name)
 	}
 	privRef := "cred:" + lineID
 	creds[privRef] = privKey
@@ -176,7 +176,7 @@ func surgeWireGuardIgnoredSettings(lineName string, settings map[string]string) 
 	var warns []string
 	if dns := strings.TrimSpace(settings["dns-server"]); dns != "" {
 		warns = append(warns, fmt.Sprintf(
-			"Surge WireGuard 节点 %q 的隧道内 DNS（dns-server = %s）sing-box 的 WireGuard 不支持，已忽略；经这个节点的域名按场景的 DNS 设置解析，只有隧道内才能解析的域名会解析失败", lineName, dns))
+			"Surge WireGuard 节点「%s」的隧道内 DNS（dns-server = %s）暂不支持，已忽略；经这个节点的域名按场景的 DNS 设置解析，只有隧道内才能解析的域名会解析失败", lineName, dns))
 	}
 	var other []string
 	for _, key := range []string{"prefer-ipv6", "allow-peer-access", "accept-incoming", "listen-port"} {
@@ -185,7 +185,7 @@ func surgeWireGuardIgnoredSettings(lineName string, settings map[string]string) 
 		}
 	}
 	if len(other) > 0 {
-		warns = append(warns, fmt.Sprintf("Surge WireGuard 节点 %q 的 %s 设置 sing-box 的 WireGuard 不支持，已忽略", lineName, strings.Join(other, "、")))
+		warns = append(warns, fmt.Sprintf("Surge WireGuard 节点「%s」的 %s 设置暂不支持，已忽略", lineName, strings.Join(other, "、")))
 	}
 	return warns
 }
@@ -260,7 +260,7 @@ func surgeWireGuardPeer(lineName string, fields map[string]string) (peer model.W
 		if reserved, valid := surgeClientIDBytes(clientID); valid {
 			peer.Reserved = reserved
 		} else {
-			warn = fmt.Sprintf("Surge WireGuard 节点 %q 的 client-id %q 无法解析（应为 83/12/235、3 字节十六进制或 4 字符 base64），已忽略", lineName, clientID)
+			warn = fmt.Sprintf("Surge WireGuard 节点「%s」的 client-id %s 无法解析（应为 83/12/235、3 字节十六进制或 4 字符 base64），已忽略", lineName, clientID)
 		}
 	}
 	return peer, warn, true
@@ -311,16 +311,16 @@ func convertSurgeSSH(name, server string, port uint16, kv map[string]string, sou
 		case problem == "":
 			secret = key
 			if password != "" {
-				warn = fmt.Sprintf("Surge SSH 节点 %q 同时配置了密码与私钥，仅导入私钥", name)
+				warn = fmt.Sprintf("Surge SSH 节点「%s」同时配置了密码与私钥，仅导入私钥", name)
 			}
 		case password == "":
-			return model.Line{}, false, fmt.Sprintf("Surge SSH 节点 %q 的%s，已跳过", name, problem)
+			return model.Line{}, false, fmt.Sprintf("Surge SSH 节点「%s」的%s，已跳过", name, problem)
 		default:
-			warn = fmt.Sprintf("Surge SSH 节点 %q 的%s，仅使用密码登录", name, problem)
+			warn = fmt.Sprintf("Surge SSH 节点「%s」的%s，仅使用密码登录", name, problem)
 		}
 	}
 	if secret == "" {
-		return model.Line{}, false, fmt.Sprintf("Surge SSH 节点 %q 缺少 password 或 private-key，已跳过", name)
+		return model.Line{}, false, fmt.Sprintf("Surge SSH 节点「%s」缺少 password 或 private-key，已跳过", name)
 	}
 	lineID := tracker.lineID(name, model.LineTypeSSH)
 	ref := "cred:" + lineID
@@ -351,14 +351,14 @@ func convertSurgeSSH(name, server string, port uint16, kv map[string]string, sou
 func surgeSSHPrivateKey(itemName string, profile surgeProfile) (key string, problem string) {
 	item, ok := profile.keystoreItem(itemName)
 	if !ok {
-		return "", fmt.Sprintf("私钥 %q 不在 [Keystore] 中", itemName)
+		return "", fmt.Sprintf("私钥 %s 不在 [Keystore] 中", itemName)
 	}
 	if t := strings.ToLower(strings.TrimSpace(item["type"])); t != "" && t != "openssh-private-key" {
-		return "", fmt.Sprintf("私钥 %q 的类型 %s 不是 openssh-private-key", itemName, t)
+		return "", fmt.Sprintf("私钥 %s 的类型 %s 不是 openssh-private-key", itemName, t)
 	}
 	raw, err := decodeBase64Flexible(item["base64"])
 	if err != nil || !strings.Contains(string(raw), "-----BEGIN") {
-		return "", fmt.Sprintf("私钥 %q 无法解码为 OpenSSH 私钥", itemName)
+		return "", fmt.Sprintf("私钥 %s 无法解码为 OpenSSH 私钥", itemName)
 	}
 	key = strings.TrimSpace(string(raw)) + "\n"
 	return key, ""

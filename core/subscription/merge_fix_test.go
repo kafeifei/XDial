@@ -226,7 +226,7 @@ func TestImportDisablesNodesTheEngineRejects(t *testing.T) {
 	if !mustLine(t, lib, "Good Node").IsEnabled() || !mustLine(t, lib, "Good SS").IsEnabled() {
 		t.Fatalf("healthy nodes must stay enabled")
 	}
-	const wantWarning = "节点「Bad Flow」已停用：sing-box 引擎不支持其配置（unsupported flow: xtls-rprx-vision-udp443）"
+	const wantWarning = "节点「Bad Flow」已停用：它的配置无法使用（unsupported flow: xtls-rprx-vision-udp443）"
 	if !containsWarning(warnings, wantWarning) {
 		t.Fatalf("expected warning %q, got %v", wantWarning, warnings)
 	}
@@ -283,7 +283,7 @@ rules:
 
 func TestRefreshReEnablesNodeOnceTheEngineAcceptsIt(t *testing.T) {
 	const subURL = "https://sub.example.com/engine.yaml"
-	const rejectWarning = "节点「VL 01」已停用：sing-box 引擎不支持其配置"
+	const rejectWarning = "节点「VL 01」已停用：它的配置无法使用"
 
 	lib, creds, res, warnings, err := ImportAndApply(nil, nil, []byte(engineRejectClashSub("xtls-rprx-vision-udp443")), ParseOptions{SourceName: "机场", SourceURL: subURL})
 	if err != nil {
@@ -1000,13 +1000,17 @@ rules:
 		t.Fatalf("expected the headline warning first, got %v", warnings)
 	}
 	// The per-provider details are still there, after the headline.
-	for _, provider := range []string{`rule-provider "ads"`, `rule-provider "streaming"`, `rule-provider "cn"`} {
+	for _, provider := range []string{"rule-provider「ads」", "rule-provider「streaming」", "rule-provider「cn」"} {
 		if !containsWarning(warnings[1:], provider) {
 			t.Errorf("missing detail warning for %s in %v", provider, warnings)
 		}
 	}
-	if !containsWarning(warnings[1:], "已过滤订阅提示项") {
-		t.Errorf("unrelated warnings must be kept, got %v", warnings)
+	if !containsWarning(warnings, "rule-provider「ads」是 mrs 格式，只支持 .srs 和 .json 规则集，已忽略（https://rules.example.com/ads.mrs）") || containsWarning(warnings, "sing-box") {
+		t.Errorf("the detail warnings say what is supported, in the user's words: %v", warnings)
+	}
+	// The remaining-traffic entry is not a warning: it is the subscription's own information.
+	if containsWarning(warnings, "已过滤订阅提示项") || !slices.Contains(res.Notes(), "已过滤订阅提示项：剩余流量 10 GB") {
+		t.Errorf("the information entry must be a note, got warnings %v, notes %v", warnings, res.Notes())
 	}
 	// The supported provider is imported and is not counted.
 	if len(res.RuleSets) != 1 || res.RuleSets[0].URL != "https://rules.example.com/ai.srs" {

@@ -41,6 +41,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 	addWarning := func(msg string) {
 		src.ImportWarnings = append(src.ImportWarnings, msg)
 	}
+	var notes []string
 
 	var lines []model.Line
 	lineIDByName := map[string]string{}
@@ -81,7 +82,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			}
 			if isInformationalNode(name, rawSrv, rawPort) {
 				filteredNodeNames[name] = true
-				addWarning("已过滤订阅提示项: " + name)
+				notes = append(notes, informationalNodeNote(name))
 				continue
 			}
 			if warn != "" {
@@ -114,7 +115,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		if isInformationalNode(ln.Name, checkSrv, checkPort) {
 			deleteLineCredentials(ln, creds)
 			filteredNodeNames[name] = true
-			addWarning("已过滤订阅提示项: " + ln.Name)
+			notes = append(notes, informationalNodeNote(ln.Name))
 			continue
 		}
 		lines = append(lines, ln)
@@ -134,6 +135,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		Source:      src,
 		Lines:       lines,
 		Credentials: creds,
+		notes:       notes,
 	}
 
 	// surgeDetourBuiltin resolves the names an underlying-proxy cannot use as a node.
@@ -212,7 +214,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 		case "url-test", "fallback", "load-balance", "smart":
 			mode = model.GroupModeURLTest
 		default:
-			addWarning(fmt.Sprintf("Surge 策略组 %q 类型 %q 已按「手动选择」导入", g.name, g.typ))
+			addWarning(fmt.Sprintf("Surge 策略组「%s」的类型 %s 已按「手动选择」导入", g.name, g.typ))
 		}
 
 		var members []string
@@ -226,7 +228,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 				continue
 			}
 			if mode == model.GroupModeURLTest && target == model.LineDirect {
-				addWarning(fmt.Sprintf("Surge 自动测速组 %q 不能包含直连，已移除其中的 DIRECT 成员", g.name))
+				addWarning(fmt.Sprintf("Surge 自动测速组「%s」不能包含直连，已移除其中的 DIRECT 成员", g.name))
 				continue
 			}
 			seenMem[target] = true
@@ -235,9 +237,9 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 
 		if len(members) == 0 {
 			if g.hasUse {
-				addWarning(fmt.Sprintf("Surge 策略组 %q 仅引用了外部 policy-path，未包含静态成员，已跳过", g.name))
+				addWarning(fmt.Sprintf("Surge 策略组「%s」仅引用了外部 policy-path，未包含静态成员，已跳过", g.name))
 			} else {
-				addWarning(fmt.Sprintf("Surge 策略组 %q 没有有效成员，已跳过", g.name))
+				addWarning(fmt.Sprintf("Surge 策略组「%s」没有有效成员，已跳过", g.name))
 			}
 			delete(groupIDByName, g.name)
 			continue
@@ -329,12 +331,12 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			if ok {
 				finalLineID = target
 			} else {
-				addWarning(fmt.Sprintf("Surge FINAL 规则引用了不存在的出口 %q", parts[1]))
+				addWarning(fmt.Sprintf("Surge FINAL 规则引用了不存在的出口「%s」", parts[1]))
 			}
 
 		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "IP-CIDR", "IP-CIDR6", "DST-PORT":
 			if len(parts) < 3 {
-				addWarning(fmt.Sprintf("已忽略格式不完整的 Surge 规则: %s", rawRule))
+				addWarning(fmt.Sprintf("已忽略格式不完整的 Surge 规则 %s", rawRule))
 				continue
 			}
 			targetRaw := extractClashRuleTarget(parts[2:])
@@ -343,7 +345,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
-				addWarning(fmt.Sprintf("Surge 规则 %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
+				addWarning(fmt.Sprintf("Surge 规则 %s 引用了不存在的出口「%s」，已忽略", rawRule, targetRaw))
 				continue
 			}
 			agg.addInlineRule(rType, parts[1], target, addWarning)
@@ -359,7 +361,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
-				addWarning(fmt.Sprintf("Surge GEOIP 规则 %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
+				addWarning(fmt.Sprintf("Surge GEOIP 规则 %s 引用了不存在的出口「%s」，已忽略", rawRule, targetRaw))
 				continue
 			}
 			if strings.EqualFold(cc, "LAN") || strings.EqualFold(cc, "PRIVATE") {
@@ -381,7 +383,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
-				addWarning(fmt.Sprintf("Surge RULE-SET %q 引用了不存在的出口 %q，已忽略", rawRule, targetRaw))
+				addWarning(fmt.Sprintf("Surge RULE-SET 规则 %s 引用了不存在的出口「%s」，已忽略", rawRule, targetRaw))
 				continue
 			}
 			if strings.EqualFold(rsRef, "LAN") {
@@ -390,7 +392,7 @@ func parseSurge(text string, src model.Source, opts ParseOptions) (*ParseResult,
 			}
 			u, err := url.Parse(rsRef)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				addWarning(fmt.Sprintf("已忽略非远程 URL 的 Surge RULE-SET %q", rsRef))
+				addWarning(fmt.Sprintf("已忽略非远程 URL 的 Surge RULE-SET %s", rsRef))
 				continue
 			}
 			agg.addRemoteRuleSet("surge-ruleset-"+shortHash(rsRef, 6), rsRef, "", target)
@@ -508,12 +510,12 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		return convertSurgeWireGuard(name, args, sourceID, tracker, creds, profile)
 	}
 	if len(args) < 2 {
-		return model.Line{}, false, fmt.Sprintf("Surge 节点 %q 参数不足，已跳过", name)
+		return model.Line{}, false, fmt.Sprintf("Surge 节点「%s」参数不足，已跳过", name)
 	}
 	server := strings.TrimSpace(args[0])
 	portNum, err := strconv.Atoi(strings.TrimSpace(args[1]))
 	if server == "" || err != nil || portNum <= 0 || portNum > 65535 {
-		return model.Line{}, false, fmt.Sprintf("Surge 节点 %q 服务器或端口无效，已跳过", name)
+		return model.Line{}, false, fmt.Sprintf("Surge 节点「%s」服务器或端口无效，已跳过", name)
 	}
 	port := uint16(portNum)
 
@@ -597,7 +599,7 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 	case "vmess":
 		uuid := firstNonEmptyStr(kv["username"], kv["uuid"])
 		if uuid == "" {
-			return model.Line{}, false, fmt.Sprintf("Surge VMess 节点 %q 缺少 username/uuid，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("Surge VMess 节点「%s」缺少 username/uuid，已跳过", name)
 		}
 		lineID := tracker.lineID(name, model.LineTypeVMess)
 		ref := "cred:" + lineID
@@ -686,10 +688,10 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		uuid := strings.TrimSpace(kv["uuid"])
 		token := strings.TrimSpace(kv["token"])
 		if typ == "tuic" && token != "" {
-			return model.Line{}, false, fmt.Sprintf("Surge 节点 %q 是 TUIC v4（token 认证），sing-box 只支持 TUIC v5（uuid + password），已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("Surge 节点「%s」是 TUIC v4（token 认证），目前只支持 TUIC v5（uuid + password），已跳过", name)
 		}
 		if uuid == "" {
-			return model.Line{}, false, fmt.Sprintf("Surge TUIC 节点 %q 缺少 uuid，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("Surge TUIC 节点「%s」缺少 uuid，已跳过", name)
 		}
 		pw := kv["password"]
 		if len(alpn) == 0 {
@@ -727,7 +729,7 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		var warn string
 		if hopping := strings.TrimSpace(kv["port-hopping"]); hopping != "" {
 			// sing-box's TUIC outbound has no port hopping (no server_ports option).
-			warn = fmt.Sprintf("Surge TUIC 节点 %q 设置了端口跳跃（port-hopping=%s），sing-box 的 TUIC 不支持，已忽略，该节点只用主端口 %d 连接", name, hopping, port)
+			warn = fmt.Sprintf("Surge TUIC 节点「%s」设置了端口跳跃（port-hopping=%s），暂不支持，已忽略，该节点只用主端口 %d 连接", name, hopping, port)
 		}
 		return ln, true, warn
 
@@ -754,7 +756,7 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		}
 		var warn string
 		if surgeExplicitFalse(kv, "reuse") {
-			warn = fmt.Sprintf("Surge AnyTLS 节点 %q 设置了 reuse=false，sing-box 不支持关闭连接复用，已忽略该项", name)
+			warn = fmt.Sprintf("Surge AnyTLS 节点「%s」设置了 reuse=false（关闭连接复用），暂不支持，已忽略该项", name)
 		}
 		return ln, true, warn
 
@@ -825,12 +827,12 @@ func convertSurgeProxy(name, typ string, args []string, sourceID string, tracker
 		}
 		var warn string
 		if wantsTLS {
-			warn = fmt.Sprintf("Surge 节点 %q (%s) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", name, typ)
+			warn = socksTLSWarning(name)
 		}
 		return ln, true, warn
 
 	default:
-		return model.Line{}, false, fmt.Sprintf("已忽略不支持的 Surge 节点协议 %q（节点 %q）", typ, name)
+		return model.Line{}, false, fmt.Sprintf("Surge 节点「%s」的协议 %s 不受支持，已忽略", name, typ)
 	}
 }
 

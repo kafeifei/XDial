@@ -49,13 +49,13 @@ key1 = type=openssh-private-key, base64=` + keyB64 + `
 		t.Fatalf("parse: %v", err)
 	}
 	warnings := res.Source.ImportWarnings
-	if !containsWarning(warnings, `Surge 节点 "TUIC v4" 是 TUIC v4（token 认证），sing-box 只支持 TUIC v5（uuid + password），已跳过`) {
+	if !containsWarning(warnings, `Surge 节点「TUIC v4」是 TUIC v4（token 认证），目前只支持 TUIC v5（uuid + password），已跳过`) {
 		t.Errorf("TUIC v4 must be skipped with the reason; warnings: %v", warnings)
 	}
-	if !containsWarning(warnings, `Surge SSH 节点 "SSH Missing Key" 的私钥 "nokey" 不在 [Keystore] 中，已跳过`) {
+	if !containsWarning(warnings, `Surge SSH 节点「SSH Missing Key」的私钥 nokey 不在 [Keystore] 中，已跳过`) {
 		t.Errorf("missing keystore item must be explained; warnings: %v", warnings)
 	}
-	if !containsWarning(warnings, "reuse=false") {
+	if !containsWarning(warnings, `Surge AnyTLS 节点「AnyTLS」设置了 reuse=false（关闭连接复用），暂不支持，已忽略该项`) {
 		t.Errorf("AnyTLS reuse=false must be reported as ignored; warnings: %v", warnings)
 	}
 	if containsWarning(warnings, "不支持的 Surge 节点协议") {
@@ -140,7 +140,7 @@ peer = (public-key = ` + surgeWGPublicKey + `, allowed-ips = 10.20.0.0/24, endpo
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if !containsWarning(res.Source.ImportWarnings, `Surge WireGuard 节点 "Broken" 引用的段 [WireGuard missing] 不存在，已跳过`) {
+	if !containsWarning(res.Source.ImportWarnings, `Surge WireGuard 节点「Broken」引用的段 [WireGuard missing] 不存在，已跳过`) {
 		t.Errorf("missing section must be explained: %v", res.Source.ImportWarnings)
 	}
 

@@ -133,7 +133,7 @@ func compileClashGroupRegexes(groupName, field, raw string, addWarning func(stri
 		}
 		re, err := regexp.Compile(expr)
 		if err != nil {
-			addWarning(fmt.Sprintf("线路组 %q 的 %s 正则 %q 无法解析（%v），该条件已忽略", groupName, field, expr, err))
+			addWarning(fmt.Sprintf("线路组「%s」的 %s 正则 %s 无法解析（%v），该条件已忽略", groupName, field, expr, err))
 			continue
 		}
 		out = append(out, re)
@@ -186,6 +186,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 	addWarning := func(msg string) {
 		src.ImportWarnings = append(src.ImportWarnings, msg)
 	}
+	var notes []string
 
 	var lines []model.Line
 	lineIDByName := map[string]string{}
@@ -205,7 +206,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			rawPort := mapPort(pm, "port")
 			if isInformationalNode(name, rawSrv, rawPort) {
 				filteredNodeNames[name] = true
-				addWarning("已过滤订阅提示项: " + name)
+				notes = append(notes, informationalNodeNote(name))
 				continue
 			}
 			if warn != "" {
@@ -233,7 +234,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		if isInformationalNode(ln.Name, checkSrv, checkPort) {
 			deleteLineCredentials(ln, creds)
 			filteredNodeNames[name] = true
-			addWarning("已过滤订阅提示项: " + ln.Name)
+			notes = append(notes, informationalNodeNote(ln.Name))
 			continue
 		}
 		lines = append(lines, ln)
@@ -253,6 +254,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		Source:      src,
 		Lines:       lines,
 		Credentials: creds,
+		notes:       notes,
 	}
 
 	if opts.LinesOnly {
@@ -316,7 +318,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		case "url-test", "urltest", "fallback", "load-balance", "smart":
 			mode = model.GroupModeURLTest
 		default:
-			addWarning(fmt.Sprintf("线路组 %q 类型 %q 已按「手动选择」导入", gName, g.Type))
+			addWarning(fmt.Sprintf("线路组「%s」的类型 %s 已按「手动选择」导入", gName, g.Type))
 		}
 
 		var members []string
@@ -339,7 +341,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 				continue
 			}
 			if mode == model.GroupModeURLTest && target == model.LineDirect {
-				addWarning(fmt.Sprintf("自动测速组 %q 不能包含直连，已移除其中的 DIRECT 成员", gName))
+				addWarning(fmt.Sprintf("自动测速组「%s」不能包含直连，已移除其中的 DIRECT 成员", gName))
 				continue
 			}
 			seenMem[target] = true
@@ -355,7 +357,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		if g.includesAllProxies() {
 			filters := compileClashGroupRegexes(gName, "filter", g.Filter, addWarning)
 			if strings.TrimSpace(g.Filter) != "" && len(filters) == 0 {
-				addWarning(fmt.Sprintf("线路组 %q 的 filter 没有可用的正则，已按包含全部节点导入", gName))
+				addWarning(fmt.Sprintf("线路组「%s」的 filter 没有可用的正则，已按包含全部节点导入", gName))
 			}
 			if len(filters) == 0 && len(excludes) == 0 {
 				followSource = true
@@ -383,13 +385,13 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		if len(members) == 0 && !followSource {
 			switch {
 			case g.includesAllProxies():
-				addWarning(fmt.Sprintf("线路组 %q 的 filter / exclude-filter 没有留下任何节点，已跳过", gName))
+				addWarning(fmt.Sprintf("线路组「%s」的 filter / exclude-filter 没有留下任何节点，已跳过", gName))
 			case len(g.Use) > 0:
-				addWarning(fmt.Sprintf("线路组 %q 仅引用了 proxy-providers (%s)，未生成静态成员，已跳过", gName, strings.Join(g.Use, ",")))
+				addWarning(fmt.Sprintf("线路组「%s」仅引用了 proxy-providers（%s），未生成静态成员，已跳过", gName, strings.Join(g.Use, "、")))
 			case looseBool(g.IncludeAllProviders):
-				addWarning(fmt.Sprintf("线路组 %q 仅通过 include-all-providers 引用 proxy-providers，未生成静态成员，已跳过", gName))
+				addWarning(fmt.Sprintf("线路组「%s」仅通过 include-all-providers 引用 proxy-providers，未生成静态成员，已跳过", gName))
 			default:
-				addWarning(fmt.Sprintf("线路组 %q 没有有效成员，已跳过", gName))
+				addWarning(fmt.Sprintf("线路组「%s」没有有效成员，已跳过", gName))
 			}
 			delete(groupIDByName, gName)
 			continue
@@ -397,14 +399,14 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 		// Fields that change membership but cannot be honoured are named, never dropped silently.
 		switch {
 		case len(g.Use) > 0:
-			addWarning(fmt.Sprintf("线路组 %q 的 use（proxy-providers: %s）不受支持，未导入其中的节点", gName, strings.Join(g.Use, ",")))
+			addWarning(fmt.Sprintf("线路组「%s」的 use 引用了 proxy-providers（%s），不受支持，未导入其中的节点", gName, strings.Join(g.Use, "、")))
 		case looseBool(g.IncludeAllProviders):
-			addWarning(fmt.Sprintf("线路组 %q 的 include-all-providers 不受支持，未导入 proxy-providers 中的节点", gName))
+			addWarning(fmt.Sprintf("线路组「%s」的 include-all-providers 不受支持，未导入 proxy-providers 中的节点", gName))
 		case looseBool(g.IncludeAll) && len(doc.ProxyProviders) > 0:
-			addWarning(fmt.Sprintf("线路组 %q 的 include-all 只导入了订阅自带的节点，proxy-providers 中的节点不受支持", gName))
+			addWarning(fmt.Sprintf("线路组「%s」的 include-all 只导入了订阅自带的节点，proxy-providers 中的节点不受支持", gName))
 		}
 		if strings.TrimSpace(g.ExcludeType) != "" {
-			addWarning(fmt.Sprintf("线路组 %q 的 exclude-type 不受支持，未按协议类型排除节点", gName))
+			addWarning(fmt.Sprintf("线路组「%s」的 exclude-type 不受支持，未按协议类型排除节点", gName))
 		}
 
 		lg := model.LineGroup{
@@ -513,12 +515,12 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			if t, ok := resolveRuleTarget(targetRaw); ok {
 				finalLineID = t
 			} else {
-				addWarning(fmt.Sprintf("MATCH/FINAL 规则引用了不存在的出口 %q", targetRaw))
+				addWarning(fmt.Sprintf("MATCH/FINAL 规则引用了不存在的出口「%s」", targetRaw))
 			}
 
 		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "IP-CIDR", "IP-CIDR6", "DST-PORT":
 			if len(parts) < 3 {
-				addWarning(fmt.Sprintf("已忽略格式不完整的规则: %s", line))
+				addWarning(fmt.Sprintf("已忽略格式不完整的规则 %s", line))
 				continue
 			}
 			targetRaw := extractClashRuleTarget(parts[2:])
@@ -527,7 +529,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
-				addWarning(fmt.Sprintf("规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				addWarning(fmt.Sprintf("规则 %s 引用了不存在的出口「%s」，已忽略", line, targetRaw))
 				continue
 			}
 			agg.addInlineRule(rType, parts[1], target, addWarning)
@@ -543,7 +545,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
-				addWarning(fmt.Sprintf("GEOIP 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				addWarning(fmt.Sprintf("GEOIP 规则 %s 引用了不存在的出口「%s」，已忽略", line, targetRaw))
 				continue
 			}
 			if strings.EqualFold(cc, "LAN") || strings.EqualFold(cc, "PRIVATE") {
@@ -565,7 +567,7 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
-				addWarning(fmt.Sprintf("GEOSITE 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				addWarning(fmt.Sprintf("GEOSITE 规则 %s 引用了不存在的出口「%s」，已忽略", line, targetRaw))
 				continue
 			}
 			rsURL := fmt.Sprintf("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-%s.srs", site)
@@ -582,25 +584,31 @@ func parseClashYAML(content []byte, src model.Source, opts ParseOptions) (*Parse
 			}
 			target, ok := resolveRuleTarget(targetRaw)
 			if !ok {
-				addWarning(fmt.Sprintf("RULE-SET 规则 %q 引用了不存在的出口 %q，已忽略", line, targetRaw))
+				addWarning(fmt.Sprintf("RULE-SET 规则 %s 引用了不存在的出口「%s」，已忽略", line, targetRaw))
 				continue
 			}
 			prov, found := doc.RuleProviders[providerName]
 			if !found {
-				addWarning(fmt.Sprintf("RULE-SET 引用的 rule-provider %q 不存在，已忽略", providerName))
+				addWarning(fmt.Sprintf("RULE-SET 引用的 rule-provider「%s」不存在，已忽略", providerName))
 				continue
 			}
 			pURL := strings.TrimSpace(prov.URL)
 			u, err := url.Parse(pURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 				unsupportedProviders[providerName] = providerLabelNoURL
-				addWarning(fmt.Sprintf("rule-provider %q 缺少有效 http/https URL，已忽略", providerName))
+				addWarning(fmt.Sprintf("rule-provider「%s」缺少有效 http/https URL，已忽略", providerName))
 				continue
 			}
 			format, ok := clashProviderFormat(pURL, prov.Format)
 			if !ok {
 				unsupportedProviders[providerName] = clashProviderFormatLabel(pURL, prov.Format)
-				addWarning(fmt.Sprintf("rule-provider %q 格式 %q (%s) 不是 sing-box 支持的 .srs/.json 规则集，已忽略", providerName, prov.Format, pURL))
+				what := "的格式不受支持"
+				if label := unsupportedProviders[providerName]; label != "" {
+					what = "是 " + label + " 格式"
+				} else if f := strings.TrimSpace(prov.Format); f != "" {
+					what = "是 " + f + " 格式"
+				}
+				addWarning(fmt.Sprintf("rule-provider「%s」%s，只支持 .srs 和 .json 规则集，已忽略（%s）", providerName, what, pURL))
 				continue
 			}
 			agg.addRemoteRuleSet(providerName, pURL, format, target)
@@ -822,7 +830,7 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 			if isEmpty(groups[i]) {
 				if !dropped[groups[i].ID] {
 					dropped[groups[i].ID] = true
-					addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", groups[i].Name))
+					addWarning(fmt.Sprintf("线路组「%s」成员为空，已跳过", groups[i].Name))
 				}
 				continue
 			}
@@ -840,7 +848,7 @@ func sanitizeParsedGroups(groups []model.LineGroup, active map[string]bool, line
 			}
 			if isEmpty(groups[i]) && !dropped[groups[i].ID] {
 				dropped[groups[i].ID] = true
-				addWarning(fmt.Sprintf("线路组 %q 成员为空，已跳过", groups[i].Name))
+				addWarning(fmt.Sprintf("线路组「%s」成员为空，已跳过", groups[i].Name))
 			}
 		}
 		if !changed {
@@ -880,7 +888,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 	switch typ {
 	case "ss", "shadowsocks":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("Shadowsocks 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("Shadowsocks 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		lineID := tracker.lineID(name, model.LineTypeShadowsocks)
 		ln := model.Line{
@@ -906,7 +914,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 
 	case "trojan":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("Trojan 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("Trojan 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		transport, unsupported := extractClashTransport(pm)
 		if unsupported != "" {
@@ -933,11 +941,11 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 
 	case "vmess":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("VMess 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("VMess 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		uuid := strings.TrimSpace(mapStr(pm, "uuid"))
 		if uuid == "" {
-			return model.Line{}, false, fmt.Sprintf("VMess 节点 %q 缺少 UUID，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("VMess 节点「%s」缺少 UUID，已跳过", name)
 		}
 		transport, unsupported := extractClashTransport(pm)
 		if unsupported != "" {
@@ -968,11 +976,11 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 
 	case "vless":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("VLESS 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("VLESS 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		uuid := strings.TrimSpace(mapStr(pm, "uuid"))
 		if uuid == "" {
-			return model.Line{}, false, fmt.Sprintf("VLESS 节点 %q 缺少 UUID，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("VLESS 节点「%s」缺少 UUID，已跳过", name)
 		}
 		transport, unsupported := extractClashTransport(pm)
 		if unsupported != "" {
@@ -1006,7 +1014,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			port = hysteria2FirstPort(hop)
 		}
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("Hysteria2 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("Hysteria2 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		lineID := tracker.lineID(name, model.LineTypeHysteria2)
 		ln := model.Line{
@@ -1038,12 +1046,12 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 
 	case "tuic":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("TUIC 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("TUIC 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		uuid := strings.TrimSpace(mapStr(pm, "uuid"))
 		pw := mapStr(pm, "password")
 		if uuid == "" && pw == "" {
-			return model.Line{}, false, fmt.Sprintf("TUIC 节点 %q 缺少 UUID，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("TUIC 节点「%s」缺少 UUID，已跳过", name)
 		}
 		lineID := tracker.lineID(name, model.LineTypeTUIC)
 		ln := model.Line{
@@ -1073,7 +1081,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 
 	case "anytls":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("AnyTLS 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("AnyTLS 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		lineID := tracker.lineID(name, model.LineTypeAnyTLS)
 		ln := model.Line{
@@ -1113,7 +1121,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 
 	case "socks5", "socks":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("SOCKS5 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("SOCKS5 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		lineID := tracker.lineID(name, model.LineTypeSOCKS)
 		ln := model.Line{
@@ -1134,13 +1142,13 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		// engine would not use anyway.
 		var warn string
 		if tlsOpts := extractClashTLS(pm, false); tlsOpts != nil && tlsOpts.Enabled {
-			warn = fmt.Sprintf("Clash 节点 %q (socks) 配置了 TLS，但 sing-box socks 出站不支持 TLS，将按明文 SOCKS 导入", name)
+			warn = socksTLSWarning(name)
 		}
 		return ln, true, warn
 
 	case "http":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("HTTP 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("HTTP 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		lineID := tracker.lineID(name, model.LineTypeHTTP)
 		ln := model.Line{
@@ -1175,7 +1183,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		}
 		privKey := strings.TrimSpace(mapStr(pm, "private-key"))
 		if len(localAddrs) == 0 || privKey == "" {
-			return model.Line{}, false, fmt.Sprintf("WireGuard 节点 %q 缺少有效 ip 或 private-key，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("WireGuard 节点「%s」缺少有效 ip 或 private-key，已跳过", name)
 		}
 		privRef := "cred:" + lineID
 		creds[privRef] = privKey
@@ -1184,7 +1192,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		reservedOf := func(m map[string]any) []uint8 {
 			reserved, ok := clashReservedBytes(m["reserved"])
 			if !ok {
-				wgWarn = fmt.Sprintf("WireGuard 节点 %q 的 reserved 无法解析（应为 3 个字节的数组或 base64 字符串），已忽略", name)
+				wgWarn = fmt.Sprintf("WireGuard 节点「%s」的 reserved 无法解析（应为 3 个字节的数组或 base64 字符串），已忽略", name)
 			}
 			return reserved
 		}
@@ -1248,7 +1256,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			}
 		}
 		if len(peers) == 0 {
-			return model.Line{}, false, fmt.Sprintf("WireGuard 节点 %q 缺少有效 peer 配置，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("WireGuard 节点「%s」缺少有效 peer 配置，已跳过", name)
 		}
 		wgOpts := &model.WireGuardOptions{
 			LocalAddress:  localAddrs,
@@ -1268,7 +1276,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 
 	case "ssh":
 		if server == "" || port == 0 {
-			return model.Line{}, false, fmt.Sprintf("SSH 节点 %q 缺少服务器或端口，已跳过", name)
+			return model.Line{}, false, fmt.Sprintf("SSH 节点「%s」缺少服务器或端口，已跳过", name)
 		}
 		password := mapStr(pm, "password")
 		privKey := strings.TrimSpace(mapStr(pm, "private-key"))
@@ -1281,7 +1289,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			unusable := ""
 			switch {
 			case !strings.Contains(privKey, "-----BEGIN"):
-				unusable = "private-key 是本机文件路径，无法随订阅导入"
+				unusable = "私钥（private-key）是本机文件路径，无法随订阅导入"
 			case passphrase != "":
 				unusable = "私钥带口令（private-key-passphrase），暂不支持"
 			}
@@ -1289,12 +1297,12 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 			case unusable == "":
 				secret = privKey + "\n"
 				if password != "" {
-					warn = fmt.Sprintf("SSH 节点 %q 同时配置了密码与私钥，仅导入私钥", name)
+					warn = fmt.Sprintf("SSH 节点「%s」同时配置了密码与私钥，仅导入私钥", name)
 				}
 			case password == "":
-				return model.Line{}, false, fmt.Sprintf("SSH 节点 %q 的%s，已跳过", name, unusable)
+				return model.Line{}, false, fmt.Sprintf("SSH 节点「%s」的%s，已跳过", name, unusable)
 			default:
-				warn = fmt.Sprintf("SSH 节点 %q 的%s，仅使用密码登录", name, unusable)
+				warn = fmt.Sprintf("SSH 节点「%s」的%s，仅使用密码登录", name, unusable)
 			}
 		}
 		lineID := tracker.lineID(name, model.LineTypeSSH)
@@ -1325,7 +1333,7 @@ func convertClashProxy(pm map[string]any, sourceID, name, typ string, tracker *s
 		return ln, true, warn
 
 	default:
-		return model.Line{}, false, fmt.Sprintf("已忽略不支持的节点协议 %q（节点 %q）", typ, name)
+		return model.Line{}, false, fmt.Sprintf("节点「%s」的协议 %s 不受支持，已忽略", name, typ)
 	}
 }
 
@@ -1516,7 +1524,7 @@ func hysteria2PortHopping(lineName, ports, interval string) (map[string]any, str
 	serverPorts := normalizeHysteria2ServerPorts(ports)
 	if len(serverPorts) == 0 {
 		if strings.TrimSpace(ports) != "" {
-			return nil, fmt.Sprintf("Hysteria2 节点 %q 的端口跳跃设置 %q 无法识别，已忽略，该节点只用主端口连接", lineName, ports)
+			return nil, fmt.Sprintf("Hysteria2 节点「%s」的端口跳跃设置 %s 无法识别，已忽略，该节点只用主端口连接", lineName, ports)
 		}
 		return nil, ""
 	}

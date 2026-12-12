@@ -44,6 +44,20 @@ type ParseResult struct {
 	// legacyRuleSetNames maps each generated inline rule set ID to the name earlier builds gave it
 	// ("订阅规则 -> <exit> (#n)"), so that a later merge can rename the ones nobody has renamed.
 	legacyRuleSetNames map[string]string
+
+	// notes say what the parse did that needs no attention: the information entries a provider
+	// lists as nodes (remaining traffic, expiry date …), which are left out. See Notes.
+	notes []string
+}
+
+// Notes are what the parse has to say that needs no attention, such as the remaining traffic and
+// expiry date a provider lists as nodes (which are not imported). Unlike Source.ImportWarnings they
+// are not stored with the source; a merge reports them in MergeReport.Notes.
+func (r *ParseResult) Notes() []string {
+	if r == nil {
+		return nil
+	}
+	return r.notes
 }
 
 // pendingGroupDetour is a front proxy (Clash dialer-proxy / Surge underlying-proxy) whose target is
@@ -134,7 +148,7 @@ func applyNodeSwitches(ln *model.Line, sw nodeSwitches, format string) string {
 		model.LineTypeSOCKS, model.LineTypeHTTP, model.LineTypeSSH, model.LineTypeAnyTLS:
 		if sw.tfo {
 			if ln.Type == model.LineTypeAnyTLS {
-				warn = fmt.Sprintf("%s 节点 %q 开启了 TCP 快速打开（TFO），AnyTLS 与它不兼容，已忽略这一项", format, ln.Name)
+				warn = fmt.Sprintf("%s 节点「%s」开启了 TCP 快速打开（TFO），AnyTLS 与它不兼容，已忽略这一项", format, ln.Name)
 			} else {
 				setExtra("tcp_fast_open")
 			}
@@ -625,7 +639,7 @@ func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarnin
 		a.appendUniqueStr("domain_keyword", &rs.DomainKeywords, value)
 	case "DOMAIN-REGEX":
 		if _, err := regexp.Compile(value); err != nil {
-			addWarning(fmt.Sprintf("已忽略无效正则规则 %q: %v", value, err))
+			addWarning(fmt.Sprintf("已忽略无效正则规则 %s（%v）", value, err))
 			return
 		}
 		rs := a.ensureInline(target)
@@ -633,7 +647,7 @@ func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarnin
 	case "IP-CIDR", "IP-CIDR6":
 		if _, err := netip.ParsePrefix(value); err != nil {
 			if _, addrErr := netip.ParseAddr(value); addrErr != nil {
-				addWarning(fmt.Sprintf("已忽略无效 IP/CIDR 规则 %q", value))
+				addWarning(fmt.Sprintf("已忽略无效 IP/CIDR 规则 %s", value))
 				return
 			}
 		}
@@ -642,7 +656,7 @@ func (a *ruleAggregator) addInlineRule(ruleType, value, target string, addWarnin
 	case "DST-PORT":
 		port, portRange, ok := parsePortOrRange(value)
 		if !ok {
-			addWarning(fmt.Sprintf("已忽略无效端口规则 %q", value))
+			addWarning(fmt.Sprintf("已忽略无效端口规则 %s", value))
 			return
 		}
 		rs := a.ensureInline(target)
@@ -1064,6 +1078,47 @@ var noticeCueKeywords = []string{
 	"官网",
 	"http://",
 	"https://",
+}
+
+// informationalNodeNote is the note for an information entry the provider listed as a node (see
+// isInformationalNode), which is left out: it is the subscription's own information, not a warning.
+// Such an entry usually reads "label：value" itself ("剩余流量：86.4 GB"); right after the note's own
+// colon a second one reads badly, so the label and the value are separated by a space instead.
+func informationalNodeNote(name string) string {
+	if label, value, ok := cutLabelColon(name); ok {
+		name = label + " " + value
+	}
+	return "已过滤订阅提示项：" + name
+}
+
+// cutLabelColon splits "label：value" at its first full-width colon, or at a half-width one that
+// directly follows a Chinese character ("剩余流量:86.4 GB"); a colon of a URL or a time of day is not
+// a label's. ok is false when there is no such colon or either side is empty.
+func cutLabelColon(s string) (label, value string, ok bool) {
+	cut := -1
+	width := 0
+	if i := strings.Index(s, "："); i >= 0 {
+		cut, width = i, len("：")
+	} else {
+		var prev rune
+		for i, r := range s {
+			if r == ':' && unicode.Is(unicode.Han, prev) {
+				cut, width = i, 1
+				break
+			}
+			prev = r
+		}
+	}
+	if cut < 0 {
+		return "", "", false
+	}
+	label, value = strings.TrimSpace(s[:cut]), strings.TrimSpace(s[cut+width:])
+	return label, value, label != "" && value != ""
+}
+
+// socksTLSWarning is the warning for a SOCKS node configured with TLS, which is imported without it.
+func socksTLSWarning(name string) string {
+	return fmt.Sprintf("「%s」是 SOCKS 节点，不支持 TLS，已按不加密导入", name)
 }
 
 // isInformationalNode detects fake informational/notice entries injected by airport subscriptions
