@@ -1599,6 +1599,99 @@ final class ExtensionPlatformSockaddrSafetyTests: XCTestCase {
     }
 }
 
+final class MacLegacyReplacementTests: XCTestCase {
+    private typealias Installer = AppInstallLocationHelper
+
+    func testRejectsInstallTargetPointingAtDownloadEvenWhenLinkIsBroken() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let target = root.appendingPathComponent("XDial.app")
+        let download = root.appendingPathComponent("Download.app")
+        try manager.createDirectory(at: download, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        XCTAssertNoThrow(try Installer.requireRealTarget(target))
+        try manager.createSymbolicLink(at: target, withDestinationURL: download)
+        XCTAssertThrowsError(try Installer.requireRealTarget(target))
+        try manager.removeItem(at: download)
+        XCTAssertThrowsError(try Installer.requireRealTarget(target))
+    }
+
+    func testOnlyKnownLegacyReleaseNeedsOutgoingCommands() throws {
+        XCTAssertTrue(try Installer.needsLegacyCleanup(version: "0.9.0", development: false))
+        XCTAssertTrue(try Installer.needsLegacyCleanup(version: "0.9.12", development: false))
+        XCTAssertFalse(try Installer.needsLegacyCleanup(version: "3.0.0", development: false))
+        XCTAssertFalse(try Installer.needsLegacyCleanup(version: "0.9.12", development: true))
+        for version in ["0.8.12", "0.9.", "0.9.x", "0.9.1.2", "2.0", ""] {
+            XCTAssertThrowsError(try Installer.needsLegacyCleanup(version: version, development: false))
+        }
+    }
+
+    func testUnsignedLookalikeRejectedEvenWithMatchingPlist() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).app")
+        let contents = url.appendingPathComponent("Contents")
+        let bin = contents.appendingPathComponent("MacOS")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let info = ["CFBundleIdentifier": BuildIdentity.appBundleID,
+                    "CFBundleVersion": "1234", "CFBundleShortVersionString": "0.9.12",
+                    "CFBundleExecutable": BuildIdentity.tunnelDisplayName, "CFBundlePackageType": "APPL"]
+        try PropertyListEncoder().encode(info).write(to: contents.appendingPathComponent("Info.plist"))
+        let exe = bin.appendingPathComponent(BuildIdentity.tunnelDisplayName)
+        XCTAssertTrue(FileManager.default.createFile(atPath: exe.path, contents: Data("#!/bin/sh\nexit 0\n".utf8),
+                                                     attributes: [.posixPermissions: 0o755]))
+        XCTAssertThrowsError(try Installer.verifiedBundle(at: url))
+    }
+
+    func testLegacyCleanupOrderAndAbsentDaemon() throws {
+        var loaded = true
+        var actions = [String]()
+        try Installer.cleanLegacyServices(daemonLoaded: { loaded }) { action in
+            actions.append(action.rawValue)
+            if action == .daemon { loaded = false }
+        }
+        XCTAssertEqual(actions, ["--remove-owned-network-configurations", "--prepare-helper-for-replacement"])
+        actions.removeAll()
+        try Installer.cleanLegacyServices(daemonLoaded: { false }) { actions.append($0.rawValue) }
+        XCTAssertEqual(actions, ["--remove-owned-network-configurations"])
+        XCTAssertFalse(try Installer.legacyDaemonLoaded(bundleID: "org.example.xdial.test.\(UUID().uuidString)"))
+    }
+
+    func testLegacyCleanupStopsAtFirstFailureAndChecksOutstandingDaemon() {
+        enum Failure: Error { case failed }
+        XCTAssertThrowsError(try Installer.cleanLegacyServices(daemonLoaded: { throw Failure.failed }) { _ in
+            XCTFail("A failed status query is not a missing service")
+        })
+        for step in [Installer.LegacyAction.network, .daemon] {
+            var actions = [Installer.LegacyAction]()
+            XCTAssertThrowsError(try Installer.cleanLegacyServices(daemonLoaded: { true }) { action in
+                actions.append(action)
+                if action == step { throw Failure.failed }
+            }) { error in
+                XCTAssertTrue(error.localizedDescription.contains("旧版和配置仍在"))
+            }
+            XCTAssertEqual(actions, step == .network ? [.network] : [.network, .daemon])
+        }
+        XCTAssertThrowsError(try Installer.cleanLegacyServices(daemonLoaded: { true }) { _ in })
+    }
+
+    func testLegacySwapFailureLeavesOriginalInPlace() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let target = root.appendingPathComponent("XDial.app")
+        let staged = root.appendingPathComponent("Staging.app")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = target.appendingPathComponent("marker")
+        try Data("old".utf8).write(to: file)
+        XCTAssertThrowsError(try Installer.swapLegacyBundle(at: target, with: staged))
+        XCTAssertEqual(try Data(contentsOf: file), Data("old".utf8))
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: false)
+        try Data("new".utf8).write(to: staged.appendingPathComponent("marker"))
+        try Installer.swapLegacyBundle(at: target, with: staged)
+        XCTAssertEqual(try Data(contentsOf: file), Data("new".utf8))
+        XCTAssertEqual(try Data(contentsOf: staged.appendingPathComponent("marker")), Data("old".utf8))
+    }
+}
+
 final class MacHostPolishInvariantsTests: XCTestCase {
     @MainActor
     func testDockCarrierProtocolLaunchPolicyAndSpuriousQuitSuppression() {
@@ -1638,6 +1731,13 @@ final class MacHostPolishInvariantsTests: XCTestCase {
         defer { MacHostTerminationPolicy.shared.resetForTesting() }
         let delegate = MacHostAppDelegate()
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+
+        // A confirmed install must finish exchanging bundles before even a normal quit.
+        MacHostTerminationPolicy.shared.installing = true
+        MacHostTerminationPolicy.shared.markExplicitQuitRequested()
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        MacHostTerminationPolicy.shared.installing = false
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateNow)
     }
 
     func testDiagnosticRedactorAndWrappedReleaseManifest() throws {

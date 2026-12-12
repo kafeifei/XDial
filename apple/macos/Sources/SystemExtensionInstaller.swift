@@ -84,6 +84,12 @@ private struct ExtensionPropertySnapshot: Sendable {
     let isEnabled: Bool
     let isAwaitingUserApproval: Bool
     let isUninstalling: Bool
+
+    // Match v0.9's installation preflight. A retired extension can remain listed
+    // until restart, but it no longer blocks a replacement.
+    var blocksLegacyInstallation: Bool {
+        bundleIdentifier == BuildIdentity.tunnelBundleID && !isUninstalling && !bundleShortVersion.hasPrefix("0.9.")
+    }
 }
 
 /// Manages macOS `OSSystemExtensionManager` activation & deactivation for `BuildIdentity.tunnelBundleID`.
@@ -156,29 +162,115 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
         super.init()
     }
 
-    /// Best-effort cleanup of legacy v0.9 SMAppService LaunchDaemon and NETransparentProxyManager entries.
-    public func unregisterLegacyDaemonIfPresent() {
-        let daemon = SMAppService.daemon(plistName: "\(BuildIdentity.appBundleID).daemon.plist")
-        if daemon.status == .enabled || daemon.status == .requiresApproval {
-            daemon.unregister { _ in }
-        }
-        Task { @MainActor in
-            guard let legacyManagers = try? await NETransparentProxyManager.loadAllFromPreferences() else {
-                return
-            }
-            for manager in legacyManagers {
-                let bundleID = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
-                if bundleID == BuildIdentity.tunnelBundleID {
-                    manager.connection.stopVPNTunnel()
-                    try? await manager.removeFromPreferences()
+    static var isInstalledCopy: Bool {
+        AppInstallLocationHelper.canonicalBundleURL().path == AppInstallLocationHelper.targetInstallURL.path
+    }
+
+    static let rollbackKey = "xdial.v3.deferActivationForRollback"
+    private(set) var isRollbackRequested = UserDefaults.standard.bool(forKey: rollbackKey) {
+        didSet { UserDefaults.standard.set(isRollbackRequested, forKey: Self.rollbackKey) }
+    }
+    private(set) var isPreparingRollback = false
+    private var rollbackWaiter: CheckedContinuation<DeactivationOutcome, Never>?
+    private var hostReady = false
+    private var hostFailure: String?
+    private static let resumeHint = "已暂停新版网络服务。如要继续使用，请在「诊断与设置」中点「激活 / 更新扩展」。"
+
+    private static func failure(_ message: String) -> NSError {
+        NSError(domain: "com.kafeifei.xdial.installation", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// The in-app installer normally removed these while the old bundle still existed. Finder
+    /// replacements bypass it. Never start another provider while the old service is still running.
+    func prepareInstalledHost() async {
+        guard Self.isInstalledCopy, !isRollbackRequested else { return }
+        do {
+            let daemon = SMAppService.daemon(plistName: "\(BuildIdentity.appBundleID).daemon.plist")
+            let loaded = try AppInstallLocationHelper.legacyDaemonLoaded(bundleID: BuildIdentity.appBundleID)
+            if loaded || daemon.status == .enabled || daemon.status == .requiresApproval {
+                do {
+                    try await daemon.unregister()
+                    for _ in 0..<20 {
+                        if try !AppInstallLocationHelper.legacyDaemonLoaded(bundleID: BuildIdentity.appBundleID) { break }
+                        try await Task.sleep(for: .milliseconds(100))
+                    }
+                    if try AppInstallLocationHelper.legacyDaemonLoaded(bundleID: BuildIdentity.appBundleID) {
+                        throw Self.failure("旧版后台服务仍在运行")
+                    }
+                } catch {
+                    throw Self.failure("旧版后台服务未移除。请先装回旧版，再双击下载的新版进行覆盖安装。")
                 }
             }
+            for manager in try await NETransparentProxyManager.loadAllFromPreferences() {
+                guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+                      proto.providerBundleIdentifier == BuildIdentity.tunnelBundleID,
+                      proto.providerConfiguration?["schema_version"] as? Int == 1 else { continue }
+                manager.connection.stopVPNTunnel()
+                try await manager.removeFromPreferences()
+            }
+            hostFailure = nil
+            hostReady = true
+        } catch {
+            let reason = SystemErrorText.describe(error)
+            hostFailure = reason
+            state = .failed(reason)
+            statusDetail = reason
         }
+    }
+
+    /// Deactivation alone leaves a packet tunnel in System Settings. Stop it first, then
+    /// verify removal of the newer extension before telling the user they can install v0.9.
+    func prepareForRollback(store: AppStore) async throws {
+        guard Self.isInstalledCopy, !isPreparingRollback, activeRequest == nil || state == .needsUserApproval else {
+            throw Self.failure("请等系统扩展操作完成后再试。")
+        }
+        isPreparingRollback = true
+        defer { isPreparingRollback = false }
+        isRollbackRequested = true
+        try await store.prepareForLegacyRollback()
+
+        let existing = try await queryProperties()
+        if activeRequest != nil || existing.contains(where: \.blocksLegacyInstallation) {
+            let result = await withCheckedContinuation { continuation in
+                rollbackWaiter = continuation
+                deactivateExtension()
+            }
+            guard result == .completed else { throw Self.failure(result.message) }
+        }
+        let remaining = try await queryProperties()
+        if remaining.contains(where: \.blocksLegacyInstallation) {
+            throw Self.failure("新版扩展尚未移除。请重启 Mac 后再点「准备退回旧版」。")
+        }
+        state = .deactivated
+        lastDeactivationOutcome = nil
+        statusDetail = "可以退出并用旧版覆盖安装。两版配置均已保留。"
+    }
+
+    /// Only a deliberate press can undo the persistent guard. Launching at login or retrying
+    /// after a reboot must not put the extension back just as the user is downgrading.
+    func explicitlyActivate() async {
+        guard !isPreparingRollback, activeRequest == nil || state == .needsUserApproval else { return }
+        isRollbackRequested = false
+        if !hostReady { await prepareInstalledHost() }
+        activateExtension()
+    }
+
+    private var activationBlock: String? {
+        if isRollbackRequested { return Self.resumeHint }
+        if !hostReady { return hostFailure ?? "正在检查原有网络服务，请稍后再试。" }
+        return nil
     }
 
     /// Queries `OSSystemExtensionRequest.propertiesRequest` and reconciles installed extension state
     /// against the bundled `.systemextension`'s `CFBundleVersion` without submitting an unnecessary activation request.
     public func refreshStatus() async {
+        if let block = activationBlock {
+            if !isPreparingRollback {
+                state = isRollbackRequested ? .notActivated : .failed(block)
+                statusDetail = block
+            }
+            return
+        }
         do {
             let snapshots = try await queryProperties()
             if activeRequest != nil, state != .needsUserApproval {
@@ -198,7 +290,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                 let bundledBuild = Self.bundledExtensionBuildNumber()
 
                 if let installedBuild, let bundledBuild {
-                    if installedBuild >= bundledBuild {
+                    if installedBuild >= bundledBuild && !enabledEntry.bundleShortVersion.hasPrefix("0.9.") {
                         needsApprovalHint = false
                         activeRequest = nil
                         pendingOperation = nil
@@ -214,7 +306,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                         activeRequest = nil
                         pendingOperation = nil
                         state = .updateRequired
-                        statusDetail = "已安装的系统扩展比本应用自带的旧（构建 \(installedBuild) → \(bundledBuild)），需要激活更新"
+                        statusDetail = "系统扩展需要更新后才能连接"
                     }
                 } else if bundledBuild == nil {
                     needsApprovalHint = false
@@ -261,9 +353,11 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     }
 
     public func ensureActivated() async throws {
+        if let block = activationBlock { throw Self.failure(block) }
         if activeRequest == nil || state == .needsUserApproval {
             await refreshStatus()
         }
+        if let block = activationBlock { throw Self.failure(block) }
         if case .activated = state {
             return
         }
@@ -276,6 +370,7 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
     }
 
     public func activateExtension() {
+        guard activationBlock == nil else { return }
         if activeRequest != nil, state != .needsUserApproval {
             return
         }
@@ -432,10 +527,12 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                 outcome = .pendingReboot
                 state = .deactivationPendingReboot
             @unknown default:
-                outcome = .completed
-                state = .deactivated
+                outcome = .failed("无法确认系统是否已停用扩展，请刷新状态。")
+                state = .unknown
             }
             lastDeactivationOutcome = outcome
+            rollbackWaiter?.resume(returning: outcome)
+            rollbackWaiter = nil
             statusDetail = outcome.message
             resumeActivationWaiters(throwing: NSError(
                 domain: "com.kafeifei.xdial.sysex",
@@ -494,6 +591,8 @@ public final class SystemExtensionInstaller: NSObject, SystemExtensionStatusProv
                 notInstalled ? "系统里没有找到已安装的扩展（可能本来就没有激活，或已经停用）" : SystemErrorText.describe(error)
             )
             lastDeactivationOutcome = outcome
+            rollbackWaiter?.resume(returning: outcome)
+            rollbackWaiter = nil
             // Nothing was removed, so what the extension really is right now has to be asked again;
             // the reason stays readable in `lastDeactivationOutcome`.
             state = .unknown

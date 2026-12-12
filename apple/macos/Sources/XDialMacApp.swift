@@ -469,10 +469,8 @@ final class MacAppRuntimeCoordinator {
 
         let store = AppStore()
         let installer = SystemExtensionInstaller()
-        if AppInstallLocationHelper.isInApplicationsFolder() {
-            store.preConnectHook = { [weak installer] in
-                try await installer?.ensureActivated()
-            }
+        store.preConnectHook = { [installer] in
+            try await installer.ensureActivated()
         }
         self.store = store
         self.extensionInstaller = installer
@@ -489,6 +487,14 @@ final class MacAppRuntimeCoordinator {
 
     func startIfNeeded() {
         guard !didStart else { return }
+        // A downloaded copy is an installer. It must not claim the socket, migrate a live
+        // library, register an extension or stop the installed version before consent.
+        if !SystemExtensionInstaller.isInstalledCopy {
+            didStart = true
+            menuBarPresence.insertionBinding.wrappedValue = false
+            Task { @MainActor in await self.offerInstallation() }
+            return
+        }
         guard singleInstanceLock.tryAcquire() else {
             HostSingleInstanceLock.activateExistingInstance()
             MacHostTerminationPolicy.shared.markExplicitQuitRequested()
@@ -524,17 +530,70 @@ final class MacAppRuntimeCoordinator {
             guard let self else { return }
             // A failure is kept in `controlService`, which the diagnostics page and the menu bar show:
             // without the socket the `xdial` command line cannot reach this app at all.
+            if !self.extensionInstaller.isRollbackRequested {
+                await self.extensionInstaller.prepareInstalledHost()
+            }
             self.controlService.start()
-            self.extensionInstaller.unregisterLegacyDaemonIfPresent()
-            if AppInstallLocationHelper.isInApplicationsFolder() {
+            await self.store.bootstrap()
+            if self.store.isBootstrapped && !self.extensionInstaller.isRollbackRequested {
                 await self.extensionInstaller.refreshStatus()
-                if !self.extensionInstaller.state.isReady {
+                if !self.extensionInstaller.state.isReady && !self.extensionInstaller.isRollbackRequested {
                     self.extensionInstaller.activateExtension()
                 }
             }
-            await self.store.bootstrap()
         }
         startAutoUpdateChecks()
+    }
+
+    private func offerInstallation() async {
+        let alert = NSAlert()
+        let name = BuildIdentity.tunnelDisplayName
+        let replacing = FileManager.default.fileExists(atPath: AppInstallLocationHelper.targetInstallURL.path)
+        alert.messageText = replacing ? "覆盖安装 \(name)？" : "将 \(name) 安装到「应用程序」？"
+        alert.informativeText = replacing
+            ? "安装会退出原程序，连接可能中断。旧版配置将保留。"
+            : "安装后会自动打开应用。"
+        alert.addButton(withTitle: replacing ? "覆盖安装" : "安装")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            do {
+                let url = try await installWithProgress()
+                // A user-confirmed reinstall after a rollback opts this copy back into v3.
+                UserDefaults.standard.removeObject(forKey: SystemExtensionInstaller.rollbackKey)
+                await AppInstallLocationHelper.launchInstalledBundleAndTerminate(at: url)
+                return
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+        MacHostTerminationPolicy.shared.markExplicitQuitRequested()
+        NSApp.terminate(nil)
+    }
+
+    private func installWithProgress() async throws -> URL {
+        let policy = MacHostTerminationPolicy.shared
+        policy.installing = true
+        defer { policy.installing = false }
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.sizeToFit()
+        spinner.startAnimation(nil)
+        let row = NSStackView(views: [spinner, NSTextField(labelWithString: "正在安装，请稍候…")])
+        row.edgeInsets = NSEdgeInsets(top: 20, left: 32, bottom: 20, right: 32)
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: row.fittingSize),
+                            styleMask: .titled, backing: .buffered, defer: false)
+        panel.title = BuildIdentity.tunnelDisplayName
+        panel.contentView = row
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        defer { panel.orderOut(nil) }
+
+        return try await Task.detached(priority: .userInitiated) {
+            try AppInstallLocationHelper.installBundleToApplications()
+        }.value
     }
 
     /// Opens the workspace window, or brings it forward, and activates the app. Goes through the menu bar
@@ -583,20 +642,6 @@ final class MacAppRuntimeCoordinator {
     private func stopAutoUpdateChecks() {
         autoUpdateCheckTask?.cancel()
         autoUpdateCheckTask = nil
-    }
-
-    func prepareForRelaunch() {
-        if let observer = appActiveObserver {
-            NotificationCenter.default.removeObserver(observer)
-            appActiveObserver = nil
-        }
-        stopAutoUpdateChecks()
-        openConnectAuth.stop()
-        menuBarPresence.stop()
-        windowLifecycle.stop()
-        store.prepareForHostExit()
-        controlService.stop()
-        singleInstanceLock.release()
     }
 
     func gracefulShutdown() async {
@@ -690,6 +735,7 @@ struct XDialMacApp: App {
         let coord = MacAppRuntimeCoordinator()
         coord.startIfNeeded()
         _coordinator = State(initialValue: coord)
+        guard SystemExtensionInstaller.isInstalledCopy else { return }
         appDelegate.onBeforeTerminate = { @MainActor [weak coord] in
             await coord?.gracefulShutdown()
         }
@@ -731,17 +777,17 @@ struct XDialMacApp: App {
                 prompts: coordinator.prompts,
                 openConnectAuth: coordinator.openConnectAuth,
                 controlService: coordinator.controlService,
-                deepLink: $coordinator.pendingDeepLink,
-                onBeforeRelocateRelaunch: {
-                    coordinator.prepareForRelaunch()
-                }
+                deepLink: $coordinator.pendingDeepLink
             )
             .background(WorkspaceWindowTagAccessor())
             .onAppear {
+                guard SystemExtensionInstaller.isInstalledCopy else { return }
                 coordinator.windowLifecycle.prepareToPresentWorkspaceWindow()
                 NSApp?.activate(ignoringOtherApps: true)
             }
         }
+        .defaultLaunchBehavior(SystemExtensionInstaller.isInstalledCopy ? .automatic : .suppressed)
+        .restorationBehavior(SystemExtensionInstaller.isInstalledCopy ? .automatic : .disabled)
         .defaultSize(width: 1040, height: 680)
         .commands {
             CommandGroup(replacing: .appSettings) {
@@ -749,6 +795,7 @@ struct XDialMacApp: App {
                     openWorkspaceWindow()
                 }
                 .keyboardShortcut(",", modifiers: .command)
+                .disabled(!SystemExtensionInstaller.isInstalledCopy)
             }
             CommandGroup(replacing: .appTermination) {
                 Button("退出 \(BuildIdentity.tunnelDisplayName)") {
@@ -756,6 +803,7 @@ struct XDialMacApp: App {
                     NSApplication.shared.terminate(nil)
                 }
                 .keyboardShortcut("q", modifiers: .command)
+                .disabled(!SystemExtensionInstaller.isInstalledCopy)
             }
         }
     }

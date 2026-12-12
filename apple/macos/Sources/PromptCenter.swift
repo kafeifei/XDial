@@ -8,7 +8,6 @@ import SwiftUI
 @Observable
 public final class MacPromptCenter {
     static let revealBackup = "reveal-backup"
-    static let relocate = "relocate"
     static let controlService = "control-service"
     static let update = "update"
     private static let localErrorID = "local-error"
@@ -40,11 +39,6 @@ public final class MacPromptCenter {
             own.append(XDialPrompt(id: Self.revealBackup, rank: .report, systemImage: "externaldrive.badge.checkmark",
                                    text: "无法读取的配置库已备份，现在是新的配置库", detail: backupURL.path,
                                    action: .custom(id: Self.revealBackup, title: "在访达中显示")))
-        }
-        if !AppInstallLocationHelper.isInApplicationsFolder() {
-            own.append(XDialPrompt(id: Self.relocate, rank: .installLocation, systemImage: "exclamationmark.triangle.fill",
-                                   text: "需要移到「应用程序」文件夹才能连接",
-                                   action: .custom(id: Self.relocate, title: "移过去并重启")))
         }
         if let reason = controlServiceStatus.unacknowledgedFailureReason {
             own.append(XDialPrompt(id: Self.controlService, rank: .controlService, systemImage: "terminal",

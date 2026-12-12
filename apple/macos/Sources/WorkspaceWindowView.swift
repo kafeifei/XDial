@@ -115,16 +115,15 @@ public struct WorkspaceWindowView: View {
     @State private var compileWarningsExpanded = false
     /// The folded system extension / command line section of the diagnostics page.
     @State private var systemStatusExpanded = false
-    @State private var isRelocatingBundle = false
     @State private var actionError: String?
     @State private var launchAtLoginStatus: LaunchAtLoginStatus = .notRegistered
     @State private var launchAtLoginError: String?
     @State private var showDeactivateExtensionConfirm = false
+    @State private var showRollbackConfirm = false
+    @State private var showRollbackReady = false
     /// The tunnel is being taken down ahead of a deactivation the user just confirmed.
     @State private var isPreparingExtensionDeactivation = false
     @AppStorage(AutoUpdateCheckPolicy.enabledDefaultsKey) private var autoCheckUpdates = true
-
-    private let onBeforeRelocateRelaunch: (@MainActor () async -> Void)?
 
     /// A source's warnings, or the notes of its last import (`XDialCopy.warningsListTitle` / `notesTitle`).
     private struct WarningListContent: Identifiable {
@@ -186,8 +185,7 @@ public struct WorkspaceWindowView: View {
         prompts: MacPromptCenter,
         openConnectAuth: OpenConnectAuthPresenter,
         controlService: ControlServiceStatus,
-        deepLink: Binding<WorkspaceDeepLink?> = .constant(nil),
-        onBeforeRelocateRelaunch: (@MainActor () async -> Void)? = nil
+        deepLink: Binding<WorkspaceDeepLink?> = .constant(nil)
     ) {
         self.store = store
         self.extensionInstaller = extensionInstaller
@@ -197,7 +195,6 @@ public struct WorkspaceWindowView: View {
         self.openConnectAuth = openConnectAuth
         self.controlService = controlService
         self._deepLink = deepLink
-        self.onBeforeRelocateRelaunch = onBeforeRelocateRelaunch
     }
 
     public var body: some View {
@@ -206,6 +203,23 @@ public struct WorkspaceWindowView: View {
         let withAuthSheets = applyEndpointSheets(to: withEditorSheets)
         let withDialogs = applyDialogsAndImporter(to: withAuthSheets)
         return applyPresentationReporting(to: withDialogs)
+            .confirmationDialog("准备退回旧版？", isPresented: $showRollbackConfirm, titleVisibility: .visible) {
+                Button("断开并移除新版网络服务", role: .destructive) {
+                    Task { await prepareForRollback() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("请先备好旧版安装包。两版配置都会保留，旧版只读取升级前的配置。")
+            }
+            .alert("可以覆盖安装旧版了", isPresented: $showRollbackReady) {
+                Button("退出 XDial") {
+                    MacHostTerminationPolicy.shared.markExplicitQuitRequested()
+                    NSApp.terminate(nil)
+                }
+                Button("稍后退出", role: .cancel) {}
+            } message: {
+                Text("退出后，把旧版 XDial.app 拖到「应用程序」并选择「替换」。请勿直接双击下载目录中的旧版。")
+            }
     }
 
     /// A sheet, alert, dialog or panel of this window other than the OpenConnect authentication sheet is
@@ -225,6 +239,7 @@ public struct WorkspaceWindowView: View {
             || presentedWarningList != nil
             || showMigrationReport
             || showDeactivateExtensionConfirm
+            || showRollbackConfirm || showRollbackReady
     }
 
     /// Keeps the authentication presenter informed, so that it neither asks for its sheet while another
@@ -399,8 +414,6 @@ public struct WorkspaceWindowView: View {
             }
         case .custom(MacPromptCenter.revealBackup, _):
             recovery.revealBackupInFinder()
-        case .custom(MacPromptCenter.relocate, _):
-            relocateBundleToApplications()
         case .custom, nil:
             // The command line interface (unfolded there while it fails) or the update.
             selectedSection = .diagnostics
@@ -2155,7 +2168,7 @@ public struct WorkspaceWindowView: View {
                 .textSelection(.enabled)
             HStack {
                 let activate = Button("激活 / 更新扩展") {
-                    extensionInstaller.activateExtension()
+                    Task { await extensionInstaller.explicitlyActivate() }
                 }
                 .help("向 macOS 提交系统扩展激活请求；首次安装或扩展有新版本时需要")
                 // Only asks for attention when the extension is not working.
@@ -2175,6 +2188,15 @@ public struct WorkspaceWindowView: View {
                 }
                 .disabled(isExtensionDeactivationRunning)
                 .help("先断开连接，再向 macOS 提交停用请求；之后连接需要重新激活并在系统设置中批准")
+                if !BuildIdentity.isDevelopmentIdentity {
+                    Button(extensionInstaller.isPreparingRollback ? "正在准备…" : "准备退回旧版…") {
+                        showRollbackConfirm = true
+                    }
+                    .disabled(isExtensionDeactivationRunning)
+                }
+            }
+            .disabled(extensionInstaller.isPreparingRollback)
+            HStack {
                 if extensionInstaller.needsApprovalHint {
                     Button("打开系统设置") {
                         extensionInstaller.openPrivacySecuritySettings()
@@ -2314,26 +2336,6 @@ public struct WorkspaceWindowView: View {
     }
 
     // MARK: - Helpers & Actions
-
-    private func relocateBundleToApplications() {
-        guard !isRelocatingBundle else { return }
-        actionError = nil
-        isRelocatingBundle = true
-        Task { @MainActor in
-            do {
-                let targetURL = try await Task.detached(priority: .userInitiated) {
-                    try AppInstallLocationHelper.installBundleToApplications()
-                }.value
-                await AppInstallLocationHelper.launchInstalledBundleAndTerminate(
-                    at: targetURL,
-                    beforeLaunchCleanup: onBeforeRelocateRelaunch
-                )
-            } catch {
-                isRelocatingBundle = false
-                actionError = error.localizedDescription
-            }
-        }
-    }
 
     private var filteredLines: [XDialLine] {
         let query = lineSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2706,6 +2708,21 @@ public struct WorkspaceWindowView: View {
             await store.disconnect()
         }
         extensionInstaller.deactivateExtension()
+    }
+
+    private func prepareForRollback() async {
+        let window = NSApp.keyWindow ?? NSApp.mainWindow
+        defer {
+            NSApp.activate(ignoringOtherApps: true)
+            window?.makeKeyAndOrderFront(nil)
+        }
+        actionError = nil
+        do {
+            try await extensionInstaller.prepareForRollback(store: store)
+            showRollbackReady = true
+        } catch {
+            actionError = SystemErrorText.describe(error)
+        }
     }
 
     // MARK: - Control Service
